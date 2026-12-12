@@ -120,6 +120,8 @@
 
 ## 4. 分阶段开发里程碑与验收标准
 
+下表记录早期融合阶段的验收结果。数字员工运行时重构后的工作顺序、跨仓依赖与验收场景见 [数字员工交付计划](design/digital-employee-rollout.md)。
+
 | 阶段 | 状态 | 交付范围 | 独立验收条件 |
 | :--- | :--- | :--- | :--- |
 | **M1：基础骨架迁入与桌面端云闭环** | **已完成** | 迁入 `crates/*`、`specs/agent-rpc`、`cloud/`（原 `agent-core` 底座）、`apps/desktop-web` 并打通 `packages/{core-contracts,shared,ui}` 单向同步；闭合 `last_seq` 历史快照与实时流衔接；内置滑动窗口 `StuckDetector` 与陈旧 `Observation` 掩码 | `cargo test --workspace`、Tauri `tauri-shell,custom-protocol` 检查、`go test -race ./...`（含真 Runner E2E）与前端构建全绿 |
