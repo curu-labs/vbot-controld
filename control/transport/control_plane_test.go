@@ -341,9 +341,9 @@ func TestCrossPodAndRestartSandboxOwnershipAuthorization(t *testing.T) {
 	podB := buildPodHandler("pod_b") // Pod B has an empty in-memory sandbox map.
 
 	// 1. Alice provisions a Cloud Sandbox VM on Pod A.
-	provResp := callRPC(t, podA, aliceTok, "sandbox.provision", map[string]any{})
+	provResp := callRPC(t, podA, aliceTok, "machine.wake", map[string]any{})
 	if provResp.Error != nil {
-		t.Fatalf("podA sandbox.provision failed: %+v", provResp.Error)
+		t.Fatalf("podA machine.wake failed: %+v", provResp.Error)
 	}
 	var inst sandboxprovider.SandboxInstance
 	_ = json.Unmarshal(provResp.Result, &inst)

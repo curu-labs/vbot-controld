@@ -66,6 +66,11 @@ func (r *Runtime) run(ctx context.Context, cancel context.CancelFunc, sessionID 
 		r.failRun(ctx, st, err)
 		return
 	}
+	// BeforeRun may have repaired an old workspace binding.
+	if st.sess, err = r.store.GetSession(ctx, sessionID); err != nil {
+		r.failRun(ctx, st, err)
+		return
+	}
 	_ = r.store.SetStatus(ctx, sessionID, SessionRunning, st.runID)
 	r.emit(sessionID, st.runID, api.EventTurnStarted, api.TurnStarted{TurnID: st.runID})
 	r.activity(sessionID, st.runID, "", api.PhaseWorking)

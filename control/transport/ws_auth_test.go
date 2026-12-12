@@ -44,6 +44,11 @@ func TestClientWSAuthentication(t *testing.T) {
 	if err != nil || resp.Header.Get("Sec-WebSocket-Protocol") != "vbot.v2" {
 		t.Fatalf("subprotocol JWT from the desktop app: err=%v status=%d protocol=%q", err, status(resp), resp.Header.Get("Sec-WebSocket-Protocol"))
 	}
+	for _, origin := range []string{"http://127.0.0.1:18787", "http://127.0.0.1:18788", "http://127.0.0.1:18789"} {
+		if resp, err := dial(wsURL, []string{"vbot.v2", "vbot.jwt." + tok}, http.Header{"Origin": {origin}}); err != nil || status(resp) != http.StatusSwitchingProtocols {
+			t.Fatalf("desktop origin %s: %v (%d)", origin, err, status(resp))
+		}
+	}
 	if _, err := dial(wsURL, nil, http.Header{"Authorization": {"Bearer " + tok}}); err != nil {
 		t.Fatalf("Authorization header from a non-browser client: %v", err)
 	}
@@ -53,12 +58,13 @@ func TestClientWSAuthentication(t *testing.T) {
 		hdr       http.Header
 		want      int
 	}{
-		"token in url":     {wsURL + "?token=" + tok, nil, nil, http.StatusUnauthorized},
-		"no credentials":   {wsURL, []string{"vbot.v2"}, nil, http.StatusUnauthorized},
-		"forged jwt":       {wsURL, []string{"vbot.v2", "vbot.jwt." + tok + "x"}, nil, http.StatusUnauthorized},
-		"plain org:user":   {wsURL, nil, http.Header{"Authorization": {"Bearer acme:alice"}}, http.StatusUnauthorized},
-		"foreign origin":   {wsURL, []string{"vbot.v2", "vbot.jwt." + tok}, http.Header{"Origin": {"https://evil.example"}}, http.StatusForbidden},
-		"unknown protocol": {wsURL, []string{"vbot.v1", "vbot.jwt." + tok}, nil, http.StatusBadRequest},
+		"token in url":        {wsURL + "?token=" + tok, nil, nil, http.StatusUnauthorized},
+		"no credentials":      {wsURL, []string{"vbot.v2"}, nil, http.StatusUnauthorized},
+		"forged jwt":          {wsURL, []string{"vbot.v2", "vbot.jwt." + tok + "x"}, nil, http.StatusUnauthorized},
+		"plain org:user":      {wsURL, nil, http.Header{"Authorization": {"Bearer acme:alice"}}, http.StatusUnauthorized},
+		"other loopback port": {wsURL, []string{"vbot.v2", "vbot.jwt." + tok}, http.Header{"Origin": {"http://127.0.0.1:18790"}}, http.StatusForbidden},
+		"foreign origin":      {wsURL, []string{"vbot.v2", "vbot.jwt." + tok}, http.Header{"Origin": {"https://evil.example"}}, http.StatusForbidden},
+		"unknown protocol":    {wsURL, []string{"vbot.v1", "vbot.jwt." + tok}, nil, http.StatusBadRequest},
 	} {
 		resp, err := dial(tc.url, tc.protocols, tc.hdr)
 		if err == nil || status(resp) != tc.want {

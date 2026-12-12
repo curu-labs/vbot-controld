@@ -81,10 +81,14 @@ func newTestCP(t *testing.T, provider llm.Provider, hub *runner.Hub, runners age
 	if runners == nil && hub != nil {
 		runners = hub
 	}
+	var cp *ControlPlane
 	if authn == nil || !authn.Enabled() {
-		return NewControlPlane(newTestRuntime(t, runners), hub, provider)
+		cp = NewControlPlane(newTestRuntime(t, runners), hub, provider)
+	} else {
+		cp = NewAuthenticatedControlPlane(newTestRuntime(t, runners), hub, provider, authn)
 	}
-	return NewAuthenticatedControlPlane(newTestRuntime(t, runners), hub, provider, authn)
+	cp.Sandboxes = cpTestSandboxes(t, cp.Authn, hub)
+	return cp
 }
 
 // waitSessionIdle waits until the session's loop sleeps with nothing due.

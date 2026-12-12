@@ -12,6 +12,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/policy"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
+	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 // Built-in tool names.
@@ -101,6 +102,13 @@ func (r *Runtime) dispatchCall(ctx context.Context, st *runState, c Call) (Resul
 	case policy.VerdictDeny:
 		return errResult("已拒绝：%s", ev.Reason), string(protocol.ToolStatusDenied)
 	case policy.VerdictAsk:
+		if pv, ok := g.preview.(api.ActionPreview); ok && g.in.Device != nil {
+			check := g.in
+			check.Device = &policy.Device{RunnerID: g.in.Device.RunnerID, Grant: policy.GrantAll}
+			allowed := policy.Decide(check, st.emp.Rules).Verdict == policy.VerdictAllow
+			pv.CanRemember = &allowed
+			g.preview = pv
+		}
 		return r.askUser(ctx, st, c, g.kind, ev.Reason, g.preview), "pending_approval"
 	}
 	return statusOf(r.runMaybeBackground(ctx, st, c))
@@ -132,6 +140,7 @@ func (r *Runtime) gateCall(ctx context.Context, st *runState, c Call) (gated, *R
 				res := errResult("%v", err)
 				return gated{}, &res, string(protocol.ToolStatusError)
 			}
+			in.Device, in.Op = pf.Device, pf.Operation
 			in.Effect, in.Reason, in.AlwaysConfirm, preview = pf.Effect, pf.Reason, pf.AlwaysConfirm, pf.Preview
 			if pf.Kind != "" {
 				kind = pf.Kind
@@ -190,6 +199,9 @@ func (r *Runtime) askUser(ctx context.Context, st *runState, c Call, kind, reaso
 	a := Action{SessionID: st.sess.SessionID, RunID: st.runID, Kind: kind, ToolCallID: c.ID, ToolName: c.Name, Arguments: c.Args, Reason: reason, Tainted: st.tainted}
 	if kind == ActionApproval {
 		a.PreconditionHash, _ = r.targetHash(ctx, st, c)
+		if t, ok := findTool(st.emp.Tools, c.Name); ok && t.Fingerprint != nil && a.PreconditionHash == "" {
+			return errResult("无法核对目标文件，未创建审批。请检查设备连接和文件权限后重试。")
+		}
 	}
 	if preview != nil {
 		a.Preview, _ = json.Marshal(preview)
@@ -274,7 +286,7 @@ func (r *Runtime) runMaybeBackground(ctx context.Context, st *runState, c Call) 
 // execute runs a service or computer tool without gating (the gate already
 // passed, or the user approved it).
 func (r *Runtime) execute(ctx context.Context, sess Session, emp Employee, runID string, c Call, timeout time.Duration) Result {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	ctx, cancel := context.WithTimeout(tenant.WithPrincipal(ctx, sess.Principal()), timeout)
 	defer cancel()
 	c.Session = sess
 	if t, ok := findTool(emp.Tools, c.Name); ok {
@@ -300,7 +312,7 @@ func (r *Runtime) execute(ctx context.Context, sess Session, emp Employee, runID
 
 func (r *Runtime) runOnComputer(ctx context.Context, sess Session, runID, callID, op string, args json.RawMessage, timeout time.Duration) (protocol.ToolExecuteResult, error) {
 	execID := newID("exec_")
-	return r.runners.ExecuteTool(ctx, sess.RunnerID, protocol.ToolExecuteParams{
+	return r.runners.ExecuteTool(tenant.WithPrincipal(ctx, sess.Principal()), sess.RunnerID, protocol.ToolExecuteParams{
 		ExecutionID:    execID,
 		IdempotencyKey: sess.SessionID + ":" + callID + ":" + op,
 		SessionID:      sess.SessionID,

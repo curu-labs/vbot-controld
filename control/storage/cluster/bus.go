@@ -14,14 +14,15 @@ import (
 // RunnerRoute says which pod holds a runner's connection, so any pod can
 // forward a call to it.
 type RunnerRoute struct {
-	RunnerID    string              `json:"runner_id"`
-	OrgID       string              `json:"org_id"`
-	OwnerUserID string              `json:"owner_user_id"`
-	Mode        protocol.RunnerMode `json:"mode"`
-	PodID       string              `json:"pod_id"`
-	LeaseID     string              `json:"lease_id"`
-	PodPeerURL  string              `json:"pod_peer_url"`
-	ExpiresAtMs int64               `json:"expires_at_ms"`
+	RunnerID     string              `json:"runner_id"`
+	OrgID        string              `json:"org_id"`
+	OwnerUserID  string              `json:"owner_user_id"`
+	Mode         protocol.RunnerMode `json:"mode"`
+	PodID        string              `json:"pod_id"`
+	LeaseID      string              `json:"lease_id"`
+	PodPeerURL   string              `json:"pod_peer_url"`
+	ExpiresAtMs  int64               `json:"expires_at_ms"`
+	WorkspaceKey string              `json:"workspace_key,omitempty"`
 	// Negotiated at registration.
 	Capabilities    []string `json:"capabilities,omitempty"`
 	ProtocolVersion string   `json:"protocol_version,omitempty"`

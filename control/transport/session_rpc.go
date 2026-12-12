@@ -344,10 +344,7 @@ func (cp *ControlPlane) ownedAction(ctx context.Context, caller tenant.Principal
 	return a, nil
 }
 
-// respondApproval decides an approval (C2 §2.2 (2)). allow_always remembers
-// the decision where a remembered rule exists for the call (an app tool's grant
-// today; onboarding authorizations and device rules come with VBOT-44) and is
-// otherwise one approval; a tainted action can never be remembered.
+// respondApproval validates both the decision and any requested standing permission.
 func (cp *ControlPlane) respondApproval(ctx context.Context, caller tenant.Principal, p api.ApprovalRespondParams) (any, *protocol.RpcError) {
 	if p.ActionID == "" {
 		return nil, invalidParams("missing action_id")
@@ -374,12 +371,27 @@ func (cp *ControlPlane) respondApproval(ctx context.Context, caller tenant.Princ
 		return nil, &protocol.RpcError{Code: CodeForbidden, Message: "an action on untrusted content cannot be allowed permanently"}
 	}
 	d := agent.Decision{Via: api.ViaDesktop, Allow: p.Decision != api.DecisionDeny, Decision: p.Decision, Feedback: p.Feedback}
+	if pv := a.PreviewView(); d.Allow && pv != nil && pv.Kind == "device_call" && a.Status == "pending" {
+		records, err := cp.desktopRecords(ctx, caller)
+		if err != nil {
+			return nil, mapDomainError(err)
+		}
+		for _, device := range records {
+			if device.RunnerID == pv.DeviceRunnerID && device.Revision == pv.DeviceRevision && !device.Online {
+				return nil, &protocol.RpcError{Code: api.CodeConflict, Message: "电脑已离线。待办仍保留，请连接设备后再批准。"}
+			}
+		}
+	}
 	if p.Decision == api.DecisionAllowWithPatch {
 		d.Args = p.ModifiedArguments
 	}
+	if p.RememberScope != "" && p.Decision != api.DecisionAllowAlways {
+		return nil, invalidParams("remember_scope requires allow_always")
+	}
 	if p.Decision == api.DecisionAllowAlways {
-		if err := cp.rememberApproval(ctx, caller, a); err != nil {
-			return nil, mapDomainError(err)
+		d.Remember, rpcErr = cp.rememberApproval(ctx, caller, a, p.RememberScope)
+		if rpcErr != nil {
+			return nil, rpcErr
 		}
 	}
 	if rpcErr := cp.respondAction(ctx, a.ActionID, d); rpcErr != nil {
@@ -390,18 +402,6 @@ func (cp *ControlPlane) respondApproval(ctx context.Context, caller tenant.Princ
 		status = "denied"
 	}
 	return api.ActionRespondResult{OK: true, ActionID: a.ActionID, Status: status}, nil
-}
-
-// rememberApproval stores the rule that lets the same call through next time.
-func (cp *ControlPlane) rememberApproval(ctx context.Context, caller tenant.Principal, a agent.Action) error {
-	var pv struct {
-		Kind string `json:"kind"`
-	}
-	_ = json.Unmarshal(a.Preview, &pv)
-	if pv.Kind == "mcp_call" {
-		return cp.persistMcpToolAllow(ctx, caller, a.ActionID)
-	}
-	return nil
 }
 
 // respondAction answers a pending action; the runtime's ActionResolved hook

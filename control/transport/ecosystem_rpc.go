@@ -340,7 +340,7 @@ func (cp *ControlPlane) PrepareBotCloudTool(
 				"description":   rt.Description,
 				"write":         rt.Write,
 			}
-			if rt.Mode == ecosystem.PermModeAllow {
+			if rt.Mode == ecosystem.PermModeAllow || cp.botAuthorized(ctx, caller, prof.BotID, mcpScope(rt)) {
 				return true, policy.VerdictAllow, "", preview, nil
 			}
 			return true, policy.VerdictAsk, fmt.Sprintf("调用外部应用 [%s] 写操作工具 %s", rt.ServerName, rt.RemoteTool), preview, nil
@@ -622,51 +622,6 @@ type BotGrantView struct {
 	Connection ecosystem.AppConnection `json:"connection"`
 	Enabled    bool                    `json:"enabled"`
 	ToolPerms  map[string]string       `json:"tool_perms,omitempty"`
-}
-
-// persistMcpToolAllow makes an approved MCP call permanent: it sets that tool's
-// permission to allow on the grant of the bot named in the gate itself, so other
-// bots keep asking. Only a pending mcp_call gate qualifies. A tainted turn is
-// allowed: every MCP call taints the turn, so refusing here would make the
-// button unusable after the first lookup; the card shows the taint warning.
-func (cp *ControlPlane) persistMcpToolAllow(ctx context.Context, caller tenant.Principal, approvalID string) error {
-	apps := cp.ensureAppStore()
-	if apps == nil {
-		return errors.New("ecosystem store unavailable")
-	}
-	gate, err := cp.Agent.Store().GetAction(ctx, approvalID)
-	if err != nil {
-		return err
-	}
-	if _, err := cp.authorizedSession(ctx, caller, gate.SessionID); err != nil {
-		return err
-	}
-	var pv struct {
-		Kind         string `json:"kind"`
-		ConnectionID string `json:"connection_id"`
-		BotID        string `json:"bot_id"`
-		ToolName     string `json:"tool_name"`
-	}
-	if json.Unmarshal(gate.Preview, &pv) != nil || pv.Kind != "mcp_call" || pv.ConnectionID == "" || pv.BotID == "" || pv.ToolName == "" {
-		return errors.New("always-allow applies only to external app tool calls")
-	}
-	grants, err := apps.ListBotGrants(ctx, caller, pv.BotID)
-	if err != nil {
-		return err
-	}
-	for _, g := range grants {
-		if g.ConnectionID != pv.ConnectionID {
-			continue
-		}
-		perms := make(map[string]string, len(g.ToolPerms)+1)
-		for k, v := range g.ToolPerms {
-			perms[k] = v
-		}
-		perms[pv.ToolName] = ecosystem.PermModeAllow
-		g.ToolPerms = perms
-		return apps.SaveBotGrant(ctx, caller, g)
-	}
-	return errors.New("this app is not granted to the teammate")
 }
 
 func (cp *ControlPlane) handleEcosystemRPC(ctx context.Context, caller tenant.Principal, method string, params json.RawMessage) (any, *protocol.RpcError, bool) {

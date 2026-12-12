@@ -104,10 +104,18 @@ func (r *Runtime) executeApproved(ctx context.Context, st *runState, a Action) a
 	// Arguments the user edited pass the gate again: hard rules still apply.
 	// Unedited ones are what the user saw, and a service tool's check may
 	// now say "already done" precisely because of the approval.
-	if a.Patched {
+	pv := a.PreviewView()
+	desktop := pv != nil && pv.Kind == "device_call"
+	if a.Patched || desktop {
 		g, refused, _ := r.gateCall(ctx, st, c)
 		if refused != nil {
 			return refuse(refused.Output)
+		}
+		if desktop {
+			current, ok := g.preview.(api.ActionPreview)
+			if !ok || g.in.Device == nil || current.DeviceRunnerID != pv.DeviceRunnerID || current.DeviceRevision != pv.DeviceRevision {
+				return refuse("设备或授权已经更改，请重新发起。")
+			}
 		}
 		g.in.Tainted = a.Tainted
 		if ev := policy.Decide(g.in, st.emp.Rules); ev.Verdict == policy.VerdictDeny {
@@ -149,6 +157,10 @@ func (r *Runtime) executeApproved(ctx context.Context, st *runState, a Action) a
 // sha256:<hex> of its bytes, or "absent". ok is false when the call targets no
 // file or the computer cannot be read; hash is then "".
 func (r *Runtime) targetHash(ctx context.Context, st *runState, c Call) (hash string, ok bool) {
+	if t, found := findTool(st.emp.Tools, c.Name); found && t.Fingerprint != nil {
+		h, err := t.Fingerprint(ctx, c)
+		return h, err == nil && h != ""
+	}
 	op, isOp := r.runnerOp(st, c.Name)
 	if !isOp {
 		return "", false

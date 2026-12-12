@@ -14,11 +14,13 @@ import (
 	"testing"
 
 	"github.com/curu-labs/vbot-controld/control/agent"
+	"github.com/curu-labs/vbot-controld/control/agent/office"
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/connectors/ssrf"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	"github.com/curu-labs/vbot-controld/control/llm"
+	"github.com/curu-labs/vbot-controld/control/policy"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/control/vault"
@@ -307,11 +309,6 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndZeroSecretSWEPR(t *testin
 	if sweBot.Role != "swe" {
 		t.Fatalf("expected swe-engineer template, got %+v", sweBot)
 	}
-	// No sandbox pool in this unit test: bind the session to the mock computer directly.
-	if err := cp.Agent.Store().SetRunner(context.Background(), sweBot.SessionID, "vm-swe-1"); err != nil {
-		t.Fatal(err)
-	}
-
 	rpcCall("bot.grants.save", map[string]any{
 		"bot_id":        sweBot.BotID,
 		"connection_id": ghConn.ConnectionID,
@@ -323,6 +320,42 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndZeroSecretSWEPR(t *testin
 		"enabled":       true,
 	})
 
+	// Admission scopes come only from granted MCP routes. Read-only tools
+	// keep their own policy and never need a standing approval.
+	var auth struct {
+		Items  []authorization  `json:"authorizations"`
+		Scopes []availableScope `json:"available_scopes"`
+	}
+	id := map[string]string{"bot_id": sweBot.BotID}
+	if err := json.Unmarshal(rpcCall("bot.authorizations.list", id), &auth); err != nil || len(auth.Scopes) != 1 || len(auth.Items) != 0 {
+		t.Fatalf("scopes %+v: %v", auth, err)
+	}
+	scope := auth.Scopes[0].authorization
+	if scope.Scope != mcpConn.ConnectionID+":close_ticket" {
+		t.Fatal(scope)
+	}
+	user := tenant.Principal{OrgID: "acme", UserID: "swe-tester"}
+	check := func(want policy.Verdict) {
+		t.Helper()
+		ok, got, _, _, err := cp.PrepareBotCloudTool(t.Context(), user, sweBot.SessionID, sweBot.RunnerID, office.BotRuntimeProfile{BotID: sweBot.BotID}, "mcp__tracker__close_ticket", json.RawMessage(`{}`))
+		if !ok || err != nil || got != want {
+			t.Fatalf("close_ticket: %s, want %s, err %v", got, want, err)
+		}
+	}
+	check(policy.VerdictAsk)
+	rpcCall("bot.authorizations.save", map[string]any{"bot_id": sweBot.BotID, "authorizations": []authorization{scope}})
+	if err := json.Unmarshal(rpcCall("bot.authorizations.list", id), &auth); err != nil || len(auth.Items) != 1 || auth.Items[0] != scope {
+		t.Fatalf("saved %+v: %v", auth, err)
+	}
+	check(policy.VerdictAllow)
+	rpcCall("bot.authorizations.save", map[string]any{"bot_id": sweBot.BotID, "authorizations": []authorization{}})
+	check(policy.VerdictAsk)
+
+	rpcCall("bot.authorizations.save", map[string]any{"bot_id": sweBot.BotID, "authorizations": []authorization{scope}})
+	for _, enabled := range []bool{false, true} {
+		rpcCall("bot.grants.save", map[string]any{"bot_id": sweBot.BotID, "connection_id": mcpConn.ConnectionID, "enabled": enabled})
+	}
+	check(policy.VerdictAsk)
 	// 7. User message -> runs `mcp__tracker__list_tickets` + `pr_fetch`, then `swe_propose_pr` becomes a pending approval.
 	rpcCall("turn.submit", map[string]any{
 		"session_id": sweBot.SessionID,

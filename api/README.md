@@ -17,7 +17,7 @@
 | WebSocket JSON-RPC 2.0 | `GET /ws/client` | 双向 RPC + `session.subscribe` → `session.event` 实时事件推送 | `Sec-WebSocket-Protocol: vbot.v2, vbot.jwt.<jwt>` 或 `POST /auth/ws-ticket` 换取 30 秒单次有效 `?ticket=<id>`（**废除 URL `?token=<jwt>`**） |
 | 文件上传 / 预览 / 导出 | `PUT /api/bots/{bot_id}/upload`<br>`GET /api/deliverables/{id}/content`<br>`GET /api/sessions/{id}/export.md` | 工作区文件上传（≤10MB）、防 XSS 交付物预览下载、聊天记录导出 | `Authorization: Bearer <jwt>` |
 
-- **Origin / CORS 强制白名单**：`CheckOrigin` 与 `Access-Control-Allow-Origin` 仅放行配置的 `VBOT_ALLOWED_ORIGINS`（默认含 Tauri 桌面端来源 `tauri://localhost`、`http://tauri.localhost`、`https://tauri.localhost`；本地开发显式开启 localhost 端口）。
+- **Origin / CORS 强制白名单**：`CheckOrigin` 与 `Access-Control-Allow-Origin` 仅放行配置的 `VBOT_ALLOWED_ORIGINS`（默认含 Tauri 桌面端来源 `tauri://localhost`、`http://tauri.localhost`、`https://tauri.localhost`；桌面回环服务使用 `http://127.0.0.1` 的 18787、18788、18789 端口。自定义地址和本地开发端口通过 `VBOT_ALLOWED_ORIGINS` 显式配置）。
 
 ### 1.2 标准 JSON-RPC 错误码
 
@@ -93,6 +93,12 @@
 
 > **硬约束**：`bot.create` 与 `bot.update` **不再接受将员工主 `runner_id` 设为 `desktop_local` 设备**；主工作区固定为云端持久办公电脑（`machine.status` / `machine.wake` 管理）。
 
+首次注册绑定已登录用户和工作目录。本机设备使用 `desktop_local`，云电脑使用与 `runner_id` 一致的设备令牌。员工可调用 `local__read`、`local__glob`、`local__grep`、`local__write`、`local__edit` 和 `local__bash`。仅一台可用设备时可省略参数 `runner_id`，多台时必须明确选择。未连接或关闭访问的设备不出现在工具中。
+
+- `never` 关闭访问并清除已记住的规则。`ask` 默认放行读取，`edit` 增加普通文件编辑，`all` 增加普通命令。敏感操作和岗位强制审批始终优先。
+- `device_call` 预览包含 `device_runner_id`、`device_name`、`device_revision` 和 `can_remember`。权限版本由服务端核对。审批时设备离线则返回 `-32009`，保留待办。设备、授权或目标文件状态变化后，原审批无法继续执行。
+- `remember_scope` 仅与 `allow_always` 一起使用。设备规则只记住同一目录、同一操作及同一组参数。规则中的参数摘要避免保存命令明文。
+
 #### (4) 员工入职授权（新增，对齐 `bot_authorizations`）
 
 | 方法 | 请求参数 (`params`) | 响应 (`result`) | 说明 |
@@ -100,9 +106,12 @@
 | `bot.authorizations.list` | `{ bot_id: string }` | `{ authorizations: BotAuthorizationItem[], available_scopes: AvailableAuthorizationScope[] }` | 查询该员工已勾选的入职免审外部动作范围，以及已连接应用声明的可授权范围清单 |
 | `bot.authorizations.save` | `{ bot_id: string, authorizations: Array<{ action_kind: string, scope: string }> }` | `{ authorizations: BotAuthorizationItem[] }` | 保存入职授权配置（污点态运行时仍强制降级为需人工审批） |
 
+目前支持已连接应用声明的 MCP 操作。授权项为 `{action_kind: "mcp_call", scope: "<connection_id>:<remote_tool>"}`，可选项另含供界面展示的 `label`。仅接受本员工有权使用且需要询问的范围。保存用完整列表替换，空数组撤销全部。停用连接授权或删除连接同步撤销对应的免审范围。
+
 #### (5) 保持兼容沿用的业务域 RPC
 
 以下业务域 RPC 保持既有方法名与语义不变（其中 `bot.schedules.list` 响应中的 `wakeups` 字段升级为 `reminders: ReminderView[]`；`bot.usage.get` 与 `user.usage.summary` 增加按 `purpose: "main" | "compact" | "memory"` 的分类统计）：
+- `user.llm.get` 和 `user.llm.save` 响应包含 `llm_ready: boolean`，表示已配置平台凭据或已启用可用的个人凭据。桌面端据此判断是否提示配置模型。
 - **身份与账户**：`auth.whoami`、`auth.password.change`、`user.facts.list`、`user.facts.set`、`user.llm.get`、`user.llm.probe_models`、`user.llm.save`、`user.usage.summary`
 - **员工花名册与日常治理**：`bot.templates`、`bot.list`、`bot.create`、`bot.update`、`bot.delete`、`bot.onboarding.start`、`bot.chats.list`、`session.export_markdown`
 - **记忆、技能、例行任务、交付物与账单**：`bot.memories.{list,save,replace,delete,journal,undo,tidy}`、`skills.{list,get,save,undo,delete}`、`bot.schedules.{list,save,delete,run_now}`、`bot.deliverables.{list,content,delete}`、`workspace.{files,read_file,upload_file}`、`bot.usage.{get,set_limit}`

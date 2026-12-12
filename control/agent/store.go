@@ -193,14 +193,15 @@ func (s *Store) Release(ctx context.Context, sessionID, owner string) error {
 // NoteFailure records a failed run of the loop owner holds: it backs the
 // session off (1m doubling, up to 30m) and returns the failure count and the
 // backoff. After maxFails consecutive failures it gives up instead: it clears
-// the resume and the count, and returns gaveUp.
+// the resume and keeps the failure count until new input resets it.
+// This also pauses failures before the first inbox claim (e.g. VM offline).
 func (s *Store) NoteFailure(ctx context.Context, sessionID, owner string, maxFails int) (count int, backoff time.Duration, gaveUp bool, err error) {
 	if err = s.db.QueryRowContext(ctx, s.rebind(`SELECT fail_count FROM agent_sessions WHERE session_id = ?`), sessionID).Scan(&count); err != nil {
 		return 0, 0, false, err
 	}
 	count++
 	if count >= maxFails {
-		_, err = s.exec(ctx, `UPDATE agent_sessions SET fail_count = 0, resume_at_ms = 0 WHERE session_id = ? AND loop_owner = ?`, sessionID, owner)
+		_, err = s.exec(ctx, `UPDATE agent_sessions SET fail_count = ?, resume_at_ms = 0 WHERE session_id = ? AND loop_owner = ?`, count, sessionID, owner)
 		return count, 0, true, err
 	}
 	backoff = min(time.Minute<<min(count-1, 5), 30*time.Minute)
@@ -213,8 +214,31 @@ func (s *Store) NoteFailure(ctx context.Context, sessionID, owner string, maxFai
 // cancel. It only applies while owner still holds the lease, so a run that
 // lost its lease does not clear a resume another pod now owns.
 func (s *Store) ClearResume(ctx context.Context, sessionID, owner string) error {
-	_, err := s.exec(ctx, `UPDATE agent_sessions SET resume_at_ms = 0, fail_count = 0 WHERE session_id = ? AND loop_owner = ?`, sessionID, owner)
+	_, err := s.exec(ctx, `UPDATE agent_sessions SET resume_at_ms = CASE WHEN EXISTS(
+        SELECT 1 FROM agent_actions a WHERE a.session_id=agent_sessions.session_id AND a.status='approved')
+        THEN ? ELSE 0 END, fail_count = 0 WHERE session_id = ? AND loop_owner = ?`, nowMs(), sessionID, owner)
 	return err
+}
+
+func (s *Store) ResumeWaiting(ctx context.Context, orgID, userID, runnerID string) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, s.rebind(`UPDATE agent_sessions SET fail_count=0,resume_at_ms=?
+        WHERE org_id=? AND user_id=? AND runner_id=? AND fail_count>0
+        AND (EXISTS(SELECT 1 FROM agent_inbox i WHERE i.session_id=agent_sessions.session_id AND i.status='pending' AND deliver_at_ms<=?)
+        OR EXISTS(SELECT 1 FROM agent_actions a WHERE a.session_id=agent_sessions.session_id AND a.status='approved'))
+        RETURNING session_id`), nowMs(), orgID, userID, runnerID, nowMs())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 
 // RequestResume makes the session's loop run now on whichever pod picks it up
@@ -573,7 +597,7 @@ func (s *Store) Runnable(ctx context.Context, sessionID string, at int64) bool {
 	var n int
 	_ = s.db.QueryRowContext(ctx, s.rebind(`SELECT COUNT(*) FROM agent_sessions a WHERE a.session_id = ? AND (
 		(a.resume_at_ms > 0 AND a.resume_at_ms <= ?)
-		OR ((a.fail_count = 0 OR a.resume_at_ms <= ?) AND EXISTS (
+		OR ((a.fail_count = 0 OR (a.resume_at_ms > 0 AND a.resume_at_ms <= ?)) AND EXISTS (
 			SELECT 1 FROM agent_inbox i WHERE i.session_id = a.session_id AND i.status IN (?, ?) AND i.deliver_at_ms <= ?)))`),
 		sessionID, at, at, statusPending, statusProcessing, at).Scan(&n)
 	return n > 0
@@ -626,7 +650,7 @@ func (s *Store) UpdateInboxText(ctx context.Context, sessionID, id, text string)
 // inbox items wait and the session is not backing off.
 func (s *Store) DueSessions(ctx context.Context, at int64, limit int) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx, s.rebind(`SELECT i.session_id FROM agent_inbox i JOIN agent_sessions a ON a.session_id = i.session_id
-		WHERE i.status IN (?, ?) AND i.deliver_at_ms <= ? AND (a.loop_owner = '' OR a.lease_until_ms < ?) AND (a.fail_count = 0 OR a.resume_at_ms <= ?)
+		WHERE i.status IN (?, ?) AND i.deliver_at_ms <= ? AND (a.loop_owner = '' OR a.lease_until_ms < ?) AND (a.fail_count = 0 OR (a.resume_at_ms > 0 AND a.resume_at_ms <= ?))
 		UNION
 		SELECT a.session_id FROM agent_sessions a
 		WHERE a.resume_at_ms > 0 AND a.resume_at_ms <= ? AND (a.loop_owner = '' OR a.lease_until_ms < ?)
@@ -799,20 +823,40 @@ func (s *Store) DecideAction(ctx context.Context, id, status string) error {
 // session's loop. args (an edit by the user) replace the frozen arguments
 // when non-empty; feedback is the user's note for the employee.
 func (s *Store) ApproveAction(ctx context.Context, id string, args json.RawMessage, feedback string) error {
+	return s.approve(ctx, id, args, feedback, nil)
+}
+
+// RememberApproval commits a standing permission with the pending-action CAS.
+type RememberApproval func(context.Context, *sql.Tx) error
+
+func (s *Store) approve(ctx context.Context, id string, args json.RawMessage, feedback string, remember RememberApproval) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 	q := `UPDATE agent_actions SET status = ?, feedback = ?, decided_at_ms = ?`
 	params := []any{statusApproved, feedback, nowMs()}
 	if len(args) > 0 {
 		q += `, args_json = ?, patched = 1`
 		params = append(params, string(args))
 	}
-	res, err := s.exec(ctx, q+` WHERE id = ? AND status = ?`, append(params, id, statusPending)...)
+	res, err := tx.ExecContext(ctx, s.rebind(q+` WHERE id = ? AND status = ?`), append(params, id, statusPending)...)
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n != 1 {
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
 		return ErrActionDecided
 	}
-	return nil
+	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE agent_sessions SET fail_count=0,resume_at_ms=? WHERE session_id=(SELECT session_id FROM agent_actions WHERE id=?)`), nowMs(), id); err != nil {
+		return err
+	}
+	if remember != nil {
+		if err := remember(ctx, tx); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // MoveAction changes an action's status from one value to another; ok is

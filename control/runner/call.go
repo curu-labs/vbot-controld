@@ -61,9 +61,20 @@ func (h *Hub) waitBriefly(ctx context.Context, runnerID string) error {
 // an operation it did not advertise. A cancelled call is cancelled on the
 // runner too.
 func (h *Hub) execute(ctx context.Context, c *conn, p protocol.ToolExecuteParams, onStream func(protocol.ToolStreamParams)) (protocol.ToolExecuteResult, error) {
+	// Recheck the live connection after reconnects and peer forwarding.
+	if !c.info.IsCloud() {
+		return protocol.ToolExecuteResult{}, fmt.Errorf("%w: a cloud workspace is required", tenant.ErrForbidden)
+	}
+	return h.sendTool(ctx, c, p, onStream)
+}
+
+func (h *Hub) sendTool(ctx context.Context, c *conn, p protocol.ToolExecuteParams, onStream func(protocol.ToolStreamParams)) (protocol.ToolExecuteResult, error) {
 	ops := protocol.Ops()
 	if !ops.Supports(p.ToolName, c.info.Capabilities) {
-		op, _ := ops.Lookup(p.ToolName)
+		op, known := ops.Lookup(p.ToolName)
+		if !known {
+			return protocol.ToolExecuteResult{ExecutionID: p.ExecutionID, Status: protocol.ToolStatusDenied, Output: "unsupported office operation: " + p.ToolName}, nil
+		}
 		return protocol.ToolExecuteResult{ExecutionID: p.ExecutionID, Status: protocol.ToolStatusError, Output: fmt.Sprintf(
 			"runner %s does not support %s (missing capability %q, runner protocol %s); upgrade vcoder-runner to agent-core %s",
 			c.reg.RunnerID, op.Name, op.Capability, c.info.ProtocolVersion, protocol.CoreVersion)}, nil
@@ -92,6 +103,9 @@ func (h *Hub) WorkspaceSnapshot(ctx context.Context, runnerID string, p protocol
 			if err := h.callerMayUse(ctx, c.reg.OrgID, c.reg.OwnerUserID); err != nil {
 				return out, err
 			}
+			if !c.info.IsCloud() {
+				return out, tenant.ErrForbidden
+			}
 			err := c.peer.Call(ctx, "workspace.snapshot", p, &out)
 			return out, err
 		}
@@ -114,6 +128,8 @@ func (h *Hub) WorkspaceSnapshot(ctx context.Context, runnerID string, p protocol
 const secretHeader = "X-VCoder-Internal-Secret"
 
 type forwarded struct {
+	OrgID    string          `json:"org_id"`
+	UserID   string          `json:"user_id"`
 	RunnerID string          `json:"runner_id"`
 	Method   string          `json:"method"` // tool.execute | workspace.snapshot
 	Params   json.RawMessage `json:"params"`
@@ -128,7 +144,8 @@ func (h *Hub) forward(ctx context.Context, peerURL, runnerID, method string, par
 	if err != nil {
 		return err
 	}
-	body, _ := json.Marshal(forwarded{RunnerID: runnerID, Method: method, Params: raw})
+	caller, _ := tenant.LookupContext(ctx)
+	body, _ := json.Marshal(forwarded{OrgID: caller.OrgID, UserID: caller.UserID, RunnerID: runnerID, Method: method, Params: raw})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(peerURL, "/")+"/internal/runner-rpc", bytes.NewReader(body))
 	if err != nil {
 		return err
@@ -164,8 +181,24 @@ func (h *Hub) ServeInternalForward(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, ErrRunnerOffline.Error(), http.StatusNotFound)
 		return
 	}
+	if (f.Method != "desktop.execute" && !c.info.IsCloud()) || checkOwner(tenant.Principal{OrgID: f.OrgID, UserID: f.UserID}, c.reg.OrgID, c.reg.OwnerUserID) != nil {
+		http.Error(w, "cloud workspace unavailable", http.StatusForbidden)
+		return
+	}
 	var out any
 	switch f.Method {
+	case "desktop.execute":
+		var d desktopCall
+		if json.Unmarshal(f.Params, &d) != nil || !desktopMatch(c.route(h), tenant.Principal{OrgID: f.OrgID, UserID: f.UserID}, d.WorkspaceKey) {
+			http.Error(w, "desktop unavailable", http.StatusForbidden)
+			return
+		}
+		res, err := h.sendTool(r.Context(), c, d.Params, nil)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		out = res
 	case "tool.execute":
 		var p protocol.ToolExecuteParams
 		if err := json.Unmarshal(f.Params, &p); err != nil {

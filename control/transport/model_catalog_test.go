@@ -11,11 +11,38 @@ import (
 
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/bot"
+	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/control/vault"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
+
+func TestLLMReadinessForDesktop(t *testing.T) {
+	for _, platform := range []bool{false, true} {
+		h := newM6Harness(t)
+		key := ""
+		if platform {
+			key = "platform-test-key"
+		}
+		h.cp.Provider = llm.NewOpenAI("", key)
+		check := func(method string, args map[string]any, want bool) {
+			t.Helper()
+			res := callRPC(t, h.handler, h.aliceTok, method, args)
+			var cfg struct {
+				Ready *bool `json:"llm_ready"`
+			}
+			if res.Error != nil || json.Unmarshal(res.Result, &cfg) != nil || cfg.Ready == nil || *cfg.Ready != want {
+				t.Fatalf("platform=%v %s: expected llm_ready=%v, got %s (%v)", platform, method, want, res.Result, res.Error)
+			}
+		}
+		check("user.llm.get", nil, platform)
+		check("user.llm.save", map[string]any{"enabled": true, "provider_kind": "openai", "api_key": "own-test-key"}, true)
+		check("user.llm.get", nil, true)
+		check("user.llm.save", map[string]any{"enabled": false, "provider_kind": "openai"}, platform)
+		check("user.llm.get", nil, platform)
+	}
+}
 
 // Clients list the platform's models with llm.models, and a model the platform
 // gateway does not serve is refused where it is chosen (bot.create, bot.update,

@@ -143,6 +143,21 @@ func (r *Runtime) Deliver(ctx context.Context, it InboxItem) (InboxItem, error) 
 	return it, nil
 }
 
+// CloudOnline only resumes work that failed before its inputs could be
+// claimed. Persist the wake first so another pod can take over after a crash.
+func (r *Runtime) CloudOnline(orgID, userID, runnerID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ids, err := r.store.ResumeWaiting(ctx, orgID, userID, runnerID)
+	if err != nil {
+		log.Printf("agent: resume waiting sessions: %v", err)
+		return
+	}
+	for _, id := range ids {
+		r.Wake(id)
+	}
+}
+
 // Wake starts the session's loop on this process unless one runs somewhere.
 func (r *Runtime) Wake(sessionID string) {
 	go r.tryRun(sessionID)
@@ -327,6 +342,7 @@ func (r *Runtime) emitResolved(ctx context.Context, a Action, decision string, a
 
 // Decision answers a pending action.
 type Decision struct {
+	Remember RememberApproval
 	Allow    bool
 	Feedback string
 	// Args replaces the frozen arguments (an approval edited by the user).
@@ -349,7 +365,7 @@ func (r *Runtime) RespondAction(ctx context.Context, actionID string, d Decision
 	approve := d.Allow && a.Kind != ActionQuestion
 	switch {
 	case approve:
-		err = r.store.ApproveAction(ctx, a.ActionID, d.Args, d.Feedback)
+		err = r.store.approve(ctx, a.ActionID, d.Args, d.Feedback, d.Remember)
 		a.Status = statusApproved
 	case a.Kind == ActionQuestion:
 		err = r.store.DecideAction(ctx, a.ActionID, statusAnswered)
@@ -386,9 +402,7 @@ func (r *Runtime) RespondAction(ctx context.Context, actionID string, d Decision
 	default:
 		// The employee's loop runs it: under the session lease, with the
 		// computer awake, on whichever pod picks the session up.
-		if err = r.store.RequestResume(ctx, a.SessionID); err == nil {
-			r.Wake(a.SessionID)
-		}
+		r.Wake(a.SessionID)
 	}
 	return a, err
 }

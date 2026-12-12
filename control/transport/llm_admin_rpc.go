@@ -49,19 +49,24 @@ func (cp *ControlPlane) ResolveUserProvider(ctx context.Context, caller tenant.P
 	return apps.BuildUserLLMProvider(ctx, caller)
 }
 
+type userLLMView struct {
+	ecosystem.UserLLMConfig
+	Ready bool `json:"llm_ready"`
+}
+
 func (cp *ControlPlane) handleUserLLMRPC(ctx context.Context, caller tenant.Principal, method string, params json.RawMessage) (any, *protocol.RpcError, bool) {
 	apps := cp.ensureAppStore()
 
 	switch method {
 	case "user.llm.get":
 		if apps == nil {
-			return ecosystem.UserLLMConfig{OrgID: caller.OrgID, UserID: caller.UserID}, nil, true
+			return userLLMView{UserLLMConfig: ecosystem.UserLLMConfig{OrgID: caller.OrgID, UserID: caller.UserID}, Ready: cp.llmReady(ctx, caller)}, nil, true
 		}
 		cfg, err := apps.GetUserLLMConfig(ctx, caller)
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}
-		return cfg, nil, true
+		return userLLMView{UserLLMConfig: cfg, Ready: cp.llmReady(ctx, caller)}, nil, true
 
 	case "llm.models":
 		return cp.modelCatalog(), nil, true
@@ -93,7 +98,7 @@ func (cp *ControlPlane) handleUserLLMRPC(ctx context.Context, caller tenant.Prin
 			return nil, mapDomainError(err), true
 		}
 		cp.resumePendingOnboarding(ctx, caller)
-		return cfg, nil, true
+		return userLLMView{UserLLMConfig: cfg, Ready: cp.llmReady(ctx, caller)}, nil, true
 
 	case "user.llm.probe_models":
 		if apps == nil {
@@ -130,9 +135,12 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 
 	switch method {
 	case "admin.overview":
-		var users []ecosystem.AdminUserSummary
-		if apps != nil {
-			users, _ = apps.ListTenantUsersAdmin(ctx)
+		if apps == nil {
+			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "ecosystem store unavailable"}, true
+		}
+		users, err := apps.ListTenantUsersAdmin(ctx)
+		if err != nil {
+			return nil, mapDomainError(err), true
 		}
 		type adminUserWithMachine struct {
 			ecosystem.AdminUserSummary

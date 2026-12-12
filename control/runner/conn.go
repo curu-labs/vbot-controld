@@ -30,7 +30,7 @@ type conn struct {
 func (c *conn) route(h *Hub) cluster.RunnerRoute {
 	return cluster.RunnerRoute{
 		RunnerID: c.reg.RunnerID, OrgID: c.reg.OrgID, OwnerUserID: c.reg.OwnerUserID, Mode: c.reg.Mode,
-		PodID: h.podID, LeaseID: c.lease, PodPeerURL: h.podPeerURL,
+		PodID: h.podID, LeaseID: c.lease, PodPeerURL: h.podPeerURL, WorkspaceKey: c.reg.WorkspaceKey(),
 		Capabilities: c.info.Capabilities, ProtocolVersion: c.info.ProtocolVersion, Sandboxed: c.info.Sandboxed,
 	}
 }
@@ -80,7 +80,7 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	s.close()
 }
 
-func (s *session) onRequest(_ context.Context, method string, params json.RawMessage) (any, *protocol.RpcError) {
+func (s *session) onRequest(ctx context.Context, method string, params json.RawMessage) (any, *protocol.RpcError) {
 	if method != "runner.register" {
 		return nil, &protocol.RpcError{Code: protocol.CodeMethodNotFound, Message: method}
 	}
@@ -97,6 +97,18 @@ func (s *session) onRequest(_ context.Context, method string, params json.RawMes
 		return nil, &protocol.RpcError{Code: -32001, Message: err.Error()}
 	}
 
+	if reg.Mode == protocol.RunnerModeDesktopLocal && reg.OwnerUserID != "" {
+		s.h.mu.Lock()
+		register := s.h.registerDesktop
+		s.h.mu.Unlock()
+		if register != nil {
+			public := reg
+			public.AuthToken = ""
+			if err := register(ctx, public); err != nil {
+				return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "desktop registration failed"}
+			}
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -105,7 +117,7 @@ func (s *session) onRequest(_ context.Context, method string, params json.RawMes
 	proto := protocol.EffectiveProtocolVersion(reg.ProtocolVersion)
 	c := &conn{
 		reg:      reg,
-		info:     RunnerInfo{Capabilities: protocol.Ops().Capabilities(reg.Capabilities, proto), ProtocolVersion: proto, Sandboxed: reg.IsSandboxed()},
+		info:     RunnerInfo{Mode: reg.Mode, Capabilities: protocol.Ops().Capabilities(reg.Capabilities, proto), ProtocolVersion: proto, Sandboxed: reg.IsSandboxed()},
 		lease:    "lease_" + uuid.NewString(),
 		peer:     s.peer,
 		lastSeen: time.Now(),
@@ -137,10 +149,14 @@ func (s *session) publish(c *conn) {
 		close(ready)
 	}
 	delete(h.waiters, c.reg.RunnerID)
+	onCloud := h.cloudOnline
 	h.mu.Unlock()
 	s.bound = c
 	if h.dir != nil {
 		_ = h.dir.PutRoute(context.Background(), c.route(h), routeTTL)
+	}
+	if onCloud != nil && c.info.IsCloud() && c.reg.OwnerUserID != "" {
+		onCloud(c.reg.OrgID, c.reg.OwnerUserID, c.reg.RunnerID)
 	}
 }
 
@@ -211,6 +227,9 @@ func (h *Hub) authenticate(r *http.Request, reg *protocol.RunnerRegisterParams) 
 		p, err := h.authn.VerifyBearer(token)
 		if err != nil {
 			return err
+		}
+		if reg.Mode == protocol.RunnerModeCloudVM && p.RunnerID == "" {
+			return fmt.Errorf("cloud runner requires a device token")
 		}
 		if !deviceAllows(p.RunnerID, *reg) {
 			return fmt.Errorf("runner_id mismatch with device token")

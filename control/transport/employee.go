@@ -16,6 +16,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/policy"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
+	sandboxprovider "github.com/curu-labs/vbot-controld/sandbox-provider"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
 
@@ -58,6 +59,11 @@ func (cp *ControlPlane) Employee(ctx context.Context, s agent.Session) (agent.Em
 	caller := s.Principal()
 
 	tools := cp.serviceTools(ctx, caller, s.RunnerID, prof)
+	local, err := cp.desktopTools(ctx, caller, prof)
+	if err != nil {
+		return agent.Employee{}, err
+	}
+	tools = append(tools, local...)
 	var runnerTools []llm.ToolSpec
 	for _, spec := range office.ComputerToolSpecs() {
 		if office.IsToolPermittedForBot(spec.Name, prof) {
@@ -86,15 +92,6 @@ func (cp *ControlPlane) Employee(ctx context.Context, s agent.Session) (agent.Em
 		RunnerTools:  runnerTools,
 		Rules:        rules,
 	}
-	if s.RunnerID != "" && cp.Runners != nil {
-		if info, ok := cp.Runners.RunnerInfo(ctx, s.RunnerID); ok && !info.Sandboxed {
-			// The user's own computer. Until device grants exist (VBOT-44) the
-			// employee gets everything that hard rules and taint do not gate.
-			emp.Unsandboxed = true
-			emp.Device = &policy.Device{RunnerID: s.RunnerID, Grant: policy.GrantAll, AllowRules: prof.AllowRules}
-		}
-	}
-
 	prov, def := cp.ResolveUserProvider(ctx, caller)
 	if prov == nil {
 		prov = cp.Provider
@@ -213,9 +210,35 @@ func (cp *ControlPlane) webSearchTool() agent.Tool {
 
 // BeforeRun wakes the computer and checks the daily budget.
 func (cp *ControlPlane) BeforeRun(ctx context.Context, s agent.Session, runID string) error {
-	if s.RunnerID != "" {
-		if cp.Sandboxes != nil {
-			cp.Sandboxes.Touch(s.RunnerID)
+	caller := s.Principal()
+	machineID := sandboxprovider.UserMachineID(caller)
+	restore := cp.Sandboxes != nil && s.RunnerID != machineID
+	if cp.Sandboxes == nil && s.RunnerID != machineID {
+		current, ok := cp.Runners.RunnerInfo(ctx, s.RunnerID)
+		restore = (!ok || !current.IsCloud()) && cp.checkCloudRunner(ctx, caller, machineID) == nil && (s.RunnerID == "" || ok || strings.Contains(s.RunnerID, "::workspace::"))
+	}
+	if restore {
+		// Recover pre-C2 employees under the loop lease, before processing
+		// any pending approval or claiming a user message.
+		id, err := cp.resolveDefaultBotRunner(ctx, caller, "")
+		if err != nil {
+			return err
+		}
+		st := cp.ensureBotStore()
+		if st == nil {
+			return errors.New("bot store unavailable")
+		}
+		if err := st.RestoreCloudBinding(ctx, caller, s.SessionID, s.RunnerID, id); err != nil {
+			return err
+		}
+	} else {
+		if err := cp.checkCloudRunner(ctx, caller, s.RunnerID); err != nil {
+			if cp.Sandboxes == nil || s.RunnerID != machineID {
+				return fmt.Errorf("等待云电脑恢复连接: %w", err)
+			}
+			if _, err := cp.resolveDefaultBotRunner(ctx, caller, machineID); err != nil {
+				return err
+			}
 		}
 		if err := cp.EnsureRunnerAwake(ctx, s.SessionID, runID, s.RunnerID); err != nil {
 			return err

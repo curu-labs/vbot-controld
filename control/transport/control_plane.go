@@ -124,6 +124,10 @@ func NewAuthenticatedControlPlane(rt *agent.Runtime, runners *runner.Hub, provid
 	if rt != nil {
 		rt.SetHost(cp)
 		cp.DB, cp.IsPostgres = rt.Store().DB()
+		if runners != nil {
+			runners.SetDesktopRegistration(devices.Registry{DB: cp.DB}.Register)
+			runners.SetCloudOnline(rt.CloudOnline)
+		}
 	}
 	_ = cp.ensureBotStore()
 	return cp
@@ -216,7 +220,11 @@ func (cp *ControlPlane) Handler() http.Handler {
 
 // DefaultAllowedOrigins are the browser origins of the Tauri desktop app,
 // always allowed (C2 §1.1).
-var DefaultAllowedOrigins = []string{"tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"}
+var DefaultAllowedOrigins = []string{
+	"tauri://localhost", "http://tauri.localhost", "https://tauri.localhost",
+	// The packaged WebView loads its assets from the Rust loopback host.
+	"http://127.0.0.1:18787", "http://127.0.0.1:18788", "http://127.0.0.1:18789",
+}
 
 // originAllowed reports whether a browser origin may call the client API: the
 // desktop app, an origin listed in AllowedOrigins (VBOT_ALLOWED_ORIGINS), or
@@ -737,6 +745,8 @@ func (cp *ControlPlane) dispatchClientMethod(ctx context.Context, caller tenant.
 	}
 	for _, handler := range []func(context.Context, tenant.Principal, string, json.RawMessage) (any, *protocol.RpcError, bool){
 		cp.handleMemoryGovRPC,
+		cp.handleDeviceRPC,
+		cp.handleAuthorizationsRPC,
 		cp.handleBotRPC,
 		cp.handleEcosystemRPC,
 		cp.handleTakeoverRPC,
@@ -886,7 +896,7 @@ func mapDomainError(err error) *protocol.RpcError {
 		return &protocol.RpcError{Code: CodeQuotaExceeded, Message: err.Error()}
 	case errors.Is(err, agent.ErrSessionNotFound), errors.Is(err, agent.ErrActionNotFound), errors.Is(err, agent.ErrTaskNotFound):
 		return &protocol.RpcError{Code: CodeNotFound, Message: err.Error()}
-	case errors.Is(err, agent.ErrActionDecided):
+	case errors.Is(err, agent.ErrActionDecided), errors.Is(err, devices.ErrChanged):
 		return &protocol.RpcError{Code: CodeConflict, Message: err.Error()}
 	case ecosystem.IsValidationError(err):
 		return &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: err.Error()}

@@ -17,6 +17,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
+	sandboxprovider "github.com/curu-labs/vbot-controld/sandbox-provider"
 	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/gorilla/websocket"
 )
@@ -104,8 +105,47 @@ func TestRestartRecoveryReclaimsDeadLoopAndLostBackgroundTask(t *testing.T) {
 	}
 }
 
-func TestBotUpdateRebindsSessionRunnerAndSecurityGuards(t *testing.T) {
+func TestLegacyDesktopEmployeeRestoresCloudWithoutReplayingApproval(t *testing.T) {
 	h := newM6Harness(t)
+	ctx := context.Background()
+	caller := tenant.Principal{OrgID: "org_acme", UserID: "user_alice"}
+	store := h.cp.Agent.Store()
+	old, err := store.CreateSession(ctx, agent.Session{OrgID: caller.OrgID, UserID: caller.UserID, RunnerID: "desktop-legacy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := h.cp.Bots.CreateBot(ctx, caller, old.SessionID, bot.CreateBotInput{Name: "旧员工", RunnerID: old.RunnerID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = store.SetBot(ctx, old.SessionID, b.BotID); err != nil {
+		t.Fatal(err)
+	}
+	a, err := store.CreateAction(ctx, agent.Action{SessionID: old.SessionID, ToolName: "Write", Kind: agent.ActionApproval})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = h.cp.BeforeRun(ctx, old, "recover"); err != nil {
+		t.Fatal(err)
+	}
+	id := sandboxprovider.UserMachineID(caller)
+	sess, err := store.GetSession(ctx, old.SessionID)
+	if err != nil || sess.RunnerID != id {
+		t.Fatalf("session: %+v, %v", sess, err)
+	}
+	saved, err := h.cp.Bots.GetBot(ctx, caller, b.BotID)
+	if err != nil || saved.RunnerID != id {
+		t.Fatalf("employee: %+v, %v", saved, err)
+	}
+	action, err := store.GetAction(ctx, a.ActionID)
+	if err != nil || action.Status != "expired" {
+		t.Fatalf("old approval: %+v, %v", action, err)
+	}
+}
+
+func TestEmployeeRejectsDesktopPrimaryRunnerAndForgedCards(t *testing.T) {
+	h := newM6Harness(t)
+	h.cp.Sandboxes = nil // externally provisioned cloud runner
 
 	// Connect two real WebSocket mock runners (`runner-cloud` and `runner-desktop`)
 	dialRunner := func(runnerID string, mode protocol.RunnerMode) func() {
@@ -149,17 +189,20 @@ func TestBotUpdateRebindsSessionRunnerAndSecurityGuards(t *testing.T) {
 	var swBot bot.Bot
 	_ = json.Unmarshal(bResp.Result, &swBot)
 
-	// Switch Bot's `runner_id` to `runner-desktop` via `bot.update` -> `sessions.runner_id` MUST update too!
+	if bResp.Error != nil {
+		t.Fatal(bResp.Error)
+	}
+	// A desktop may only be used as an explicitly authorized connector.
 	updResp := callRPC(t, h.handler, h.aliceTok, "bot.update", map[string]any{
 		"bot_id":    swBot.BotID,
 		"runner_id": "runner-desktop",
 	})
-	if updResp.Error != nil {
-		t.Fatalf("bot.update failed: %+v", updResp.Error)
+	if updResp.Error == nil || updResp.Error.Code != CodeForbidden {
+		t.Fatalf("desktop switch should fail: %+v", updResp)
 	}
 	meta, err := h.cp.Agent.Store().GetSession(context.Background(), swBot.SessionID)
-	if err != nil || meta.RunnerID != "runner-desktop" {
-		t.Fatalf("expected sessions.runner_id to update to runner-desktop, got %q (err=%v)", meta.RunnerID, err)
+	if err != nil || meta.RunnerID != "runner-cloud" {
+		t.Fatalf("expected sessions.runner_id to remain on runner-cloud, got %q (err=%v)", meta.RunnerID, err)
 	}
 
 	// Verify forged Feishu card callback without a `feishu_approval_cards` row is rejected with 403!

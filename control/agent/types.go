@@ -201,6 +201,8 @@ type Call struct {
 
 // Preflight is a service tool's own view of a call before the gate.
 type Preflight struct {
+	Device        *policy.Device
+	Operation     string
 	Effect        protocol.ToolEffect
 	Reason        string
 	Preview       any
@@ -219,9 +221,11 @@ type Result struct {
 
 // Tool is a host service tool.
 type Tool struct {
-	Spec    llm.ToolSpec
-	Prepare func(ctx context.Context, c Call) (Preflight, error)
-	Run     func(ctx context.Context, c Call) (Result, error)
+	// Fingerprint reads the current file state on the same device as Run.
+	Fingerprint func(context.Context, Call) (string, error)
+	Spec        llm.ToolSpec
+	Prepare     func(ctx context.Context, c Call) (Preflight, error)
+	Run         func(ctx context.Context, c Call) (Result, error)
 }
 
 // DeniedError makes a Prepare refuse a call outright.

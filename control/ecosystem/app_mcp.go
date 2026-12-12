@@ -633,9 +633,40 @@ func (s *AppStore) DeleteConnection(ctx context.Context, caller tenant.Principal
 	if _, err := s.GetConnection(ctx, caller, connID); err != nil {
 		return err
 	}
-	_, _ = s.db.ExecContext(ctx, s.rebind(`DELETE FROM bot_app_grants WHERE connection_id = ? AND org_id = ? AND user_id = ?`), connID, caller.OrgID, caller.UserID)
-	_, err := s.db.ExecContext(ctx, s.rebind(`DELETE FROM app_connections WHERE connection_id = ? AND org_id = ? AND user_id = ?`), connID, caller.OrgID, caller.UserID)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, stmt := range []string{
+		`DELETE FROM bot_app_grants WHERE connection_id = ? AND org_id = ? AND user_id = ?`,
+		`DELETE FROM app_connections WHERE connection_id = ? AND org_id = ? AND user_id = ?`,
+	} {
+		if _, err = tx.ExecContext(ctx, s.rebind(stmt), connID, caller.OrgID, caller.UserID); err != nil {
+			return err
+		}
+	}
+	if err := s.clearConnectionScopes(ctx, tx, caller, connID, ""); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
 	s.invalidateSession(connID)
+	return nil
+}
+
+// Remove standing approvals with the grant. Reconnecting an app must not
+// silently restore approvals granted before access was revoked.
+func (s *AppStore) clearConnectionScopes(ctx context.Context, tx *sql.Tx, p tenant.Principal, connID, botID string) error {
+	prefix := connID + ":"
+	q := `DELETE FROM bot_authorizations WHERE org_id=? AND user_id=? AND action_kind='mcp_call' AND substr(scope,1,length(?))=?`
+	args := []any{p.OrgID, p.UserID, prefix, prefix}
+	if botID != "" {
+		q += " AND bot_id=?"
+		args = append(args, botID)
+	}
+	_, err := tx.ExecContext(ctx, s.rebind(q), args...)
 	return err
 }
 
@@ -656,14 +687,35 @@ func (s *AppStore) SaveBotGrant(ctx context.Context, caller tenant.Principal, gr
 		enabledInt = 1
 	}
 	nowMs := time.Now().UnixMilli()
-	_, err := s.db.ExecContext(
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	_, err = tx.ExecContext(
 		ctx,
 		s.rebind(`INSERT INTO bot_app_grants (bot_id, connection_id, org_id, user_id, enabled, tool_perms_json, updated_at_ms)
 			VALUES (?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT (bot_id, connection_id) DO UPDATE SET enabled = EXCLUDED.enabled, tool_perms_json = EXCLUDED.tool_perms_json, updated_at_ms = EXCLUDED.updated_at_ms`),
 		grant.BotID, grant.ConnectionID, caller.OrgID, caller.UserID, enabledInt, string(permsJSON), nowMs,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if !grant.Enabled {
+		if err = s.clearConnectionScopes(ctx, tx, caller, grant.ConnectionID, grant.BotID); err != nil {
+			return err
+		}
+	} else {
+		for tool, mode := range cleanPerms {
+			if mode == PermModeDeny {
+				if _, err = tx.ExecContext(ctx, s.rebind(`DELETE FROM bot_authorizations WHERE org_id=? AND user_id=? AND bot_id=? AND action_kind='mcp_call' AND scope=?`), caller.OrgID, caller.UserID, grant.BotID, grant.ConnectionID+":"+tool); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *AppStore) ListBotGrants(ctx context.Context, caller tenant.Principal, botID string) ([]BotConnectionGrant, error) {

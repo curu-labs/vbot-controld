@@ -105,7 +105,7 @@ func TestRegisterNegotiation(t *testing.T) {
 		}
 		mustPublished(t, hub, "old")
 		info, _ := hub.RunnerInfo(context.Background(), "old")
-		if info.ProtocolVersion != protocol.LegacyProtocolVersion || info.Sandboxed || !slices.Contains(info.Capabilities, "bash.background") || !slices.Contains(info.Capabilities, "worktree") {
+		if info.ProtocolVersion != protocol.LegacyProtocolVersion || info.Sandboxed || !slices.Contains(info.Capabilities, "bash.background") || slices.Contains(info.Capabilities, "worktree") {
 			t.Fatalf("%+v", info)
 		}
 	})
@@ -246,6 +246,10 @@ func TestReconnectKeepsNewRoute(t *testing.T) {
 func TestDeviceTokenWorkspaceIdentity(t *testing.T) {
 	const derived = "device::workspace::c52ddf65534b7b46035084358ab7902be4bfef220bdb503ac7039cc861905b05" // "/workspace"
 	auth := tenant.NewAuthenticator("device-secret")
+	userToken, _ := auth.SignToken(tenant.Principal{OrgID: "org", UserID: "user", ExpUnix: time.Now().Add(time.Hour).Unix()})
+	if _, err := connect(t, NewClusterHub("", HubOptions{Authenticator: auth}), nil).register(protocol.RunnerRegisterParams{RunnerID: "vm-user", Mode: protocol.RunnerModeCloudVM, AuthToken: userToken}); err == nil {
+		t.Fatal("user login token registered as cloud VM")
+	}
 	token, _ := auth.SignToken(tenant.Principal{OrgID: "org", UserID: "user", RunnerID: "device", ExpUnix: time.Now().Add(time.Hour).Unix()})
 	for _, c := range []struct {
 		name, id, root string

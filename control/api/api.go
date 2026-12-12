@@ -365,6 +365,8 @@ type ActionPreview struct {
 	Description    string         `json:"description,omitempty"`
 	AppID          string         `json:"app_id,omitempty"`
 	DeviceRunnerID string         `json:"device_runner_id,omitempty"`
+	CanRemember    *bool          `json:"can_remember,omitempty"`
+	DeviceRevision string         `json:"device_revision,omitempty"`
 	DeviceName     string         `json:"device_name,omitempty"`
 	Questions      []QuestionSpec `json:"questions,omitempty"`
 	TargetURL      string         `json:"target_url,omitempty"`

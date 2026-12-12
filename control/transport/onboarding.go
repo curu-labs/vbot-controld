@@ -70,13 +70,14 @@ func (cp *ControlPlane) isLLMReadyForOnboarding(ctx context.Context, caller tena
 	if cp.EnableAutoOnboarding {
 		return true
 	}
-	if userProv, _ := cp.ResolveUserProvider(ctx, caller); userProv != nil {
-		return true
-	}
-	if cfgProv, ok := cp.Provider.(llm.ConfiguredProvider); ok && cfgProv.IsConfigured() {
-		return true
-	}
-	return false
+	return cp.llmReady(ctx, caller)
+}
+
+// llmReady is the effective credential state shared by chat and onboarding.
+// A catalogue can exist even when the platform gateway has no key.
+func (cp *ControlPlane) llmReady(ctx context.Context, caller tenant.Principal) bool {
+	platform, ok := cp.Provider.(llm.ConfiguredProvider)
+	return (ok && platform.IsConfigured()) || cp.usesOwnGateway(ctx, caller)
 }
 
 // startBotOnboarding puts a system note in a fresh employee's inbox so it

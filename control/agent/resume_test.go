@@ -208,7 +208,7 @@ func TestGivesUpAfterMaxFailures(t *testing.T) {
 	if failed.Code != codeRetryExhausted || failed.RetryAfterMs != 0 || !strings.Contains(failed.Error, "停止自动重试") {
 		t.Fatalf("last turn_failed %+v", failed)
 	}
-	if resumeAt, fails := h.resumeState(); resumeAt != 0 || fails != 0 {
+	if resumeAt, fails := h.resumeState(); resumeAt != 0 || fails != 3 {
 		t.Fatalf("after giving up: resume_at %d, fails %d", resumeAt, fails)
 	}
 	if h.rt.store.Runnable(context.Background(), h.sess.SessionID, nowMs()) {

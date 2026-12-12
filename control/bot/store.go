@@ -488,8 +488,8 @@ func (s *SQLStore) UpdateBot(ctx context.Context, caller tenant.Principal, in Up
 
 	if _, err := tx.ExecContext(
 		ctx,
-		s.rebind(`UPDATE bots SET name = ?, avatar = ?, instructions = ?, model = ?, runner_id = ?, tools_json = ?, require_rules_json = ?, allow_rules_json = ?, is_primary = ?, updated_at_ms = ? WHERE bot_id = ?`),
-		cur.Name, cur.Avatar, cur.Instructions, cur.Model, cur.RunnerID,
+		s.rebind(`UPDATE bots SET name = ?, avatar = ?, instructions = ?, model = ?, runner_id = COALESCE(?, runner_id), tools_json = ?, require_rules_json = ?, allow_rules_json = ?, is_primary = ?, updated_at_ms = ? WHERE bot_id = ?`),
+		cur.Name, cur.Avatar, cur.Instructions, cur.Model, in.RunnerID,
 		string(toolsJSON), string(reqJSON), string(allowJSON), primInt, cur.UpdatedAtMs, cur.BotID,
 	); err != nil {
 		return Bot{}, err
@@ -498,6 +498,35 @@ func (s *SQLStore) UpdateBot(ctx context.Context, caller tenant.Principal, in Up
 		return Bot{}, err
 	}
 	return cur, nil
+}
+
+// RestoreCloudBinding moves a legacy employee and its resident session together.
+// An old approval was issued for a different workspace, so it cannot be replayed.
+func (s *SQLStore) RestoreCloudBinding(ctx context.Context, caller tenant.Principal, sessionID, previous, machineID string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := time.Now().UnixMilli()
+	for _, query := range []string{
+		`UPDATE agent_sessions SET runner_id = ?, updated_at_ms = ? WHERE session_id = ? AND org_id = ? AND user_id = ? AND runner_id = ?`,
+		`UPDATE bots SET runner_id = ?, updated_at_ms = ? WHERE session_id = ? AND org_id = ? AND user_id = ? AND (runner_id = ? OR runner_id = '')`,
+	} {
+		result, err := tx.ExecContext(ctx, s.rebind(query), machineID, now, sessionID, caller.OrgID, caller.UserID, previous)
+		if err != nil {
+			return err
+		}
+		if n, err := result.RowsAffected(); err != nil || n != 1 {
+			return fmt.Errorf("员工的电脑绑定已变更，请重新加载")
+		}
+	}
+	_, err = tx.ExecContext(ctx, s.rebind(`UPDATE agent_actions SET status = 'expired', decided_at_ms = ?, feedback = ?
+        WHERE session_id = ? AND kind = 'approval' AND status IN ('pending','approved')`), now, "主电脑已变更，请重新发起操作", sessionID)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // DeleteBot permanently removes a Bot and all its private memories, and schedules
@@ -514,6 +543,7 @@ func (s *SQLStore) DeleteBot(ctx context.Context, caller tenant.Principal, botID
 	defer func() { _ = tx.Rollback() }()
 
 	for _, q := range []string{
+		`DELETE FROM bot_authorizations WHERE bot_id = ?`,
 		`DELETE FROM bot_memories WHERE bot_id = ?`,
 		`DELETE FROM bot_memory_journal WHERE scope = 'bot' AND bot_id = ?`,
 		`DELETE FROM bot_schedules WHERE bot_id = ?`,

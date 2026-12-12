@@ -47,9 +47,14 @@ type RunnerSummary struct {
 
 // RunnerInfo is what the negotiation settled for a runner.
 type RunnerInfo struct {
+	Mode            protocol.RunnerMode
 	Capabilities    []string
 	ProtocolVersion string
 	Sandboxed       bool
+}
+
+func (info RunnerInfo) IsCloud() bool {
+	return info.Mode == protocol.RunnerModeCloudVM && info.Sandboxed
 }
 
 type HubOptions struct {
@@ -74,9 +79,25 @@ type Hub struct {
 	peerClient     *http.Client
 	upgrader       websocket.Upgrader
 
-	mu      sync.Mutex
-	runners map[string]*conn
-	waiters map[string][]chan struct{}
+	cloudOnline     func(orgID, userID, runnerID string)
+	registerDesktop func(context.Context, protocol.RunnerRegisterParams) error
+	mu              sync.Mutex
+	runners         map[string]*conn
+	waiters         map[string][]chan struct{}
+}
+
+// SetCloudOnline wakes durable work after a machine becomes routable.
+func (h *Hub) SetCloudOnline(f func(orgID, userID, runnerID string)) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.cloudOnline = f
+}
+
+// SetDesktopRegistration installs the durable registry before serving sockets.
+func (h *Hub) SetDesktopRegistration(f func(context.Context, protocol.RunnerRegisterParams) error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.registerDesktop = f
 }
 
 // NewHub is a single-pod hub; a non-empty token is required from runners when
@@ -180,7 +201,7 @@ func (h *Hub) RunnerInfo(ctx context.Context, runnerID string) (RunnerInfo, bool
 		return c.info, true
 	}
 	if r, ok := h.remote(ctx, runnerID); ok {
-		return RunnerInfo{Capabilities: r.Capabilities, ProtocolVersion: protocol.EffectiveProtocolVersion(r.ProtocolVersion), Sandboxed: r.Sandboxed}, true
+		return RunnerInfo{Mode: r.Mode, Capabilities: r.Capabilities, ProtocolVersion: protocol.EffectiveProtocolVersion(r.ProtocolVersion), Sandboxed: r.Sandboxed}, true
 	}
 	return RunnerInfo{}, false
 }

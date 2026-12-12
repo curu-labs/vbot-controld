@@ -769,6 +769,7 @@ func TestM6_PRReviewFollowUpThreads(t *testing.T) {
 // 6. Workspace File Upload, Deliverable Safe Preview (`nosniff` + XSS attachment), and Browser Confinement
 func TestM6_WorkspaceUploadDeliverablePreviewAndBrowserConfinement(t *testing.T) {
 	h := newM6Harness(t)
+	h.cp.Sandboxes = nil // externally provisioned cloud runner
 	wsRoot := t.TempDir()
 
 	// Connect an in-process WebSocket mock runner handling `fs.write_raw` and `fs.read_raw`
