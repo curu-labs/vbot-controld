@@ -13,6 +13,14 @@ jobs:
   go-control-plane:
     name: Go Control Plane (-race, real runner e2e)
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: vbot_ci
+        ports:
+          - 5432:5432
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 12
     steps:
       - name: Checkout vbot-controld
         uses: actions/checkout@v4
@@ -24,6 +32,14 @@ jobs:
         with:
           repository: curu-labs/vbot-hub
           path: vbot-hub
+
+      - name: Check out the C1 office runner contract
+        uses: actions/checkout@v4
+        with:
+          repository: curu-labs/vbot-app
+          ref: 95f4ad985e390c06d7d94ebac9c5e5e3c9819e1e
+          path: vbot-app
+          sparse-checkout: specs/agent-rpc/runner
 
       - uses: actions/setup-go@v5
         with:
@@ -57,4 +73,7 @@ jobs:
 
       - name: Run Go race test suite
         working-directory: vbot-controld
+        env:
+          VBOT_TEST_POSTGRES_URL: postgres://postgres:vbot_ci@127.0.0.1:5432/postgres?sslmode=disable
+          VBOT_C1_DIR: ${{ github.workspace }}/vbot-app/specs/agent-rpc/runner
         run: VCODER_RUNNER_BIN="$GITHUB_WORKSPACE/agent-core/crates/target/debug/vcoder-runner" go test -count=1 -race ./...

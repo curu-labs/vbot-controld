@@ -19,7 +19,6 @@
         "search.grep",
         "bash.exec",
         "bash.background",
-        "worktree",
         "workspace.snapshot",
         "pty"
       ],

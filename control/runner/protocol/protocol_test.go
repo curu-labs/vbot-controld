@@ -21,7 +21,12 @@ func TestOpCatalogue(t *testing.T) {
 	category := map[string]ToolCategory{
 		"fs.read": CategoryRead, "fs.read_raw": CategoryRead, "search.glob": CategoryRead, "search.grep": CategoryRead, "bash.task_output": CategoryRead,
 		"fs.write": CategoryEdit, "fs.write_raw": CategoryEdit, "fs.edit": CategoryEdit,
-		"bash.exec": CategoryExec, "bash.task_stop": CategoryExec, "worktree.enter": CategoryExec, "worktree.exit": CategoryExec,
+		"bash.exec": CategoryExec, "bash.task_stop": CategoryExec,
+	}
+	for _, name := range []string{"worktree.enter", "worktree.exit", "EnterWorktree", "ExitWorktree"} {
+		if ops.Supports(name, []string{"worktree"}) {
+			t.Errorf("office control plane would route %q", name)
+		}
 	}
 	all := ops.All()
 	if len(all) != len(category) {
@@ -32,7 +37,7 @@ func TestOpCatalogue(t *testing.T) {
 			t.Errorf("%s: category %q want %q", o.Name, o.Category, category[o.Name])
 		}
 	}
-	for name, want := range map[string]string{"Read": "fs.read", "Bash": "bash.exec", "TaskOutput": "bash.task_output", "ExitWorktree": "worktree.exit"} {
+	for name, want := range map[string]string{"Read": "fs.read", "Bash": "bash.exec", "TaskOutput": "bash.task_output"} {
 		if o, ok := ops.Lookup(name); !ok || o.Name != want {
 			t.Errorf("Lookup(%q) = %q", name, o.Name)
 		}
@@ -48,13 +53,13 @@ func TestOpCatalogue(t *testing.T) {
 		}
 	}
 	legacy := ops.Capabilities([]string{"fs.read", "bash.exec"}, "")
-	if !slices.Contains(legacy, "bash.background") || !slices.Contains(legacy, "worktree") {
+	if !slices.Contains(legacy, "bash.background") || slices.Contains(legacy, "worktree") {
 		t.Errorf("1.0 runners imply the legacy-named capabilities: %v", legacy)
 	}
 	if got := ops.Capabilities([]string{"fs.read"}, "1.1"); !slices.Equal(got, []string{"fs.read"}) {
 		t.Errorf("1.1 capabilities are taken as reported: %v", got)
 	}
-	for name, want := range map[string]bool{"Read": true, "Bash": false, "TaskOutput": false, "mcp__x__y": true} {
+	for name, want := range map[string]bool{"Read": true, "Bash": false, "TaskOutput": false, "mcp__x__y": false} {
 		if got := ops.Supports(name, []string{"fs.read"}); got != want {
 			t.Errorf("Supports(%q) = %v", name, got)
 		}
