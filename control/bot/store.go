@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/curu-labs/vbot-controld/control/storage/migrations"
 	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
 )
@@ -139,7 +140,7 @@ func NewSQLStore(db *sql.DB, postgres bool) (*SQLStore, error) {
 		return nil, errors.New("nil database handle")
 	}
 	s := &SQLStore{db: db, postgres: postgres}
-	if err := s.initSchema(); err != nil {
+	if err := migrations.Apply(db, postgres); err != nil {
 		return nil, err
 	}
 	return s, nil
@@ -162,82 +163,6 @@ func (s *SQLStore) rebind(query string) string {
 		}
 	}
 	return out.String()
-}
-
-func (s *SQLStore) initSchema() error {
-	stmts := []string{
-		`CREATE TABLE IF NOT EXISTS bots (
-			bot_id TEXT PRIMARY KEY,
-			org_id TEXT NOT NULL,
-			user_id TEXT NOT NULL,
-			session_id TEXT NOT NULL UNIQUE,
-			name TEXT NOT NULL,
-			avatar TEXT NOT NULL DEFAULT '🤖',
-			role TEXT NOT NULL DEFAULT 'general',
-			first_skill TEXT NOT NULL DEFAULT '',
-			instructions TEXT NOT NULL DEFAULT '',
-			model TEXT NOT NULL DEFAULT '',
-			runner_id TEXT NOT NULL DEFAULT '',
-			tools_json TEXT NOT NULL DEFAULT '[]',
-			require_rules_json TEXT NOT NULL DEFAULT '[]',
-			allow_rules_json TEXT NOT NULL DEFAULT '[]',
-			is_primary INTEGER NOT NULL DEFAULT 0,
-			last_finished_seq BIGINT NOT NULL DEFAULT 0,
-			last_quiet_seq BIGINT NOT NULL DEFAULT 0,
-			created_at_ms BIGINT NOT NULL,
-			updated_at_ms BIGINT NOT NULL
-		);`,
-		`CREATE INDEX IF NOT EXISTS idx_bots_owner ON bots(org_id, user_id, is_primary DESC, created_at_ms ASC);`,
-		`CREATE TABLE IF NOT EXISTS user_facts (
-			org_id TEXT NOT NULL,
-			user_id TEXT NOT NULL,
-			fact_key TEXT NOT NULL,
-			fact_value TEXT NOT NULL,
-			updated_at_ms BIGINT NOT NULL,
-			PRIMARY KEY (org_id, user_id, fact_key)
-		);`,
-		`CREATE TABLE IF NOT EXISTS bot_memories (
-			memory_id TEXT PRIMARY KEY,
-			bot_id TEXT NOT NULL,
-			org_id TEXT NOT NULL,
-			user_id TEXT NOT NULL,
-			content TEXT NOT NULL,
-			created_at_ms BIGINT NOT NULL
-		);`,
-		`CREATE INDEX IF NOT EXISTS idx_bot_memories_bot ON bot_memories(bot_id, created_at_ms DESC);`,
-		`CREATE TABLE IF NOT EXISTS bot_schedules (
-			schedule_id TEXT PRIMARY KEY,
-			bot_id TEXT NOT NULL,
-			org_id TEXT NOT NULL,
-			user_id TEXT NOT NULL,
-			name TEXT NOT NULL DEFAULT '',
-			cron_expr TEXT NOT NULL DEFAULT '',
-			interval_minutes INTEGER NOT NULL DEFAULT 0,
-			once_at_ms BIGINT NOT NULL DEFAULT 0,
-			prompt TEXT NOT NULL,
-			enabled INTEGER NOT NULL DEFAULT 1,
-			next_run_ms BIGINT NOT NULL,
-			claim_until_ms BIGINT NOT NULL DEFAULT 0,
-			retry_count INTEGER NOT NULL DEFAULT 0,
-			last_run_ms BIGINT NOT NULL DEFAULT 0,
-			last_status TEXT NOT NULL DEFAULT '',
-			created_at_ms BIGINT NOT NULL
-		);`,
-		`CREATE INDEX IF NOT EXISTS idx_bot_schedules_due ON bot_schedules(enabled, next_run_ms);`,
-	}
-	for _, stmt := range stmts {
-		if _, err := s.db.Exec(stmt); err != nil {
-			return err
-		}
-	}
-	// Idempotent migrations for databases created before two-phase schedule/wakeup claim leases.
-	_, _ = s.db.Exec(`ALTER TABLE bot_schedules ADD COLUMN claim_until_ms BIGINT NOT NULL DEFAULT 0`)
-	_, _ = s.db.Exec(`ALTER TABLE bot_schedules ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0`)
-	_, _ = s.db.Exec(`ALTER TABLE bots ADD COLUMN first_skill TEXT NOT NULL DEFAULT ''`)
-	if err := s.initM5Schema(); err != nil {
-		return err
-	}
-	return s.initMemoryGovSchema()
 }
 
 func ValidateBotName(name string) error {

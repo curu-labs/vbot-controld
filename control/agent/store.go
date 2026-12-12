@@ -13,6 +13,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/control/storage/cluster"
+	"github.com/curu-labs/vbot-controld/control/storage/migrations"
 	"github.com/google/uuid"
 )
 
@@ -31,7 +32,7 @@ func NewStore(db *sql.DB, postgres bool, bus cluster.EventBus) (*Store, error) {
 		bus = cluster.NewMemoryEventBus(0)
 	}
 	s := &Store{db: db, postgres: postgres, bus: bus}
-	if err := s.initSchema(); err != nil {
+	if err := migrations.Apply(db, postgres); err != nil {
 		return nil, err
 	}
 	return s, nil
@@ -60,168 +61,6 @@ func (s *Store) rebind(q string) string {
 
 func (s *Store) exec(ctx context.Context, q string, args ...any) (sql.Result, error) {
 	return s.db.ExecContext(ctx, s.rebind(q), args...)
-}
-
-func (s *Store) initSchema() error {
-	stmts := []string{
-		`CREATE TABLE IF NOT EXISTS agent_sessions (
-			session_id TEXT PRIMARY KEY,
-			org_id TEXT NOT NULL,
-			user_id TEXT NOT NULL,
-			bot_id TEXT NOT NULL DEFAULT '',
-			runner_id TEXT NOT NULL DEFAULT '',
-			model TEXT NOT NULL DEFAULT '',
-			status TEXT NOT NULL DEFAULT 'idle',
-			active_run_id TEXT NOT NULL DEFAULT '',
-			loop_owner TEXT NOT NULL DEFAULT '',
-			lease_until_ms BIGINT NOT NULL DEFAULT 0,
-			cancel_requested INTEGER NOT NULL DEFAULT 0,
-			notes_md TEXT NOT NULL DEFAULT '',
-			notes_version BIGINT NOT NULL DEFAULT 0,
-			window_start_seq BIGINT NOT NULL DEFAULT 0,
-			resume_at_ms BIGINT NOT NULL DEFAULT 0,
-			fail_count INTEGER NOT NULL DEFAULT 0,
-			created_at_ms BIGINT NOT NULL,
-			updated_at_ms BIGINT NOT NULL
-		)`,
-		`CREATE INDEX IF NOT EXISTS idx_agent_sessions_user ON agent_sessions (org_id, user_id)`,
-		`CREATE TABLE IF NOT EXISTS agent_entries (
-			session_id TEXT NOT NULL,
-			seq BIGINT NOT NULL,
-			run_id TEXT NOT NULL DEFAULT '',
-			role TEXT NOT NULL,
-			kind TEXT NOT NULL,
-			blocks_json TEXT NOT NULL,
-			thinking TEXT NOT NULL DEFAULT '',
-			created_at_ms BIGINT NOT NULL,
-			PRIMARY KEY (session_id, seq)
-		)`,
-		`CREATE TABLE IF NOT EXISTS agent_messages (
-			id TEXT PRIMARY KEY,
-			session_id TEXT NOT NULL,
-			direction TEXT NOT NULL,
-			peer TEXT NOT NULL,
-			peer_name TEXT NOT NULL DEFAULT '',
-			text TEXT NOT NULL,
-			attachments_json TEXT NOT NULL DEFAULT '',
-			created_at_ms BIGINT NOT NULL
-		)`,
-		`CREATE INDEX IF NOT EXISTS idx_agent_messages_session ON agent_messages (session_id, created_at_ms)`,
-		`CREATE TABLE IF NOT EXISTS agent_events (
-			session_id TEXT NOT NULL,
-			seq BIGINT NOT NULL,
-			run_id TEXT NOT NULL DEFAULT '',
-			kind TEXT NOT NULL,
-			payload_json TEXT NOT NULL,
-			created_at_ms BIGINT NOT NULL,
-			PRIMARY KEY (session_id, seq)
-		)`,
-		`CREATE TABLE IF NOT EXISTS agent_inbox (
-			id TEXT PRIMARY KEY,
-			session_id TEXT NOT NULL,
-			kind TEXT NOT NULL,
-			sender TEXT NOT NULL,
-			sender_name TEXT NOT NULL DEFAULT '',
-			text TEXT NOT NULL,
-			data_json TEXT NOT NULL DEFAULT '',
-			depth INTEGER NOT NULL DEFAULT 0,
-			taint INTEGER NOT NULL DEFAULT 0,
-			deliver_at_ms BIGINT NOT NULL,
-			dedupe_key TEXT NOT NULL DEFAULT '',
-			status TEXT NOT NULL,
-			claimed_run_id TEXT NOT NULL DEFAULT '',
-			consumed_at_ms BIGINT NOT NULL DEFAULT 0,
-			created_at_ms BIGINT NOT NULL
-		)`,
-		`CREATE INDEX IF NOT EXISTS idx_agent_inbox_due ON agent_inbox (status, deliver_at_ms)`,
-		`CREATE INDEX IF NOT EXISTS idx_agent_inbox_session ON agent_inbox (session_id, status)`,
-		`CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_inbox_dedupe ON agent_inbox (dedupe_key) WHERE dedupe_key <> ''`,
-		`CREATE TABLE IF NOT EXISTS agent_tasks (
-			handle TEXT PRIMARY KEY,
-			session_id TEXT NOT NULL,
-			kind TEXT NOT NULL,
-			title TEXT NOT NULL DEFAULT '',
-			remote_id TEXT NOT NULL DEFAULT '',
-			status TEXT NOT NULL,
-			result TEXT NOT NULL DEFAULT '',
-			timeout_ms BIGINT NOT NULL DEFAULT 0,
-			started_at_ms BIGINT NOT NULL,
-			ended_at_ms BIGINT NOT NULL DEFAULT 0
-		)`,
-		`CREATE INDEX IF NOT EXISTS idx_agent_tasks_status ON agent_tasks (status)`,
-		`CREATE TABLE IF NOT EXISTS agent_actions (
-			id TEXT PRIMARY KEY,
-			session_id TEXT NOT NULL,
-			run_id TEXT NOT NULL DEFAULT '',
-			kind TEXT NOT NULL,
-			tool_call_id TEXT NOT NULL DEFAULT '',
-			tool_name TEXT NOT NULL,
-			args_json TEXT NOT NULL DEFAULT '',
-			reason TEXT NOT NULL DEFAULT '',
-			preview_json TEXT NOT NULL DEFAULT '',
-			tainted INTEGER NOT NULL DEFAULT 0,
-			precondition_hash TEXT NOT NULL DEFAULT '',
-			feedback TEXT NOT NULL DEFAULT '',
-			patched INTEGER NOT NULL DEFAULT 0,
-			status TEXT NOT NULL,
-			created_at_ms BIGINT NOT NULL,
-			decided_at_ms BIGINT NOT NULL DEFAULT 0
-		)`,
-		`CREATE INDEX IF NOT EXISTS idx_agent_actions_session ON agent_actions (session_id, status)`,
-	}
-	for _, q := range stmts {
-		if _, err := s.db.Exec(q); err != nil {
-			return err
-		}
-	}
-	// Columns added after the first release. Stopgap until versioned
-	// migrations: add each one to databases created before it.
-	for _, c := range [][3]string{
-		{"agent_sessions", "resume_at_ms", "BIGINT NOT NULL DEFAULT 0"},
-		{"agent_sessions", "fail_count", "INTEGER NOT NULL DEFAULT 0"},
-		{"agent_inbox", "claimed_run_id", "TEXT NOT NULL DEFAULT ''"},
-		{"agent_inbox", "consumed_at_ms", "BIGINT NOT NULL DEFAULT 0"},
-		{"agent_actions", "precondition_hash", "TEXT NOT NULL DEFAULT ''"},
-		{"agent_actions", "feedback", "TEXT NOT NULL DEFAULT ''"},
-		{"agent_actions", "patched", "INTEGER NOT NULL DEFAULT 0"},
-	} {
-		if err := s.ensureColumn(c[0], c[1], c[2]); err != nil {
-			return err
-		}
-	}
-	_, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_agent_sessions_resume ON agent_sessions (resume_at_ms)`)
-	return err
-}
-
-// ensureColumn adds table.column when it is missing.
-func (s *Store) ensureColumn(table, column, decl string) error {
-	if s.postgres {
-		_, err := s.db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN IF NOT EXISTS ` + column + ` ` + decl)
-		return err
-	}
-	rows, err := s.db.Query(`PRAGMA table_info(` + table + `)`)
-	if err != nil {
-		return err
-	}
-	found := false
-	for rows.Next() {
-		var (
-			cid, notNull, pk int
-			name, typ        string
-			dflt             sql.NullString
-		)
-		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
-			rows.Close()
-			return err
-		}
-		found = found || name == column
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil || found {
-		return err
-	}
-	_, err = s.db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + column + ` ` + decl)
-	return err
 }
 
 func nowMs() int64 { return time.Now().UnixMilli() }

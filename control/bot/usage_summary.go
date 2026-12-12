@@ -63,31 +63,6 @@ type UserUsageReport struct {
 	Cells           []UsageCell `json:"cells"`
 }
 
-func (s *SQLStore) initUsageCallsSchema() error {
-	stmts := []string{
-		`CREATE TABLE IF NOT EXISTS bot_usage_calls (
-			call_id TEXT PRIMARY KEY,
-			org_id TEXT NOT NULL,
-			user_id TEXT NOT NULL,
-			bot_id TEXT NOT NULL,
-			bot_name TEXT NOT NULL DEFAULT '',
-			model TEXT NOT NULL DEFAULT '',
-			input_tokens BIGINT NOT NULL DEFAULT 0,
-			cache_read_tokens BIGINT NOT NULL DEFAULT 0,
-			output_tokens BIGINT NOT NULL DEFAULT 0,
-			created_at_ms BIGINT NOT NULL
-		);`,
-		`CREATE INDEX IF NOT EXISTS idx_bot_usage_calls_user_time ON bot_usage_calls(org_id, user_id, created_at_ms);`,
-		`CREATE INDEX IF NOT EXISTS idx_bot_usage_calls_bot_time ON bot_usage_calls(bot_id, created_at_ms);`,
-	}
-	for _, stmt := range stmts {
-		if _, err := s.db.Exec(stmt); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // RecordSessionCallUsage writes both the fine-grained call log (`bot_usage_calls`) and the daily budget ledger (`bot_usage_daily`).
 func (s *SQLStore) RecordSessionCallUsage(ctx context.Context, in RecordUsageCallInput) {
 	if s == nil || strings.TrimSpace(in.SessionID) == "" {

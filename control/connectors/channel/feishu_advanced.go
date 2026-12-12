@@ -54,11 +54,6 @@ func feishuUserKey(caller tenant.Principal) string {
 	return caller.OrgID + "|" + caller.UserID
 }
 
-func (b *FeishuBridge) ensureAwayColumn() {
-	// Idempotent migration for existing SQLite / PostgreSQL databases
-	_, _ = b.db.Exec(`ALTER TABLE feishu_configs ADD COLUMN away_mode INTEGER NOT NULL DEFAULT 0`)
-}
-
 func (b *FeishuBridge) SetRegistrationURL(raw string) {
 	b.scan.mu.Lock()
 	b.scan.registrationURL = strings.TrimRight(strings.TrimSpace(raw), "/")

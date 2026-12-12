@@ -57,37 +57,6 @@ type AdminUserSummary struct {
 	UpdatedAtMs      int64  `json:"updated_at_ms"`
 }
 
-func (s *AppStore) initUserLLMSchema() error {
-	stmts := []string{
-		`CREATE TABLE IF NOT EXISTS user_llm_configs (
-			org_id TEXT NOT NULL,
-			user_id TEXT NOT NULL,
-			provider_kind TEXT NOT NULL DEFAULT 'anthropic',
-			base_url TEXT NOT NULL DEFAULT '',
-			api_key_cipher TEXT NOT NULL DEFAULT '',
-			key_mask TEXT NOT NULL DEFAULT '',
-			default_model TEXT NOT NULL DEFAULT '',
-			enabled INTEGER NOT NULL DEFAULT 1,
-			updated_at_ms BIGINT NOT NULL,
-			PRIMARY KEY (org_id, user_id)
-		)`,
-		`CREATE TABLE IF NOT EXISTS user_admin_controls (
-			org_id TEXT NOT NULL,
-			user_id TEXT NOT NULL,
-			disabled INTEGER NOT NULL DEFAULT 0,
-			is_admin INTEGER NOT NULL DEFAULT 0,
-			updated_at_ms BIGINT NOT NULL,
-			PRIMARY KEY (org_id, user_id)
-		)`,
-	}
-	for _, stmt := range stmts {
-		if _, err := s.db.Exec(stmt); err != nil {
-			return fmt.Errorf("migrate user_llm_configs: %w", err)
-		}
-	}
-	return s.initLocalAuthAndCursorSchema()
-}
-
 func (s *AppStore) GetUserLLMConfig(ctx context.Context, caller tenant.Principal) (UserLLMConfig, error) {
 	var cfg UserLLMConfig
 	var enInt int
@@ -355,7 +324,7 @@ func (s *AppStore) ListTenantUsersAdmin(ctx context.Context) ([]AdminUserSummary
 		ctx,
 		s.rebind(`SELECT u.org_id, u.user_id,
 			COALESCE((SELECT COUNT(*) FROM bots b WHERE b.org_id = u.org_id AND b.user_id = u.user_id), 0) AS bot_count,
-			COALESCE((SELECT COUNT(*) FROM sessions se WHERE se.org_id = u.org_id AND se.user_id = u.user_id AND se.is_sidechain = 0), 0) AS session_count,
+			COALESCE((SELECT COUNT(*) FROM agent_sessions se WHERE se.org_id = u.org_id AND se.user_id = u.user_id), 0) AS session_count,
 			COALESCE(ac.disabled, 0),
 			COALESCE(ac.is_admin, 0),
 			CASE WHEN lc.api_key_cipher IS NOT NULL AND lc.api_key_cipher <> '' AND lc.enabled <> 0 THEN 1 ELSE 0 END,
@@ -366,7 +335,7 @@ func (s *AppStore) ListTenantUsersAdmin(ctx context.Context) ([]AdminUserSummary
 			SELECT org_id, user_id, MAX(updated_at_ms) AS GREATEST_TS FROM (
 				SELECT org_id, user_id, updated_at_ms FROM bots
 				UNION ALL
-				SELECT org_id, user_id, created_at_ms AS updated_at_ms FROM sessions
+				SELECT org_id, user_id, updated_at_ms FROM agent_sessions
 				UNION ALL
 				SELECT org_id, user_id, updated_at_ms FROM user_llm_configs
 				UNION ALL

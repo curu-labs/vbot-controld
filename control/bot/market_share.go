@@ -72,47 +72,6 @@ func generateRawShareCode() string {
 	return string(out[:])
 }
 
-func (s *SQLStore) initMarketShareSchema() error {
-	stmts := []string{
-		`CREATE TABLE IF NOT EXISTS bot_export_drafts (
-			draft_id TEXT PRIMARY KEY,
-			bot_id TEXT NOT NULL,
-			org_id TEXT NOT NULL,
-			user_id TEXT NOT NULL,
-			payload_json TEXT NOT NULL,
-			created_at_ms BIGINT NOT NULL
-		);`,
-		`CREATE TABLE IF NOT EXISTS bot_shares (
-			share_code TEXT PRIMARY KEY,
-			bot_id TEXT NOT NULL UNIQUE,
-			org_id TEXT NOT NULL,
-			user_id TEXT NOT NULL,
-			payload_json TEXT NOT NULL,
-			chats_json TEXT NOT NULL DEFAULT '',
-			updated_at_ms BIGINT NOT NULL
-		);`,
-		`CREATE TABLE IF NOT EXISTS bot_market_templates (
-			template_id TEXT PRIMARY KEY,
-			name TEXT NOT NULL,
-			avatar TEXT NOT NULL DEFAULT '🤖',
-			role TEXT NOT NULL DEFAULT 'general',
-			tagline TEXT NOT NULL DEFAULT '',
-			payload_json TEXT NOT NULL,
-			source TEXT NOT NULL DEFAULT 'seed',
-			enabled INTEGER NOT NULL DEFAULT 1,
-			created_by TEXT NOT NULL DEFAULT '',
-			updated_at_ms BIGINT NOT NULL
-		);`,
-	}
-	for _, stmt := range stmts {
-		if _, err := s.db.Exec(stmt); err != nil {
-			return err
-		}
-	}
-	_, _ = s.db.Exec(`ALTER TABLE bot_shares ADD COLUMN chats_json TEXT NOT NULL DEFAULT ''`)
-	return nil
-}
-
 func (s *SQLStore) CreateExportDraft(ctx context.Context, caller tenant.Principal, botID string, memories []string, skillNames []string, gettingStarted string) (ExportDraft, error) {
 	pkg, err := s.ExportBotSpec(ctx, caller, botID, len(memories) == 0)
 	if err != nil {

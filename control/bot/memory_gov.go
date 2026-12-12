@@ -158,51 +158,6 @@ func (s *SQLStore) QuotaForScope(scope string) MemoryQuota {
 	return DefaultMemoryQuota(scope)
 }
 
-func (s *SQLStore) initMemoryGovSchema() error {
-	for _, alter := range []string{
-		`ALTER TABLE bot_memories ADD COLUMN scope TEXT NOT NULL DEFAULT 'bot'`,
-		`ALTER TABLE bot_memories ADD COLUMN group_id TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE bot_memories ADD COLUMN tier TEXT NOT NULL DEFAULT 'hot'`,
-		`ALTER TABLE bot_memories ADD COLUMN actor TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE bot_memories ADD COLUMN updated_at_ms BIGINT NOT NULL DEFAULT 0`,
-	} {
-		_, _ = s.db.Exec(alter)
-	}
-
-	stmts := []string{
-		`CREATE INDEX IF NOT EXISTS idx_bot_memories_scoped ON bot_memories(org_id, user_id, scope, bot_id, tier, created_at_ms DESC)`,
-		`CREATE TABLE IF NOT EXISTS bot_memory_journal (
-			journal_id TEXT PRIMARY KEY,
-			org_id TEXT NOT NULL,
-			user_id TEXT NOT NULL,
-			scope TEXT NOT NULL,
-			bot_id TEXT NOT NULL DEFAULT '',
-			group_id TEXT NOT NULL DEFAULT '',
-			memory_id TEXT NOT NULL,
-			op TEXT NOT NULL,
-			actor TEXT NOT NULL DEFAULT '',
-			before_json TEXT NOT NULL DEFAULT '',
-			after_json TEXT NOT NULL DEFAULT '',
-			undone INTEGER NOT NULL DEFAULT 0,
-			undone_of TEXT NOT NULL DEFAULT '',
-			created_at_ms BIGINT NOT NULL
-		)`,
-		`CREATE INDEX IF NOT EXISTS idx_bot_memory_journal_scope ON bot_memory_journal(org_id, user_id, scope, bot_id, created_at_ms DESC)`,
-		`CREATE TABLE IF NOT EXISTS bot_memory_review_cursors (
-			target_key TEXT PRIMARY KEY,
-			cursor_val BIGINT NOT NULL DEFAULT 0,
-			last_entry_id TEXT NOT NULL DEFAULT '',
-			updated_at_ms BIGINT NOT NULL DEFAULT 0
-		)`,
-	}
-	for _, stmt := range stmts {
-		if _, err := s.db.Exec(stmt); err != nil {
-			return fmt.Errorf("init memory_gov schema: %w", err)
-		}
-	}
-	return nil
-}
-
 func nextJournalID(nowMs int64) string {
 	seq := atomic.AddUint64(&journalSeqCounter, 1)
 	return fmt.Sprintf("jnl_%013d_%06d_%s", nowMs, seq%1_000_000, strings.ReplaceAll(uuid.NewString()[:6], "-", ""))

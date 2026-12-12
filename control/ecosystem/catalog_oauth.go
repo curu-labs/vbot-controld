@@ -121,43 +121,6 @@ func isHubCatalogSource(src string) bool {
 	return src == "" || src == "hub" || src == "seed" || strings.HasPrefix(src, "hub:") || strings.HasPrefix(src, "seed:")
 }
 
-func (s *AppStore) initCatalogAndUserLLMSchema() error {
-	stmts := []string{
-		`CREATE TABLE IF NOT EXISTS app_catalog (
-			app_id TEXT PRIMARY KEY,
-			slug TEXT NOT NULL UNIQUE,
-			title TEXT NOT NULL,
-			icon TEXT NOT NULL DEFAULT '',
-			description TEXT NOT NULL DEFAULT '',
-			kind TEXT NOT NULL DEFAULT 'mcp_http',
-			auth_type TEXT NOT NULL DEFAULT 'token',
-			endpoint_url TEXT NOT NULL,
-			token_header TEXT NOT NULL DEFAULT 'Authorization',
-			token_prefix TEXT NOT NULL DEFAULT 'Bearer ',
-			headers_json TEXT NOT NULL DEFAULT '{}',
-			token_hint TEXT NOT NULL DEFAULT '',
-			oauth_authorize_url TEXT NOT NULL DEFAULT '',
-			oauth_token_url TEXT NOT NULL DEFAULT '',
-			oauth_token_body TEXT NOT NULL DEFAULT 'form',
-			oauth_scopes TEXT NOT NULL DEFAULT '',
-			oauth_client_id TEXT NOT NULL DEFAULT '',
-			oauth_client_secret_cipher TEXT NOT NULL DEFAULT '',
-			source TEXT NOT NULL DEFAULT 'hub',
-			enabled INTEGER NOT NULL DEFAULT 1,
-			updated_at_ms BIGINT NOT NULL
-		)`,
-	}
-	for _, stmt := range stmts {
-		if _, err := s.db.Exec(stmt); err != nil {
-			return fmt.Errorf("migrate app_catalog: %w", err)
-		}
-	}
-	// Idempotent column migration for existing SQLite/PostgreSQL databases.
-	_, _ = s.db.Exec(`ALTER TABLE app_catalog ADD COLUMN source TEXT NOT NULL DEFAULT 'hub'`)
-	_, _ = s.db.Exec(`ALTER TABLE app_catalog ADD COLUMN icon TEXT NOT NULL DEFAULT ''`)
-	return s.initUserLLMSchema()
-}
-
 const (
 	maxCatalogIconBytes = 16 * 1024
 	svgDataURIPrefix    = "data:image/svg+xml;base64,"

@@ -20,6 +20,7 @@ import (
 
 	"github.com/curu-labs/vbot-controld/control/connectors/ssrf"
 	"github.com/curu-labs/vbot-controld/control/llm"
+	"github.com/curu-labs/vbot-controld/control/storage/migrations"
 	"github.com/curu-labs/vbot-controld/control/vault"
 	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
@@ -198,7 +199,7 @@ func NewAppStore(db *sql.DB, postgres bool, v *vault.Vault, allowPrivate bool) (
 		httpClient:   ssrf.NewSafeHTTPClient(45*time.Second, allowPrivate),
 		sessions:     make(map[string]*streamableMcpSession),
 	}
-	if err := s.migrate(); err != nil {
+	if err := migrations.Apply(db, postgres); err != nil {
 		return nil, err
 	}
 	return s, nil
@@ -221,45 +222,6 @@ func (s *AppStore) rebind(query string) string {
 		}
 	}
 	return b.String()
-}
-
-func (s *AppStore) migrate() error {
-	stmts := []string{
-		`CREATE TABLE IF NOT EXISTS app_connections (
-			connection_id TEXT PRIMARY KEY,
-			org_id TEXT NOT NULL,
-			user_id TEXT NOT NULL,
-			name TEXT NOT NULL,
-			slug TEXT NOT NULL,
-			kind TEXT NOT NULL,
-			endpoint_url TEXT NOT NULL,
-			auth_header TEXT NOT NULL DEFAULT 'Authorization',
-			auth_prefix TEXT NOT NULL DEFAULT 'Bearer ',
-			headers_json TEXT NOT NULL DEFAULT '{}',
-			secret_cipher TEXT NOT NULL DEFAULT '',
-			secret_mask TEXT NOT NULL DEFAULT '',
-			status TEXT NOT NULL DEFAULT 'ok',
-			created_at_ms BIGINT NOT NULL,
-			updated_at_ms BIGINT NOT NULL
-		)`,
-		`CREATE INDEX IF NOT EXISTS idx_app_conns_owner ON app_connections(org_id, user_id)`,
-		`CREATE TABLE IF NOT EXISTS bot_app_grants (
-			bot_id TEXT NOT NULL,
-			connection_id TEXT NOT NULL,
-			org_id TEXT NOT NULL,
-			user_id TEXT NOT NULL,
-			enabled INTEGER NOT NULL DEFAULT 1,
-			tool_perms_json TEXT NOT NULL DEFAULT '{}',
-			updated_at_ms BIGINT NOT NULL,
-			PRIMARY KEY (bot_id, connection_id)
-		)`,
-	}
-	for _, stmt := range stmts {
-		if _, err := s.db.Exec(stmt); err != nil {
-			return fmt.Errorf("migrate app_connections: %w", err)
-		}
-	}
-	return s.initCatalogAndUserLLMSchema()
 }
 
 func normalizeSlug(raw, fallback string) string {
