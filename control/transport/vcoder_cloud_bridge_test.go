@@ -289,7 +289,11 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *
 		stage.Store(int32(i + 1))
 		callback("alice", key, time.Now(), 204)
 		callback("alice", key, first, 204)
-		cp.Agent.Tick(ctx, time.Now())
+		before := reads.Load()
+		cp.Agent.Tick(ctx, time.Now().Add(5*time.Second))
+		if reads.Load() != before {
+			t.Fatal("staggered tick polled a recently refreshed gate")
+		}
 		waitSessionIdle(t, cp, chief.SessionID)
 		if tk := vcoderTask(); tk.Status != "running" || !strings.Contains(tk.Result, label) || mockModel.calls.Load() != int32(i+1) {
 			t.Fatalf("gate %s calls=%d task=%+v", label, mockModel.calls.Load(), tk)
@@ -304,7 +308,7 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *
 	// Task finishes in vcoder-cloud -> next tick finishes the background task and
 	// delivers a task_done inbox item that wakes the employee.
 	taskDone.Store(true)
-	cp.Agent.Tick(ctx, time.Now())
+	cp.Agent.Tick(ctx, time.Now().Add(16*time.Second))
 	tk := vcoderTask()
 	if tk.Status != "done" || !strings.Contains(tk.Result, "https://github.com/curu-labs/order-svc/pull/42") {
 		t.Fatalf("expected vcoder task done with PR link, got %+v", tk)
@@ -347,7 +351,7 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *
 		t.Fatal("lost stop request")
 	}
 	stopped.Store(true)
-	cp.Agent.Tick(ctx, time.Now())
+	cp.Agent.Tick(ctx, time.Now().Add(16*time.Second))
 	waitSessionIdle(t, cp, chief.SessionID)
 	if current, _ := st.GetTask(ctx, stop.Handle); current.CancelRequested || current.Status != "cancelled" {
 		t.Fatal("cancellation not confirmed")

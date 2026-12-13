@@ -20,20 +20,20 @@ func TestTaskLeaseExpiryAndAtomicNotification(t *testing.T) {
 	if jobs, _ := s.ListTasks(ctx, h.sess.SessionID, 10); len(jobs) != 0 {
 		t.Fatal("foreground task exposed")
 	}
-	if _, ok := s.claimTask(ctx, job, 999); ok {
+	if _, ok := s.claimTask(ctx, job, 999, scheduledPoll); ok {
 		t.Fatal("premature claim")
 	}
-	old, ok := s.claimTask(ctx, job, 1000)
+	old, ok := s.claimTask(ctx, job, 1000, scheduledPoll)
 	if !ok || old.foreground {
 		t.Fatal("did not take over")
 	}
-	if _, ok := s.claimTask(ctx, job, 1001); ok {
+	if _, ok := s.claimTask(ctx, job, 1001, scheduledPoll); ok {
 		t.Fatal("overlapping leases")
 	}
 	if !s.requestStop(ctx, old) {
 		t.Fatal("stop was lost")
 	}
-	fresh, ok := s.claimTask(ctx, old, old.pollUntil+1)
+	fresh, ok := s.claimTask(ctx, old, old.pollUntil+1, scheduledPoll)
 	if !ok || !fresh.CancelRequested {
 		t.Fatal("cancel not durable")
 	}
@@ -96,5 +96,38 @@ func TestTaskQueueDoesNotStarve(t *testing.T) {
 	due, err := s.dueTasks(ctx, now.UnixMilli())
 	if err != nil || len(due) != 1 {
 		t.Fatalf("due=%d err=%v", len(due), err)
+	}
+}
+
+func TestRemotePollIntervalSurvivesLeaseRelease(t *testing.T) {
+	h := newHarness(t, Config{})
+	ctx := t.Context()
+	s := h.rt.Store()
+	job, err := s.CreateTask(ctx, Task{SessionID: h.sess.SessionID, Kind: api.TaskVCoder, RemoteID: "remote"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, ok := s.claimTask(ctx, job, 1000, scheduledPoll)
+	if !ok {
+		t.Fatal("first poll failed")
+	}
+	if _, ok := s.claimTask(ctx, first, 1050, immediatePoll); ok {
+		t.Fatal("callback bypassed an active lease")
+	}
+	if err := s.saveProgress(ctx, first, 1100); err != nil {
+		t.Fatal(err)
+	}
+	if due, err := s.dueTasks(ctx, 15999); err != nil || len(due) != 0 {
+		t.Fatalf("early poll after lease release: %+v %v", due, err)
+	}
+	current, err := s.GetTask(ctx, job.Handle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.claimTask(ctx, current, 15999, scheduledPoll); ok {
+		t.Fatal("scheduled claim bypassed the interval")
+	}
+	if _, ok := s.claimTask(ctx, current, 16000, scheduledPoll); !ok {
+		t.Fatal("task did not become due")
 	}
 }

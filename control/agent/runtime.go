@@ -238,7 +238,7 @@ func (r *Runtime) pollTasks(ctx context.Context, now time.Time) {
 		if ctx.Err() != nil {
 			return
 		}
-		if t, ok := r.store.claimTask(ctx, candidate, max(now.UnixMilli(), nowMs())); ok {
+		if t, ok := r.store.claimTask(ctx, candidate, max(now.UnixMilli(), nowMs()), scheduledPoll); ok {
 			r.pollOne(ctx, t, now)
 		}
 	}
@@ -312,7 +312,7 @@ func (r *Runtime) RefreshRemoteTask(ctx context.Context, kind, remoteID, orgID, 
 	}
 	for _, candidate := range tasks {
 		now := time.Now()
-		if t, ok := r.store.claimTask(ctx, candidate, now.UnixMilli()); ok {
+		if t, ok := r.store.claimTask(ctx, candidate, now.UnixMilli(), immediatePoll); ok {
 			r.pollOne(ctx, t, now)
 		}
 	}

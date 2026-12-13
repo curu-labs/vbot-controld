@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"time"
+
+	"github.com/curu-labs/vbot-controld/control/api"
 )
 
 // finishAndNotify commits the terminal transition and the employee's input
@@ -69,14 +71,33 @@ func (s *Store) reportGate(ctx context.Context, t Task, gateID string) (bool, er
 }
 
 func (s *Store) dueTasks(ctx context.Context, now int64) ([]Task, error) {
-	return s.queryTasks(ctx, `SELECT `+taskCols+` FROM agent_tasks WHERE status='running' AND poll_until_ms<=? ORDER BY poll_until_ms, started_at_ms LIMIT 200`, now)
+	return s.queryTasks(ctx, `SELECT `+taskCols+` FROM agent_tasks WHERE status='running' AND poll_until_ms<=? AND next_poll_ms<=? ORDER BY poll_until_ms, started_at_ms LIMIT 200`, now, now)
 }
+
+type pollTrigger int
+
+const (
+	scheduledPoll pollTrigger = iota
+	immediatePoll
+)
 
 // The acquired deadline is also a fencing token. Refetch after the CAS so
 // another pod's output cursor and cancellation request cannot be lost.
-func (s *Store) claimTask(ctx context.Context, candidate Task, now int64) (Task, bool) {
+func (s *Store) claimTask(ctx context.Context, candidate Task, now int64, trigger pollTrigger) (Task, bool) {
 	until := now + (20 * time.Second).Milliseconds()
-	res, err := s.exec(ctx, `UPDATE agent_tasks SET poll_until_ms=?,foreground=0 WHERE handle=? AND status='running' AND poll_until_ms<=? AND poll_until_ms=?`, until, candidate.Handle, now, candidate.pollUntil)
+	// Reserve the next scheduled read in the same CAS. Signed callbacks and
+	// explicit stops bypass the interval but never an active owner's lease.
+	var next int64
+	if candidate.Kind == api.TaskVCoder {
+		next = now + (15 * time.Second).Milliseconds()
+	}
+	q := `UPDATE agent_tasks SET poll_until_ms=?,next_poll_ms=?,foreground=0 WHERE handle=? AND status='running' AND poll_until_ms<=? AND poll_until_ms=?`
+	args := []any{until, next, candidate.Handle, now, candidate.pollUntil}
+	if trigger == scheduledPoll {
+		q += " AND next_poll_ms<=?"
+		args = append(args, now)
+	}
+	res, err := s.exec(ctx, q, args...)
 	if err != nil {
 		return Task{}, false
 	}
@@ -111,7 +132,7 @@ func (s *Store) discardForeground(ctx context.Context, t Task) error {
 }
 
 func (s *Store) requestStop(ctx context.Context, t Task) bool {
-	res, err := s.exec(ctx, `UPDATE agent_tasks SET cancel_requested=1 WHERE handle=? AND session_id=? AND status='running'`, t.Handle, t.SessionID)
+	res, err := s.exec(ctx, `UPDATE agent_tasks SET cancel_requested=1,next_poll_ms=0 WHERE handle=? AND session_id=? AND status='running'`, t.Handle, t.SessionID)
 	if err != nil {
 		return false
 	}

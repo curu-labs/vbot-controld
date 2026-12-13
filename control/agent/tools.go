@@ -607,7 +607,7 @@ func (r *Runtime) CancelTask(ctx context.Context, t Task) bool {
 			return false
 		}
 		now := time.Now()
-		if owned, ok := r.store.claimTask(ctx, t, now.UnixMilli()); ok {
+		if owned, ok := r.store.claimTask(ctx, t, now.UnixMilli(), immediatePoll); ok {
 			r.pollOne(ctx, owned, now)
 		}
 		latest, err := r.store.GetTask(ctx, t.Handle)
