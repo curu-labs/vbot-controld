@@ -297,7 +297,7 @@ func TestLongToolMovesToBackground(t *testing.T) {
 		},
 	)
 	h.host.tools = []Tool{{
-		Spec:    llm.ToolSpec{Name: "crawl"},
+		Spec: llm.ToolSpec{Name: "crawl"}, Background: true,
 		Prepare: func(context.Context, Call) (Preflight, error) { return Preflight{Effect: protocol.EffectNone}, nil },
 		Run: func(ctx context.Context, _ Call) (Result, error) {
 			<-release

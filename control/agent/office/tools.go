@@ -134,17 +134,7 @@ func ComputerToolSpecs() []llm.ToolSpec {
 			Name: "Bash",
 			Description: `Executes shell or data-processing commands (e.g. python3 scripts for CSV/Excel/JSON analysis, jq, curl, health checks) inside the user's Office VM (/workspace).
 - For heavy multi-file repository compilation or software engineering tasks, dispatch to vcoder-cloud (K8s Coder Workspace) instead of compiling inside the Office VM.`,
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"command":{"type":"string","description":"Shell command to execute"},"cwd":{"type":"string","description":"Optional working directory within /workspace"},"description":{"type":"string","description":"Short 5-10 word summary"},"run_in_background":{"type":"boolean","description":"Run in background and inspect via TaskOutput"}},"required":["command"],"additionalProperties":false}`),
-		},
-		{
-			Name:        "TaskOutput",
-			Description: `Reads output and completion status from a background task started via Bash(run_in_background=true).`,
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"task_id":{"type":"string"},"offset":{"type":"integer"},"block":{"type":"boolean"},"timeout":{"type":"integer"}},"required":["task_id"],"additionalProperties":false}`),
-		},
-		{
-			Name:        "TaskStop",
-			Description: `Stops a running background shell task by task_id.`,
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"task_id":{"type":"string"}},"required":["task_id"],"additionalProperties":false}`),
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"command":{"type":"string","description":"Shell command to execute"},"cwd":{"type":"string","description":"Optional working directory within /workspace"},"description":{"type":"string","description":"Short 5-10 word summary"},"run_in_background":{"type":"boolean","description":"Run in background and inspect or cancel via tasks"}},"required":["command"],"additionalProperties":false}`),
 		},
 	}
 }

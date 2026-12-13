@@ -69,7 +69,8 @@
 | `queue.remove` | `{ session_id: string, inbox_id: string }` | `{ removed: boolean }` | 取消尚未被认领的排队用户消息或未来 `reminder` |
 | `queue.clear` | `{ session_id: string }` | `{ removed_ids: string[] }` | 清空待消费的用户排队消息 |
 | `queue.update` | `{ session_id: string, inbox_id: string, prompt: string }` | `{ updated: boolean }` | 修改尚未被认领的排队用户消息文本 |
-| `tasks.cancel` *(新增)* | `{ session_id: string, handle: string }` | `{ cancelled: boolean }` | 跨 Pod 终止运行中的后台任务（联动 Runner `bash.task_stop` 或 `vcoder` 取消） |
+| `tasks.list` | `{ session_id: string }` | `{ tasks: BackgroundTaskView[] }` | 查询最近 50 条任务及已收集的输出。运行中优先。 |
+| `tasks.cancel` *(新增)* | `{ session_id: string, handle: string }` | `{ cancelled: boolean, task: BackgroundTaskView }` | 仅确认执行已停止后返回 `cancelled: true`。通过 `task.cancel_requested` 识别等待停止的请求，重连后使用会话快照核对。 |
 
 #### (2) 三态异步待办（审批 / 结构化提问 / 远程桌面接管严格分离）
 
@@ -221,6 +222,7 @@ export interface ReminderView {
 }
 
 export interface BackgroundTaskView {
+  cancel_requested?: boolean;
   handle: string;
   session_id: string;
   kind: 'runner_tool' | 'vcoder';

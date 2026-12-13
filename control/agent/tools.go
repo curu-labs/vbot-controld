@@ -242,6 +242,31 @@ func (r *Runtime) emitRequested(sess Session, a Action) {
 // background and its result reaches the inbox (design R2).
 func (r *Runtime) runMaybeBackground(ctx context.Context, st *runState, c Call) Result {
 	sess, emp := st.sess, st.emp
+	tool, service := findTool(emp.Tools, c.Name)
+	target := DesktopTarget{ID: sess.RunnerID, Args: c.Args}
+	if service && tool.Desktop != nil {
+		var err error
+		target, err = tool.Desktop(ctx, c)
+		if err != nil || target.Workspace == "" {
+			return errResult("本机授权已更改或设备离线。")
+		}
+	} else if !service {
+		target.Operation, _ = r.runnerOp(st, c.Name)
+	}
+	switch target.Operation {
+	case "fs.write", "fs.edit", "bash.exec":
+		if r.store.workspaceBusy(ctx, sess.SessionID, target.ID) {
+			return errResult("同一工作区有命令正在运行。请等待结束或用 tasks 取消后再操作。")
+		}
+		if target.Operation == "bash.exec" {
+			if b, ok := r.runners.(backgroundRunner); ok {
+				return r.runShell(ctx, st, c, b, target)
+			}
+		}
+	}
+	if !tool.Background {
+		return r.execute(ctx, sess, emp, st.runID, c, r.cfg.ToolTimeout)
+	}
 	tctx, tcancel := context.WithCancel(context.Background())
 	done := make(chan Result, 1)
 	go func() { done <- r.execute(tctx, sess, emp, st.runID, c, r.cfg.ToolTimeout) }()
@@ -264,18 +289,31 @@ func (r *Runtime) runMaybeBackground(ctx context.Context, st *runState, c Call) 
 		tcancel()
 		return errResult("无法转入后台：%v", err)
 	}
-	r.mu.Lock()
-	r.tasks[t.Handle] = tcancel
-	r.mu.Unlock()
 	r.emit(sess.SessionID, st.runID, api.EventTaskStarted, api.TaskStarted{Handle: t.Handle, Kind: t.Kind, Title: title, ToolCallID: c.ID})
 	go func() {
-		res := <-done
-		tcancel()
-		r.mu.Lock()
-		delete(r.tasks, t.Handle)
-		r.mu.Unlock()
+		defer tcancel()
+		// Only opt-in service calls have no Runner handle. The owner observes
+		// cancellation requests even when the user reconnects to another pod.
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		var res Result
+		for {
+			select {
+			case res = <-done:
+			case <-ticker.C:
+				current, e := r.store.GetTask(tctx, t.Handle)
+				if e == nil && (current.CancelRequested || current.Status != taskRunning) {
+					tcancel()
+					ticker.Stop()
+				}
+				continue
+			}
+			break
+		}
 		status := taskDone
-		if res.IsError {
+		if tctx.Err() == context.Canceled && res.IsError {
+			status = taskCancelled
+		} else if res.IsError {
 			status = taskFailed
 		}
 		r.finishTaskTainted(context.Background(), t, status, res.Output, res.Taint)
@@ -345,17 +383,12 @@ func (r *Runtime) spill(ctx context.Context, sess Session, runID string, c Call,
 }
 
 func (r *Runtime) finishTaskTainted(ctx context.Context, t Task, status, result string, taint bool) {
-	if !taint {
-		r.finishTask(ctx, t, status, result)
-		return
-	}
-	ok, err := r.store.FinishTask(ctx, t.Handle, status, result)
+	ok, err := r.store.finishAndNotify(ctx, t, status, result, taint)
 	if err != nil || !ok {
 		return
 	}
 	r.emit(t.SessionID, "", api.EventTaskFinished, api.TaskFinished{Handle: t.Handle, Kind: t.Kind, Title: t.Title, Status: status})
-	_, _ = r.Deliver(ctx, InboxItem{SessionID: t.SessionID, Kind: KindTaskDone, Sender: senderSystem, Taint: true,
-		Text: fmt.Sprintf("后台任务 %s（%s）%s。\n%s", t.Handle, t.Title, taskLabel(status), result), DedupeKey: "task:" + t.Handle})
+	r.Wake(t.SessionID)
 }
 
 func taskLabel(status string) string {
@@ -534,7 +567,10 @@ func (r *Runtime) toolTasks(ctx context.Context, st *runState, c Call) Result {
 			return errResult("没有后台任务 %q。", p.Handle)
 		}
 		if !r.CancelTask(ctx, t) {
-			return errResult("任务 %s 已经结束（%s）。", t.Handle, t.Status)
+			if current, err := r.store.GetTask(ctx, t.Handle); err == nil && current.CancelRequested {
+				return Result{Output: "已请求停止 " + t.Handle + "，等待执行端确认。"}
+			}
+			return errResult("未能确认任务 %s 已停止，请用 tasks 查看最新状态。", t.Handle)
 		}
 		return Result{Output: "已取消 " + t.Handle + "。"}
 	}
@@ -546,28 +582,39 @@ func (r *Runtime) toolTasks(ctx context.Context, st *runState, c Call) Result {
 		return Result{Output: "没有后台任务。"}
 	}
 	var b strings.Builder
+	taint := false
 	for _, t := range ts {
+		taint = taint || t.desktopKey != "" || t.runnerID == ""
 		fmt.Fprintf(&b, "%s  %s  %s  开始于 %s", t.Handle, t.Status, t.Title, time.UnixMilli(t.StartedAtMs).Format("01-02 15:04"))
-		if t.Status != taskRunning && t.Result != "" {
+		if t.CancelRequested {
+			b.WriteString("  等待停止")
+		}
+		if t.Result != "" {
 			b.WriteString("  结果：" + truncateRunes(t.Result, 200))
 		}
 		b.WriteString("\n")
 	}
-	return Result{Output: b.String()}
+	return Result{Output: b.String(), Taint: taint}
 }
 
-// CancelTask stops a running background task; the employee is told through the inbox.
+// CancelTask only reports success after the executor confirms the stop.
 func (r *Runtime) CancelTask(ctx context.Context, t Task) bool {
-	ok, err := r.store.FinishTask(ctx, t.Handle, taskCancelled, "已取消")
-	if err != nil || !ok {
+	if t.Status != taskRunning || t.foreground {
 		return false
 	}
-	r.mu.Lock()
-	cancel := r.tasks[t.Handle]
-	r.mu.Unlock()
-	if cancel != nil {
-		cancel()
+	if t.runnerID != "" {
+		if !r.store.requestStop(ctx, t) {
+			return false
+		}
+		now := time.Now()
+		if owned, ok := r.store.claimTask(ctx, t, now.UnixMilli()); ok {
+			r.pollOne(ctx, owned, now)
+		}
+		latest, err := r.store.GetTask(ctx, t.Handle)
+		return err == nil && latest.Status == taskCancelled
 	}
-	r.emit(t.SessionID, "", api.EventTaskFinished, api.TaskFinished{Handle: t.Handle, Kind: t.Kind, Title: t.Title, Status: taskCancelled})
-	return true
+	if t.Kind == api.TaskRunnerTool {
+		r.store.requestStop(ctx, t)
+	}
+	return false
 }

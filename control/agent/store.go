@@ -687,20 +687,17 @@ func (s *Store) CreateTask(ctx context.Context, t Task) (Task, error) {
 	if t.StartedAtMs == 0 {
 		t.StartedAtMs = nowMs()
 	}
-	_, err := s.exec(ctx, `INSERT INTO agent_tasks (handle, session_id, kind, title, remote_id, status, timeout_ms, started_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		t.Handle, t.SessionID, t.Kind, t.Title, t.RemoteID, t.Status, t.TimeoutMs, t.StartedAtMs)
+	_, err := s.exec(ctx, `INSERT INTO agent_tasks (handle, session_id, kind, title, remote_id, status, timeout_ms, started_at_ms, runner_id, runner_lease, launch_key, poll_until_ms, foreground,desktop_key,device_revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,?,?)`,
+		t.Handle, t.SessionID, t.Kind, t.Title, t.RemoteID, t.Status, t.TimeoutMs, t.StartedAtMs, t.runnerID, t.runnerLease, t.launchKey, t.pollUntil, boolInt(t.foreground), t.desktopKey, t.deviceRevision)
 	return t, err
 }
 
-// FinishTask moves a running task to a final status; ok is false when it was
-// already final.
-func (s *Store) FinishTask(ctx context.Context, handle, status, result string) (bool, error) {
-	res, err := s.exec(ctx, `UPDATE agent_tasks SET status = ?, result = ?, ended_at_ms = ? WHERE handle = ? AND status = ?`, status, result, nowMs(), handle, taskRunning)
-	if err != nil {
-		return false, err
-	}
-	n, _ := res.RowsAffected()
-	return n == 1, nil
+// Under the employee session lease, block writes while an earlier shell
+// still owns this workspace. Read-only operations can proceed.
+func (s *Store) workspaceBusy(ctx context.Context, sid, runnerID string) bool {
+	var busy bool
+	err := s.db.QueryRowContext(ctx, s.rebind(`SELECT EXISTS(SELECT 1 FROM agent_tasks WHERE session_id=? AND runner_id=? AND status='running')`), sid, runnerID).Scan(&busy)
+	return err != nil || busy
 }
 
 func (s *Store) queryTasks(ctx context.Context, q string, args ...any) ([]Task, error) {
@@ -712,7 +709,7 @@ func (s *Store) queryTasks(ctx context.Context, q string, args ...any) ([]Task, 
 	var out []Task
 	for rows.Next() {
 		var t Task
-		if err := rows.Scan(&t.Handle, &t.SessionID, &t.Kind, &t.Title, &t.RemoteID, &t.Status, &t.Result, &t.TimeoutMs, &t.StartedAtMs, &t.EndedAtMs); err != nil {
+		if err := rows.Scan(&t.Handle, &t.SessionID, &t.Kind, &t.Title, &t.RemoteID, &t.Status, &t.Result, &t.TimeoutMs, &t.StartedAtMs, &t.EndedAtMs, &t.runnerID, &t.runnerLease, &t.launchKey, &t.outputOffset, &t.pollUntil, &t.foreground, &t.CancelRequested, &t.desktopKey, &t.deviceRevision); err != nil {
 			return nil, err
 		}
 		out = append(out, t)
@@ -720,14 +717,14 @@ func (s *Store) queryTasks(ctx context.Context, q string, args ...any) ([]Task, 
 	return out, rows.Err()
 }
 
-const taskCols = `handle, session_id, kind, title, remote_id, status, result, timeout_ms, started_at_ms, ended_at_ms`
+const taskCols = `handle, session_id, kind, title, remote_id, status, result, timeout_ms, started_at_ms, ended_at_ms, runner_id, runner_lease, launch_key, output_offset, poll_until_ms, foreground, cancel_requested, desktop_key, device_revision`
 
 // ListTasks lists a session's tasks, running first, then the latest finished.
 func (s *Store) ListTasks(ctx context.Context, sessionID string, limit int) ([]Task, error) {
 	if limit <= 0 {
 		limit = 20
 	}
-	return s.queryTasks(ctx, `SELECT `+taskCols+` FROM agent_tasks WHERE session_id = ? ORDER BY CASE WHEN status = 'running' THEN 0 ELSE 1 END, started_at_ms DESC LIMIT `+strconv.Itoa(limit), sessionID)
+	return s.queryTasks(ctx, `SELECT `+taskCols+` FROM agent_tasks WHERE session_id = ? AND foreground = 0 ORDER BY CASE WHEN status = 'running' THEN 0 ELSE 1 END, started_at_ms DESC LIMIT `+strconv.Itoa(limit), sessionID)
 }
 
 func (s *Store) GetTask(ctx context.Context, handle string) (Task, error) {
@@ -751,7 +748,7 @@ func (s *Store) RunningTasks(ctx context.Context, limit int) ([]Task, error) {
 func (s *Store) HasRunningTaskOnRunner(ctx context.Context, runnerID string) bool {
 	var n int
 	err := s.db.QueryRowContext(ctx, s.rebind(`SELECT COUNT(*) FROM agent_tasks t JOIN agent_sessions a ON a.session_id = t.session_id
-		WHERE t.status = ? AND a.runner_id = ?`), taskRunning, runnerID).Scan(&n)
+		WHERE t.status = ? AND COALESCE(NULLIF(t.runner_id, ''), a.runner_id) = ?`), taskRunning, runnerID).Scan(&n)
 	return err == nil && n > 0
 }
 

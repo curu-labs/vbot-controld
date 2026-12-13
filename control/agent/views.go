@@ -78,7 +78,7 @@ func waitingPhase(kind string) api.ActivityPhase {
 func (t Task) View() api.BackgroundTaskView {
 	return api.BackgroundTaskView{
 		Handle: t.Handle, SessionID: t.SessionID, Kind: t.Kind, Title: t.Title, RemoteID: t.RemoteID,
-		Status: t.Status, Result: t.Result, StartedAtMs: t.StartedAtMs, EndedAtMs: t.EndedAtMs,
+		Status: t.Status, Result: t.Result, CancelRequested: t.CancelRequested, StartedAtMs: t.StartedAtMs, EndedAtMs: t.EndedAtMs,
 	}
 }
 

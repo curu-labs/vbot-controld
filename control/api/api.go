@@ -387,15 +387,16 @@ type ReminderView struct {
 }
 
 type BackgroundTaskView struct {
-	Handle      string `json:"handle"`
-	SessionID   string `json:"session_id"`
-	Kind        string `json:"kind"`
-	Title       string `json:"title"`
-	RemoteID    string `json:"remote_id,omitempty"`
-	Status      string `json:"status"`
-	Result      string `json:"result,omitempty"`
-	StartedAtMs int64  `json:"started_at_ms"`
-	EndedAtMs   int64  `json:"ended_at_ms,omitempty"`
+	CancelRequested bool   `json:"cancel_requested,omitempty"`
+	Handle          string `json:"handle"`
+	SessionID       string `json:"session_id"`
+	Kind            string `json:"kind"`
+	Title           string `json:"title"`
+	RemoteID        string `json:"remote_id,omitempty"`
+	Status          string `json:"status"`
+	Result          string `json:"result,omitempty"`
+	StartedAtMs     int64  `json:"started_at_ms"`
+	EndedAtMs       int64  `json:"ended_at_ms,omitempty"`
 }
 
 type InflightActivity struct {

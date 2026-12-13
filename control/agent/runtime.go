@@ -97,7 +97,6 @@ type Runtime struct {
 
 	mu      sync.Mutex
 	running map[string]context.CancelFunc // session → cancel of the local loop
-	tasks   map[string]context.CancelFunc // task handle → cancel of a local background call
 }
 
 func New(store *Store, host Host, runners RunnerClient, cfg Config) *Runtime {
@@ -107,7 +106,6 @@ func New(store *Store, host Host, runners RunnerClient, cfg Config) *Runtime {
 		runners: runners,
 		cfg:     cfg.withDefaults(),
 		running: map[string]context.CancelFunc{},
-		tasks:   map[string]context.CancelFunc{},
 	}
 }
 
@@ -224,57 +222,55 @@ func (r *Runtime) Tick(ctx context.Context, now time.Time) {
 }
 
 func (r *Runtime) pollTasks(ctx context.Context, now time.Time) {
-	tasks, err := r.store.RunningTasks(ctx, 200)
+	tasks, err := r.store.dueTasks(ctx, now.UnixMilli())
 	if err != nil {
 		return
 	}
-	for _, t := range tasks {
-		if t.Kind == api.TaskRunnerTool {
-			r.mu.Lock()
-			_, local := r.tasks[t.Handle]
-			r.mu.Unlock()
-			grace := t.TimeoutMs + 5*60_000
-			if !local && now.UnixMilli()-t.StartedAtMs > grace {
-				r.finishTask(ctx, t, taskUnknown, "后台任务的执行进程已丢失，结果未知；如有需要请检查电脑上的状态后重试。")
-			}
-			continue
+	for _, candidate := range tasks {
+		if ctx.Err() != nil {
+			return
 		}
-		sess, err := r.store.GetSession(ctx, t.SessionID)
-		if err != nil {
-			_, _ = r.store.FinishTask(ctx, t.Handle, taskUnknown, "session gone")
-			continue
+		if t, ok := r.store.claimTask(ctx, candidate, max(now.UnixMilli(), nowMs())); ok {
+			r.pollOne(ctx, t, now)
 		}
-		pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		done, failed, summary, err := r.host.PollTask(pctx, sess, t)
-		cancel()
-		switch {
-		case err != nil:
-			if t.TimeoutMs > 0 && now.UnixMilli()-t.StartedAtMs > t.TimeoutMs {
-				r.finishTask(ctx, t, taskUnknown, "多次查询失败，任务状态未知："+err.Error())
-			}
-		case done && failed:
-			r.finishTask(ctx, t, taskFailed, summary)
-		case done:
-			r.finishTask(ctx, t, taskDone, summary)
+	}
+}
+
+func (r *Runtime) pollOne(ctx context.Context, t Task, now time.Time) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if t.Kind == api.TaskRunnerTool && t.runnerID == "" {
+		if now.UnixMilli()-t.StartedAtMs > t.TimeoutMs+300000 {
+			r.finishTask(ctx, t, taskUnknown, "后台任务的执行进程已丢失，结果未知；如有需要请检查电脑上的状态后重试。")
 		}
+		return
+	}
+	sess, err := r.store.GetSession(ctx, t.SessionID)
+	if err != nil {
+		return
+	}
+	if t.Kind == api.TaskRunnerTool {
+		r.pollShell(ctx, sess, t, now)
+		return
+	}
+	done, failed, summary, err := r.host.PollTask(ctx, sess, t)
+	switch {
+	case err != nil:
+		if t.TimeoutMs > 0 && now.UnixMilli()-t.StartedAtMs > t.TimeoutMs {
+			r.finishTask(ctx, t, taskUnknown, "多次查询失败，任务状态未知："+err.Error())
+		}
+	case done && failed:
+		r.finishTask(ctx, t, taskFailed, summary)
+	case done:
+		r.finishTask(ctx, t, taskDone, summary)
+	default:
+		_ = r.store.saveProgress(ctx, t, nowMs())
 	}
 }
 
 // finishTask records a final state and tells the employee.
 func (r *Runtime) finishTask(ctx context.Context, t Task, status, result string) {
-	ok, err := r.store.FinishTask(ctx, t.Handle, status, result)
-	if err != nil || !ok {
-		return
-	}
-	label := taskLabel(status)
-	r.emit(t.SessionID, "", api.EventTaskFinished, api.TaskFinished{Handle: t.Handle, Kind: t.Kind, Title: t.Title, Status: status})
-	_, _ = r.Deliver(ctx, InboxItem{
-		SessionID: t.SessionID,
-		Kind:      KindTaskDone,
-		Sender:    senderSystem,
-		Text:      fmt.Sprintf("后台任务 %s（%s）%s。\n%s", t.Handle, t.Title, label, result),
-		DedupeKey: "task:" + t.Handle,
-	})
+	r.finishTaskTainted(ctx, t, status, result, false)
 }
 
 // TrackRemoteTask records a job running elsewhere (e.g. a VCoder task); Tick
@@ -289,12 +285,13 @@ func (r *Runtime) TrackRemoteTask(ctx context.Context, sessionID, kind, remoteID
 
 // CompleteRemoteTask reports a remote job's end pushed by a webhook.
 func (r *Runtime) CompleteRemoteTask(ctx context.Context, kind, remoteID string, failed bool, summary string) {
-	tasks, err := r.store.RunningTasks(ctx, 500)
+	tasks, err := r.store.queryTasks(ctx, `SELECT `+taskCols+` FROM agent_tasks WHERE status=? AND kind=? AND remote_id=?`, taskRunning, kind, remoteID)
 	if err != nil {
 		return
 	}
 	for _, t := range tasks {
 		if t.Kind == kind && t.RemoteID == remoteID {
+			t.pollUntil = 0 // callbacks do not need a polling lease
 			status := taskDone
 			if failed {
 				status = taskFailed

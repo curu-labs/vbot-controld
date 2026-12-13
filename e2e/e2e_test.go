@@ -892,6 +892,9 @@ func TestLongRunnerCallMovesToBackgroundE2E(t *testing.T) {
 	if !sawBackgroundHandle {
 		t.Fatalf("expected the model to get a background handle instead of blocking")
 	}
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	cp.StartScheduler(ctx, 50*time.Millisecond)
 	finishedEv := cli.waitEvent(t, api.EventTaskFinished, stderr)
 	var finished api.TaskFinished
 	if err := json.Unmarshal(finishedEv.Payload, &finished); err != nil || finished.Handle != started.Handle || finished.Kind != api.TaskRunnerTool || finished.Status != "done" {

@@ -822,7 +822,7 @@ func (cp *ControlPlane) dispatchClientMethod(ctx context.Context, caller tenant.
 		}
 		return map[string]any{"released": true}, nil
 
-	case "session.get", "session.list", "session.history", "session.notes", "session.stream",
+	case "session.get", "session.list", "session.history", "session.notes", "session.stream", "tasks.list",
 		"turn.submit", "turn.cancel", "queue.remove", "queue.clear", "queue.update", "tasks.cancel",
 		"approval.respond", "question.respond":
 		return cp.handleSessionRPC(ctx, caller, method, params)

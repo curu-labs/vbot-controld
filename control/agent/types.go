@@ -153,16 +153,22 @@ type Action struct {
 
 // Task is a background task: a long tool call or a remote job.
 type Task struct {
-	Handle      string `json:"handle"`
-	SessionID   string `json:"session_id"`
-	Kind        string `json:"kind"` // api.TaskRunnerTool | api.TaskVCoder
-	Title       string `json:"title"`
-	RemoteID    string `json:"remote_id,omitempty"`
-	Status      string `json:"status"`
-	Result      string `json:"result,omitempty"`
-	TimeoutMs   int64  `json:"timeout_ms"`
-	StartedAtMs int64  `json:"started_at_ms"`
-	EndedAtMs   int64  `json:"ended_at_ms,omitempty"`
+	CancelRequested bool `json:"cancel_requested,omitempty"`
+	// Internal routing data is never accepted from or exposed to a client.
+	runnerID, runnerLease, launchKey string
+	desktopKey, deviceRevision       string
+	outputOffset, pollUntil          int64
+	foreground                       bool
+	Handle                           string `json:"handle"`
+	SessionID                        string `json:"session_id"`
+	Kind                             string `json:"kind"` // api.TaskRunnerTool | api.TaskVCoder
+	Title                            string `json:"title"`
+	RemoteID                         string `json:"remote_id,omitempty"`
+	Status                           string `json:"status"`
+	Result                           string `json:"result,omitempty"`
+	TimeoutMs                        int64  `json:"timeout_ms"`
+	StartedAtMs                      int64  `json:"started_at_ms"`
+	EndedAtMs                        int64  `json:"ended_at_ms,omitempty"`
 }
 
 // Employee is what the host resolves for a session before each step.
@@ -219,8 +225,17 @@ type Result struct {
 	Taint bool
 }
 
+// DesktopTarget is resolved only after policy and approval checks.
+type DesktopTarget struct {
+	ID, Workspace, Revision, Operation string
+	Args                               json.RawMessage
+}
+
 // Tool is a host service tool.
 type Tool struct {
+	Desktop func(context.Context, Call) (DesktopTarget, error)
+	// Background is opt-in for long, interruptible service calls.
+	Background bool
 	// Fingerprint reads the current file state on the same device as Run.
 	Fingerprint func(context.Context, Call) (string, error)
 	Spec        llm.ToolSpec

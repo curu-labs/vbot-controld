@@ -181,7 +181,7 @@ func (h *Hub) ServeInternalForward(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, ErrRunnerOffline.Error(), http.StatusNotFound)
 		return
 	}
-	if (f.Method != "desktop.execute" && !c.info.IsCloud()) || checkOwner(tenant.Principal{OrgID: f.OrgID, UserID: f.UserID}, c.reg.OrgID, c.reg.OwnerUserID) != nil {
+	if (f.Method != "desktop.execute" && f.Method != "background.execute" && !c.info.IsCloud()) || checkOwner(tenant.Principal{OrgID: f.OrgID, UserID: f.UserID}, c.reg.OrgID, c.reg.OwnerUserID) != nil {
 		http.Error(w, "cloud workspace unavailable", http.StatusForbidden)
 		return
 	}
@@ -191,6 +191,22 @@ func (h *Hub) ServeInternalForward(w http.ResponseWriter, r *http.Request) {
 		var d desktopCall
 		if json.Unmarshal(f.Params, &d) != nil || !desktopMatch(c.route(h), tenant.Principal{OrgID: f.OrgID, UserID: f.UserID}, d.WorkspaceKey) {
 			http.Error(w, "desktop unavailable", http.StatusForbidden)
+			return
+		}
+		res, err := h.sendTool(r.Context(), c, d.Params, nil)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		out = res
+	case "background.execute":
+		var d pinnedCall
+		if json.Unmarshal(f.Params, &d) != nil || d.Lease == "" || d.Lease != c.lease {
+			http.Error(w, "runner registration changed", http.StatusConflict)
+			return
+		}
+		if !matchesWorkspace(c.route(h), tenant.Principal{OrgID: f.OrgID, UserID: f.UserID}, d.Workspace) {
+			http.Error(w, "workspace unavailable", http.StatusForbidden)
 			return
 		}
 		res, err := h.sendTool(r.Context(), c, d.Params, nil)

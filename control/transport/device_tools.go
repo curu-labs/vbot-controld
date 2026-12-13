@@ -59,6 +59,7 @@ func (cp *ControlPlane) desktopTools(ctx context.Context, caller tenant.Principa
 			return nil, err
 		}
 		props := schema["properties"].(map[string]any)
+		delete(props, "run_in_background")
 		props["runner_id"] = map[string]any{"type": "string", "enum": ids, "description": "目标桌面设备。多台在线时必填。"}
 		if len(ids) > 1 {
 			req, _ := schema["required"].([]any)
@@ -73,6 +74,9 @@ func (cp *ControlPlane) desktopTools(ctx context.Context, caller tenant.Principa
 			var args map[string]json.RawMessage
 			if json.Unmarshal(c.Args, &args) != nil || args == nil {
 				return devices.Record{}, nil, errors.New("参数无效")
+			}
+			if _, ok := args["run_in_background"]; ok {
+				return devices.Record{}, nil, errors.New("本机操作不支持后台模式")
 			}
 			var id string
 			if raw, ok := args["runner_id"]; ok {
@@ -106,6 +110,12 @@ func (cp *ControlPlane) desktopTools(ctx context.Context, caller tenant.Principa
 			return devices.Record{}, nil, devices.ErrChanged
 		}
 		tool := agent.Tool{Spec: spec}
+		if op.Category == protocol.CategoryEdit || op.Name == "bash.exec" {
+			tool.Desktop = func(ctx context.Context, c agent.Call) (agent.DesktopTarget, error) {
+				d, args, err := target(ctx, c)
+				return agent.DesktopTarget{ID: d.RunnerID, Workspace: d.WorkspaceKey, Revision: d.Revision, Operation: op.Name, Args: args}, err
+			}
+		}
 		tool.Prepare = func(ctx context.Context, c agent.Call) (agent.Preflight, error) {
 			d, _, err := target(ctx, c)
 			if err != nil {
@@ -172,4 +182,19 @@ func (cp *ControlPlane) desktopTools(ctx context.Context, caller tenant.Principa
 		tools = append(tools, tool)
 	}
 	return tools, nil
+}
+
+// DesktopTaskAuthorized rechecks the same device grant before exposing new
+// output. A revoked grant only permits stopping the already approved job.
+func (cp *ControlPlane) DesktopTaskAuthorized(ctx context.Context, caller tenant.Principal, id, key, revision string) (bool, error) {
+	records, err := cp.desktopRecords(ctx, caller)
+	if err != nil {
+		return false, err
+	}
+	for _, d := range records {
+		if d.RunnerID == id && d.WorkspaceKey == key && d.Revision == revision && d.Grant != api.GrantNever {
+			return true, nil
+		}
+	}
+	return false, nil
 }

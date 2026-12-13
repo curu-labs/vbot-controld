@@ -193,7 +193,7 @@ func (cp *ControlPlane) cloudTool(spec llm.ToolSpec, prof office.BotRuntimeProfi
 
 func (cp *ControlPlane) webSearchTool() agent.Tool {
 	return agent.Tool{
-		Spec: cp.WebSearch.Spec(time.Now()),
+		Spec: cp.WebSearch.Spec(time.Now()), Background: true,
 		Prepare: func(_ context.Context, c agent.Call) (agent.Preflight, error) {
 			preview, err := cp.WebSearch.Check(c.Args)
 			if err != nil {

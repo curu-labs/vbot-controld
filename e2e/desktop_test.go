@@ -82,7 +82,7 @@ func TestOfflineDelegation(t *testing.T) {
 					t.Fatal(err)
 				}
 				hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: e2eAuthn})
-				rt := agent.New(store, nil, hub, agent.Config{MaxFailures: 1})
+				rt := agent.New(store, nil, hub, agent.Config{MaxFailures: 1, ForegroundWait: 250 * time.Millisecond})
 				cp := transport.NewAuthenticatedControlPlane(rt, hub, provider, e2eAuthn)
 				srv := httptest.NewServer(cp.Handler())
 				stop := func() { srv.Close(); db.Close() }
@@ -178,6 +178,7 @@ func TestOfflineDelegation(t *testing.T) {
 				rest(), rest(),
 				tools(call("save2", "local__write", `{"file_path":"report.md","content":"report"}`), sendToUser("ask2", "再次等待授权")),
 				rest(), tools(sendToUser("saved", "已保存到本机")), rest(),
+				tools(call("desk-shell", "local__bash", `{"command":"cat report.md; echo; sleep 10"}`)), rest(), rest(), rest(),
 			)
 			srv, rt, hub, stop = start(script)
 			defer stop()
@@ -291,6 +292,34 @@ func TestOfflineDelegation(t *testing.T) {
 			if upgrade && seen["请整理报告"] != 1 {
 				t.Fatal("lost legacy history")
 			}
+			cli.call(t, "session.subscribe", protocol.SessionSubscribeParams{SessionID: sid, AfterSeq: final.LastSeq}, nil)
+			cli.call(t, "turn.submit", api.TurnSubmitParams{SessionID: sid, Prompt: "在本机检查报告", ClientMessageID: "local-shell"}, nil)
+			event := cli.waitEvent(t, api.EventApprovalRequested, vmLogs)
+			var approval api.PendingActionView
+			if json.Unmarshal(event.Payload, &approval) != nil || approval.ToolName != "local__bash" {
+				t.Fatal(string(event.Payload))
+			}
+			cli.waitEvent(t, api.EventTurnCompleted, vmLogs)
+			cli.call(t, "approval.respond", api.ApprovalRespondParams{ActionID: approval.ActionID, Decision: api.DecisionAllowOnce}, nil)
+			cli.waitEvent(t, api.EventTaskStarted, vmLogs)
+			cli.waitEvent(t, api.EventTurnCompleted, vmLogs)
+			tasks := cli.history(t, sid).Tasks
+			if len(tasks) != 1 || tasks[0].RemoteID == "" {
+				t.Fatalf("missing desktop task %+v", tasks)
+			}
+			var res struct {
+				Cancelled bool                   `json:"cancelled"`
+				Task      api.BackgroundTaskView `json:"task"`
+			}
+			cli.call(t, "tasks.cancel", map[string]string{"session_id": sid, "handle": tasks[0].Handle}, &res)
+			if !res.Cancelled || res.Task.Status != "cancelled" || !strings.Contains(res.Task.Result, "report") {
+				t.Fatalf("desktop stop: %+v", res)
+			}
+			item, _, err := rt.Store().FindByDedupe(t.Context(), "task:"+res.Task.Handle)
+			if err != nil || !item.Taint {
+				t.Fatalf("missing desktop taint: %+v %v", item, err)
+			}
+			wait("task notification consumed", func() bool { return !rt.Running(sid) })
 			cli.peer.Close()
 		})
 	}

@@ -313,6 +313,17 @@ func (cp *ControlPlane) handleSessionRPC(ctx context.Context, caller tenant.Prin
 		}
 		return map[string]any{"updated": updated}, nil
 
+	case "tasks.list":
+		rows, err := st.ListTasks(ctx, id, 50)
+		if err != nil {
+			return nil, mapDomainError(err)
+		}
+		tasks := make([]api.BackgroundTaskView, 0, len(rows))
+		for _, t := range rows {
+			tasks = append(tasks, t.View())
+		}
+		return map[string]any{"tasks": tasks}, nil
+
 	case "tasks.cancel":
 		if p.Handle == "" {
 			return nil, invalidParams("missing handle")
@@ -324,7 +335,12 @@ func (cp *ControlPlane) handleSessionRPC(ctx context.Context, caller tenant.Prin
 		if t.SessionID != id {
 			return nil, mapDomainError(agent.ErrTaskNotFound)
 		}
-		return map[string]any{"cancelled": cp.Agent.CancelTask(ctx, t)}, nil
+		cancelled := cp.Agent.CancelTask(ctx, t)
+		current, err := st.GetTask(ctx, t.Handle)
+		if err != nil {
+			return nil, mapDomainError(err)
+		}
+		return map[string]any{"cancelled": cancelled, "task": current.View()}, nil
 	}
 	return nil, &protocol.RpcError{Code: protocol.CodeMethodNotFound, Message: method}
 }
