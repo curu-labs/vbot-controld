@@ -2,7 +2,7 @@
 
 - 日期：2026-12-11
 - 状态：定稿（对齐上位架构）
-- 上位文档：[`ARCHITECTURE.md`](../../../ARCHITECTURE.md) §0、§1.3、§3.2、§5
+- 上位文档为跨仓 `ARCHITECTURE.md` §0、§1.3、§3.2、§5。本仓参见[架构与开发指南](../DEVELOPMENT.md)及[交付计划与验收记录](digital-employee-rollout.md)。
 - 跨仓联动：`vbot-controld`（运行时与 C2 API）、`vbot-app`（客户端事件流、`local__*` 执行器宿主与 C1 `specs/agent-rpc/runner` 权威源）、`vbot-hub`（C5 岗位与技能原语）、`vcoder-cloud`（C3 研发派单与 Webhook）
 - 方法：第一性原理。一个人类同事由一个大脑、一个收件箱、笔记和记忆、一台办公电脑、一本日历构成。下面每个机制都从这五样推导，并补齐多 Pod 无状态分布式与安全隔离约束。
 
@@ -107,17 +107,18 @@
 | `agent_entries` | 模型上下文完整消息流（支持滑窗与 `history(include_stream=true)` 检索） | `(session_id, seq) PK, run_id, role, kind(inbox/assistant/tool_result/system), blocks_json, thinking, created_at_ms` |
 | `agent_messages` | 员工经 `send` 收发的聊天记录与附件 | `id PK, session_id, direction(in/out), peer, peer_name, text, attachments_json, created_at_ms` |
 | `agent_events` | 客户端单调 `seq` 持久化事件流（瞬态 `message_delta / thinking_delta / tool_stream / activity` 仅走总线） | `(session_id, seq) PK, run_id, kind, payload_json, created_at_ms` |
-| `agent_tasks` | 后台任务（Runner 持久化后台任务句柄与 `vcoder` 远端任务） | `handle PK, session_id, kind(runner_tool/vcoder/…), runner_task_id, remote_id, title, status(running/done/failed/unknown/cancelled), result, taint, timeout_ms, poll_claim_until_ms, started_at_ms, ended_at_ms` |
+| `agent_tasks` | 后台任务（Runner 持久化后台任务句柄与 `vcoder` 远端任务） | `handle PK, session_id, kind(runner_tool/vcoder/…), runner_id, runner_lease, launch_key, remote_id, output_offset, title, status(running/done/failed/unknown/cancelled), result, cancel_requested, timeout_ms, poll_until_ms, next_poll_ms, started_at_ms, ended_at_ms` |
 | `agent_actions` | 三态待人工处理项（取代 `turn_checkpoints`） | `id PK, session_id, kind(approval/question/takeover), tool_call_id, tool_name, args_json, precondition_hash, reason, preview_json, tainted, status, created_at_ms, decided_at_ms` |
 | `bot_authorizations` | 入职授权范围 | `(bot_id, action_kind, scope) PK, org_id, user_id, created_at_ms` |
 | `user_devices` & `desktop_takeovers` | “我的电脑”4 档授权（默认 `ask`）与远程桌面接管租约（落库取代内存 `Takeovers`） | 设备级规则列表；接管租约带 `lease_until_ms` 行锁 |
-| `jobs` | 持久化后台作业队列（彻底消除 `ControlPlane` 进程内 `tidyTimers / hubStatus`） | `job_id PK, kind(memory_tidy/hub_sync/…), dedupe_key UNIQUE, run_after_ms, claim_until_ms, payload_json` |
+| `vbot_jobs` | 记忆整理、岗位目录同步与最近一次结果 | `(kind, target) PK, revision, due_ms, lease_id, lease_until_ms, failures, result_json` |
+| `vbot_token_limits` | 按请求开始时的 UTC 分钟记录预留和实际用量，空用户代表组织总量 | `(org_id, user_id) PK, minute_id, tokens` |
 | `bot_schedules`、双层记忆表、`bot_deliverables`、`bot_usage_calls` | 例行任务、记忆、交付物与按 `purpose(main/compact/memory)` 分账的用量表 | 沿用并补齐 `purpose` 字段 |
 
 **多 Pod 无状态调度**：
 
 - **单员工单 Loop 租约**：通过 `agent_sessions(loop_owner, lease_until_ms)` 原子 CAS 抢占与心跳续租；跨 Pod 取消通过 `cancel_requested` + 总线广播即时中断。
-- **实时唤醒 + 低频补偿**：`Deliver` 写入收件箱后立即通过 Redis Pub/Sub（或 PG `LISTEN/NOTIFY`）广播 `session_wake` 信号，由任一空闲 Pod 抢租约执行；定时 `Tick` 仅负责扫描到期的未来 `deliver_at_ms` 提醒、带 `poll_claim_until_ms` 租约互斥的远端任务兜底探活（消除 N 副本重复轮询放大）及过期 `agent_actions` 清理。
+- **实时唤醒 + 低频补偿**：`Deliver` 写入收件箱后立即通过 Redis Pub/Sub（或 PG `LISTEN/NOTIFY`）广播 `session_wake` 信号，由任一空闲 Pod 抢租约执行；定时 `Tick` 仅负责扫描到期的未来 `deliver_at_ms` 提醒、远端任务兜底探活（`poll_until_ms` 保证互斥，`next_poll_ms` 限定各副本共享的编程任务轮询间隔）及过期 `agent_actions` 清理。
 
 ## 9. 度量
 
@@ -133,8 +134,8 @@
 
 | 阶段 | 内容 | 合入与验收门禁 |
 |------|------|----------------|
-| **P0 安全与迁移底座** | Fail-closed 鉴权与三密钥分离、Origin/CORS 白名单与去 `?token=`、`control/storage/migrations` 版本化 SQL（含旧会话迁移）、持久化 `jobs` 与 `desktop_takeovers` 消除 `ControlPlane` 进程内状态 | 空密钥启动必败；多 Pod 并发记忆整理与接管互斥测试全绿 |
-| **P1 跨服务契约与 Webhook** | `vcoder-cloud` 接入 `/webhooks/vcoder` HMAC 推送入收件箱（区分 `awaiting_*` 中间态与终态，兜底探活加 `poll_claim_until_ms` 租约）；移除 `swe_propose_pr` 与 `worktree.*` | 研发派单等审批不断联、N 副本零重复轮询 |
+| **P0 安全与迁移底座** | Fail-closed 鉴权与三密钥分离、Origin/CORS 白名单与去 `?token=`、`control/storage/migrations` 版本化 SQL（含旧会话迁移）、持久化 `vbot_jobs` 与 `desktop_takeovers` 消除 `ControlPlane` 进程内状态 | 空密钥启动必败；多 Pod 并发记忆整理与接管互斥测试全绿 |
+| **P1 跨服务契约与 Webhook** | `vcoder-cloud` 接入 `/webhooks/vcoder` HMAC 推送入收件箱（区分 `awaiting_*` 中间态与终态，兜底探活共用 `poll_until_ms` 租约和 `next_poll_ms` 间隔）；移除 `swe_propose_pr` 与 `worktree.*` | 研发派单等审批不断联、N 副本零重复轮询 |
 | **P2-A 运行时可靠性闭环** | 两阶段收件箱（`processing → consumed` + DB 退避）、`send` 流式 `message_delta` + `attachments` + 污点传递门禁、Runner 托管可跨 Pod 取消的后台任务、三态门禁（批准前唤醒机器+执行锁+`precondition_hash`、补齐 `AskUserQuestion`、`takeover.release` 专属解锁）、`compact` 模型滑窗整理（防孤立 `tool_result`、扣减 Schema 预算、`notes_version` CAS、`history(include_stream=true)`）、首席 `colleague_notes_read`、员工工作区子目录隔离、恢复租户并发/TPM 限流 | `go test -count=1 -race ./...` 及休眠后批准、崩溃恢复、滑窗边界、污点传染 E2E 全绿 |
 | **P2-B 授权与客户端/岗位库同步** | `bot_authorizations` 入职授权、`local__*` 连接器与设备 4 档授权（默认 `ask`，废除暂行 `all`）、`browser_*` 直通 `sandboxd`；**同步升级 `vbot-app`（C1 权威 spec + C2 事件流适配）与 `vbot-hub`（C5 全量岗位/技能迁移至新原语）** | **跨仓合入门禁**：`vbot-controld`、`vbot-app`、`vbot-hub` 三仓联调通过后方可合入主干 |
 
