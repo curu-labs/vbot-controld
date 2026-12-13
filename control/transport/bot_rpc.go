@@ -52,6 +52,7 @@ func (cp *ControlPlane) StartScheduler(ctx context.Context, interval time.Durati
 	if cp == nil || interval <= 0 || cp.Agent == nil {
 		return
 	}
+	go cp.runMemoryJobs(ctx, min(interval, time.Second))
 	go func() {
 		cp.TickScheduler(ctx, time.Now())
 		ticker := time.NewTicker(interval)

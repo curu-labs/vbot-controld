@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/curu-labs/vbot-controld/control/agent/office"
@@ -17,7 +18,9 @@ import (
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
+	"github.com/curu-labs/vbot-controld/control/storage/jobs"
 	"github.com/curu-labs/vbot-controld/tenant"
+	"github.com/google/uuid"
 )
 
 const (
@@ -300,12 +303,6 @@ func (cp *ControlPlane) SetAutoTidy(enabled bool, delay time.Duration) {
 	if delay > 0 {
 		cp.tidyDelay = delay
 	}
-	if !enabled {
-		for k, tm := range cp.tidyTimers {
-			tm.Stop()
-			delete(cp.tidyTimers, k)
-		}
-	}
 }
 
 func (cp *ControlPlane) autoTidyConfig() (bool, time.Duration) {
@@ -321,64 +318,65 @@ func (cp *ControlPlane) autoTidyConfig() (bool, time.Duration) {
 	return true, delay
 }
 
-func (cp *ControlPlane) schedulePrivateAutoTidy(sessionID string) {
-	on, delay := cp.autoTidyConfig()
-	if !on || strings.TrimSpace(sessionID) == "" {
-		return
-	}
-	key := "session:" + strings.TrimSpace(sessionID)
-	cp.tidyMu.Lock()
-	defer cp.tidyMu.Unlock()
-	if cp.tidyTimers == nil {
-		cp.tidyTimers = make(map[string]*time.Timer)
-	}
-	if tm, ok := cp.tidyTimers[key]; ok {
-		tm.Stop()
-	}
-	cp.tidyTimers[key] = time.AfterFunc(delay, func() {
-		cp.runAutoTidyTarget(key)
-	})
+func (cp *ControlPlane) jobQueue() jobs.Queue {
+	db, _ := cp.Agent.Store().DB()
+	return jobs.Queue{DB: db}
 }
 
-func (cp *ControlPlane) runAutoTidyTarget(targetKey string) {
-	cp.tidyMu.Lock()
-	if cp.tidyTimers != nil {
-		delete(cp.tidyTimers, targetKey)
-	}
-	if cp.tidyRunning == nil {
-		cp.tidyRunning = make(map[string]bool)
-	}
-	if cp.tidyPending == nil {
-		cp.tidyPending = make(map[string]bool)
-	}
-	if cp.tidyRunning[targetKey] {
-		cp.tidyPending[targetKey] = true
-		cp.tidyMu.Unlock()
+func (cp *ControlPlane) schedulePrivateAutoTidy(ctx context.Context, sessionID string) {
+	on, delay := cp.autoTidyConfig()
+	if !on || cp.Agent == nil || sessionID == "" {
 		return
 	}
-	cp.tidyRunning[targetKey] = true
-	cp.tidyMu.Unlock()
+	if err := cp.jobQueue().Schedule(ctx, jobs.Memory, sessionID, uuid.NewString(), time.Now().Add(delay), false); err != nil {
+		log.Printf("[memory-tidy] enqueue: %v", err)
+	}
+}
 
-	defer func() {
-		cp.tidyMu.Lock()
-		delete(cp.tidyRunning, targetKey)
-		again := cp.tidyPending[targetKey]
-		delete(cp.tidyPending, targetKey)
-		cp.tidyMu.Unlock()
-		if again {
-			if sid, ok := strings.CutPrefix(targetKey, "session:"); ok {
-				cp.schedulePrivateAutoTidy(sid)
+// Keep slow memory calls off the scheduling loop. The pool limits local work,
+// while SQL leases also cover manual requests, other pods and restarts.
+func (cp *ControlPlane) runMemoryJobs(ctx context.Context, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		if on, _ := cp.autoTidyConfig(); on {
+			targets, err := cp.jobQueue().Due(ctx, jobs.Memory, time.Now(), 16)
+			if err != nil && ctx.Err() == nil {
+				log.Printf("[memory-tidy] find jobs: %v", err)
 			}
+			var workers sync.WaitGroup
+			for i := 0; i < min(4, len(targets)); i++ {
+				workers.Go(func() {
+					for k := i; k < len(targets) && ctx.Err() == nil; k += 4 {
+						if _, err := cp.runTidy(ctx, targets[k]); err != nil && ctx.Err() == nil {
+							log.Printf("[memory-tidy] %v", err)
+						}
+					}
+				})
+			}
+			workers.Wait()
 		}
-	}()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-	if sid, ok := strings.CutPrefix(targetKey, "session:"); ok {
-		if _, err := cp.TidySessionMemories(ctx, sid); err != nil {
-			log.Printf("[memory-tidy] %s: %v", targetKey, err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
 		}
 	}
+}
+
+func (cp *ControlPlane) runTidy(ctx context.Context, sid string) (int, error) {
+	q := cp.jobQueue()
+	j, ok, err := q.Claim(ctx, jobs.Memory, sid, time.Now())
+	if !ok || err != nil {
+		return 0, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, jobs.Timeout)
+	defer cancel()
+	n, err := cp.tidySession(ctx, sid)
+	finishCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer stop()
+	release := q.Finish(finishCtx, j, time.Now(), "", err != nil)
+	return n, errors.Join(err, release)
 }
 
 func isSyntheticSystemPrompt(txt string) bool {
@@ -443,20 +441,28 @@ func (cp *ControlPlane) TidySessionMemories(ctx context.Context, sessionID strin
 	if cp.Agent == nil {
 		return 0, nil
 	}
+	if err := cp.jobQueue().Schedule(ctx, jobs.Memory, sessionID, uuid.NewString(), time.Now(), true); err != nil {
+		return 0, err
+	}
+	return cp.runTidy(ctx, sessionID)
+}
+
+func (cp *ControlPlane) tidySession(ctx context.Context, sessionID string) (int, error) {
 	st := cp.ensureBotStore()
 	if st == nil {
 		return 0, nil
 	}
 	b, ok, err := st.GetBotBySession(ctx, sessionID)
 	if err != nil || !ok {
-		return 0, nil
+		return 0, err
 	}
 	meta, err := cp.Agent.Store().GetSession(ctx, sessionID)
 	if err != nil {
-		return 0, nil
+		return 0, err
 	}
 	if meta.Status == agent.SessionRunning {
-		return 0, nil // Conversation is actively busy; defer until next idle window.
+		cp.schedulePrivateAutoTidy(ctx, sessionID)
+		return 0, nil
 	}
 
 	caller := tenant.Principal{OrgID: b.OrgID, UserID: b.UserID}
@@ -497,8 +503,7 @@ func (cp *ControlPlane) TidySessionMemories(ctx context.Context, sessionID strin
 		return 0, nil
 	}
 	if userTurns == 0 || len(lines) < 2 {
-		_ = st.SetMemoryReviewCursor(ctx, cursorKey, maxMs, newLastID)
-		return 0, nil
+		return 0, st.SetMemoryReviewCursor(ctx, cursorKey, maxMs, newLastID)
 	}
 
 	prov, err := cp.gateway(ctx, meta)
@@ -575,7 +580,10 @@ func (cp *ControlPlane) TidySessionMemories(ctx context.Context, sessionID strin
 				Actor:        "auto-tidy",
 				MaxItemBytes: MaxTidyContentRunes * 4,
 			})
-			if serr == nil && !dup {
+			if serr != nil {
+				return applied, serr
+			}
+			if !dup {
 				applied++
 				cp.emitMemoryChanged(ctx, sessionID, "", bot.MemoryScopeBot, b.BotID, "tidy", saved.MemoryID, demoted)
 			}
@@ -592,6 +600,9 @@ func (cp *ControlPlane) TidySessionMemories(ctx context.Context, sessionID strin
 				Actor:        "auto-tidy",
 				MaxItemBytes: MaxTidyContentRunes * 4,
 			})
+			if rerr != nil && !errors.Is(rerr, bot.ErrMemoryNotFound) {
+				return applied, rerr
+			}
 			if rerr == nil {
 				applied++
 				cp.emitMemoryChanged(ctx, sessionID, "", bot.MemoryScopeBot, b.BotID, "tidy", updated.MemoryID, demoted)
@@ -604,12 +615,13 @@ func (cp *ControlPlane) TidySessionMemories(ctx context.Context, sessionID strin
 			if rerr := st.RemoveScopedMemory(ctx, caller, bot.MemoryScopeBot, b.BotID, "", mid, "auto-tidy"); rerr == nil {
 				applied++
 				cp.emitMemoryChanged(ctx, sessionID, "", bot.MemoryScopeBot, b.BotID, "tidy", mid, 0)
+			} else if !errors.Is(rerr, bot.ErrMemoryNotFound) {
+				return applied, rerr
 			}
 		}
 	}
 
-	_ = st.SetMemoryReviewCursor(ctx, cursorKey, maxMs, newLastID)
-	return applied, nil
+	return applied, st.SetMemoryReviewCursor(ctx, cursorKey, maxMs, newLastID)
 }
 
 // --- JSON-RPC & HTTP REST Handlers for Scoped Memories, Journal, Undo, and Tidy ---

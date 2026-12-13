@@ -86,17 +86,10 @@ type ControlPlane struct {
 	botsMu                sync.Mutex
 	appsMu                sync.Mutex
 	subsysMu              sync.Mutex
-	hubMu                 sync.Mutex
-	hubSyncedOnce         bool
-	hubLastDigest         string
-	hubStatus             HubSyncStatus
 	tidyMu                sync.Mutex
 	autoTidySet           bool
 	autoTidyOn            bool
 	tidyDelay             time.Duration
-	tidyTimers            map[string]*time.Timer
-	tidyRunning           map[string]bool
-	tidyPending           map[string]bool
 	DevSSO                bool
 	DefaultLocalOrg       string
 	AdminUsers            []string

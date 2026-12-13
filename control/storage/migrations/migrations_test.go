@@ -3,10 +3,14 @@ package migrations_test
 import (
 	"database/sql"
 	_ "embed"
+	"errors"
 	"net/url"
 	"os"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/curu-labs/vbot-controld/control/storage/jobs"
 
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
@@ -159,6 +163,86 @@ func TestMigrations(t *testing.T) {
 					t.Fatalf("legacy entries %d: %v", n, err)
 				}
 			})
+		})
+	}
+}
+
+func TestDurableJobs(t *testing.T) {
+	for name, pg := range map[string]bool{"SQLite": false, "PostgreSQL": true} {
+		t.Run(name, func(t *testing.T) {
+			db := database(t, pg)
+			if err := migrations.Apply(db, pg); err != nil {
+				t.Fatal(err)
+			}
+			q := jobs.Queue{DB: db}
+			ctx := t.Context()
+			now := time.Now()
+			enqueue := func(rev string, at time.Time) {
+				t.Helper()
+				if err := q.Schedule(ctx, jobs.Memory, "session", rev, at, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			check := func(at time.Time, want int) {
+				t.Helper()
+				keys, err := q.Due(ctx, jobs.Memory, at, 8)
+				if err != nil || len(keys) != want {
+					t.Fatalf("due %v, want %d: %v", keys, want, err)
+				}
+			}
+			enqueue("a", now)
+			enqueue("b", now.Add(time.Second))
+			check(now, 0)
+			now = now.Add(time.Second)
+			winners := make(chan jobs.Job, 8)
+			for range 8 {
+				go func(at time.Time) {
+					j, ok, err := q.Claim(ctx, jobs.Memory, "session", at)
+					if err != nil {
+						t.Error(err)
+					}
+					if !ok {
+						j = jobs.Job{}
+					}
+					winners <- j
+				}(now)
+			}
+			var first jobs.Job
+			count := 0
+			for range 8 {
+				if j := <-winners; j.Kind != "" {
+					count++
+					first = j
+				}
+			}
+			if count != 1 || first.Revision != "b" {
+				t.Fatalf("got %d owners %+v", count, first)
+			}
+			now = now.Add(3 * time.Minute)
+			second, ok, err := q.Claim(ctx, jobs.Memory, "session", now)
+			if !ok || err != nil {
+				t.Fatal("no crash recovery", err)
+			}
+			if err := q.Finish(ctx, first, now, "late", false); !errors.Is(err, jobs.ErrLost) {
+				t.Fatalf("stale finish %v", err)
+			}
+			enqueue("c", now.Add(time.Second))
+			if err := q.Finish(ctx, second, now, "", false); err != nil {
+				t.Fatal(err)
+			}
+			check(now, 0)
+			now = now.Add(time.Second)
+			check(now, 1)
+			third, ok, err := q.Claim(ctx, jobs.Memory, "session", now)
+			if err != nil || !ok || third.Revision != "c" {
+				t.Fatal(third, err)
+			}
+			if err := q.Finish(ctx, third, now, "", true); err != nil {
+				t.Fatal(err)
+			}
+			enqueue("c", now)
+			check(now, 0)
+			check(now.Add(time.Minute), 1)
 		})
 	}
 }

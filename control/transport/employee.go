@@ -323,7 +323,7 @@ func (cp *ControlPlane) RunEnded(ctx context.Context, s agent.Session, lastSeq u
 		_ = st.MarkTurnFinished(ctx, s.SessionID, lastSeq, !spoke)
 	}
 	if spoke {
-		cp.schedulePrivateAutoTidy(s.SessionID)
+		cp.schedulePrivateAutoTidy(ctx, s.SessionID)
 	}
 }
 

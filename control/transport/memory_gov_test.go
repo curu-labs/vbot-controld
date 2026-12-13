@@ -304,6 +304,10 @@ func TestPostChatAutoTidyAndManualTidy_VBOT3(t *testing.T) {
 	cp := newTestCP(t, mockLLM, runner.NewHub(""), nil, nil)
 	cp.SetAutoTidy(true, 25*time.Millisecond)
 	defer cp.SetAutoTidy(false, 0)
+	workerCtx, stop := context.WithCancel(ctx)
+	exited := make(chan struct{})
+	go func() { defer close(exited); cp.runMemoryJobs(workerCtx, 5*time.Millisecond) }()
+	defer func() { stop(); <-exited }()
 
 	alice := tenant.Principal{OrgID: "acme", UserID: "alice"}
 	created, err := cp.createBotWithPrimarySession(ctx, alice, bot.CreateBotInput{
@@ -422,5 +426,51 @@ func TestPostChatAutoTidyAndManualTidy_VBOT3(t *testing.T) {
 	_, inputs = mockLLM.tidySnapshot()
 	if last := inputs[len(inputs)-1]; !strings.Contains(last, "发布窗口") || strings.Contains(last, "Conventional Commits。") {
 		t.Fatalf("expected manual tidy to review only the new messages, got %q", last)
+	}
+}
+
+func TestJobsSurviveControlPlaneReplacement(t *testing.T) {
+	ctx := t.Context()
+	model := &scriptedTidyLLM{tidy: []string{`{"actions":[{"op":"add","content":"Friday releases"}]}`}}
+	a := newTestCP(t, model, runner.NewHub(""), nil, nil)
+	a.SetAutoTidy(true, time.Millisecond)
+	u := tenant.Principal{OrgID: "tenant", UserID: "alice"}
+	botA, err := a.createBotWithPrimarySession(ctx, u, bot.CreateBotInput{Name: "A", Role: "swe", IsPrimary: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.deliverFromUser(ctx, u, botA.SessionID, "Release Fridays", nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	waitSessionIdle(t, a, botA.SessionID)
+	a.HubDir = resolveTestHubDir(t)
+	status, err := a.SyncHub(ctx, false)
+	if err != nil || status.Digest == "" {
+		t.Fatal(status, err)
+	}
+	newPod := func() *ControlPlane {
+		hub := runner.NewHub("")
+		b := NewControlPlane(agent.New(a.Agent.Store(), nil, hub, agent.Config{}), hub, model)
+		b.HubDir = a.HubDir
+		return b
+	}
+	b, c := newPod(), newPod()
+	if st, err := b.SyncHub(ctx, false); err != nil || st.LastSyncedAtMs != status.LastSyncedAtMs || st.Digest != status.Digest || st.TemplatesUpdated != 0 {
+		t.Fatalf("lost catalog state %+v %v", st, err)
+	}
+	var wg sync.WaitGroup
+	workers, cancel := context.WithCancel(ctx)
+	defer func() { cancel(); wg.Wait() }()
+	for _, cp := range []*ControlPlane{b, c} {
+		wg.Go(func() { cp.runMemoryJobs(workers, 5*time.Millisecond) })
+	}
+	waitFor(t, "new pod to tidy session", func() bool {
+		rows, _ := a.ensureBotStore().ListMemoryJournal(ctx, u, bot.MemoryScopeBot, botA.BotID, "", 20)
+		return len(rows) == 1
+	})
+	cancel()
+	wg.Wait()
+	if n, _ := model.tidySnapshot(); n != 1 {
+		t.Fatalf("reviewed %d times", n)
 	}
 }

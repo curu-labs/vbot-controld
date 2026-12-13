@@ -184,7 +184,10 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 		return cp.GetHubSyncStatus(), nil, true
 
 	case "admin.hub.sync":
-		st, _ := cp.SyncHub(ctx, true)
+		st, err := cp.SyncHub(ctx, true)
+		if err != nil {
+			return nil, mapDomainError(err), true
+		}
 		return st, nil, true
 
 	case "admin.users.create":
