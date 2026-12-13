@@ -252,18 +252,30 @@ func (r *Runtime) pollOne(ctx context.Context, t Task, now time.Time) {
 		r.pollShell(ctx, sess, t, now)
 		return
 	}
-	done, failed, summary, err := r.host.PollTask(ctx, sess, t)
-	switch {
-	case err != nil:
+	snap, err := r.host.PollTask(ctx, sess, t)
+	if err != nil {
 		if t.TimeoutMs > 0 && now.UnixMilli()-t.StartedAtMs > t.TimeoutMs {
-			r.finishTask(ctx, t, taskUnknown, "多次查询失败，任务状态未知："+err.Error())
+			r.finishTaskTainted(ctx, t, taskUnknown, "查询失败，任务状态未知。请在编程任务列表中核实。", true)
+		} else {
+			// A completed read failure need not reserve the entire crash recovery lease.
+			_ = r.store.saveProgress(ctx, t, nowMs())
 		}
-	case done && failed:
-		r.finishTask(ctx, t, taskFailed, summary)
-	case done:
-		r.finishTask(ctx, t, taskDone, summary)
+		return
+	}
+	switch snap.Status {
+	case "completed":
+		r.finishTaskTainted(ctx, t, taskDone, snap.Summary, true)
+	case "failed":
+		r.finishTaskTainted(ctx, t, taskFailed, snap.Summary, true)
+	case "cancelled":
+		r.finishTaskTainted(ctx, t, taskCancelled, snap.Summary, true)
 	default:
-		_ = r.store.saveProgress(ctx, t, nowMs())
+		t.Result = snap.Summary
+		if snap.GateID == "" {
+			_ = r.store.saveProgress(ctx, t, nowMs())
+		} else if added, err := r.store.reportGate(ctx, t, snap.GateID); err == nil && added {
+			r.Wake(t.SessionID)
+		}
 	}
 }
 
@@ -282,22 +294,20 @@ func (r *Runtime) TrackRemoteTask(ctx context.Context, sessionID, kind, remoteID
 	return t, err
 }
 
-// CompleteRemoteTask reports a remote job's end pushed by a webhook.
-func (r *Runtime) CompleteRemoteTask(ctx context.Context, kind, remoteID string, failed bool, summary string) {
-	tasks, err := r.store.queryTasks(ctx, `SELECT `+taskCols+` FROM agent_tasks WHERE status=? AND kind=? AND remote_id=?`, taskRunning, kind, remoteID)
+// RefreshRemoteTask treats a signed callback only as a prompt to poll. A
+// concurrent claim or a callback before tracking starts is covered by Tick.
+func (r *Runtime) RefreshRemoteTask(ctx context.Context, kind, remoteID, orgID, userID string) error {
+	tasks, err := r.store.queryTasks(ctx, `SELECT `+taskCols+` FROM agent_tasks WHERE status=? AND kind=? AND remote_id=? AND session_id IN (SELECT session_id FROM agent_sessions WHERE org_id=? AND user_id=?)`, taskRunning, kind, remoteID, orgID, userID)
 	if err != nil {
-		return
+		return err
 	}
-	for _, t := range tasks {
-		if t.Kind == kind && t.RemoteID == remoteID {
-			t.pollUntil = 0 // callbacks do not need a polling lease
-			status := taskDone
-			if failed {
-				status = taskFailed
-			}
-			r.finishTask(ctx, t, status, summary)
+	for _, candidate := range tasks {
+		now := time.Now()
+		if t, ok := r.store.claimTask(ctx, candidate, now.UnixMilli()); ok {
+			r.pollOne(ctx, t, now)
 		}
 	}
+	return nil
 }
 
 func (r *Runtime) expireActions(ctx context.Context, now time.Time) {

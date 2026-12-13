@@ -38,8 +38,8 @@ func (h *fakeHost) Employee(ctx context.Context, s Session) (Employee, error) {
 }
 func (h *fakeHost) BeforeRun(context.Context, Session, string) error { return nil }
 
-func (h *fakeHost) PollTask(context.Context, Session, Task) (bool, bool, string, error) {
-	return false, false, "", nil
+func (h *fakeHost) PollTask(context.Context, Session, Task) (RemoteSnapshot, error) {
+	return RemoteSnapshot{}, nil
 }
 func (h *fakeHost) ResolveBot(_ context.Context, _ Session, name string) (string, string, string, error) {
 	b, ok := h.bots[name]

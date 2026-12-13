@@ -151,6 +151,12 @@ type Action struct {
 }
 
 // Task is a background task: a long tool call or a remote job.
+// RemoteSnapshot is fetched from the execution service under a task lease.
+// A gate is an intermediate state, identified independently of the task.
+type RemoteSnapshot struct {
+	Status, Summary, GateID string
+}
+
 type Task struct {
 	CancelRequested bool `json:"cancel_requested,omitempty"`
 	// Internal routing data is never accepted from or exposed to a client.
@@ -265,8 +271,7 @@ type Host interface {
 	// RunEnded runs when the loop goes to sleep; spoke reports whether the user
 	// got a message during the run.
 	RunEnded(ctx context.Context, s Session, lastSeq uint64, spoke bool)
-	// PollTask checks a remote background task; done reports a final state.
-	PollTask(ctx context.Context, s Session, t Task) (done bool, failed bool, summary string, err error)
+	PollTask(ctx context.Context, s Session, t Task) (RemoteSnapshot, error)
 }
 
 // RunnerClient executes catalogue operations on a computer.

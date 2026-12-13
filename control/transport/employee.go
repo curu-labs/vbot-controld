@@ -327,14 +327,6 @@ func (cp *ControlPlane) RunEnded(ctx context.Context, s agent.Session, lastSeq u
 	}
 }
 
-// PollTask checks a remote background task (a VCoder Cloud task).
-func (cp *ControlPlane) PollTask(ctx context.Context, s agent.Session, t agent.Task) (bool, bool, string, error) {
-	if t.Kind != taskKindVCoder {
-		return true, true, "未知的后台任务类型：" + t.Kind, nil
-	}
-	return cp.pollVCoderTask(ctx, s, t.RemoteID)
-}
-
 // emitEvent appends a client event to a session's stream.
 func (cp *ControlPlane) emitEvent(ctx context.Context, sessionID, runID, kind string, payload any) {
 	if cp.Agent == nil || strings.TrimSpace(sessionID) == "" {

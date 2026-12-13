@@ -69,38 +69,58 @@ const taskKindVCoder = "vcoder"
 // vcoderTaskTimeout bounds how long a dispatched coding task is followed.
 const vcoderTaskTimeout = 24 * time.Hour
 
-// pollVCoderTask reports whether a dispatched coding task reached a state the
-// employee must act on (done, failed, or waiting for the user's approval).
-func (cp *ControlPlane) pollVCoderTask(ctx context.Context, s agent.Session, taskID string) (bool, bool, string, error) {
+// PollTask always reads the authenticated service, including after a cancel
+// request. Acceptance of a request alone does not confirm execution stopped.
+func (cp *ControlPlane) PollTask(ctx context.Context, s agent.Session, job agent.Task) (agent.RemoteSnapshot, error) {
+	var snap agent.RemoteSnapshot
+	if job.Kind != taskKindVCoder {
+		return snap, errors.New("unsupported remote task")
+	}
 	cli := cp.ensureVCoderCloudClient()
 	if cli == nil || !cli.Enabled() {
-		return false, false, "", errors.New("vcoder-cloud is not configured")
+		return snap, vcoder.ErrNotConfigured
 	}
-	detail, err := cli.GetTask(ctx, s.Principal(), taskID)
+	if job.CancelRequested {
+		_, _ = cli.CancelTask(ctx, s.Principal(), job.RemoteID)
+	}
+	d, err := cli.GetTask(ctx, s.Principal(), job.RemoteID)
 	if err != nil {
-		if strings.Contains(err.Error(), "404") || strings.Contains(strings.ToLower(err.Error()), "not found") {
-			return true, true, fmt.Sprintf("VCoder Cloud 编程任务 %s 已找不到。", taskID), nil
-		}
-		return false, false, "", err
+		return snap, err
 	}
-	t := detail.Task
+	t := d.Task
+	snap.Status = t.Status
 	switch t.Status {
 	case "completed":
-		msg := fmt.Sprintf("VCoder Cloud 编程任务 %s（%s）已完成。", taskID, t.Title)
+		snap.Summary = fmt.Sprintf("编程任务 %s 已完成。%s", t.TaskID, t.Summary)
 		if t.PRURL != "" {
-			msg += "\nPR：" + t.PRURL
+			snap.Summary += "\nPR：" + t.PRURL
+			if bots := cp.ensureBotStore(); bots != nil {
+				_, err = bots.UpsertDeliverable(ctx, s.Principal(), bot.UpsertDeliverableInput{BotID: s.BotID, SessionID: s.SessionID, Kind: "pr", Name: t.Title, TargetRef: t.PRURL, Note: "VCoder Cloud " + t.TaskID})
+				if err != nil {
+					return snap, err
+				}
+			}
 		}
-		return true, false, msg + "\n用 vcoder_task_status 查看结果摘要后告诉用户。", nil
 	case "awaiting_approval", "awaiting_question":
-		return true, false, fmt.Sprintf("VCoder Cloud 编程任务 %s（%s）在等用户审批或回答；用 vcoder_task_status 查看详情并转告用户。", taskID, t.Title), nil
-	case "failed", "cancelled":
-		msg := fmt.Sprintf("VCoder Cloud 编程任务 %s（%s）%s。", taskID, t.Title, t.Status)
-		if t.CoderWebIDEURL != "" {
-			msg += "\n现场：" + t.CoderWebIDEURL
+		g := d.PendingGate
+		if g == nil || g.GateID == "" {
+			return snap, errors.New("missing active coding gate")
 		}
-		return true, true, msg, nil
+		action := "审批"
+		if t.Status == "awaiting_question" {
+			action = "回答"
+		}
+		snap.GateID = g.GateID
+		snap.Summary = fmt.Sprintf("编程任务 %s（%s）等待用户%s。请在编程任务列表处理。%s", t.TaskID, t.Title, action, g.Reason)
+	case "failed":
+		snap.Summary = "编程任务 " + t.TaskID + " 失败。" + t.LastError
+	case "cancelled":
+		snap.Summary = "编程任务 " + t.TaskID + " 已取消。"
+	case "running", "preparing_worktree", "waking_workspace":
+	default:
+		return snap, errors.New("unrecognized coding task state")
 	}
-	return false, false, "", nil
+	return snap, nil
 }
 
 func (cp *ControlPlane) prepareVCoderCloudTool(
@@ -115,7 +135,7 @@ func (cp *ControlPlane) prepareVCoderCloudTool(
 	}
 	switch toolName {
 	case office.ToolCoderWorkspacesList, office.ToolCoderWorkspaceWake:
-		if _, _, cerr := cp.resolveCoderCredentials(ctx, caller, prof.BotID); cerr != nil {
+		if _, cerr := cp.ensureAppStore().LookupGrantedCoderConnection(ctx, caller, prof.BotID, ""); cerr != nil {
 			return true, "", "", nil, cerr
 		}
 		return true, policy.VerdictAllow, "", nil, nil
@@ -132,7 +152,7 @@ func (cp *ControlPlane) prepareVCoderCloudTool(
 		if cli == nil || !cli.Enabled() {
 			return true, "", "", nil, vcoder.ErrNotConfigured
 		}
-		if _, _, cerr := cp.resolveCoderCredentials(ctx, caller, prof.BotID); cerr != nil {
+		if _, cerr := cp.ensureAppStore().LookupGrantedCoderConnection(ctx, caller, prof.BotID, ""); cerr != nil {
 			return true, "", "", nil, cerr
 		}
 		var p struct {
@@ -161,6 +181,10 @@ func (cp *ControlPlane) buildDispatchRequestWithVaultSecrets(
 	if err != nil {
 		return in, err
 	}
+	// User and model input may select work, never the callback or credentials.
+	in.WebhookURL, in.WebhookSecret = cp.vcoderWebhookURL, cp.vcoderWebhookSecret
+	in.LLMProvider, in.LLMBaseURL, in.LLMAPIKey = "", "", ""
+	in.ForgeKind, in.ForgeURL, in.ForgeToken = "", "", ""
 	in.CoderURL = coderURL
 	in.CoderToken = coderTok
 
@@ -184,6 +208,17 @@ func (cp *ControlPlane) buildDispatchRequestWithVaultSecrets(
 		})
 	}
 	return in, nil
+}
+
+func (cp *ControlPlane) trackCodingTask(ctx context.Context, sessionID string, t vcoder.CloudTask) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if cp.Agent != nil {
+		if _, err := cp.Agent.TrackRemoteTask(ctx, sessionID, taskKindVCoder, t.TaskID, "VCoder: "+t.Title, vcoderTaskTimeout); err == nil {
+			return nil
+		}
+	}
+	return fmt.Errorf("编程任务 %s 已创建，自动跟踪失败，请在编程任务列表查询，勿重复派单", t.TaskID)
 }
 
 func (cp *ControlPlane) executeVCoderCloudTool(
@@ -256,8 +291,8 @@ func (cp *ControlPlane) executeVCoderCloudTool(
 				})
 			}
 		}
-		if cp.Agent != nil {
-			_, _ = cp.Agent.TrackRemoteTask(ctx, sessionID, taskKindVCoder, detail.Task.TaskID, "VCoder: "+detail.Task.Title, vcoderTaskTimeout)
+		if err := cp.trackCodingTask(ctx, sessionID, detail.Task); err != nil {
+			return true, "", true, false, err
 		}
 		raw, _ := json.MarshalIndent(detail, "", "  ")
 		return true, string(raw) + "\n\n任务在后台执行，完成、失败或需要用户审批时会有消息进你的收件箱。", false, false, nil
@@ -396,6 +431,14 @@ func (cp *ControlPlane) handleVCoderCloudRPC(
 		if err := json.Unmarshal(params, &p); err != nil {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: err.Error()}, true
 		}
+		var sessionID string
+		if p.BotID != "" {
+			b, err := cp.ensureBotStore().GetBot(ctx, caller, p.BotID)
+			if err != nil {
+				return nil, mapDomainError(err), true
+			}
+			sessionID = b.SessionID
+		}
 		req, err := cp.buildDispatchRequestWithVaultSecrets(ctx, caller, p.BotID, p.DispatchTaskRequest)
 		if err != nil {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: err.Error()}, true
@@ -403,6 +446,11 @@ func (cp *ControlPlane) handleVCoderCloudRPC(
 		detail, err := cp.ensureVCoderCloudClient().DispatchTask(ctx, caller, req)
 		if err != nil {
 			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: err.Error()}, true
+		}
+		if sessionID != "" {
+			if err := cp.trackCodingTask(ctx, sessionID, detail.Task); err != nil {
+				return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: err.Error()}, true
+			}
 		}
 		return detail, nil, true
 

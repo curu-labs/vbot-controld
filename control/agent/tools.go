@@ -602,7 +602,7 @@ func (r *Runtime) CancelTask(ctx context.Context, t Task) bool {
 	if t.Status != taskRunning || t.foreground {
 		return false
 	}
-	if t.runnerID != "" {
+	if t.runnerID != "" || t.Kind == api.TaskVCoder {
 		if !r.store.requestStop(ctx, t) {
 			return false
 		}

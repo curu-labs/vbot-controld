@@ -62,3 +62,9 @@ VCODER_RUNNER_BIN=/absolute/path/to/vcoder-runner go test -count=1 -race ./e2e/.
 - **[`vbot-deploy`](https://github.com/curu-labs/vbot-deploy)**：Docker 镜像、Helm / K8s 部署清单与 Coder Terraform 模块
 
 基于 [PolyForm Noncommercial License 1.0.0](LICENSE) 发布，仅限非商业用途。
+
+### 研发派单
+
+设置 `VBOT_VCODER_CLOUD_URL` 和服务间凭证 `VCODER_SERVICE_TOKEN`，并给员工授权 Coder 工作区。需要建 PR 时另授 GitHub 或 Gitea 连接。默认按数据库租约轮询。启用回调需同时设置 `VBOT_VCODER_WEBHOOK_URL`（本服务可达的完整 `/webhooks/vcoder` 地址）和 `VBOT_VCODER_WEBHOOK_SECRET`（独立随机密钥，至少 32 字节，各副本一致）。建议使用 HTTPS。内网地址需符合编程服务的出站限制。
+
+签名覆盖原始请求体，允许五分钟时钟差。收到回调后按租户和任务号重新读取服务端状态。用户通过 `vcoder.tasks.get` 读取 `pending_gate`，再向 `vcoder.tasks.approve` 提交相同的 `task_id`、`gate_id` 和明确的决定或回答。提问和审批期间后台任务保持运行，每个关卡只提醒一次。停用回调或更换密钥后，旧任务可通过轮询完成。

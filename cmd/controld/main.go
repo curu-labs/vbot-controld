@@ -426,6 +426,9 @@ func main() {
 	cp.AllowPrivateEndpoints = *allowPrivateMCP
 	cp.VCoderCloudURL = strings.TrimSpace(*vcoderCloudURL)
 	cp.VCoderServiceToken = strings.TrimSpace(*vcoderServiceToken)
+	if err := cp.ConfigureVCoderWebhook(os.Getenv("VBOT_VCODER_WEBHOOK_URL"), os.Getenv("VBOT_VCODER_WEBHOOK_SECRET")); err != nil {
+		log.Fatal(err)
+	}
 	cp.TrustedCoderURL = strings.TrimSpace(*trustedCoderURL)
 	cp.HubDir = strings.TrimSpace(*hubDir)
 	cp.HubMCPDir = strings.TrimSpace(*hubMCPDir)

@@ -40,6 +40,8 @@ type WakeWorkspaceResponse struct {
 }
 
 type DispatchTaskRequest struct {
+	WebhookURL     string `json:"webhook_url,omitempty"`
+	WebhookSecret  string `json:"webhook_secret,omitempty"`
 	WorkspaceOwner string `json:"workspace_owner,omitempty"`
 	WorkspaceName  string `json:"workspace_name"`
 	CoderURL       string `json:"coder_url,omitempty"`
@@ -318,12 +320,20 @@ func (c *Client) WakeCoderWorkspace(ctx context.Context, caller tenant.Principal
 	return out, nil
 }
 
+func (d TaskDetail) checkOwner(caller tenant.Principal, id string) (TaskDetail, error) {
+	t := d.Task
+	if t.OrgID != caller.OrgID || t.UserID != caller.UserID || t.TaskID == "" || (id != "" && t.TaskID != id) {
+		return TaskDetail{}, errors.New("vcoder-cloud task identity mismatch")
+	}
+	return d, nil
+}
+
 func (c *Client) DispatchTask(ctx context.Context, caller tenant.Principal, req DispatchTaskRequest) (TaskDetail, error) {
 	var out TaskDetail
 	if err := c.doServiceJSON(ctx, caller, http.MethodPost, "/v1/tasks", req, &out); err != nil {
 		return TaskDetail{}, err
 	}
-	return out, nil
+	return out.checkOwner(caller, "")
 }
 
 func (c *Client) ListTasks(ctx context.Context, caller tenant.Principal) ([]CloudTask, error) {
@@ -344,7 +354,7 @@ func (c *Client) GetTask(ctx context.Context, caller tenant.Principal, taskID st
 	if err := c.doServiceJSON(ctx, caller, http.MethodGet, "/v1/tasks/"+url.PathEscape(strings.TrimSpace(taskID)), nil, &out); err != nil {
 		return TaskDetail{}, err
 	}
-	return out, nil
+	return out.checkOwner(caller, strings.TrimSpace(taskID))
 }
 
 func (c *Client) SteerTask(ctx context.Context, caller tenant.Principal, taskID, prompt, priority string) (map[string]any, error) {

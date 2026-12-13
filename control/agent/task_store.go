@@ -39,6 +39,35 @@ func (s *Store) finishAndNotify(ctx context.Context, t Task, status, result stri
 	return true, tx.Commit()
 }
 
+// reportGate rolls back the progress update if the corresponding notification
+// cannot be persisted. Re-observing the same gate only releases the lease.
+func (s *Store) reportGate(ctx context.Context, t Task, gateID string) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	now := nowMs()
+	res, err := tx.ExecContext(ctx, s.rebind(`UPDATE agent_tasks SET result=?,poll_until_ms=? WHERE handle=? AND status='running' AND poll_until_ms=?`), t.Result, now, t.Handle, t.pollUntil)
+	if err != nil {
+		return false, err
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return false, err
+	}
+	res, err = tx.ExecContext(ctx, s.rebind(`INSERT INTO agent_inbox
+ (id,session_id,kind,sender,text,taint,deliver_at_ms,dedupe_key,status,created_at_ms)
+ VALUES(?,?,?,?,?,1,?,?,?,?) ON CONFLICT (dedupe_key) WHERE dedupe_key <> '' DO NOTHING`), newID("in_"), t.SessionID, KindSystem, senderSystem, t.Result, now, "gate:"+t.Handle+":"+gateID, statusPending, now)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, tx.Commit()
+}
+
 func (s *Store) dueTasks(ctx context.Context, now int64) ([]Task, error) {
 	return s.queryTasks(ctx, `SELECT `+taskCols+` FROM agent_tasks WHERE status='running' AND poll_until_ms<=? ORDER BY poll_until_ms, started_at_ms LIMIT 200`, now)
 }

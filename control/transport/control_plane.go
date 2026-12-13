@@ -68,6 +68,8 @@ type ControlPlane struct {
 	Forge                 *gitforge.Client
 	Feishu                *channel.FeishuBridge
 	Takeovers             *devices.Coordinator
+	vcoderWebhookURL      string
+	vcoderWebhookSecret   string
 	VCoderCloud           *vcoder.Client
 	VCoderCloudURL        string
 	VCoderServiceToken    string
@@ -212,6 +214,7 @@ func (cp *ControlPlane) Handler() http.Handler {
 	mux.HandleFunc("/api/bots/", cp.serveBotUploadHTTP)
 	mux.HandleFunc("/api/sessions/", cp.serveSessionExportHTTP)
 	mux.HandleFunc("/api/deliverables/", cp.serveDeliverableContentHTTP)
+	mux.HandleFunc("/webhooks/vcoder", cp.serveVCoderWebhook)
 	mux.HandleFunc("/webhooks/feishu/events", cp.serveFeishuEvents)
 	mux.HandleFunc("/webhooks/feishu/card", cp.serveFeishuCardAction)
 	mux.HandleFunc("/ws/client", cp.serveClientWS)

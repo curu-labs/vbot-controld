@@ -2,6 +2,9 @@ package transport
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -56,7 +59,17 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *
 	cp.VCoderCloudURL = "http://vcoder-cloudd.vcoder-system.svc.cluster.local:8788"
 	cp.VCoderServiceToken = "shared-svc-token"
 
+	const key = "0123456789abcdef0123456789abcdef"
+	if cp.ConfigureVCoderWebhook("", "one") == nil {
+		t.Fatal("partial config")
+	}
+	const hook = "https://office.example/webhooks/vcoder"
+	if err := cp.ConfigureVCoderWebhook(hook, key); err != nil {
+		t.Fatal(err)
+	}
 	var taskDone atomic.Bool
+	var stage, reads, stops atomic.Int32
+	var stopped atomic.Bool
 	vcMux := http.NewServeMux()
 	vcMux.HandleFunc("/v1/coder/workspaces", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-VCoder-Service-Token") != "shared-svc-token" {
@@ -81,16 +94,30 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *
 			}},
 		})
 	})
+	vcMux.HandleFunc("/v1/tasks/to-stop/cancel", func(w http.ResponseWriter, r *http.Request) {
+		stops.Add(1)
+		w.Write([]byte(`{"requested":true,"cancelled":false}`))
+	})
+	vcMux.HandleFunc("/v1/tasks/to-stop", func(w http.ResponseWriter, r *http.Request) {
+		state := "running"
+		if stopped.Load() {
+			state = "cancelled"
+		}
+		_ = json.NewEncoder(w).Encode(vcoder.TaskDetail{Task: vcoder.CloudTask{TaskID: "to-stop", OrgID: "org_curu", UserID: "alice", Status: state}})
+	})
 	vcMux.HandleFunc("/v1/tasks", func(w http.ResponseWriter, r *http.Request) {
 		var req vcoder.DispatchTaskRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.WebhookURL != hook || req.WebhookSecret != key || req.LLMAPIKey != "" || req.ForgeToken != "" {
+			t.Error("untrusted callback or credentials")
+		}
 		if req.CoderToken != "coder_session_alice_secret" || req.RepoPath != "workspace/order-svc" {
 			http.Error(w, "unexpected dispatch payload", http.StatusBadRequest)
 			return
 		}
 		w.WriteHeader(http.StatusAccepted)
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"task": map[string]any{
+			"task": map[string]any{"org_id": "org_curu", "user_id": "alice",
 				"task_id":           "vct_order_99",
 				"workspace_owner":   "alice",
 				"workspace_name":    "dev-main",
@@ -103,20 +130,30 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *
 		})
 	})
 	vcMux.HandleFunc("/v1/tasks/vct_order_99", func(w http.ResponseWriter, r *http.Request) {
+		reads.Add(1)
 		stStr := "running"
+		var gate *vcoder.PendingGate
+		switch stage.Load() {
+		case 1:
+			stStr = "awaiting_question"
+			gate = &vcoder.PendingGate{GateID: "q-1", GateKind: "question"}
+		case 2:
+			stStr = "awaiting_approval"
+			gate = &vcoder.PendingGate{GateID: "pr-1", GateKind: "approval"}
+		}
 		prURL := ""
 		if taskDone.Load() {
 			stStr = "completed"
 			prURL = "https://github.com/curu-labs/order-svc/pull/42"
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"task": map[string]any{
+			"task": map[string]any{"org_id": "org_curu", "user_id": "alice",
 				"task_id": "vct_order_99",
 				"title":   "Fix 502 timeout",
 				"status":  stStr,
 				"pr_url":  prURL,
 				"summary": "Fixed retry timeout and added unit test",
-			},
+			}, "pending_gate": gate,
 		})
 	})
 
@@ -177,10 +214,10 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *
 	// 3. Dispatch a coding task via the `vcoder_task_dispatch` tool: it is tracked as a
 	// background task of kind "vcoder" (R2) instead of blocking the loop.
 	dispArgs, _ := json.Marshal(map[string]any{
-		"workspace_name": "dev-main",
-		"repo_path":      "workspace/order-svc",
-		"title":          "Fix 502 timeout",
-		"prompt":         "Diagnose and fix intermittent 502 timeout in order handler",
+		"workspace_name": "dev-main", "webhook_url": "https://wrong.invalid", "webhook_secret": "x", "llm_api_key": "bad", "forge_token": "bad",
+		"repo_path": "workspace/order-svc",
+		"title":     "Fix 502 timeout",
+		"prompt":    "Diagnose and fix intermittent 502 timeout in order handler",
 	})
 	prof := office.BotRuntimeProfile{BotID: chief.BotID, Name: chief.Name, Role: chief.Role}
 	handled, out, isErr, _, err := cp.executeVCoderCloudTool(ctx, alice, chief.SessionID, prof, office.ToolVCoderTaskDispatch, dispArgs)
@@ -224,6 +261,46 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *
 		t.Fatalf("expected the employee to stay asleep while the task runs, model called %d times", n)
 	}
 
+	// The callback's status, summary and URL must never drive state directly.
+	handler := cp.Handler()
+	callback := func(user, secret string, ts time.Time, want int) {
+		t.Helper()
+		body, _ := json.Marshal(map[string]any{"event": "task.gate", "timestamp_ms": ts.UnixMilli(), "task": vcoder.CloudTask{OrgID: alice.OrgID, UserID: user, TaskID: "vct_order_99", Status: "completed", PRURL: "wrong"}})
+		mac := hmac.New(sha256.New, []byte(secret))
+		mac.Write(body)
+		r := httptest.NewRequest("POST", "/webhooks/vcoder", strings.NewReader(string(body)))
+		r.Header.Set("X-VCoder-Signature", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+		r.Header.Set("X-VCoder-Event", "task.gate")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, r)
+		if rec.Code != want {
+			t.Errorf("callback status %d want %d", rec.Code, want)
+		}
+	}
+	first := time.Now()
+	before := reads.Load()
+	callback("alice", "wrong", first, 401)
+	callback("alice", key, first.Add(-6*time.Minute), 401)
+	callback("bob", key, first, 204)
+	if reads.Load() != before {
+		t.Fatal("wrong user or untrusted callback triggered GET")
+	}
+	for i, label := range []string{"回答", "审批"} {
+		stage.Store(int32(i + 1))
+		callback("alice", key, time.Now(), 204)
+		callback("alice", key, first, 204)
+		cp.Agent.Tick(ctx, time.Now())
+		waitSessionIdle(t, cp, chief.SessionID)
+		if tk := vcoderTask(); tk.Status != "running" || !strings.Contains(tk.Result, label) || mockModel.calls.Load() != int32(i+1) {
+			t.Fatalf("gate %s calls=%d task=%+v", label, mockModel.calls.Load(), tk)
+		}
+	}
+	stage.Store(0)
+	callback("alice", key, first, 204)
+	if tk := vcoderTask(); tk.Status != "running" || tk.Result != "" {
+		t.Fatal("outdated gate after resume")
+	}
+	// Drop the terminal callback.
 	// Task finishes in vcoder-cloud -> next tick finishes the background task and
 	// delivers a task_done inbox item that wakes the employee.
 	taskDone.Store(true)
@@ -232,7 +309,7 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *
 	if tk.Status != "done" || !strings.Contains(tk.Result, "https://github.com/curu-labs/order-svc/pull/42") {
 		t.Fatalf("expected vcoder task done with PR link, got %+v", tk)
 	}
-	waitFor(t, "employee woken by task_done", func() bool { return mockModel.calls.Load() > 0 })
+	waitFor(t, "employee woken by task_done", func() bool { return mockModel.calls.Load() == 3 })
 	waitSessionIdle(t, cp, chief.SessionID)
 	events, err := st.ListEventsSince(ctx, chief.SessionID, 0)
 	if err != nil {
@@ -252,10 +329,25 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *
 
 	// A later tick must not report the same task again.
 	calls := mockModel.calls.Load()
+	callback("alice", key, first, 204)
 	cp.Agent.Tick(ctx, time.Now())
 	waitSessionIdle(t, cp, chief.SessionID)
 	if n := mockModel.calls.Load(); n != calls {
 		t.Fatalf("expected no duplicate task_done wakeup, model calls %d -> %d", calls, n)
+	}
+
+	stop, err := cp.Agent.TrackRemoteTask(ctx, chief.SessionID, taskKindVCoder, "to-stop", "cancel", time.Hour)
+	if err != nil || cp.Agent.CancelTask(ctx, stop) || stops.Load() != 1 {
+		t.Fatal("stop request incorrectly finalized")
+	}
+	if current, _ := st.GetTask(ctx, stop.Handle); !current.CancelRequested || current.Status != "running" {
+		t.Fatal("lost stop request")
+	}
+	stopped.Store(true)
+	cp.Agent.Tick(ctx, time.Now())
+	waitSessionIdle(t, cp, chief.SessionID)
+	if current, _ := st.GetTask(ctx, stop.Handle); current.CancelRequested || current.Status != "cancelled" {
+		t.Fatal("cancellation not confirmed")
 	}
 
 	// 4. Verify cross-tenant schedule overwrite IDOR protection (`P0` security regression guard)
