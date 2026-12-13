@@ -65,7 +65,11 @@ func (cp *ControlPlane) ensureForgeClient() *gitforge.Client {
 	return cp.Forge
 }
 
-func (cp *ControlPlane) resolveRunnerExecutor() gitforge.RunnerToolExecutor {
+type RunnerToolExecutor interface {
+	ExecuteTool(ctx context.Context, runnerID string, params protocol.ToolExecuteParams, onStream func(protocol.ToolStreamParams)) (protocol.ToolExecuteResult, error)
+}
+
+func (cp *ControlPlane) resolveRunnerExecutor() RunnerToolExecutor {
 	if cp.RunnerExec != nil {
 		return cp.RunnerExec
 	}
@@ -273,59 +277,6 @@ func (cp *ControlPlane) PrepareBotCloudTool(
 		}
 		return true, policy.VerdictAsk, fmt.Sprintf("向 %s#%d 发布代码评审结论（%s）", p.Repo, p.PRNumber, event), preview, nil
 
-	case office.ToolSWEProposePR:
-		var p struct {
-			ConnectionID  string `json:"connection_id"`
-			Repo          string `json:"repo"`
-			BaseBranch    string `json:"base_branch"`
-			BranchName    string `json:"branch_name"`
-			CommitMessage string `json:"commit_message"`
-			Title         string `json:"title"`
-			Body          string `json:"body"`
-		}
-		if jerr := json.Unmarshal(rawArgs, &p); jerr != nil {
-			return true, "", "", nil, fmt.Errorf("invalid swe_propose_pr arguments: %w", jerr)
-		}
-		if _, _, rerr := gitforge.ValidateRepoSlug(p.Repo); rerr != nil {
-			return true, "", "", nil, rerr
-		}
-		if strings.TrimSpace(p.Title) == "" {
-			return true, "", "", nil, errors.New("PR title is required")
-		}
-		normBranch, berr := gitforge.NormalizeSWEBranch(p.BranchName, prof.BotID)
-		if berr != nil {
-			return true, "", "", nil, berr
-		}
-		conn, ferr := apps.LookupGrantedForgeConnection(ctx, caller, prof.BotID, p.ConnectionID)
-		if ferr != nil {
-			return true, "", "", nil, ferr
-		}
-		summary, cerr := gitforge.CollectWorkspaceChanges(ctx, cp.resolveRunnerExecutor(), runnerID, sessionID, false)
-		if cerr != nil {
-			return true, "", "", nil, cerr
-		}
-		baseBranch := strings.TrimSpace(p.BaseBranch)
-		if baseBranch == "" {
-			baseBranch = "main"
-		}
-		preview := map[string]any{
-			"kind":            "swe_propose_pr",
-			"connection_name": conn.Name,
-			"forge_kind":      conn.Kind,
-			"repo":            p.Repo,
-			"base_branch":     baseBranch,
-			"branch_name":     normBranch,
-			"title":           p.Title,
-			"changed_files":   summary.ChangedFiles,
-			"deleted_files":   summary.DeletedFiles,
-			"sensitive_files": summary.SensitiveFiles,
-			"diff_preview":    summary.DiffPreview,
-		}
-		askReason := fmt.Sprintf("确认改动 Diff 后由控制面盲注凭据推送分支 %s 并向 %s 发起 PR", normBranch, p.Repo)
-		if len(summary.SensitiveFiles) > 0 {
-			askReason = fmt.Sprintf("⚠️ 检测到敏感路径变更 (%s)；请仔细核对后决定是否推送 %s 并创建 PR", strings.Join(summary.SensitiveFiles, ", "), normBranch)
-		}
-		return true, policy.VerdictAsk, askReason, preview, nil
 	}
 
 	if strings.HasPrefix(toolName, "mcp__") {
@@ -550,57 +501,6 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 		}
 		return fmt.Sprintf("Published PR review to %s#%d: %s", p.Repo, p.PRNumber, reviewURL), false, false, nil
 
-	case office.ToolSWEProposePR:
-		var p struct {
-			ConnectionID  string `json:"connection_id"`
-			Repo          string `json:"repo"`
-			BaseBranch    string `json:"base_branch"`
-			BranchName    string `json:"branch_name"`
-			CommitMessage string `json:"commit_message"`
-			Title         string `json:"title"`
-			Body          string `json:"body"`
-		}
-		if err := json.Unmarshal(rawArgs, &p); err != nil {
-			return "", true, false, err
-		}
-		normBranch, err := gitforge.NormalizeSWEBranch(p.BranchName, prof.BotID)
-		if err != nil {
-			return "", true, false, err
-		}
-		summary, err := gitforge.CollectWorkspaceChanges(ctx, cp.resolveRunnerExecutor(), runnerID, sessionID, true)
-		if err != nil {
-			return "", true, false, err
-		}
-		var pubRes gitforge.PublishPRResult
-		err = apps.WithGrantedForgeSecret(ctx, caller, prof.BotID, p.ConnectionID, func(conn ecosystem.AppConnection, secret string) error {
-			var perr error
-			pubRes, perr = forge.PublishBranchAndCreatePR(ctx, conn, secret, gitforge.PublishPRInput{
-				Repo:          p.Repo,
-				BaseBranch:    p.BaseBranch,
-				BranchName:    normBranch,
-				CommitMessage: p.CommitMessage,
-				Title:         p.Title,
-				Body:          p.Body,
-				Files:         summary.Mutations,
-			})
-			return perr
-		})
-		if err != nil {
-			return "", true, false, err
-		}
-		if bots := cp.ensureBotStore(); bots != nil && pubRes.HTMLURL != "" {
-			_, _ = bots.UpsertDeliverable(ctx, caller, bot.UpsertDeliverableInput{
-				BotID:     prof.BotID,
-				SessionID: sessionID,
-				Kind:      "pr",
-				Name:      fmt.Sprintf("%s#%d %s", p.Repo, pubRes.PRNumber, p.Title),
-				TargetRef: pubRes.HTMLURL,
-				Note:      fmt.Sprintf("分支 %s (%s)", pubRes.BranchName, pubRes.CommitSHA),
-			})
-		}
-		resJSON, _ := json.MarshalIndent(pubRes, "", "  ")
-		return fmt.Sprintf("Successfully pushed branch %s (commit %s) and opened PR #%d: %s\n%s",
-			pubRes.BranchName, pubRes.CommitSHA, pubRes.PRNumber, pubRes.HTMLURL, string(resJSON)), false, false, nil
 	}
 
 	if strings.HasPrefix(toolName, "mcp__") {

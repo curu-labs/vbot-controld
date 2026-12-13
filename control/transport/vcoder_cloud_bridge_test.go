@@ -41,12 +41,12 @@ type noopOfficeLLM struct {
 	calls atomic.Int32
 }
 
-func (m *noopOfficeLLM) StreamTurn(_ context.Context, _ llm.StreamRequest, _ llm.StreamCallbacks) (llm.StreamResult, error) {
+func (m *noopOfficeLLM) StreamTurn(_ context.Context, req llm.StreamRequest, _ llm.StreamCallbacks) (llm.StreamResult, error) {
 	m.calls.Add(1)
-	return llm.StreamResult{
-		Text:       "已在 VCoder Cloud 完成修复并整理汇报。",
-		StopReason: "end_turn",
-	}, nil
+	if _, pr, ok := strings.Cut(m3LastUserText(req), "PR：https://"); ok {
+		return sendStep("已完成，PR https://" + strings.SplitN(pr, "\n", 2)[0])(req)
+	}
+	return sleepStep()(req)
 }
 
 func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *testing.T) {
@@ -309,7 +309,7 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *
 	if tk.Status != "done" || !strings.Contains(tk.Result, "https://github.com/curu-labs/order-svc/pull/42") {
 		t.Fatalf("expected vcoder task done with PR link, got %+v", tk)
 	}
-	waitFor(t, "employee woken by task_done", func() bool { return mockModel.calls.Load() == 3 })
+	waitFor(t, "employee woken by task_done", func() bool { return mockModel.calls.Load() == 4 })
 	waitSessionIdle(t, cp, chief.SessionID)
 	events, err := st.ListEventsSince(ctx, chief.SessionID, 0)
 	if err != nil {
@@ -336,6 +336,9 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *
 		t.Fatalf("expected no duplicate task_done wakeup, model calls %d -> %d", calls, n)
 	}
 
+	if messages := sentToUser(t, cp, chief.SessionID); len(messages) != 1 || !strings.Contains(messages[0], "/pull/42") {
+		t.Fatalf("final reports %+v", messages)
+	}
 	stop, err := cp.Agent.TrackRemoteTask(ctx, chief.SessionID, taskKindVCoder, "to-stop", "cancel", time.Hour)
 	if err != nil || cp.Agent.CancelTask(ctx, stop) || stops.Load() != 1 {
 		t.Fatal("stop request incorrectly finalized")

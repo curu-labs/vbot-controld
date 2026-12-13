@@ -78,7 +78,7 @@ type ControlPlane struct {
 	HubMCPDir             string
 	FeishuHTTPClient      *http.Client
 	BrowserExecutor       func(ctx context.Context, runnerID, op string, rawArgs json.RawMessage) (string, error)
-	RunnerExec            gitforge.RunnerToolExecutor
+	RunnerExec            RunnerToolExecutor
 	AllowPrivateEndpoints bool
 	EnableAutoOnboarding  bool
 	vault                 *vault.Vault

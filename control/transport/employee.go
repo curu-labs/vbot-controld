@@ -79,8 +79,8 @@ func (cp *ControlPlane) Employee(ctx context.Context, s agent.Session) (agent.Em
 	}
 
 	rules := policy.Rules{AllowRules: prof.AllowRules, RequireRules: prof.RequireRules}
-	if offered[office.ToolSWEProposePR] {
-		rules.ProtectedPushReason = "direct git push to protected branch or force-push is forbidden; use swe_propose_pr for controlled branch PR publishing"
+	if offered[office.ToolVCoderTaskDispatch] {
+		rules.ProtectedPushReason = "禁止向保护分支推送或强制推送，请通过 vcoder_task_dispatch 委托研发任务。"
 	}
 	emp := agent.Employee{
 		BotID:        b.BotID,
@@ -144,7 +144,7 @@ var readOnlyCloudTools = map[string]bool{
 }
 
 var alwaysConfirmTools = map[string]bool{
-	office.ToolSWEProposePR: true, office.ToolPRComment: true, office.ToolRequestTakeover: true, office.ToolScheduleCreate: true,
+	office.ToolPRComment: true, office.ToolRequestTakeover: true, office.ToolScheduleCreate: true,
 }
 
 func (cp *ControlPlane) cloudTool(spec llm.ToolSpec, prof office.BotRuntimeProfile) agent.Tool {

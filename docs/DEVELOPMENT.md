@@ -126,7 +126,7 @@
 | :--- | :--- | :--- | :--- |
 | **M1：基础骨架迁入与桌面端云闭环** | **已完成** | 迁入 `crates/*`、`specs/agent-rpc`、`cloud/`（原 `agent-core` 底座）、`apps/desktop-web` 并打通 `packages/{core-contracts,shared,ui}` 单向同步；闭合 `last_seq` 历史快照与实时流衔接；内置滑动窗口 `StuckDetector` 与陈旧 `Observation` 掩码 | `cargo test --workspace`、Tauri `tauri-shell,custom-protocol` 检查、`go test -race ./...`（含真 Runner E2E）与前端构建全绿 |
 | **M2：持久 Machine 与 AI 同事自治闭环** | **已完成** | 落地持久云电脑 `/workspace` 休眠唤醒（`StopSandbox`/`StartSandbox` + `EnsureUserMachine` + 后台进程豁免）；云端落地 `bots`、双层记忆（`user_facts` + `bot_memories`）、全局 `pending.list`（含 `allow_with_patch` 微调放行）、`schedules + wait_for + no_update`；桌面端重构为 `BotRosterSidebar`、`PendingInboxModal`、`BotCreatorModal` 与 `BotDetailDrawer` | 云端 Bot 可按 cron 或 `process_exit` 自唤醒执行，无变化调用 `no_update` 静默结束；高危正则或外部污点态（`tainted`）自动挂起进入待办收件箱，桌面端支持在线修改命令参数后一键续跑 |
-| **M3：原生 SWE / PR Review 角色落地** | **已完成** | 落地多用户 AES-256-GCM 凭据仓与防 SSRF 的 Streamable HTTP MCP；基于受限 Worktree + `fs.read_raw` + 单卡 Diff/敏感路径审批实现控制面盲注凭据推送 `swe/*` 分支提 PR（`swe_propose_pr`）及 `pr_fetch` / `pr_comment` 审查闭环 | 零外部 OpenHands 依赖、沙箱内零明文 Token，端到端跑通“PR 只读拉取与评审”及“改代码 → 敏感工作流路径高亮 → 在线微调分支/标题后自动建 `swe/*` 分支提 PR” |
+| **M3 研发与评审** | **已完成** | 办公侧负责 GitForge 查询和轻量评审。仓库写入、分支发布和 PR 创建由 vcoder-cloud 在独立工作树执行 | 办公工具白名单、授权撤销、编程派单回调和审批回归 |
 | **M4：跨 Bot 协作、飞书入口与浏览器伴生** | **已完成** | 落地 SQL 持久化防环 `send_message / handoff` 与桌面一键 `bot.handoff_fork`；飞书私聊绑定与双向幂等审批卡片同步；集成 `vm-browserd`（CDP 快照）、`provisionerd`（容器供给）与 `request_takeover` 云桌面人工接管续跑 | 首席 Bot 可跨 Pod 安全问询与移交专职同事；飞书与桌面端审批状态实时互相同步且防双批；遇网页登录/人机验证自动挂起请求人工接管，交还桌面后自动续跑 |
 | **M5：实战体验与高并发无人值守护栏精炼** | **已完成** | 闭合两份前置调研/设计文档中的实战留存细节与 1000+ 并发机制：复用 `bot-lite` 多桌面守护与 `repo_list / pr_list`、Deliverables 独立交付物视图、从对话提炼 Routine + Dry Run 试跑、单 Bot Token 账单与日预算熔断、兼容 `vcoderbot.grok/1` 的 `BotSpec` JSON 导入导出、前端密钥粘贴防呆与 `tainted` 审批横幅、`send_message` 零协程/零槽位检查点化、`now` 级紧急插话 `step_cut` 流式切断 + 1s 前台命令礼让、Pending 24h TTL 清理与飞书提问卡片同步 | 单用户并发槽位上限为 1 时跨同事 `send_message` 仍零阻塞跑通；`now` 插话实时切断保留半截输出；单 Bot 日预算超限自动熔断；导入岗位包例行任务默认暂停待试跑 |
 | **M6：双源仓纯化减负与 `bot-lite` 全量能力收口** | **已完成** | 将原 `VCoder` 仓纯化为 100% 纯 TypeScript 的 `CLI + VSCode 插件 + 共享 UI 上游源`（`ed36a928`）；将 `bot-lite` 剩余全部 7 项实用能力（云端技能库、8 应用目录与 OAuth/设备码、岗位市场与 `XXXX-XXXX` 分享码、飞书扫码建应用与外出模式、PR 评审线程复查关闭、工作区上传与安全交付物预览、用户 BYOK 自定义模型与平台管理）完整合入 `vbot` | `VCoder` 纯 TS 构建/403 单测全绿；`vbot` `check:ui-sync`、前端构建、Rust 全工作区单测与 Go `-race` 全包测试（含 M6 7 项端到端测试）全绿，`bot-lite` 具备随时归档/移除条件 |
@@ -139,7 +139,7 @@
 
 | 编号 | 模块归属 | 来源依据 | 闭合内容与落地状态 | 代码落点 |
 | :--- | :--- | :--- | :--- | :--- |
-| **G1** | **交付物一等公民化（Deliverables）** | 调研报告 §3.2-5 / 融合方案 §3.5 | **已完成**：`deliver_file` 防越界路径登记 + `swe_propose_pr` 自动沉淀 PR 交付物，抽屉「产物·账单」独立展示 | `cloud/internal/bot/m5_features.go`、`BotDetailDrawer.tsx` |
+| **G1** | **交付物一等公民化（Deliverables）** | 调研报告 §3.2-5 / 融合方案 §3.5 | **已完成**：`deliver_file` 防越界路径登记 + 派单完成后登记 PR 交付物，抽屉「产物·账单」独立展示 | `control/bot/m5_features.go`、`BotDetailDrawer.tsx` |
 | **G2** | **渐进式自治漏斗（提炼 + Dry Run）** | 调研报告 §3.2-4 | **已完成**：支持 `schedule_create` 审批创建、从最近对话一键提炼草稿及 `bot.schedules.run_now` 立即试跑 | `cloud/internal/server/bot_rpc.go`、`BotDetailDrawer.tsx` |
 | **G3** | **单 Bot 账单透明化与日预算熔断** | 调研报告 §3.3-9 / 融合方案 §3.5 | **已完成**：按日累计单 Bot 输入输出 Token 与轮次，支持设置每日 Token 上限自动熔断保护 | `cloud/internal/bot/m5_features.go`、`cloud/internal/loop/engine.go` |
 | **G4** | **纯声明式 `BotSpec` 导入导出** | 调研报告 §3.3-10 / 融合方案 §3.5 | **已完成**：兼容 `vcoderbot.grok/1` 格式导出/导入（含 2MB 守卫，导入例行任务默认暂停待试跑） | `cloud/internal/bot/m5_features.go`、`BotCreatorModal.tsx` |
