@@ -246,7 +246,7 @@ func (s *Store) NoteFailure(ctx context.Context, sessionID, owner string, maxFai
 func (s *Store) ClearResume(ctx context.Context, sessionID, owner string) error {
 	_, err := s.exec(ctx, `UPDATE agent_sessions SET resume_at_ms = CASE WHEN EXISTS(
         SELECT 1 FROM agent_actions a WHERE a.session_id=agent_sessions.session_id AND a.status='approved')
-        THEN ? ELSE 0 END, fail_count = 0 WHERE session_id = ? AND loop_owner = ?`, nowMs(), sessionID, owner)
+        THEN CAST(? AS BIGINT) ELSE 0 END, fail_count = 0 WHERE session_id = ? AND loop_owner = ?`, nowMs(), sessionID, owner)
 	return err
 }
 
@@ -282,7 +282,7 @@ func (s *Store) RequestResume(ctx context.Context, sessionID string) error {
 // ResetBackoff gives the session a fresh attempt (new human input): it clears
 // the failure count and makes a pending resume due now.
 func (s *Store) ResetBackoff(ctx context.Context, sessionID string) error {
-	_, err := s.exec(ctx, `UPDATE agent_sessions SET fail_count = 0, resume_at_ms = CASE WHEN resume_at_ms > 0 THEN ? ELSE 0 END WHERE session_id = ?`, nowMs(), sessionID)
+	_, err := s.exec(ctx, `UPDATE agent_sessions SET fail_count = 0, resume_at_ms = CASE WHEN resume_at_ms > 0 THEN CAST(? AS BIGINT) ELSE 0 END WHERE session_id = ?`, nowMs(), sessionID)
 	return err
 }
 

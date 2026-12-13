@@ -79,6 +79,20 @@ func TestAccountAdmission(t *testing.T) {
 				t.Fatal("expired lease revived", err)
 			}
 
+			// Millisecond values in a CASE expression must not be inferred as int4.
+			if err := one.RequestResume(ctx, owners[1]); err != nil {
+				t.Fatal(err)
+			}
+			if err := one.ResetBackoff(ctx, owners[1]); err != nil {
+				t.Fatal(err)
+			}
+			if err := one.ClearResume(ctx, owners[1], "owner"); err != nil {
+				t.Fatal(err)
+			}
+			var resume int64
+			if err := db.QueryRow("SELECT resume_at_ms FROM agent_sessions WHERE session_id=$1", owners[1]).Scan(&resume); err != nil || resume != 0 {
+				t.Fatalf("loop would be woken repeatedly %d: %v", resume, err)
+			}
 			limits := quota.Limits{PerOrg: 100, PerUser: 60}
 			now := time.Unix(1800000000, 0)
 			var reservations []quota.Reservation
