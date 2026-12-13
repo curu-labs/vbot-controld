@@ -157,7 +157,6 @@ func (cp *ControlPlane) createBotWithPrimarySession(ctx context.Context, caller 
 		OrgID:    caller.OrgID,
 		UserID:   caller.UserID,
 		RunnerID: runnerID,
-		Model:    in.Model,
 	})
 	if err != nil {
 		return bot.Bot{}, err
@@ -245,11 +244,9 @@ func (cp *ControlPlane) handleBotRPC(ctx context.Context, caller tenant.Principa
 		if err := json.Unmarshal(params, &in); err != nil {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: err.Error()}, true
 		}
-		model, rpcErr := cp.platformModel(ctx, caller, in.Model)
-		if rpcErr != nil {
-			return nil, rpcErr, true
+		if e := rejectBotModel(params); e != nil {
+			return nil, e, true
 		}
-		in.Model = model
 		created, err := cp.createBotWithPrimarySession(ctx, caller, in)
 		if err != nil {
 			return nil, mapDomainError(err), true
@@ -299,12 +296,8 @@ func (cp *ControlPlane) handleBotRPC(ctx context.Context, caller tenant.Principa
 		if err := json.Unmarshal(params, &in); err != nil || in.BotID == "" {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "invalid bot.update"}, true
 		}
-		if in.Model != nil {
-			model, rpcErr := cp.platformModel(ctx, caller, *in.Model)
-			if rpcErr != nil {
-				return nil, rpcErr, true
-			}
-			in.Model = &model
+		if e := rejectBotModel(params); e != nil {
+			return nil, e, true
 		}
 		if in.RunnerID != nil {
 			current, err := st.GetBot(ctx, caller, in.BotID)
@@ -322,9 +315,6 @@ func (cp *ControlPlane) handleBotRPC(ctx context.Context, caller tenant.Principa
 		updated, err := st.UpdateBot(ctx, caller, in)
 		if err != nil {
 			return nil, mapDomainError(err), true
-		}
-		if in.Model != nil {
-			_ = cp.Agent.Store().SetModel(ctx, updated.SessionID, strings.TrimSpace(*in.Model))
 		}
 		return updated, nil, true
 
@@ -594,8 +584,8 @@ func (cp *ControlPlane) handleBotRPC(ctx context.Context, caller tenant.Principa
 			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "bot store unavailable"}, true
 		}
 		var p struct {
-			RawJSON      string `json:"raw_json"`
-			Model        string `json:"model"`
+			RawJSON string `json:"raw_json"`
+
 			RunnerID     string `json:"runner_id"`
 			IncludeChats *bool  `json:"include_chats"`
 		}
@@ -607,7 +597,7 @@ func (cp *ControlPlane) handleBotRPC(ctx context.Context, caller tenant.Principa
 			return nil, mapDomainError(err), true
 		}
 		includeChats := p.IncludeChats == nil || *p.IncludeChats
-		created, err := cp.importBotPackage(ctx, caller, pkg, p.Model, p.RunnerID, includeChats)
+		created, err := cp.importBotPackage(ctx, caller, pkg, p.RunnerID, includeChats)
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}

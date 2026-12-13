@@ -37,16 +37,16 @@ var reservedBotNames = map[string]bool{
 }
 
 type Bot struct {
-	BotID           string   `json:"bot_id"`
-	OrgID           string   `json:"org_id"`
-	UserID          string   `json:"user_id"`
-	SessionID       string   `json:"session_id"`
-	Name            string   `json:"name"`
-	Avatar          string   `json:"avatar"`
-	Role            string   `json:"role"`
-	FirstSkill      string   `json:"first_skill,omitempty"`
-	Instructions    string   `json:"instructions"`
-	Model           string   `json:"model"`
+	BotID        string `json:"bot_id"`
+	OrgID        string `json:"org_id"`
+	UserID       string `json:"user_id"`
+	SessionID    string `json:"session_id"`
+	Name         string `json:"name"`
+	Avatar       string `json:"avatar"`
+	Role         string `json:"role"`
+	FirstSkill   string `json:"first_skill,omitempty"`
+	Instructions string `json:"instructions"`
+
 	RunnerID        string   `json:"runner_id"`
 	ToolsAllowlist  []string `json:"tools_allowlist"`
 	RequireRules    []string `json:"require_rules"`
@@ -66,13 +66,13 @@ type Bot struct {
 }
 
 type CreateBotInput struct {
-	TemplateID     string   `json:"template_id,omitempty"`
-	Name           string   `json:"name"`
-	Avatar         string   `json:"avatar"`
-	Role           string   `json:"role"`
-	FirstSkill     string   `json:"first_skill,omitempty"`
-	Instructions   string   `json:"instructions"`
-	Model          string   `json:"model"`
+	TemplateID   string `json:"template_id,omitempty"`
+	Name         string `json:"name"`
+	Avatar       string `json:"avatar"`
+	Role         string `json:"role"`
+	FirstSkill   string `json:"first_skill,omitempty"`
+	Instructions string `json:"instructions"`
+
 	RunnerID       string   `json:"runner_id"`
 	ToolsAllowlist []string `json:"tools_allowlist"`
 	RequireRules   []string `json:"require_rules"`
@@ -81,11 +81,11 @@ type CreateBotInput struct {
 }
 
 type UpdateBotInput struct {
-	BotID          string    `json:"bot_id"`
-	Name           *string   `json:"name,omitempty"`
-	Avatar         *string   `json:"avatar,omitempty"`
-	Instructions   *string   `json:"instructions,omitempty"`
-	Model          *string   `json:"model,omitempty"`
+	BotID        string  `json:"bot_id"`
+	Name         *string `json:"name,omitempty"`
+	Avatar       *string `json:"avatar,omitempty"`
+	Instructions *string `json:"instructions,omitempty"`
+
 	RunnerID       *string   `json:"runner_id,omitempty"`
 	ToolsAllowlist *[]string `json:"tools_allowlist,omitempty"`
 	RequireRules   *[]string `json:"require_rules,omitempty"`
@@ -259,11 +259,11 @@ func (s *SQLStore) CreateBot(ctx context.Context, caller tenant.Principal, sessi
 
 	_, err = tx.ExecContext(
 		ctx,
-		s.rebind(`INSERT INTO bots (bot_id, org_id, user_id, session_id, name, avatar, role, first_skill, instructions, model, runner_id, tools_json, require_rules_json, allow_rules_json, is_primary, last_finished_seq, last_quiet_seq, created_at_ms, updated_at_ms)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`),
+		s.rebind(`INSERT INTO bots (bot_id, org_id, user_id, session_id, name, avatar, role, first_skill, instructions, runner_id, tools_json, require_rules_json, allow_rules_json, is_primary, last_finished_seq, last_quiet_seq, created_at_ms, updated_at_ms)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`),
 		botID, caller.OrgID, caller.UserID, sessionID,
 		strings.TrimSpace(in.Name), avatar, role, firstSkill, strings.TrimSpace(in.Instructions),
-		strings.TrimSpace(in.Model), strings.TrimSpace(in.RunnerID),
+		strings.TrimSpace(in.RunnerID),
 		string(toolsJSON), string(reqJSON), string(allowJSON), primInt,
 		nowMs, nowMs,
 	)
@@ -275,16 +275,16 @@ func (s *SQLStore) CreateBot(ctx context.Context, caller tenant.Principal, sessi
 	}
 
 	return Bot{
-		BotID:          botID,
-		OrgID:          caller.OrgID,
-		UserID:         caller.UserID,
-		SessionID:      sessionID,
-		Name:           strings.TrimSpace(in.Name),
-		Avatar:         avatar,
-		Role:           role,
-		FirstSkill:     firstSkill,
-		Instructions:   strings.TrimSpace(in.Instructions),
-		Model:          strings.TrimSpace(in.Model),
+		BotID:        botID,
+		OrgID:        caller.OrgID,
+		UserID:       caller.UserID,
+		SessionID:    sessionID,
+		Name:         strings.TrimSpace(in.Name),
+		Avatar:       avatar,
+		Role:         role,
+		FirstSkill:   firstSkill,
+		Instructions: strings.TrimSpace(in.Instructions),
+
 		RunnerID:       strings.TrimSpace(in.RunnerID),
 		ToolsAllowlist: nonNilStrings(in.ToolsAllowlist),
 		RequireRules:   nonNilStrings(in.RequireRules),
@@ -298,7 +298,7 @@ func (s *SQLStore) CreateBot(ctx context.Context, caller tenant.Principal, sessi
 func (s *SQLStore) GetBot(ctx context.Context, caller tenant.Principal, botID string) (Bot, error) {
 	row := s.db.QueryRowContext(
 		ctx,
-		s.rebind(`SELECT bot_id, org_id, user_id, session_id, name, avatar, role, first_skill, instructions, model, runner_id, tools_json, require_rules_json, allow_rules_json, is_primary, last_finished_seq, last_quiet_seq, created_at_ms, updated_at_ms FROM bots WHERE bot_id = ?`),
+		s.rebind(`SELECT bot_id, org_id, user_id, session_id, name, avatar, role, first_skill, instructions, runner_id, tools_json, require_rules_json, allow_rules_json, is_primary, last_finished_seq, last_quiet_seq, created_at_ms, updated_at_ms FROM bots WHERE bot_id = ?`),
 		botID,
 	)
 	b, err := scanBotRow(row)
@@ -317,7 +317,7 @@ func (s *SQLStore) GetBot(ctx context.Context, caller tenant.Principal, botID st
 func (s *SQLStore) GetBotBySession(ctx context.Context, sessionID string) (Bot, bool, error) {
 	row := s.db.QueryRowContext(
 		ctx,
-		s.rebind(`SELECT bot_id, org_id, user_id, session_id, name, avatar, role, first_skill, instructions, model, runner_id, tools_json, require_rules_json, allow_rules_json, is_primary, last_finished_seq, last_quiet_seq, created_at_ms, updated_at_ms FROM bots WHERE session_id = ?`),
+		s.rebind(`SELECT bot_id, org_id, user_id, session_id, name, avatar, role, first_skill, instructions, runner_id, tools_json, require_rules_json, allow_rules_json, is_primary, last_finished_seq, last_quiet_seq, created_at_ms, updated_at_ms FROM bots WHERE session_id = ?`),
 		sessionID,
 	)
 	b, err := scanBotRow(row)
@@ -328,16 +328,6 @@ func (s *SQLStore) GetBotBySession(ctx context.Context, sessionID string) (Bot, 
 		return Bot{}, false, err
 	}
 	return b, true, nil
-}
-
-func (s *SQLStore) UpdateBotModelBySession(ctx context.Context, caller tenant.Principal, sessionID, model string) error {
-	nowMs := time.Now().UnixMilli()
-	_, err := s.db.ExecContext(
-		ctx,
-		s.rebind(`UPDATE bots SET model = ?, updated_at_ms = ? WHERE session_id = ? AND org_id = ? AND user_id = ?`),
-		strings.TrimSpace(model), nowMs, strings.TrimSpace(sessionID), caller.OrgID, caller.UserID,
-	)
-	return err
 }
 
 // SetFirstSkill sets `first_skill` on a newly imported Bot if the target skill is visible to `caller`.
@@ -403,7 +393,7 @@ func (s *SQLStore) ClearFirstSkillBySession(ctx context.Context, sessionID strin
 func (s *SQLStore) ListBots(ctx context.Context, caller tenant.Principal) ([]Bot, error) {
 	rows, err := s.db.QueryContext(
 		ctx,
-		s.rebind(`SELECT bot_id, org_id, user_id, session_id, name, avatar, role, first_skill, instructions, model, runner_id, tools_json, require_rules_json, allow_rules_json, is_primary, last_finished_seq, last_quiet_seq, created_at_ms, updated_at_ms FROM bots WHERE org_id = ? AND user_id = ? ORDER BY is_primary DESC, created_at_ms ASC`),
+		s.rebind(`SELECT bot_id, org_id, user_id, session_id, name, avatar, role, first_skill, instructions, runner_id, tools_json, require_rules_json, allow_rules_json, is_primary, last_finished_seq, last_quiet_seq, created_at_ms, updated_at_ms FROM bots WHERE org_id = ? AND user_id = ? ORDER BY is_primary DESC, created_at_ms ASC`),
 		caller.OrgID, caller.UserID,
 	)
 	if err != nil {
@@ -441,9 +431,6 @@ func (s *SQLStore) UpdateBot(ctx context.Context, caller tenant.Principal, in Up
 	}
 	if in.Instructions != nil {
 		cur.Instructions = strings.TrimSpace(*in.Instructions)
-	}
-	if in.Model != nil {
-		cur.Model = strings.TrimSpace(*in.Model)
 	}
 	if in.RunnerID != nil {
 		cur.RunnerID = strings.TrimSpace(*in.RunnerID)
@@ -488,8 +475,8 @@ func (s *SQLStore) UpdateBot(ctx context.Context, caller tenant.Principal, in Up
 
 	if _, err := tx.ExecContext(
 		ctx,
-		s.rebind(`UPDATE bots SET name = ?, avatar = ?, instructions = ?, model = ?, runner_id = COALESCE(?, runner_id), tools_json = ?, require_rules_json = ?, allow_rules_json = ?, is_primary = ?, updated_at_ms = ? WHERE bot_id = ?`),
-		cur.Name, cur.Avatar, cur.Instructions, cur.Model, in.RunnerID,
+		s.rebind(`UPDATE bots SET name = ?, avatar = ?, instructions = ?, runner_id = COALESCE(?, runner_id), tools_json = ?, require_rules_json = ?, allow_rules_json = ?, is_primary = ?, updated_at_ms = ? WHERE bot_id = ?`),
+		cur.Name, cur.Avatar, cur.Instructions, in.RunnerID,
 		string(toolsJSON), string(reqJSON), string(allowJSON), primInt, cur.UpdatedAtMs, cur.BotID,
 	); err != nil {
 		return Bot{}, err
@@ -781,7 +768,7 @@ func scanBotRow(r rowScanner) (Bot, error) {
 	err := r.Scan(
 		&b.BotID, &b.OrgID, &b.UserID, &b.SessionID,
 		&b.Name, &b.Avatar, &b.Role, &b.FirstSkill, &b.Instructions,
-		&b.Model, &b.RunnerID,
+		&b.RunnerID,
 		&toolsRaw, &reqRaw, &allowRaw, &primInt,
 		&b.LastFinishedSeq, &b.LastQuietSeq,
 		&b.CreatedAtMs, &b.UpdatedAtMs,

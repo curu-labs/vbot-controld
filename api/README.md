@@ -367,3 +367,11 @@ export interface DeviceView {
 | `machine_woken` | 持久 | 云电脑状态徽标 | `{ runner_id: string }` |
 | `memory_changed` | 持久 | 记忆面板刷新 | `{ bot_id?: string, scope?: string }` |
 | `thinking_delta` / `thought` / `tool_started` / `tool_stream` / `tool_finished` / `model_retry` | 仅展开视图 | **主聊天视图忽略**；仅在用户打开“展开消息流”面板时实时展示 | 与 `session.stream` 明细条目一一对应 |
+
+### 模型用途与用量
+
+控制面为主循环、笔记整理、记忆整理分别选择 `main`、`compact`、`memory` 模型。平台主模型来自 `VBOT_DEFAULT_MODEL`，旧账户已保存且仍在目录内的默认模型继续生效。可用 `VBOT_COMPACT_MODEL` 和 `VBOT_MEMORY_MODEL` 指定平台目录内的模型，留空则跟随主模型。创建或更新员工时传入非空 `model` 会返回参数错误，旧库 Bot 和会话模型列保留但不参与路由。
+
+个人网关启用后，三种用途统一使用 `user.llm.save` 配置的 `default_model`。可选整数 `context_window` 以 Token 为单位，省略保留上次值，0 使用默认窗口。窗口预算按请求字节数估算，实际用量取网关返回值。缺少密钥或模型时，`llm_ready` 为 false。
+
+`user.usage.summary` 返回 `by_purpose`，每个 `cells` 元素增加 `purpose`。历史未分类调用标为 `legacy`。输入已含缓存读取，总量等于输入与输出之和。流中断时也会记录网关已回报的用量。

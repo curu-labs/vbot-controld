@@ -32,7 +32,7 @@ func (s *ScriptedProvider) StreamTurn(_ context.Context, req StreamRequest, cb S
 	if step != nil {
 		var err error
 		if res, err = step(req); err != nil {
-			return StreamResult{}, err
+			return StreamResult{Usage: res.Usage}, err
 		}
 	}
 	if res.Thinking != "" && cb.OnThinkingDelta != nil {

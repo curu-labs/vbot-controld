@@ -24,24 +24,26 @@ import (
 )
 
 type UserLLMConfig struct {
-	OrgID        string `json:"org_id"`
-	UserID       string `json:"user_id"`
-	ProviderKind string `json:"provider_kind"` // "anthropic" | "openai"
-	BaseURL      string `json:"base_url"`
-	HasAPIKey    bool   `json:"has_api_key"`
-	KeyMask      string `json:"key_mask,omitempty"`
-	DefaultModel string `json:"default_model"`
-	Enabled      bool   `json:"enabled"`
-	UpdatedAtMs  int64  `json:"updated_at_ms"`
-	apiKeyCipher string
+	ContextWindow int    `json:"context_window"`
+	OrgID         string `json:"org_id"`
+	UserID        string `json:"user_id"`
+	ProviderKind  string `json:"provider_kind"` // "anthropic" | "openai"
+	BaseURL       string `json:"base_url"`
+	HasAPIKey     bool   `json:"has_api_key"`
+	KeyMask       string `json:"key_mask,omitempty"`
+	DefaultModel  string `json:"default_model"`
+	Enabled       bool   `json:"enabled"`
+	UpdatedAtMs   int64  `json:"updated_at_ms"`
+	apiKeyCipher  string
 }
 
 type SaveUserLLMInput struct {
-	ProviderKind string  `json:"provider_kind"`
-	BaseURL      string  `json:"base_url"`
-	APIKey       *string `json:"api_key,omitempty"`
-	DefaultModel string  `json:"default_model"`
-	Enabled      *bool   `json:"enabled,omitempty"`
+	ContextWindow *int    `json:"context_window,omitempty"`
+	ProviderKind  string  `json:"provider_kind"`
+	BaseURL       string  `json:"base_url"`
+	APIKey        *string `json:"api_key,omitempty"`
+	DefaultModel  string  `json:"default_model"`
+	Enabled       *bool   `json:"enabled,omitempty"`
 }
 
 type AdminUserSummary struct {
@@ -62,12 +64,12 @@ func (s *AppStore) GetUserLLMConfig(ctx context.Context, caller tenant.Principal
 	var enInt int
 	err := s.db.QueryRowContext(
 		ctx,
-		s.rebind(`SELECT org_id, user_id, provider_kind, base_url, api_key_cipher, key_mask, default_model, enabled, updated_at_ms
+		s.rebind(`SELECT org_id, user_id, provider_kind, base_url, api_key_cipher, key_mask, default_model, enabled, updated_at_ms,context_window
 			FROM user_llm_configs WHERE org_id = ? AND user_id = ?`),
 		caller.OrgID, caller.UserID,
 	).Scan(
 		&cfg.OrgID, &cfg.UserID, &cfg.ProviderKind, &cfg.BaseURL,
-		&cfg.apiKeyCipher, &cfg.KeyMask, &cfg.DefaultModel, &enInt, &cfg.UpdatedAtMs,
+		&cfg.apiKeyCipher, &cfg.KeyMask, &cfg.DefaultModel, &enInt, &cfg.UpdatedAtMs, &cfg.ContextWindow,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return UserLLMConfig{
@@ -86,7 +88,16 @@ func (s *AppStore) GetUserLLMConfig(ctx context.Context, caller tenant.Principal
 }
 
 func (s *AppStore) SaveUserLLMConfig(ctx context.Context, caller tenant.Principal, in SaveUserLLMInput) (UserLLMConfig, error) {
-	cur, _ := s.GetUserLLMConfig(ctx, caller)
+	cur, err := s.GetUserLLMConfig(ctx, caller)
+	if err != nil {
+		return UserLLMConfig{}, err
+	}
+	if in.ContextWindow != nil {
+		if *in.ContextWindow < 0 || *in.ContextWindow > 2147483647 {
+			return UserLLMConfig{}, errors.New("invalid context_window")
+		}
+		cur.ContextWindow = *in.ContextWindow
+	}
 	kind := strings.ToLower(strings.TrimSpace(in.ProviderKind))
 	if kind != "openai" && kind != "anthropic" {
 		kind = "anthropic"
@@ -116,7 +127,7 @@ func (s *AppStore) SaveUserLLMConfig(ctx context.Context, caller tenant.Principa
 	enabled := cur.Enabled
 	if in.Enabled != nil {
 		enabled = *in.Enabled
-	} else if cipher != "" {
+	} else if in.APIKey != nil && cipher != "" {
 		enabled = true
 	}
 	enInt := 0
@@ -124,19 +135,20 @@ func (s *AppStore) SaveUserLLMConfig(ctx context.Context, caller tenant.Principa
 		enInt = 1
 	}
 	nowMs := time.Now().UnixMilli()
-	_, err := s.db.ExecContext(
+	_, err = s.db.ExecContext(
 		ctx,
-		s.rebind(`INSERT INTO user_llm_configs (org_id, user_id, provider_kind, base_url, api_key_cipher, key_mask, default_model, enabled, updated_at_ms)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		s.rebind(`INSERT INTO user_llm_configs (org_id, user_id, provider_kind, base_url, api_key_cipher, key_mask, default_model, enabled, updated_at_ms,context_window)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?,?)
 			ON CONFLICT (org_id, user_id) DO UPDATE SET
 				provider_kind = EXCLUDED.provider_kind,
 				base_url = EXCLUDED.base_url,
 				api_key_cipher = EXCLUDED.api_key_cipher,
 				key_mask = EXCLUDED.key_mask,
 				default_model = EXCLUDED.default_model,
+ context_window=EXCLUDED.context_window,
 				enabled = EXCLUDED.enabled,
 				updated_at_ms = EXCLUDED.updated_at_ms`),
-		caller.OrgID, caller.UserID, kind, baseURL, cipher, mask, strings.TrimSpace(in.DefaultModel), enInt, nowMs,
+		caller.OrgID, caller.UserID, kind, baseURL, cipher, mask, strings.TrimSpace(in.DefaultModel), enInt, nowMs, cur.ContextWindow,
 	)
 	if err != nil {
 		return UserLLMConfig{}, err
@@ -144,13 +156,10 @@ func (s *AppStore) SaveUserLLMConfig(ctx context.Context, caller tenant.Principa
 	return s.GetUserLLMConfig(ctx, caller)
 }
 
-func (s *AppStore) BuildUserLLMProvider(ctx context.Context, caller tenant.Principal) (llm.Provider, string) {
+func (s *AppStore) BuildUserLLMProvider(ctx context.Context, caller tenant.Principal) (llm.Provider, UserLLMConfig, error) {
 	cfg, apiKey, ok, err := s.ResolveUserLLMSecret(ctx, caller)
-	if err != nil {
-		return nil, ""
-	}
-	if !ok {
-		return nil, strings.TrimSpace(cfg.DefaultModel)
+	if err != nil || !ok {
+		return nil, cfg, err
 	}
 	if cfg.ProviderKind == "openai" {
 		base := cfg.BaseURL
@@ -159,7 +168,7 @@ func (s *AppStore) BuildUserLLMProvider(ctx context.Context, caller tenant.Princ
 		}
 		p := llm.NewOpenAI(base, apiKey)
 		p.Client = s.httpClient
-		return p, cfg.DefaultModel
+		return p, cfg, nil
 	}
 	base := cfg.BaseURL
 	if base == "" {
@@ -167,7 +176,7 @@ func (s *AppStore) BuildUserLLMProvider(ctx context.Context, caller tenant.Princ
 	}
 	p := llm.NewAnthropic(base, apiKey)
 	p.Client = s.httpClient
-	return p, cfg.DefaultModel
+	return p, cfg, nil
 }
 
 func (s *AppStore) ResolveUserLLMSecret(ctx context.Context, caller tenant.Principal) (UserLLMConfig, string, bool, error) {

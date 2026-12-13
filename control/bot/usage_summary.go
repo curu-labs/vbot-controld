@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
 )
@@ -20,6 +21,7 @@ const (
 var ErrInvalidUsageRange = errors.New("invalid usage query range or date")
 
 type RecordUsageCallInput struct {
+	Purpose         llm.Purpose
 	SessionID       string
 	Model           string
 	InputTokens     int
@@ -40,6 +42,7 @@ type UsageRow struct {
 }
 
 type UsageCell struct {
+	Purpose   string `json:"purpose"`
 	Bucket    string `json:"bucket"`
 	BotID     string `json:"bot_id"`
 	Model     string `json:"model"`
@@ -59,27 +62,36 @@ type UserUsageReport struct {
 	Totals          UsageRow    `json:"totals"`
 	ByTime          []UsageRow  `json:"by_time"`
 	ByModel         []UsageRow  `json:"by_model"`
+	ByPurpose       []UsageRow  `json:"by_purpose"`
 	ByBot           []UsageRow  `json:"by_bot"`
 	Cells           []UsageCell `json:"cells"`
 }
 
 // RecordSessionCallUsage writes both the fine-grained call log (`bot_usage_calls`) and the daily budget ledger (`bot_usage_daily`).
-func (s *SQLStore) RecordSessionCallUsage(ctx context.Context, in RecordUsageCallInput) {
-	if s == nil || strings.TrimSpace(in.SessionID) == "" {
-		return
+func (s *SQLStore) RecordSessionCallUsage(ctx context.Context, in RecordUsageCallInput) error {
+	if s == nil || in.SessionID == "" {
+		return errors.New("missing usage session")
+	}
+	if in.Purpose == "" {
+		in.Purpose = llm.PurposeMain
+	}
+	switch in.Purpose {
+	case llm.PurposeMain, llm.PurposeCompact, llm.PurposeMemory:
+	default:
+		return fmt.Errorf("unknown usage purpose %q", in.Purpose)
 	}
 	b, ok, err := s.GetBotBySession(ctx, in.SessionID)
-	if err != nil || !ok {
-		return
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("missing employee for session %s", in.SessionID)
 	}
 	now := in.Now
 	if now.IsZero() {
 		now = time.Now()
 	}
 	model := strings.TrimSpace(in.Model)
-	if model == "" {
-		model = strings.TrimSpace(b.Model)
-	}
 	if model == "" {
 		model = "default"
 	}
@@ -89,18 +101,24 @@ func (s *SQLStore) RecordSessionCallUsage(ctx context.Context, in RecordUsageCal
 	nowMs := now.UnixMilli()
 
 	callID := "uc_" + strings.ReplaceAll(uuid.NewString(), "-", "")
-	_, _ = s.db.ExecContext(
-		ctx,
-		s.rebind(`INSERT INTO bot_usage_calls (
-			call_id, org_id, user_id, bot_id, bot_name, model,
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	_, err = tx.ExecContext(ctx, s.rebind(`INSERT INTO bot_usage_calls (
+			call_id, org_id, user_id, bot_id, bot_name, model, purpose,
 			input_tokens, cache_read_tokens, output_tokens, created_at_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
-		callID, b.OrgID, b.UserID, b.BotID, b.Name, model,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+		callID, b.OrgID, b.UserID, b.BotID, b.Name, model, in.Purpose,
 		inTok, cacheTok, outTok, nowMs,
 	)
 
+	if err != nil {
+		return err
+	}
 	dk := dayKeyFor(now)
-	_, _ = s.db.ExecContext(
+	_, err = tx.ExecContext(
 		ctx,
 		s.rebind(`INSERT INTO bot_usage_daily (bot_id, day_key, org_id, user_id, input_tokens, output_tokens, turns_count, updated_at_ms)
 			VALUES (?, ?, ?, ?, ?, ?, 1, ?)
@@ -111,6 +129,10 @@ func (s *SQLStore) RecordSessionCallUsage(ctx context.Context, in RecordUsageCal
 				updated_at_ms = EXCLUDED.updated_at_ms`),
 		b.BotID, dk, b.OrgID, b.UserID, inTok, outTok, nowMs,
 	)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // ParseUsageWindow validates `range` (`24h` | `7d` | `30d` | `custom`), `from`/`to` (`YYYY-MM-DD`),
@@ -167,6 +189,7 @@ func (s *SQLStore) QueryUserUsage(ctx context.Context, caller tenant.Principal, 
 		SinceMs:         since.UnixMilli(),
 		ByTime:          []UsageRow{},
 		ByModel:         []UsageRow{},
+		ByPurpose:       []UsageRow{},
 		ByBot:           []UsageRow{},
 		Cells:           []UsageCell{},
 	}
@@ -175,7 +198,7 @@ func (s *SQLStore) QueryUserUsage(ctx context.Context, caller tenant.Principal, 
 	}
 
 	q := `SELECT u.bot_id, u.bot_name, COALESCE(b.bot_id, ''), COALESCE(b.name, ''),
-		u.model, u.input_tokens, u.cache_read_tokens, u.output_tokens, u.created_at_ms
+		u.model,u.purpose, u.input_tokens, u.cache_read_tokens, u.output_tokens, u.created_at_ms
 		FROM bot_usage_calls u
 		LEFT JOIN bots b ON b.bot_id = u.bot_id AND b.org_id = u.org_id AND b.user_id = u.user_id
 		WHERE u.org_id = ? AND u.user_id = ? AND u.created_at_ms >= ?`
@@ -199,18 +222,20 @@ func (s *SQLStore) QueryUserUsage(ctx context.Context, caller tenant.Principal, 
 
 	timeMap := make(map[string]*UsageRow)
 	modelMap := make(map[string]*UsageRow)
+	purposeMap := make(map[string]*UsageRow)
 	botMap := make(map[string]*UsageRow)
 	type cellKey struct {
-		bucket string
-		botID  string
-		model  string
+		purpose string
+		bucket  string
+		botID   string
+		model   string
 	}
 	cellMap := make(map[cellKey]*UsageCell)
 
 	for rows.Next() {
-		var uBotID, uBotName, liveBotID, liveBotName, model string
+		var uBotID, uBotName, liveBotID, liveBotName, model, purpose string
 		var inTok, cacheTok, outTok, createdMs int64
-		if err := rows.Scan(&uBotID, &uBotName, &liveBotID, &liveBotName, &model, &inTok, &cacheTok, &outTok, &createdMs); err != nil {
+		if err := rows.Scan(&uBotID, &uBotName, &liveBotID, &liveBotName, &model, &purpose, &inTok, &cacheTok, &outTok, &createdMs); err != nil {
 			return rep, err
 		}
 		bucket := time.UnixMilli(createdMs).In(loc).Format(layout)
@@ -237,45 +262,29 @@ func (s *SQLStore) QueryUserUsage(ctx context.Context, caller tenant.Principal, 
 		rep.Totals.Total += tot
 		rep.Totals.Calls++
 
-		tr := timeMap[bucket]
-		if tr == nil {
-			tr = &UsageRow{Key: bucket}
-			timeMap[bucket] = tr
+		add := func(group map[string]*UsageRow, key string) *UsageRow {
+			row := group[key]
+			if row == nil {
+				row = &UsageRow{Key: key}
+				group[key] = row
+			}
+			row.Input += inTok
+			row.CacheRead += cacheTok
+			row.Output += outTok
+			row.Total += tot
+			row.Calls++
+			return row
 		}
-		tr.Input += inTok
-		tr.CacheRead += cacheTok
-		tr.Output += outTok
-		tr.Total += tot
-		tr.Calls++
+		add(timeMap, bucket)
+		add(modelMap, cleanModel)
+		add(purposeMap, purpose)
+		br := add(botMap, bKey)
+		br.Name, br.Deleted = bName, deleted
 
-		mr := modelMap[cleanModel]
-		if mr == nil {
-			mr = &UsageRow{Key: cleanModel}
-			modelMap[cleanModel] = mr
-		}
-		mr.Input += inTok
-		mr.CacheRead += cacheTok
-		mr.Output += outTok
-		mr.Total += tot
-		mr.Calls++
-
-		br := botMap[bKey]
-		if br == nil {
-			br = &UsageRow{Key: bKey, Name: bName, Deleted: deleted}
-			botMap[bKey] = br
-		} else if !deleted && bName != "" {
-			br.Name = bName
-		}
-		br.Input += inTok
-		br.CacheRead += cacheTok
-		br.Output += outTok
-		br.Total += tot
-		br.Calls++
-
-		ck := cellKey{bucket: bucket, botID: bKey, model: cleanModel}
+		ck := cellKey{purpose: purpose, bucket: bucket, botID: bKey, model: cleanModel}
 		cell := cellMap[ck]
 		if cell == nil {
-			cell = &UsageCell{Bucket: bucket, BotID: bKey, Model: cleanModel}
+			cell = &UsageCell{Purpose: purpose, Bucket: bucket, BotID: bKey, Model: cleanModel}
 			cellMap[ck] = cell
 		}
 		cell.Input += inTok
@@ -293,6 +302,10 @@ func (s *SQLStore) QueryUserUsage(ctx context.Context, caller tenant.Principal, 
 	}
 	sort.Slice(rep.ByTime, func(i, j int) bool { return rep.ByTime[i].Key < rep.ByTime[j].Key })
 
+	for _, r := range purposeMap {
+		rep.ByPurpose = append(rep.ByPurpose, *r)
+	}
+	sort.Slice(rep.ByPurpose, func(i, j int) bool { return rep.ByPurpose[i].Key < rep.ByPurpose[j].Key })
 	for _, r := range modelMap {
 		rep.ByModel = append(rep.ByModel, *r)
 	}
@@ -322,6 +335,9 @@ func (s *SQLStore) QueryUserUsage(ctx context.Context, caller tenant.Principal, 
 		}
 		if rep.Cells[i].BotID != rep.Cells[j].BotID {
 			return rep.Cells[i].BotID < rep.Cells[j].BotID
+		}
+		if rep.Cells[i].Model == rep.Cells[j].Model {
+			return rep.Cells[i].Purpose < rep.Cells[j].Purpose
 		}
 		return rep.Cells[i].Model < rep.Cells[j].Model
 	})

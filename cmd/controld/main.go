@@ -400,7 +400,7 @@ func main() {
 	})
 
 	catalog, defaultModel := transport.LoadPlatformCatalogFromEnv(getenv)
-	rt := agent.New(store, nil, hub, agent.Config{Catalog: catalog, Owner: *podID})
+	rt := agent.New(store, nil, hub, agent.Config{Owner: *podID})
 	cp := transport.NewAuthenticatedControlPlane(rt, hub, modelProvider, authn)
 	cp.WebSearch = webSearchMgr
 	cp.Catalog = catalog

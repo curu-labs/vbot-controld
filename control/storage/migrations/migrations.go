@@ -34,6 +34,14 @@ func (m migration) tasks() error {
 	return err
 }
 
+//go:embed 005_usage.sql
+var usage string
+
+func (m migration) usage() error {
+	_, err := m.Exec(usage)
+	return err
+}
+
 type migration struct {
 	*sql.Tx
 	postgres bool
@@ -66,7 +74,7 @@ func Apply(db *sql.DB, postgres bool) error {
 		return err
 	}
 	m := migration{tx, postgres}
-	steps := []func() error{m.baseline, m.importLegacy, m.permissions, m.tasks}
+	steps := []func() error{m.baseline, m.importLegacy, m.permissions, m.tasks, m.usage}
 	if current > len(steps) {
 		return fmt.Errorf("database schema v%d is newer than supported v%d", current, len(steps))
 	}

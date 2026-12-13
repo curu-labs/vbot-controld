@@ -76,11 +76,11 @@ func boolInt(b bool) int {
 
 // ── Sessions ────────────────────────────────────────────────────────────────
 
-const sessionCols = `session_id, org_id, user_id, bot_id, runner_id, model, status, active_run_id, notes_md, notes_version, window_start_seq, created_at_ms, updated_at_ms`
+const sessionCols = `session_id, org_id, user_id, bot_id, runner_id, status, active_run_id, notes_md, notes_version, window_start_seq, created_at_ms, updated_at_ms`
 
 func scanSession(row interface{ Scan(...any) error }) (Session, error) {
 	var m Session
-	err := row.Scan(&m.SessionID, &m.OrgID, &m.UserID, &m.BotID, &m.RunnerID, &m.Model, &m.Status, &m.ActiveRunID, &m.Notes, &m.NotesVersion, &m.WindowStartSeq, &m.CreatedAtMs, &m.UpdatedAtMs)
+	err := row.Scan(&m.SessionID, &m.OrgID, &m.UserID, &m.BotID, &m.RunnerID, &m.Status, &m.ActiveRunID, &m.Notes, &m.NotesVersion, &m.WindowStartSeq, &m.CreatedAtMs, &m.UpdatedAtMs)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Session{}, ErrSessionNotFound
 	}
@@ -94,8 +94,8 @@ func (s *Store) CreateSession(ctx context.Context, m Session) (Session, error) {
 	}
 	now := nowMs()
 	m.Status, m.CreatedAtMs, m.UpdatedAtMs = SessionIdle, now, now
-	_, err := s.exec(ctx, `INSERT INTO agent_sessions (session_id, org_id, user_id, bot_id, runner_id, model, status, created_at_ms, updated_at_ms)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, m.SessionID, m.OrgID, m.UserID, m.BotID, m.RunnerID, m.Model, m.Status, now, now)
+	_, err := s.exec(ctx, `INSERT INTO agent_sessions (session_id, org_id, user_id, bot_id, runner_id, status, created_at_ms, updated_at_ms)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, m.SessionID, m.OrgID, m.UserID, m.BotID, m.RunnerID, m.Status, now, now)
 	return m, err
 }
 
@@ -133,11 +133,6 @@ func (s *Store) SetBot(ctx context.Context, sessionID, botID string) error {
 
 func (s *Store) SetRunner(ctx context.Context, sessionID, runnerID string) error {
 	_, err := s.exec(ctx, `UPDATE agent_sessions SET runner_id = ?, updated_at_ms = ? WHERE session_id = ?`, runnerID, nowMs(), sessionID)
-	return err
-}
-
-func (s *Store) SetModel(ctx context.Context, sessionID, model string) error {
-	_, err := s.exec(ctx, `UPDATE agent_sessions SET model = ?, updated_at_ms = ? WHERE session_id = ?`, model, nowMs(), sessionID)
 	return err
 }
 

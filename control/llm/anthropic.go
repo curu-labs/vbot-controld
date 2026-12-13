@@ -117,6 +117,7 @@ func (p *Anthropic) StreamTurn(ctx context.Context, req StreamRequest, cb Stream
 			u := ev.Message.Usage
 			out.Usage.InputTokens += u.InputTokens + u.CacheRead + u.CacheCreation
 			out.Usage.CacheReadTokens += u.CacheRead
+			out.Usage.OutputTokens = u.OutputTokens
 		case "content_block_start":
 			switch ev.Block.Type {
 			case "tool_use":
@@ -147,7 +148,7 @@ func (p *Anthropic) StreamTurn(ctx context.Context, req StreamRequest, cb Stream
 				delete(calls, ev.Index)
 			}
 		case "message_delta":
-			out.Usage.OutputTokens += ev.Usage.OutputTokens
+			out.Usage.OutputTokens = max(out.Usage.OutputTokens, ev.Usage.OutputTokens)
 			if ev.Delta.StopReason != "" {
 				out.StopReason = ev.Delta.StopReason
 			}
@@ -156,11 +157,11 @@ func (p *Anthropic) StreamTurn(ctx context.Context, req StreamRequest, cb Stream
 		}
 	})
 	if err != nil {
-		return StreamResult{}, err
+		return StreamResult{Usage: out.Usage}, err
 	}
 	out.Text, out.Thinking = text.String(), thinking.String()
 	if !done && out.StopReason == "" {
-		return StreamResult{}, ErrIncomplete
+		return StreamResult{Usage: out.Usage}, ErrIncomplete
 	}
 	return out, nil
 }

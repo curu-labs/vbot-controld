@@ -34,10 +34,10 @@ type fakeHost struct {
 func (h *fakeHost) Employee(ctx context.Context, s Session) (Employee, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return Employee{BotID: s.BotID, Name: "小助", Provider: h.provider, Model: "test-model", Tools: h.tools, RunnerTools: h.runnerTools, Unsandboxed: h.unsandboxed}, nil
+	return Employee{BotID: s.BotID, Name: "小助", Provider: h.provider, Tools: h.tools, RunnerTools: h.runnerTools, Unsandboxed: h.unsandboxed}, nil
 }
-func (h *fakeHost) BeforeRun(context.Context, Session, string) error        { return nil }
-func (h *fakeHost) RecordUsage(context.Context, Session, string, llm.Usage) {}
+func (h *fakeHost) BeforeRun(context.Context, Session, string) error { return nil }
+
 func (h *fakeHost) PollTask(context.Context, Session, Task) (bool, bool, string, error) {
 	return false, false, "", nil
 }
@@ -407,6 +407,9 @@ func TestWindowSlideFoldsIntoNotes(t *testing.T) {
 	h := newHarness(t, Config{DefaultContextWindow: 2000, WindowFraction: 0.5},
 		textStep("thinking "+big),
 		func(req llm.StreamRequest) (llm.StreamResult, error) {
+			if req.Purpose != llm.PurposeCompact {
+				t.Errorf("wrong fold purpose: %s", req.Purpose)
+			}
 			foldPrompt = lastUserText(req)
 			return llm.StreamResult{Text: "## 在做\n- 整理资料"}, nil
 		},

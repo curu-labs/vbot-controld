@@ -501,25 +501,10 @@ func (cp *ControlPlane) TidySessionMemories(ctx context.Context, sessionID strin
 		return 0, nil
 	}
 
-	prov, defaultModel := cp.ResolveUserProvider(ctx, caller)
-	if prov == nil {
-		prov = cp.Provider
+	prov, err := cp.gateway(ctx, meta)
+	if err != nil {
+		return 0, err
 	}
-	if prov == nil {
-		return 0, nil
-	}
-	model := strings.TrimSpace(b.Model)
-	if model == "" {
-		model = strings.TrimSpace(meta.Model)
-	}
-	if model == "" {
-		model = strings.TrimSpace(defaultModel)
-	}
-	if model == "" {
-		// Name the model the provider would pick, so usage is not filed as "default".
-		model = DefaultPlatformModel
-	}
-
 	existing, err := st.ListScopedMemories(ctx, caller, bot.MemoryScopeBot, b.BotID, "", "", 120)
 	if err != nil {
 		return 0, err
@@ -539,7 +524,7 @@ func (cp *ControlPlane) TidySessionMemories(ctx context.Context, sessionID strin
 
 	var replyBuf strings.Builder
 	streamRes, err := prov.StreamTurn(ctx, llm.StreamRequest{
-		Model:        model,
+		Purpose:      llm.PurposeMemory,
 		SystemPrompt: privateTidySystemPrompt,
 		Messages: []llm.Message{{
 			Role: llm.RoleUser,
@@ -556,7 +541,6 @@ func (cp *ControlPlane) TidySessionMemories(ctx context.Context, sessionID strin
 	if err != nil {
 		return 0, err
 	}
-	cp.RecordUsage(ctx, meta, model, streamRes.Usage)
 
 	rawReply := strings.TrimSpace(replyBuf.String())
 	if rawReply == "" {

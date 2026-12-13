@@ -9,7 +9,6 @@ import (
 
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
-	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	sandboxprovider "github.com/curu-labs/vbot-controld/sandbox-provider"
 	"github.com/curu-labs/vbot-controld/tenant"
@@ -37,16 +36,6 @@ func (cp *ControlPlane) isAdminPrincipal(ctx context.Context, caller tenant.Prin
 		return true
 	}
 	return false
-}
-
-// ResolveUserProvider implements `office.UserProviderResolver` so user-level BYOK LLM settings seamlessly
-// override the platform default LLM provider per Turn without leaking raw API keys outside `ecosystem`.
-func (cp *ControlPlane) ResolveUserProvider(ctx context.Context, caller tenant.Principal) (llm.Provider, string) {
-	apps := cp.ensureAppStore()
-	if apps == nil {
-		return nil, ""
-	}
-	return apps.BuildUserLLMProvider(ctx, caller)
 }
 
 type userLLMView struct {
@@ -79,12 +68,15 @@ func (cp *ControlPlane) handleUserLLMRPC(ctx context.Context, caller tenant.Prin
 		if err := json.Unmarshal(params, &in); err != nil {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: err.Error()}, true
 		}
+		if in.ContextWindow != nil && (*in.ContextWindow < 0 || *in.ContextWindow > 2147483647) {
+			return nil, invalidParams("invalid context_window"), true
+		}
 		// A default model saved without an enabled gateway of the user's own
 		// runs on the platform gateway, so it must be one the platform serves.
 		// Enabled left out keeps the current setting.
 		ownGateway := in.Enabled != nil && *in.Enabled
 		if in.Enabled == nil {
-			ownGateway = cp.usesOwnGateway(ctx, caller)
+			ownGateway = cp.usesOwnGateway(ctx, caller) || (in.APIKey != nil && strings.TrimSpace(*in.APIKey) != "")
 		}
 		if !ownGateway {
 			model, rpcErr := cp.catalogModel(in.DefaultModel)

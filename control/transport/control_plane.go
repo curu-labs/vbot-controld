@@ -58,6 +58,8 @@ type ControlPlane struct {
 	WebSearch             *websearch.Search
 	Catalog               *llm.ModelCatalog
 	DefaultModel          string
+	CompactModel          string
+	MemoryModel           string
 	OIDC                  *sso.OIDCProvider
 	SSO                   sso.SSOProvider
 	Sandboxes             *sandboxprovider.Manager
@@ -116,6 +118,8 @@ func NewAuthenticatedControlPlane(rt *agent.Runtime, runners *runner.Hub, provid
 		Authn:        authn,
 		Catalog:      cat,
 		DefaultModel: defModel,
+		CompactModel: strings.TrimSpace(os.Getenv("VBOT_COMPACT_MODEL")),
+		MemoryModel:  strings.TrimSpace(os.Getenv("VBOT_MEMORY_MODEL")),
 	}
 	cp.upgrader = websocket.Upgrader{
 		CheckOrigin:  func(r *http.Request) bool { return cp.originAllowed(r, r.Header.Get("Origin")) },

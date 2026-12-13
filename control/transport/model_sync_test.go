@@ -46,7 +46,7 @@ func (m *modelRecordingProvider) recordedModels() []string {
 	return out
 }
 
-func TestModelSync_DefaultModelAndSessionBotConsistency(t *testing.T) {
+func TestAccountModelIgnoresLegacySessionAndBotOverrides(t *testing.T) {
 	authn := tenant.NewAuthenticator("model-sync-secret")
 	exp := time.Now().Add(time.Hour).Unix()
 	aliceTok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp})
@@ -74,8 +74,14 @@ func TestModelSync_DefaultModelAndSessionBotConsistency(t *testing.T) {
 		t.Fatalf("expected bootstrapped bot")
 	}
 	primary := listOut.Bots[0]
-	if primary.Model != "" {
-		t.Fatalf("expected empty initial bot.model, got %q", primary.Model)
+	var wire struct {
+		Bots []map[string]any `json:"bots"`
+	}
+	if err := json.Unmarshal(listResp.Result, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := wire.Bots[0]["model"]; ok {
+		t.Fatal("bot.list exposed legacy model")
 	}
 	waitSessionIdle(t, cp, primary.SessionID)
 
@@ -118,37 +124,18 @@ func TestModelSync_DefaultModelAndSessionBotConsistency(t *testing.T) {
 	assertModel(submit("hello with user default model"), "claude-sonnet-5.5")
 
 	// 3. The chat cannot pick a model any more (session.set_model is removed);
-	// choosing the employee's model with `bot.update` syncs session.model too.
+	// stale values in upgraded databases cannot override the account route.
 	if resp := callRPC(t, handler, aliceTok, "session.set_model", map[string]any{"session_id": primary.SessionID, "model": "claude-opus-5.5"}); resp.Error == nil || resp.Error.Code != api.CodeMethodNotFound {
 		t.Fatalf("expected session.set_model to be removed (-32601), got %+v", resp.Error)
 	}
-	setResp := callRPC(t, handler, aliceTok, "bot.update", map[string]any{
-		"bot_id": primary.BotID,
-		"model":  "claude-opus-5.5",
-	})
-	if setResp.Error != nil {
-		t.Fatalf("bot.update model failed: %+v", setResp.Error)
+	if resp := callRPC(t, handler, aliceTok, "bot.update", map[string]any{"bot_id": primary.BotID, "model": "claude-opus-5.5"}); resp.Error == nil || resp.Error.Code != api.CodeInvalidParams {
+		t.Fatalf("bot model override accepted: %+v", resp)
 	}
-	listAfterSet := callRPC(t, handler, aliceTok, "bot.list", map[string]any{})
-	_ = json.Unmarshal(listAfterSet.Result, &listOut)
-	if listOut.Bots[0].Model != "claude-opus-5.5" {
-		t.Fatalf("expected bot.model 'claude-opus-5.5', got %q", listOut.Bots[0].Model)
+	db, _ := cp.Agent.Store().DB()
+	for _, table := range []string{"bots", "agent_sessions"} {
+		if _, err := db.Exec("UPDATE "+table+" SET model='old-gateway-only' WHERE session_id=?", primary.SessionID); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if s, _ := cp.Agent.Store().GetSession(context.Background(), primary.SessionID); s.Model != "claude-opus-5.5" {
-		t.Fatalf("expected session.model synced to 'claude-opus-5.5', got %q", s.Model)
-	}
-	assertModel(submit("hello with explicit bot model"), "claude-opus-5.5")
-
-	// 4. Clear Bot model back to "" ("留空使用系统默认") via `bot.update` -> must clear session.model too.
-	updResp := callRPC(t, handler, aliceTok, "bot.update", map[string]any{
-		"bot_id": primary.BotID,
-		"model":  "",
-	})
-	if updResp.Error != nil {
-		t.Fatalf("bot.update failed: %+v", updResp.Error)
-	}
-	if s, _ := cp.Agent.Store().GetSession(context.Background(), primary.SessionID); s.Model != "" {
-		t.Fatalf("expected session.model cleared with bot.model, got %q", s.Model)
-	}
-	assertModel(submit("hello after clearing bot model"), "claude-sonnet-5.5")
+	assertModel(submit("hello after legacy import"), "claude-sonnet-5.5")
 }

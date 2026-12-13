@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/curu-labs/vbot-controld/control/api"
-	"github.com/curu-labs/vbot-controld/control/llm"
 )
 
 // Config tunes the runtime; zero values take the defaults.
@@ -40,7 +39,7 @@ type Config struct {
 	ActionTTL time.Duration
 	// MaxFailures in a row stop automatic retries of a session.
 	MaxFailures int
-	Catalog     *llm.ModelCatalog
+
 	// Owner identifies this process in loop leases.
 	Owner string
 }
@@ -427,21 +426,6 @@ func (r *Runtime) emit(sessionID, runID, kind string, payload any) {
 	if _, err := r.store.AppendEvent(context.Background(), sessionID, runID, kind, payload); err != nil {
 		log.Printf("agent: event %s for %s: %v", kind, sessionID, err)
 	}
-}
-
-func (r *Runtime) contextWindow(model string) int {
-	if m, ok := r.cfg.Catalog.Lookup(model); ok && m.ContextWindow > 0 {
-		return m.ContextWindow
-	}
-	return r.cfg.DefaultContextWindow
-}
-
-// maxOutput is the model's output budget from the catalogue (0: the provider default).
-func (r *Runtime) maxOutput(model string) int {
-	if m, ok := r.cfg.Catalog.Lookup(model); ok {
-		return m.MaxOutputTokens
-	}
-	return 0
 }
 
 // activity sends the one-line progress for clients (transient).

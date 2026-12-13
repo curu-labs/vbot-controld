@@ -92,21 +92,12 @@ func (cp *ControlPlane) Employee(ctx context.Context, s agent.Session) (agent.Em
 		RunnerTools:  runnerTools,
 		Rules:        rules,
 	}
-	prov, def := cp.ResolveUserProvider(ctx, caller)
-	if prov == nil {
-		prov = cp.Provider
+	gateway, err := cp.gateway(ctx, s)
+	if err != nil {
+		return agent.Employee{}, err
 	}
-	if prov == nil {
-		return agent.Employee{}, errors.New("no model provider configured")
-	}
-	emp.Provider = prov
-	emp.Model = strings.TrimSpace(s.Model)
-	if emp.Model == "" {
-		emp.Model = strings.TrimSpace(def)
-	}
-	if emp.Model == "" {
-		emp.Model = cp.DefaultModel
-	}
+	emp.Provider = gateway
+	emp.ContextWindow = gateway.models[llm.PurposeMain].ContextWindow
 	return emp, nil
 }
 
@@ -262,19 +253,6 @@ func (cp *ControlPlane) EnsureRunnerAwake(ctx context.Context, sessionID, runID,
 		cp.emitEvent(ctx, sessionID, runID, api.EventMachineWoken, api.MachineWoken{RunnerID: runnerID})
 	}
 	return nil
-}
-
-func (cp *ControlPlane) RecordUsage(ctx context.Context, s agent.Session, model string, u llm.Usage) {
-	if st := cp.ensureBotStore(); st != nil {
-		st.RecordSessionCallUsage(ctx, bot.RecordUsageCallInput{
-			SessionID:       s.SessionID,
-			Model:           model,
-			InputTokens:     u.InputTokens,
-			CacheReadTokens: u.CacheReadTokens,
-			OutputTokens:    u.OutputTokens,
-			Now:             time.Now(),
-		})
-	}
 }
 
 // ResolveBot finds a colleague of the same user by id, name or role.

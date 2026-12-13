@@ -291,11 +291,10 @@ func (r *Runtime) step(ctx context.Context, st *runState) (bool, error) {
 		r.emit(id, runID, api.EventMessageDelta, api.MessageDelta{MessageID: messageID, Delta: delta})
 	})
 	res, err := r.stream(ctx, st, llm.StreamRequest{
-		Model:        st.emp.Model,
+		Purpose:      llm.PurposeMain,
 		SystemPrompt: r.systemPrompt(st),
 		Messages:     pairToolCalls(msgs),
 		Tools:        tools,
-		MaxTokens:    r.maxOutput(st.emp.Model),
 	}, llm.StreamCallbacks{
 		OnTextDelta: func(d string) {
 			r.emit(id, runID, api.EventThinkingDelta, api.ThinkingDelta{Delta: d})
@@ -368,11 +367,10 @@ func (r *Runtime) stream(ctx context.Context, st *runState, req llm.StreamReques
 	var lastErr error
 	for attempt := 0; attempt < 4; attempt++ {
 		res, err := st.emp.Provider.StreamTurn(ctx, req, cb)
+		st.usage.InputTokens += res.Usage.InputTokens
+		st.usage.OutputTokens += res.Usage.OutputTokens
+		st.usage.CacheReadTokens += res.Usage.CacheReadTokens
 		if err == nil {
-			r.host.RecordUsage(context.Background(), st.sess, req.Model, res.Usage)
-			st.usage.InputTokens += res.Usage.InputTokens
-			st.usage.OutputTokens += res.Usage.OutputTokens
-			st.usage.CacheReadTokens += res.Usage.CacheReadTokens
 			return res, nil
 		}
 		lastErr = err
@@ -466,7 +464,11 @@ func (r *Runtime) slideWindow(ctx context.Context, st *runState) error {
 	if err != nil || len(entries) < 2 {
 		return err
 	}
-	budget := int(float64(r.contextWindow(st.emp.Model)) * r.cfg.WindowFraction)
+	window := st.emp.ContextWindow
+	if window <= 0 {
+		window = r.cfg.DefaultContextWindow
+	}
+	budget := int(float64(window) * r.cfg.WindowFraction)
 	total := 0
 	for _, e := range entries {
 		total += estimateTokens(e)
@@ -522,7 +524,7 @@ func (r *Runtime) foldIntoNotes(ctx context.Context, st *runState, old []Entry) 
 		b.WriteString("\n")
 	}
 	res, err := r.stream(ctx, st, llm.StreamRequest{
-		Model:        st.emp.Model,
+		Purpose:      llm.PurposeCompact,
 		SystemPrompt: "你是" + st.emp.Name + "，正在整理自己的工作笔记。",
 		Messages:     []llm.Message{{Role: llm.RoleUser, Blocks: []llm.ContentBlock{{Type: "text", Text: b.String()}}}},
 	}, llm.StreamCallbacks{})

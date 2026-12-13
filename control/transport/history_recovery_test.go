@@ -70,7 +70,7 @@ func TestSessionHistoryRecoveryBoundaryAndDedupedSubscribe(t *testing.T) {
 	ln, cleanup := startInprocServer(t, handler)
 	defer cleanup()
 
-	meta, err := store.CreateSession(ctx, agent.Session{OrgID: owner.OrgID, UserID: owner.UserID, RunnerID: "runner-alice", Model: "claude-sonnet-5.5"})
+	meta, err := store.CreateSession(ctx, agent.Session{OrgID: owner.OrgID, UserID: owner.UserID, RunnerID: "runner-alice"})
 	if err != nil {
 		t.Fatal(err)
 	}

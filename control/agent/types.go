@@ -86,7 +86,6 @@ type Session struct {
 	UserID         string `json:"user_id"`
 	BotID          string `json:"bot_id"`
 	RunnerID       string `json:"runner_id"`
-	Model          string `json:"model"`
 	Status         string `json:"turn_status"`
 	ActiveRunID    string `json:"active_turn_id,omitempty"`
 	Notes          string `json:"notes"`
@@ -173,12 +172,12 @@ type Task struct {
 
 // Employee is what the host resolves for a session before each step.
 type Employee struct {
-	BotID    string
-	Name     string
-	Role     string
-	IsChief  bool
-	Provider llm.Provider
-	Model    string
+	BotID         string
+	Name          string
+	Role          string
+	IsChief       bool
+	Provider      llm.Provider
+	ContextWindow int
 	// Instructions are the role instructions plus memories and connected apps.
 	Instructions string
 	// Tools are the host's service tools (memory, deliverables, skills, apps…).
@@ -254,7 +253,6 @@ type Host interface {
 	Employee(ctx context.Context, s Session) (Employee, error)
 	// BeforeRun runs when the loop wakes: budget checks, waking the computer.
 	BeforeRun(ctx context.Context, s Session, runID string) error
-	RecordUsage(ctx context.Context, s Session, model string, u llm.Usage)
 	// ResolveBot resolves a colleague named by the model to its bot id, name and session.
 	ResolveBot(ctx context.Context, s Session, name string) (botID, botName, sessionID string, err error)
 	// SentToUser runs after the employee sent the user a message (channel push).
