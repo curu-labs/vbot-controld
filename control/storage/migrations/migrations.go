@@ -50,6 +50,14 @@ func (m migration) jobs() error {
 	return err
 }
 
+//go:embed 007_token_limits.sql
+var tokenLimits string
+
+func (m migration) tokenLimits() error {
+	_, err := m.Exec(tokenLimits)
+	return err
+}
+
 type migration struct {
 	*sql.Tx
 	postgres bool
@@ -82,7 +90,7 @@ func Apply(db *sql.DB, postgres bool) error {
 		return err
 	}
 	m := migration{tx, postgres}
-	steps := []func() error{m.baseline, m.importLegacy, m.permissions, m.tasks, m.usage, m.jobs}
+	steps := []func() error{m.baseline, m.importLegacy, m.permissions, m.tasks, m.usage, m.jobs, m.tokenLimits}
 	if current > len(steps) {
 		return fmt.Errorf("database schema v%d is newer than supported v%d", current, len(steps))
 	}

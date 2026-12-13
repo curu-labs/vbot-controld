@@ -27,6 +27,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
+	"github.com/curu-labs/vbot-controld/control/storage/quota"
 	"github.com/curu-labs/vbot-controld/control/vault"
 	"github.com/curu-labs/vbot-controld/control/vcoder"
 	sandboxprovider "github.com/curu-labs/vbot-controld/sandbox-provider"
@@ -51,8 +52,9 @@ type ControlPlane struct {
 	IsPostgres bool
 	Runners    *runner.Hub
 	// Provider is the platform model provider for users without their own.
-	Provider llm.Provider
-	Authn    *tenant.Authenticator
+	Provider    llm.Provider
+	TokenLimits quota.Limits
+	Authn       *tenant.Authenticator
 	// verifyBearer replaces Authn's token check; only tests set it.
 	verifyBearer          func(token string) (tenant.Principal, error)
 	WebSearch             *websearch.Search
@@ -892,7 +894,7 @@ func mapDomainError(err error) *protocol.RpcError {
 		return &protocol.RpcError{Code: CodeUnauthorized, Message: err.Error()}
 	case errors.Is(err, tenant.ErrForbidden):
 		return &protocol.RpcError{Code: CodeForbidden, Message: err.Error()}
-	case errors.Is(err, tenant.ErrQuotaExceeded):
+	case errors.Is(err, tenant.ErrQuotaExceeded), errors.Is(err, bot.ErrBotDailyBudgetExceeded):
 		return &protocol.RpcError{Code: CodeQuotaExceeded, Message: err.Error()}
 	case errors.Is(err, agent.ErrSessionNotFound), errors.Is(err, agent.ErrActionNotFound), errors.Is(err, agent.ErrTaskNotFound):
 		return &protocol.RpcError{Code: CodeNotFound, Message: err.Error()}

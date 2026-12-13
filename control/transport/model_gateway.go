@@ -2,15 +2,19 @@ package transport
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/llm"
+	"github.com/curu-labs/vbot-controld/control/storage/quota"
+	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 // One provider and one immutable routing decision per employee step. A BYOK
@@ -20,6 +24,9 @@ type modelGateway struct {
 	models    map[llm.Purpose]llm.Model
 	usage     *bot.SQLStore
 	sessionID string
+	db        *sql.DB
+	limits    quota.Limits
+	owner     tenant.Principal
 }
 
 func (cp *ControlPlane) gateway(ctx context.Context, s agent.Session) (*modelGateway, error) {
@@ -27,7 +34,7 @@ func (cp *ControlPlane) gateway(ctx context.Context, s agent.Session) (*modelGat
 	if store == nil {
 		return nil, errors.New("usage ledger unavailable")
 	}
-	g := &modelGateway{provider: cp.Provider, models: map[llm.Purpose]llm.Model{}, usage: store, sessionID: s.SessionID}
+	g := &modelGateway{provider: cp.Provider, models: map[llm.Purpose]llm.Model{}, usage: store, sessionID: s.SessionID, db: cp.DB, limits: cp.TokenLimits, owner: s.Principal()}
 	catalog, main := cp.effectiveCatalog()
 	if apps := cp.ensureAppStore(); apps != nil {
 		provider, cfg, err := apps.BuildUserLLMProvider(ctx, s.Principal())
@@ -107,15 +114,31 @@ func (g *modelGateway) StreamTurn(ctx context.Context, req llm.StreamRequest, cb
 	if err := budgetRequest(&req, m); err != nil {
 		return llm.StreamResult{}, err
 	}
-	res, err := g.provider.StreamTurn(ctx, req, cb)
-	if err != nil && res.Usage == (llm.Usage{}) {
-		return res, err
+	if err := g.usage.CheckSessionDailyBudget(ctx, g.sessionID, time.Now()); err != nil {
+		return llm.StreamResult{}, err
 	}
-	// A cancelled stream may already have consumed billable tokens. Do not
-	// replay a completed provider call when recording the ledger fails.
+	var reservation quota.Reservation
+	if g.limits != (quota.Limits{}) {
+		payload, err := json.Marshal([]any{req.SystemPrompt, req.Tools, req.Messages})
+		if err != nil {
+			return llm.StreamResult{}, err
+		}
+		reservation, req.MaxTokens, err = g.limits.Reserve(ctx, g.db, g.owner, time.Now(), (len(payload)+2)/3, req.MaxTokens)
+		if err != nil {
+			return llm.StreamResult{}, err
+		}
+	}
+	res, err := g.provider.StreamTurn(ctx, req, cb)
+	// A cancelled stream may already have consumed billable tokens.
 	logCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	u := res.Usage
+	if e := reservation.Settle(logCtx, u.InputTokens+u.OutputTokens); e != nil {
+		log.Printf("model quota settlement failed: %v", e)
+	}
+	if err != nil && u == (llm.Usage{}) {
+		return res, err
+	}
 	if e := g.usage.RecordSessionCallUsage(logCtx, bot.RecordUsageCallInput{
 		SessionID: g.sessionID, Purpose: req.Purpose, Model: req.Model, InputTokens: u.InputTokens, CacheReadTokens: u.CacheReadTokens, OutputTokens: u.OutputTokens,
 	}); e != nil {

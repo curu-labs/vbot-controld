@@ -148,20 +148,55 @@ func (s *Store) DeleteSession(ctx context.Context, sessionID string) error {
 
 // TryAcquire takes the session's loop lease when it is free or expired.
 func (s *Store) TryAcquire(ctx context.Context, sessionID, owner string, leaseMs int64) (bool, error) {
-	now := nowMs()
-	res, err := s.exec(ctx, `UPDATE agent_sessions SET loop_owner = ?, lease_until_ms = ?, cancel_requested = 0
-		WHERE session_id = ? AND (loop_owner = '' OR loop_owner = ? OR lease_until_ms < ?)`, owner, now+leaseMs, sessionID, owner, now)
+	return s.TryAcquireLimited(ctx, sessionID, owner, leaseMs, 0)
+}
+
+// TryAcquireLimited serializes admission per user, not the actual turn.
+// A full account leaves the inbox intact for the next scheduling pass.
+func (s *Store) TryAcquireLimited(ctx context.Context, sessionID, owner string, leaseMs int64, limit int) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
-	n, _ := res.RowsAffected()
-	return n == 1, nil
+	defer tx.Rollback()
+	if limit > 0 {
+		if s.postgres {
+			// The count runs in the next statement to see the preceding commit.
+			_, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended(org_id || ':' || user_id, 173))
+    FROM agent_sessions WHERE session_id=$1`, sessionID)
+		} else {
+			_, err = tx.ExecContext(ctx, "UPDATE agent_sessions SET loop_owner=loop_owner WHERE 0")
+		}
+		if err != nil {
+			return false, err
+		}
+		var active int
+		err = tx.QueryRowContext(ctx, s.rebind(`SELECT COUNT(*) FROM agent_sessions a JOIN agent_sessions b ON a.org_id=b.org_id AND a.user_id=b.user_id
+  WHERE b.session_id=? AND a.session_id<>b.session_id AND a.loop_owner<>'' AND a.lease_until_ms>=?`), sessionID, nowMs()).Scan(&active)
+		if err != nil || active >= limit {
+			return false, err
+		}
+	}
+	now := nowMs()
+	res, err := tx.ExecContext(ctx, s.rebind(`UPDATE agent_sessions SET loop_owner=?,lease_until_ms=?,cancel_requested=0
+ WHERE session_id=? AND (loop_owner='' OR lease_until_ms<?)`), owner, now+leaseMs, sessionID, now)
+	if err != nil {
+		return false, err
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return false, err
+	}
+	if err = tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // Renew extends a held lease and reports whether it is still held and whether
 // a cancel was requested.
 func (s *Store) Renew(ctx context.Context, sessionID, owner string, leaseMs int64) (held, cancel bool, err error) {
-	res, err := s.exec(ctx, `UPDATE agent_sessions SET lease_until_ms = ? WHERE session_id = ? AND loop_owner = ?`, nowMs()+leaseMs, sessionID, owner)
+	now := nowMs()
+	res, err := s.exec(ctx, `UPDATE agent_sessions SET lease_until_ms = ? WHERE session_id = ? AND loop_owner = ? AND lease_until_ms>=?`, now+leaseMs, sessionID, owner, now)
 	if err != nil {
 		return false, false, err
 	}

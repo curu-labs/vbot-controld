@@ -40,6 +40,9 @@ type Config struct {
 	// MaxFailures in a row stop automatic retries of a session.
 	MaxFailures int
 
+	// MaxTurnsPerUser counts all active employee leases across replicas.
+	MaxTurnsPerUser int
+
 	// Owner identifies this process in loop leases.
 	Owner string
 }
@@ -80,6 +83,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.MaxFailures <= 0 {
 		c.MaxFailures = 8
+	}
+	if c.MaxTurnsPerUser <= 0 {
+		c.MaxTurnsPerUser = 5
 	}
 	if c.Owner == "" {
 		c.Owner = newID("pod_")
@@ -171,7 +177,10 @@ func (r *Runtime) tryRun(sessionID string) {
 		r.running[sessionID] = cancel
 		r.mu.Unlock()
 
-		ok, err := r.store.TryAcquire(ctx, sessionID, r.cfg.Owner, r.cfg.LeaseMs)
+		ok, err := r.store.TryAcquireLimited(ctx, sessionID, r.cfg.Owner, r.cfg.LeaseMs, r.cfg.MaxTurnsPerUser)
+		if err != nil && ctx.Err() == nil {
+			log.Printf("agent: acquire %s: %v", sessionID, err)
+		}
 		if err == nil && ok {
 			r.run(ctx, cancel, sessionID)
 			_ = r.store.Release(context.Background(), sessionID, r.cfg.Owner)

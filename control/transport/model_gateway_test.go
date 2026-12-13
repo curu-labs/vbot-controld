@@ -28,6 +28,8 @@ func TestPurposeRoutesAndLedger(t *testing.T) {
 		}
 		return llm.StreamResult{Usage: llm.Usage{InputTokens: 30, CacheReadTokens: 12, OutputTokens: 6}}, nil
 	}
+	h.cp.TokenLimits.PerOrg = 150
+	h.cp.TokenLimits.PerUser = 150
 	h.cp.Provider = llm.NewScriptedProvider(call, call, call, func(req llm.StreamRequest) (llm.StreamResult, error) {
 		return llm.StreamResult{Usage: llm.Usage{InputTokens: 10}}, context.Canceled
 	})
@@ -42,6 +44,9 @@ func TestPurposeRoutesAndLedger(t *testing.T) {
 	}
 	if _, err = g.StreamTurn(ctx, llm.StreamRequest{Purpose: llm.PurposeMain}, llm.StreamCallbacks{}); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
+	}
+	if _, err = g.StreamTurn(ctx, llm.StreamRequest{Purpose: llm.PurposeMemory, SystemPrompt: strings.Repeat("a", 500)}, llm.StreamCallbacks{}); mapDomainError(err) == nil || mapDomainError(err).Code != CodeQuotaExceeded {
+		t.Fatalf("oversized request reached provider %v", err)
 	}
 	rep, err := g.usage.QueryUserUsage(ctx, meta.Principal(), "24h", "", "", 480, time.Now())
 	if err != nil {
