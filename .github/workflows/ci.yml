@@ -11,55 +11,37 @@ permissions:
 
 jobs:
   go-control-plane:
-    name: Go Control Plane (-race, real runner e2e)
+    name: Go Build & Test (-race)
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: vbot_ci
+        ports:
+          - 5432:5432
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 12
     steps:
       - name: Checkout vbot-controld
         uses: actions/checkout@v4
-        with:
-          path: vbot-controld
-
-      - name: Checkout vbot-hub (external declarative bots, skills, and MCP catalog)
-        uses: actions/checkout@v4
-        with:
-          repository: curu-labs/vbot-hub
-          path: vbot-hub
 
       - uses: actions/setup-go@v5
         with:
-          go-version-file: vbot-controld/go.mod
-          cache-dependency-path: vbot-controld/go.sum
-
-      # Build vcoder-runner from exactly the agent-core version pinned in go.mod, so the
-      # e2e tests always exercise the Go brain and the Rust executor from the same release.
-      - name: Resolve agent-core version
-        id: core
-        working-directory: vbot-controld
-        run: echo "ref=$(go list -m -f '{{.Version}}' github.com/curu-labs/agent-core)" >> "$GITHUB_OUTPUT"
-
-      - name: Checkout agent-core ${{ steps.core.outputs.ref }}
-        uses: actions/checkout@v4
-        with:
-          repository: curu-labs/agent-core
-          ref: ${{ steps.core.outputs.ref }}
-          path: agent-core
-
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: agent-core/crates
-
-      - name: Build vcoder-runner
-        run: cargo build --locked --manifest-path agent-core/crates/Cargo.toml -p vcoder-runner
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
 
       - name: gofmt
-        working-directory: vbot-controld
         run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
 
       - name: go vet
-        working-directory: vbot-controld
         run: go vet ./...
 
+      - name: Build binaries
+        run: |
+          go build ./cmd/controld ./cmd/provisionerd ./cmd/sandboxd
+          go build -tags devsso ./cmd/controld
+
       - name: Run Go race test suite
-        working-directory: vbot-controld
-        run: VCODER_RUNNER_BIN="$GITHUB_WORKSPACE/agent-core/crates/target/debug/vcoder-runner" go test -count=1 -race ./...
+        env:
+          VBOT_TEST_POSTGRES_URL: postgres://postgres:vbot_ci@127.0.0.1:5432/postgres?sslmode=disable
+        run: go test -count=1 -race ./...

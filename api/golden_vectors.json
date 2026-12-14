@@ -1,0 +1,366 @@
+{
+  "contract": "vbot-client-api-c2",
+  "version": "2.0.2",
+  "rpc_examples": {
+    "turn_submit_request": {
+      "jsonrpc": "2.0",
+      "id": "rpc_submit_01",
+      "method": "turn.submit",
+      "params": {
+        "session_id": "sess_chief_01",
+        "prompt": "帮我检查今天的值班巡检结果，下周一前提醒我复盘。",
+        "client_message_id": "cmsg_9f31a2"
+      }
+    },
+    "turn_submit_response": {
+      "jsonrpc": "2.0",
+      "id": "rpc_submit_01",
+      "result": {
+        "inbox_id": "in_0193b8a010",
+        "message_id": "msg_in_0193b8a010",
+        "queued": true
+      }
+    },
+    "session_history_response": {
+      "jsonrpc": "2.0",
+      "id": "rpc_hist_01",
+      "result": {
+        "session": {
+          "session_id": "sess_chief_01",
+          "bot_id": "bot_chief_01",
+          "runner_id": "vm-org_default-user_01",
+          "turn_status": "awaiting_action",
+          "notes_version": 4,
+          "created_at_ms": 1765420000000,
+          "updated_at_ms": 1765435210000
+        },
+        "messages": [
+          {
+            "id": "msg_in_0193b8a010",
+            "session_id": "sess_chief_01",
+            "direction": "in",
+            "peer": "user",
+            "peer_name": "张三",
+            "text": "帮我检查今天的值班巡检结果，下周一前提醒我复盘。",
+            "created_at_ms": 1765435200000
+          },
+          {
+            "id": "msg_out_0193b8a099",
+            "session_id": "sess_chief_01",
+            "direction": "out",
+            "peer": "user",
+            "text": "收到，我已经汇总了巡检报告并附在下方；复盘提醒想设在下周一几点？",
+            "attachments": [
+              {
+                "kind": "deliverable",
+                "name": "daily-patrol-2026-12-11.md",
+                "path": "bots/bot_chief_01/daily-patrol-2026-12-11.md",
+                "deliverable_id": "dlv_771a",
+                "mime_type": "text/markdown"
+              }
+            ],
+            "created_at_ms": 1765435208000
+          }
+        ],
+        "last_seq": 24,
+        "pending_actions": [
+          {
+            "action_id": "act_q_01",
+            "kind": "question",
+            "session_id": "sess_chief_01",
+            "tool_call_id": "call_ask_01",
+            "tool_name": "AskUserQuestion",
+            "created_at_ms": 1765435209000,
+            "preview": {
+              "kind": "questions",
+              "questions": [
+                {
+                  "id": "review_time",
+                  "question": "请选择复盘提醒日期与时间",
+                  "input_type": "datetime",
+                  "required": true
+                }
+              ]
+            }
+          }
+        ],
+        "queue": [],
+        "reminders": [
+          {
+            "inbox_id": "in_rem_01",
+            "note": "跟进值班巡检复盘纪要",
+            "deliver_at_ms": 1765674000000,
+            "promise_to": "user",
+            "created_at_ms": 1765435207000
+          }
+        ],
+        "notes": "## 在做\n- 汇总 12-11 值班巡检结果\n\n## 答应了谁什么\n- 答应用户下周一提醒复盘\n\n## 在等什么\n- 等用户确认具体提醒时间（act_q_01）\n\n## 下一步\n- 收到时间后调整提醒并归档报告",
+        "notes_version": 4,
+        "tasks": []
+      }
+    },
+    "session_stream_response": {
+      "jsonrpc": "2.0",
+      "id": "rpc_stream_01",
+      "result": {
+        "entries": [
+          {
+            "seq": 41,
+            "turn_id": "turn_0193b8a0",
+            "role": "user",
+            "kind": "inbox",
+            "blocks": [
+              {
+                "type": "text",
+                "text": "[message from user 张三] 帮我检查今天的值班巡检结果，下周一前提醒我复盘。"
+              }
+            ],
+            "created_at_ms": 1765435200000
+          },
+          {
+            "seq": 42,
+            "turn_id": "turn_0193b8a0",
+            "role": "assistant",
+            "kind": "assistant",
+            "blocks": [
+              {
+                "type": "text",
+                "text": "先读取今天的巡检报告。"
+              },
+              {
+                "type": "tool_use",
+                "tool_call_id": "call_read_01",
+                "tool_name": "read_file",
+                "input": {
+                  "path": "patrol/2026-12-11.log"
+                }
+              }
+            ],
+            "thinking": "用户要今天的巡检结果，先看日志再汇总。",
+            "created_at_ms": 1765435201500
+          },
+          {
+            "seq": 43,
+            "turn_id": "turn_0193b8a0",
+            "role": "user",
+            "kind": "tool_result",
+            "blocks": [
+              {
+                "type": "tool_result",
+                "tool_call_id": "call_read_01",
+                "content": "open: no such file",
+                "is_error": true
+              }
+            ],
+            "created_at_ms": 1765435202100
+          }
+        ],
+        "tasks": [
+          {
+            "handle": "task_01",
+            "session_id": "sess_chief_01",
+            "kind": "runner_tool",
+            "title": "导出巡检报表",
+            "status": "done",
+            "result": "exported 3 sheets",
+            "started_at_ms": 1765435203000,
+            "ended_at_ms": 1765435209000
+          }
+        ],
+        "window_start_seq": 12
+      }
+    },
+    "device_set_grant_request": {
+      "jsonrpc": "2.0",
+      "id": "rpc_dev_01",
+      "method": "device.set_grant",
+      "params": {
+        "runner_id": "desktop:user_01:macbook",
+        "grant": "ask",
+        "name": "办公 MacBook Pro"
+      }
+    },
+    "device_set_grant_response": {
+      "jsonrpc": "2.0",
+      "id": "rpc_dev_01",
+      "result": {
+        "device": {
+          "runner_id": "desktop:user_01:macbook",
+          "name": "办公 MacBook Pro",
+          "hostname": "kwean-mbp",
+          "os": "macos",
+          "arch": "aarch64",
+          "online": true,
+          "grant": "ask",
+          "allow_rules": [],
+          "last_seen_ms": 1765435200000
+        }
+      }
+    },
+    "approval_respond_request": {
+      "jsonrpc": "2.0",
+      "id": "rpc_appr_01",
+      "method": "approval.respond",
+      "params": {
+        "action_id": "act_appr_01",
+        "decision": "allow_once"
+      }
+    },
+    "question_respond_request": {
+      "jsonrpc": "2.0",
+      "id": "rpc_q_01",
+      "method": "question.respond",
+      "params": {
+        "action_id": "act_q_01",
+        "answers": {
+          "review_time": "2026-12-14T10:00"
+        }
+      }
+    },
+    "takeover_release_request": {
+      "jsonrpc": "2.0",
+      "id": "rpc_tk_01",
+      "method": "takeover.release",
+      "params": {
+        "bot_id": "bot_chief_01",
+        "conn_id": "vnc_conn_01",
+        "note": "已完成企业 SSO 二次验证登录"
+      }
+    },
+    "takeover_acquire_response": {
+      "jsonrpc": "2.0",
+      "id": "rpc_tk_acq_01",
+      "result": {
+        "bot_id": "bot_chief_01",
+        "conn_id": "desk_win_1",
+        "target_url": "https://sso.corp.example.com/login",
+        "active": true,
+        "taken_at_ms": 1765435300000,
+        "last_touch_ms": 1765435300000,
+        "lease_until_ms": 1765435480000
+      }
+    }
+  },
+  "event_examples": {
+    "message_delta_event": {
+      "jsonrpc": "2.0",
+      "method": "session.event",
+      "params": {
+        "session_id": "sess_chief_01",
+        "turn_id": "run_01",
+        "seq": 20,
+        "timestamp_ms": 1765435206500,
+        "kind": "message_delta",
+        "payload": {
+          "message_id": "msg_out_0193b8a099",
+          "delta": "收到，我已经汇总了巡检报告"
+        }
+      }
+    },
+    "message_final_event": {
+      "jsonrpc": "2.0",
+      "method": "session.event",
+      "params": {
+        "session_id": "sess_chief_01",
+        "turn_id": "run_01",
+        "seq": 21,
+        "timestamp_ms": 1765435208000,
+        "kind": "message",
+        "payload": {
+          "id": "msg_out_0193b8a099",
+          "direction": "out",
+          "peer": "user",
+          "text": "收到，我已经汇总了巡检报告并附在下方；复盘提醒想设在下周一几点？",
+          "attachments": [
+            {
+              "kind": "deliverable",
+              "name": "daily-patrol-2026-12-11.md",
+              "path": "bots/bot_chief_01/daily-patrol-2026-12-11.md",
+              "deliverable_id": "dlv_771a",
+              "mime_type": "text/markdown"
+            }
+          ],
+          "created_at_ms": 1765435208000
+        }
+      }
+    },
+    "activity_event": {
+      "jsonrpc": "2.0",
+      "method": "session.event",
+      "params": {
+        "session_id": "sess_chief_01",
+        "turn_id": "run_01",
+        "seq": 22,
+        "timestamp_ms": 1765435208500,
+        "kind": "activity",
+        "payload": {
+          "turn_id": "run_01",
+          "step": "等待用户确认问题",
+          "phase": "waiting_question"
+        }
+      }
+    },
+    "question_requested_event": {
+      "jsonrpc": "2.0",
+      "method": "session.event",
+      "params": {
+        "session_id": "sess_chief_01",
+        "turn_id": "run_01",
+        "seq": 23,
+        "timestamp_ms": 1765435209000,
+        "kind": "question_requested",
+        "payload": {
+          "action_id": "act_q_01",
+          "kind": "question",
+          "tool_call_id": "call_ask_01",
+          "questions": [
+            {
+              "id": "review_time",
+              "question": "请选择复盘提醒日期与时间",
+              "input_type": "datetime",
+              "required": true
+            }
+          ],
+          "created_at_ms": 1765435209000
+        }
+      }
+    },
+    "takeover_requested_event": {
+      "jsonrpc": "2.0",
+      "method": "session.event",
+      "params": {
+        "session_id": "sess_chief_01",
+        "turn_id": "run_02",
+        "seq": 31,
+        "timestamp_ms": 1765435300000,
+        "kind": "takeover_requested",
+        "payload": {
+          "action_id": "act_tk_01",
+          "kind": "takeover",
+          "tool_call_id": "call_tk_01",
+          "bot_id": "bot_chief_01",
+          "reason": "内部报表系统需要企业 SSO 扫码登录",
+          "url": "https://sso.corp.example.com/login",
+          "created_at_ms": 1765435300000
+        }
+      }
+    },
+    "task_started_event": {
+      "jsonrpc": "2.0",
+      "method": "session.event",
+      "params": {
+        "session_id": "sess_chief_01",
+        "turn_id": "run_03",
+        "seq": 40,
+        "timestamp_ms": 1765435400000,
+        "kind": "task_started",
+        "payload": {
+          "handle": "task_88a1",
+          "kind": "runner_tool",
+          "title": "Running python3 scripts/aggregate_weekly.py",
+          "tool_call_id": "call_bash_09"
+        }
+      }
+    }
+  }
+}

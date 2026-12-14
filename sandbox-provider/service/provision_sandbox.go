@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/sandbox-provider/model"
+	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
 )
 
@@ -17,19 +17,46 @@ func (m *Manager) Provision(ctx context.Context, caller tenant.Principal, req mo
 	if m == nil || m.driver == nil {
 		return model.SandboxInstance{}, errors.New("cloud sandbox pool is not configured")
 	}
-	nowMs := time.Now().UnixMilli()
-	ttlMs := m.cfg.IdleTTL.Milliseconds()
 	normRepo := strings.TrimSpace(req.RepoURL)
 	normBranch := strings.TrimSpace(req.GitBranch)
 	if err := model.ValidateGitCloneInputs(normRepo, normBranch); err != nil {
 		return model.SandboxInstance{}, err
 	}
 
+	userLockKey := "user:" + strings.TrimSpace(caller.OrgID) + ":" + strings.TrimSpace(caller.UserID)
+	unlockUser, err := m.acquireKeyLock(ctx, userLockKey)
+	if err != nil {
+		return model.SandboxInstance{}, err
+	}
+	userUnlocked := false
+	releaseUserLock := func() {
+		if !userUnlocked {
+			userUnlocked = true
+			unlockUser()
+		}
+	}
+	defer releaseUserLock()
+
+	nowMs := time.Now().UnixMilli()
+	ttlMs := m.cfg.IdleTTL.Milliseconds()
 	metaStore := m.getMetaStore()
 	if metaStore != nil {
 		if existingList, err := metaStore.ListSandboxesForUser(ctx, caller.OrgID, caller.UserID); err == nil {
 			for _, inst := range existingList {
 				if !req.ForceNew && inst.RepoURL == normRepo && inst.GitBranch == normBranch {
+					if inst.Status == model.StatusProvisioning {
+						releaseUserLock()
+						unlockSb, lerr := m.acquireKeyLock(ctx, "sandbox:"+inst.SandboxID)
+						if lerr != nil {
+							return model.SandboxInstance{}, lerr
+						}
+						fresh, found, gerr := metaStore.GetSandbox(ctx, inst.SandboxID)
+						unlockSb()
+						if gerr == nil && found && fresh.Status != model.StatusTerminated {
+							return fresh, nil
+						}
+						continue
+					}
 					inst.LastActiveMs = nowMs
 					inst.ExpiresAtMs = nowMs + ttlMs
 					_ = metaStore.TouchSandbox(ctx, inst.SandboxID, inst.LastActiveMs, inst.ExpiresAtMs)
@@ -94,8 +121,19 @@ func (m *Manager) Provision(ctx context.Context, caller tenant.Principal, req mo
 	placeholderCopy := *placeholder
 	m.mu.Unlock()
 	if metaStore != nil {
-		_ = metaStore.SaveSandbox(ctx, placeholderCopy)
+		if err := metaStore.SaveSandbox(ctx, placeholderCopy); err != nil {
+			m.removeSandboxRecord(sandboxID)
+			return model.SandboxInstance{}, fmt.Errorf("persist sandbox placeholder: %w", err)
+		}
 	}
+
+	unlockSb, err := m.acquireKeyLock(ctx, "sandbox:"+sandboxID)
+	if err != nil {
+		m.removeSandboxRecord(sandboxID)
+		return model.SandboxInstance{}, err
+	}
+	defer unlockSb()
+	releaseUserLock()
 
 	deviceTok, err := m.signMachineToken(caller.OrgID, caller.UserID, sandboxID)
 	if err != nil {
@@ -153,17 +191,11 @@ func (m *Manager) Release(ctx context.Context, caller tenant.Principal, sandboxI
 	if m == nil || m.driver == nil {
 		return model.ErrSandboxNotFound
 	}
-	// Wait for any in-flight wake on this sandbox to settle before destroying.
-	m.mu.Lock()
-	inflight := m.flights[sandboxID]
-	m.mu.Unlock()
-	if inflight != nil {
-		select {
-		case <-inflight.done:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+	unlock, err := m.acquireKeyLock(ctx, "sandbox:"+sandboxID)
+	if err != nil {
+		return err
 	}
+	defer unlock()
 
 	metaStore := m.getMetaStore()
 	if metaStore != nil {

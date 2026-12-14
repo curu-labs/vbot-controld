@@ -5,8 +5,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/sandbox-provider/model"
+	"github.com/curu-labs/vbot-controld/tenant"
+	"github.com/google/uuid"
 )
 
 // ActivityGuard lets the Bot Scheduler / Engine exempt a persistent Machine from idle hibernation
@@ -39,14 +40,7 @@ type ManagerConfig struct {
 	MetadataStore  model.MetadataStore
 }
 
-type wakeFlight struct {
-	done chan struct{}
-	inst model.SandboxInstance
-	woke bool
-	err  error
-}
-
-// Manager orchestrates dynamic Cloud Sandbox allocation, tenant quotas, singleflight wakeups,
+// Manager orchestrates dynamic Cloud Sandbox allocation, tenant quotas, cross-replica lifecycle locks,
 // desktop viewer exemptions, and idle TTL reaping across enterprise Web Bot & Desktop users.
 type Manager struct {
 	driver model.Driver
@@ -58,7 +52,7 @@ type Manager struct {
 	metaStore     model.MetadataStore
 	activityGuard ActivityGuard
 	sandboxes     map[string]*model.SandboxInstance
-	flights       map[string]*wakeFlight
+	localLocks    map[string]chan struct{}
 	viewers       map[string]int
 }
 
@@ -85,14 +79,14 @@ func NewManager(driver model.Driver, authn *tenant.Authenticator, waiter RunnerW
 		cfg.ReconnectGrace = 3 * time.Second
 	}
 	return &Manager{
-		driver:    driver,
-		authn:     authn,
-		waiter:    waiter,
-		cfg:       cfg,
-		metaStore: cfg.MetadataStore,
-		sandboxes: make(map[string]*model.SandboxInstance),
-		flights:   make(map[string]*wakeFlight),
-		viewers:   make(map[string]int),
+		driver:     driver,
+		authn:      authn,
+		waiter:     waiter,
+		cfg:        cfg,
+		metaStore:  cfg.MetadataStore,
+		sandboxes:  make(map[string]*model.SandboxInstance),
+		localLocks: make(map[string]chan struct{}),
+		viewers:    make(map[string]int),
 	}
 }
 
@@ -137,4 +131,95 @@ func (m *Manager) SetActivityGuard(guard ActivityGuard) {
 	m.mu.Lock()
 	m.activityGuard = guard
 	m.mu.Unlock()
+}
+
+func (m *Manager) lockTTLMs() int64 {
+	d := m.cfg.ReadyTimeout + 30*time.Second
+	if d < 60*time.Second {
+		d = 60 * time.Second
+	}
+	return d.Milliseconds()
+}
+
+func (m *Manager) localLockChan(key string) chan struct{} {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ch, ok := m.localLocks[key]
+	if !ok {
+		ch = make(chan struct{}, 1)
+		ch <- struct{}{}
+		m.localLocks[key] = ch
+	}
+	return ch
+}
+
+// acquireKeyLock serializes lifecycle operations on `key` across goroutines in-process AND across
+// Control Plane replicas sharing a `model.DistributedLocker`-capable `MetadataStore`.
+func (m *Manager) acquireKeyLock(ctx context.Context, key string) (func(), error) {
+	ch := m.localLockChan(key)
+	select {
+	case <-ch:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
+	metaStore := m.getMetaStore()
+	locker, ok := metaStore.(model.DistributedLocker)
+	if !ok {
+		return func() { ch <- struct{}{} }, nil
+	}
+
+	leaseID := uuid.NewString()
+	ttlMs := m.lockTTLMs()
+	backoff := 15 * time.Millisecond
+	for {
+		acquired, err := locker.TryAcquireLock(ctx, key, leaseID, time.Now().UnixMilli(), ttlMs)
+		if err != nil {
+			ch <- struct{}{}
+			return nil, err
+		}
+		if acquired {
+			return func() {
+				_ = locker.ReleaseLock(context.Background(), key, leaseID)
+				ch <- struct{}{}
+			}, nil
+		}
+		select {
+		case <-ctx.Done():
+			ch <- struct{}{}
+			return nil, ctx.Err()
+		case <-time.After(backoff):
+			if backoff < 150*time.Millisecond {
+				backoff *= 2
+			}
+		}
+	}
+}
+
+// tryAcquireKeyLock attempts a non-blocking lock acquisition (used by background idle reapers so
+// concurrent pods skip sandboxes already being reaped/woken by a peer).
+func (m *Manager) tryAcquireKeyLock(ctx context.Context, key string) (func(), bool) {
+	ch := m.localLockChan(key)
+	select {
+	case <-ch:
+	default:
+		return nil, false
+	}
+
+	metaStore := m.getMetaStore()
+	locker, ok := metaStore.(model.DistributedLocker)
+	if !ok {
+		return func() { ch <- struct{}{} }, true
+	}
+
+	leaseID := uuid.NewString()
+	acquired, err := locker.TryAcquireLock(ctx, key, leaseID, time.Now().UnixMilli(), m.lockTTLMs())
+	if err != nil || !acquired {
+		ch <- struct{}{}
+		return nil, false
+	}
+	return func() {
+		_ = locker.ReleaseLock(context.Background(), key, leaseID)
+		ch <- struct{}{}
+	}, true
 }

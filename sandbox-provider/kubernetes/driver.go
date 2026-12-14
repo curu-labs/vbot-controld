@@ -50,7 +50,7 @@ func NewDriver(cfg Config) *Driver {
 			cfg.Namespace = strings.TrimSpace(string(nsBytes))
 		}
 		if cfg.Namespace == "" {
-			cfg.Namespace = "vcoder-sandboxes"
+			cfg.Namespace = "vbot-sandboxes"
 		}
 	}
 	if cfg.GitInitImage == "" {
@@ -185,7 +185,7 @@ func (d *Driver) BuildPod(spec model.SandboxSpec) *corev1.Pod {
 		},
 		Containers: []corev1.Container{
 			{
-				Name:            "vcoder-runner",
+				Name:            "vbot-runner",
 				Image:           img,
 				ImagePullPolicy: corev1.PullIfNotPresent,
 				Args:            args,
@@ -229,7 +229,7 @@ func (d *Driver) BuildPod(spec model.SandboxSpec) *corev1.Pod {
 			Name:      podName,
 			Namespace: d.cfg.Namespace,
 			Labels: map[string]string{
-				"app.kubernetes.io/name":       "vcoder-sandbox-vm",
+				"app.kubernetes.io/name":       "vbot-sandbox-vm",
 				"app.kubernetes.io/managed-by": "provisionerd",
 				"vbot.dev/runner-id":           spec.SandboxID,
 				"vbot.dev/persistent":          persistentVal,
@@ -265,7 +265,7 @@ func (d *Driver) ensureOfficePVC(ctx context.Context, cs kubernetes.Interface, s
 			Name:      pvcName,
 			Namespace: d.cfg.Namespace,
 			Labels: map[string]string{
-				"app.kubernetes.io/name":       "vcoder-office-pvc",
+				"app.kubernetes.io/name":       "vbot-office-pvc",
 				"app.kubernetes.io/managed-by": "provisionerd",
 				"vbot.dev/runner-id":           spec.SandboxID,
 				"vbot.dev/org":                 sanitizeK8sLabel(spec.OrgID),

@@ -1,0 +1,92 @@
+{
+  "name": "fs.read",
+  "model_names": [
+    "Read"
+  ],
+  "executor": "runner",
+  "capability": "fs.read",
+  "since": "1.0",
+  "effect": "none",
+  "category": "read",
+  "description": "Read a UTF-8 text file inside the workspace, cat -n formatted.",
+  "activity": "Reading {file_path}",
+  "args": {
+    "type": "object",
+    "properties": {
+      "file_path": {
+        "type": "string",
+        "description": "Workspace-relative or absolute path inside the workspace"
+      },
+      "offset": {
+        "type": "integer",
+        "description": "1-indexed starting line"
+      },
+      "limit": {
+        "type": "integer",
+        "description": "Maximum number of lines"
+      }
+    },
+    "required": [
+      "file_path"
+    ],
+    "additionalProperties": false
+  },
+  "result": {
+    "type": "object",
+    "required": [
+      "execution_id",
+      "status",
+      "output"
+    ],
+    "properties": {
+      "execution_id": {
+        "type": "string"
+      },
+      "status": {
+        "type": "string",
+        "enum": [
+          "ok",
+          "error",
+          "denied",
+          "cancelled"
+        ]
+      },
+      "output": {
+        "type": "string",
+        "description": "File content with line numbers"
+      },
+      "exit_code": {
+        "type": "integer"
+      },
+      "cached": {
+        "type": "boolean"
+      }
+    },
+    "additionalProperties": false,
+    "x-output-format": "text"
+  },
+  "examples": [
+    {
+      "name": "reads a seeded file",
+      "setup_files": {
+        "notes.txt": "hello contract\n"
+      },
+      "arguments": {
+        "file_path": "notes.txt"
+      },
+      "expect": {
+        "status": "ok",
+        "output_contains": "hello contract"
+      }
+    },
+    {
+      "name": "missing file is an error",
+      "arguments": {
+        "file_path": "absent.txt"
+      },
+      "expect": {
+        "status": "error"
+      }
+    }
+  ]
+}

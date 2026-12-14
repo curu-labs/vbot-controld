@@ -30,6 +30,18 @@ func (SandboxRecord) TableName() string {
 	return "cloud_sandboxes"
 }
 
+// SandboxLockRecord is the declarative GORM schema for `cloud_sandbox_locks`
+// used for cross-replica lifecycle coordination.
+type SandboxLockRecord struct {
+	LockKey      string `gorm:"column:lock_key;type:varchar(255);primaryKey"`
+	LeaseID      string `gorm:"column:lease_id;type:varchar(128);not null"`
+	LeaseUntilMs int64  `gorm:"column:lease_until_ms;not null;index:idx_cloud_sandbox_locks_exp"`
+}
+
+func (SandboxLockRecord) TableName() string {
+	return "cloud_sandbox_locks"
+}
+
 func toRecord(inst model.SandboxInstance) SandboxRecord {
 	ws := inst.WorkspaceDir
 	if ws == "" {

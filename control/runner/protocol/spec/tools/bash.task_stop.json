@@ -1,0 +1,72 @@
+{
+  "name": "bash.task_stop",
+  "model_names": [
+    "TaskStop"
+  ],
+  "legacy_name": "TaskStop",
+  "executor": "runner",
+  "capability": "bash.background",
+  "since": "1.1",
+  "effect": "sandbox",
+  "category": "exec",
+  "description": "Terminate a background task started by bash.exec.",
+  "activity": "Stopping background task {task_id}",
+  "args": {
+    "type": "object",
+    "properties": {
+      "task_id": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "task_id"
+    ],
+    "additionalProperties": false
+  },
+  "result": {
+    "type": "object",
+    "required": [
+      "execution_id",
+      "status",
+      "output"
+    ],
+    "properties": {
+      "execution_id": {
+        "type": "string"
+      },
+      "status": {
+        "type": "string",
+        "enum": [
+          "ok",
+          "error",
+          "denied",
+          "cancelled"
+        ]
+      },
+      "output": {
+        "type": "string",
+        "description": "Short confirmation"
+      },
+      "exit_code": {
+        "type": "integer"
+      },
+      "cached": {
+        "type": "boolean"
+      }
+    },
+    "additionalProperties": false,
+    "x-output-format": "text"
+  },
+  "examples": [
+    {
+      "name": "unknown task",
+      "arguments": {
+        "task_id": "task_missing"
+      },
+      "expect": {
+        "status": "error",
+        "output_contains": "not found"
+      }
+    }
+  ]
+}

@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/sandbox-provider/model"
+	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 // UserMachineID derives the deterministic persistent Cloud Machine ID (`vm-user-<12hex>`) for `(org_id, user_id)`.
@@ -20,49 +20,20 @@ func UserMachineID(caller tenant.Principal) string {
 	return "vm-user-" + hex.EncodeToString(sum[:6])
 }
 
-func (m *Manager) runSingleflight(ctx context.Context, sandboxID string, fn func() (model.SandboxInstance, bool, error)) (model.SandboxInstance, bool, error) {
-	m.mu.Lock()
-	f := m.flights[sandboxID]
-	if f == nil {
-		f = &wakeFlight{done: make(chan struct{})}
-		m.flights[sandboxID] = f
-		m.mu.Unlock()
-
-		go func() {
-			inst, woke, err := fn()
-			m.mu.Lock()
-			f.inst = inst
-			f.woke = woke
-			f.err = err
-			delete(m.flights, sandboxID)
-			m.mu.Unlock()
-			close(f.done)
-		}()
-	} else {
-		m.mu.Unlock()
-	}
-
-	select {
-	case <-f.done:
-		return f.inst, f.woke, f.err
-	case <-ctx.Done():
-		return model.SandboxInstance{}, false, ctx.Err()
-	}
-}
-
 // EnsureUserMachine allocates or wakes the caller's dedicated persistent Cloud Machine (`G1: 电脑是持久的`),
-// coalescing concurrent wake requests for the same Machine via singleflight.
+// coordinating concurrent wake/create requests across goroutines and Control Plane pods.
 func (m *Manager) EnsureUserMachine(ctx context.Context, caller tenant.Principal) (model.SandboxInstance, error) {
 	if m == nil || m.driver == nil {
 		return model.SandboxInstance{}, errors.New("cloud machine pool is not configured")
 	}
 	machineID := UserMachineID(caller)
-	inst, _, err := m.runSingleflight(ctx, machineID, func() (model.SandboxInstance, bool, error) {
-		bgCtx := context.WithoutCancel(ctx)
-		res, e := m.ensureUserMachineOnce(bgCtx, caller, machineID)
-		return res, true, e
-	})
-	return inst, err
+	unlock, err := m.acquireKeyLock(ctx, "sandbox:"+machineID)
+	if err != nil {
+		return model.SandboxInstance{}, err
+	}
+	defer unlock()
+	bgCtx := context.WithoutCancel(ctx)
+	return m.ensureUserMachineOnce(bgCtx, caller, machineID)
 }
 
 func (m *Manager) ensureUserMachineOnce(ctx context.Context, caller tenant.Principal, machineID string) (model.SandboxInstance, error) {
@@ -165,38 +136,42 @@ func (m *Manager) ensureUserMachineOnce(ctx context.Context, caller tenant.Princ
 }
 
 // WakeIfStopped wakes a hibernated (`stopped`) persistent Machine before dispatching a Turn.
-// Concurrent wake calls on the same `sandboxID` are coalesced via singleflight.
+// Concurrent wake calls on the same `sandboxID` across pods are serialized via distributed lock.
 func (m *Manager) WakeIfStopped(ctx context.Context, sandboxID string) (model.SandboxInstance, bool, error) {
 	if m == nil || m.driver == nil || !strings.HasPrefix(sandboxID, "vm-") {
 		return model.SandboxInstance{}, false, nil
 	}
-	return m.runSingleflight(ctx, sandboxID, func() (model.SandboxInstance, bool, error) {
-		bgCtx := context.WithoutCancel(ctx)
-		metaStore := m.getMetaStore()
-		if metaStore != nil {
-			if inst, found, err := metaStore.GetSandbox(bgCtx, sandboxID); err == nil && found {
-				if inst.Status == model.StatusStopped || m.runnerGone(bgCtx, inst) {
-					woken, werr := m.wakeInstance(bgCtx, inst)
-					return woken, true, werr
-				}
-				m.Touch(sandboxID)
-				return inst, false, nil
+	unlock, err := m.acquireKeyLock(ctx, "sandbox:"+sandboxID)
+	if err != nil {
+		return model.SandboxInstance{}, false, err
+	}
+	defer unlock()
+
+	bgCtx := context.WithoutCancel(ctx)
+	metaStore := m.getMetaStore()
+	if metaStore != nil {
+		if inst, found, err := metaStore.GetSandbox(bgCtx, sandboxID); err == nil && found {
+			if inst.Status == model.StatusStopped || m.runnerGone(bgCtx, inst) {
+				woken, werr := m.wakeInstance(bgCtx, inst)
+				return woken, true, werr
 			}
+			m.Touch(sandboxID)
+			return inst, false, nil
 		}
-		m.mu.Lock()
-		memInst := m.sandboxes[sandboxID]
-		var snap model.SandboxInstance
-		if memInst != nil {
-			snap = *memInst
-		}
-		m.mu.Unlock()
-		if snap.SandboxID != "" && (snap.Status == model.StatusStopped || m.runnerGone(bgCtx, snap)) {
-			woken, werr := m.wakeInstance(bgCtx, snap)
-			return woken, true, werr
-		}
-		m.Touch(sandboxID)
-		return snap, false, nil
-	})
+	}
+	m.mu.Lock()
+	memInst := m.sandboxes[sandboxID]
+	var snap model.SandboxInstance
+	if memInst != nil {
+		snap = *memInst
+	}
+	m.mu.Unlock()
+	if snap.SandboxID != "" && (snap.Status == model.StatusStopped || m.runnerGone(bgCtx, snap)) {
+		woken, werr := m.wakeInstance(bgCtx, snap)
+		return woken, true, werr
+	}
+	m.Touch(sandboxID)
+	return snap, false, nil
 }
 
 // runnerGone reports whether a Machine recorded ready has no runner connected

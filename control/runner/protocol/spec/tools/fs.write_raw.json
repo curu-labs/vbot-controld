@@ -1,0 +1,80 @@
+{
+  "name": "fs.write_raw",
+  "model_names": [],
+  "executor": "runner",
+  "capability": "fs.write",
+  "since": "1.0",
+  "effect": "sandbox",
+  "effect_escalation": "sensitive_paths",
+  "category": "edit",
+  "description": "Write base64 bytes to a file inside the workspace (10 MiB limit). Used by services, never exposed to the model.",
+  "activity": "Writing {file_path}",
+  "args": {
+    "type": "object",
+    "properties": {
+      "file_path": {
+        "type": "string",
+        "description": "Path inside the workspace"
+      },
+      "content_base64": {
+        "type": "string",
+        "description": "Base64 (standard alphabet) file bytes"
+      }
+    },
+    "required": [
+      "file_path",
+      "content_base64"
+    ],
+    "additionalProperties": false
+  },
+  "result": {
+    "type": "object",
+    "required": [
+      "execution_id",
+      "status",
+      "output"
+    ],
+    "properties": {
+      "execution_id": {
+        "type": "string"
+      },
+      "status": {
+        "type": "string",
+        "enum": [
+          "ok",
+          "error",
+          "denied",
+          "cancelled"
+        ]
+      },
+      "output": {
+        "type": "string",
+        "description": "Short confirmation"
+      },
+      "exit_code": {
+        "type": "integer"
+      },
+      "cached": {
+        "type": "boolean"
+      }
+    },
+    "additionalProperties": false,
+    "x-output-format": "text"
+  },
+  "examples": [
+    {
+      "name": "uploads bytes",
+      "arguments": {
+        "file_path": "up/a.bin",
+        "content_base64": "aGk="
+      },
+      "expect": {
+        "status": "ok",
+        "file": {
+          "path": "up/a.bin",
+          "content": "hi"
+        }
+      }
+    }
+  ]
+}

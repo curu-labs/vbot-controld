@@ -1,0 +1,96 @@
+{
+  "name": "bash.exec",
+  "model_names": [
+    "Bash"
+  ],
+  "executor": "runner",
+  "capability": "bash.exec",
+  "since": "1.0",
+  "effect": "sandbox",
+  "effect_escalation": "require_rules",
+  "category": "exec",
+  "description": "Run a shell command inside the workspace, streaming stdout/stderr via tool.stream. A command matching the role's require_rules counts as external.",
+  "activity": "Running {command}",
+  "args": {
+    "type": "object",
+    "properties": {
+      "command": {
+        "type": "string",
+        "description": "Shell command"
+      },
+      "cwd": {
+        "type": "string",
+        "description": "Optional working directory inside the workspace"
+      },
+      "description": {
+        "type": "string",
+        "description": "Short human-readable summary (not used by the runner)"
+      },
+      "run_in_background": {
+        "type": "boolean",
+        "description": "Start in the background and return a task_id"
+      }
+    },
+    "required": [
+      "command"
+    ],
+    "additionalProperties": false
+  },
+  "result": {
+    "type": "object",
+    "required": [
+      "execution_id",
+      "status",
+      "output"
+    ],
+    "properties": {
+      "execution_id": {
+        "type": "string"
+      },
+      "status": {
+        "type": "string",
+        "enum": [
+          "ok",
+          "error",
+          "denied",
+          "cancelled"
+        ]
+      },
+      "output": {
+        "type": "string",
+        "description": "Combined stdout and stderr, or the background task_id"
+      },
+      "exit_code": {
+        "type": "integer"
+      },
+      "cached": {
+        "type": "boolean"
+      }
+    },
+    "additionalProperties": false,
+    "x-output-format": "text"
+  },
+  "examples": [
+    {
+      "name": "echo",
+      "arguments": {
+        "command": "echo contract-ok"
+      },
+      "expect": {
+        "status": "ok",
+        "output_contains": "contract-ok",
+        "exit_code": 0
+      }
+    },
+    {
+      "name": "non-zero exit is an error",
+      "arguments": {
+        "command": "exit 3"
+      },
+      "expect": {
+        "status": "error",
+        "exit_code": 3
+      }
+    }
+  ]
+}

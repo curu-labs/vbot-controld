@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/curu-labs/agent-core/tenant"
+	"github.com/curu-labs/vbot-controld/tenant"
 	_ "modernc.org/sqlite"
 )
 
@@ -39,7 +39,7 @@ func seedTestBotsFromHub(t *testing.T, st *SQLStore) {
 	}
 }
 
-func TestBotLifecycleMemoriesSchedulesAndWakeups(t *testing.T) {
+func TestBotLifecycleMemoriesAndSchedules(t *testing.T) {
 	db, err := sql.Open("sqlite", ":memory:")
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
@@ -98,7 +98,7 @@ func TestBotLifecycleMemoriesSchedulesAndWakeups(t *testing.T) {
 		t.Fatalf("private bot memory leaked across bots!")
 	}
 
-	// 3. Cron < 3 min rejected; valid schedule & `process_exit` wakeup work + exemption check
+	// 3. Cron < 3 min rejected; valid interval schedule catches up missed ticks once
 	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 	if _, err := st.SaveSchedule(context.Background(), alice, SaveScheduleInput{
 		BotID:    swe.BotID,
@@ -118,37 +118,25 @@ func TestBotLifecycleMemoriesSchedulesAndWakeups(t *testing.T) {
 		t.Fatalf("SaveSchedule: %v", err)
 	}
 
-	wake, err := st.RegisterWakeup(context.Background(), RegisterWakeupInput{
-		SessionID:    "sess_swe",
-		EventKind:    "process_exit",
-		TargetID:     "bg_42",
-		Minutes:      30,
-		Note:         "查看编译产物并汇总",
-		OriginPrompt: "编译全量镜像",
-	}, now)
-	if err != nil || wake.WakeupID == "" {
-		t.Fatalf("RegisterWakeup: %+v (err=%v)", wake, err)
-	}
-	if !st.HasActiveProcessWakeupForRunner(context.Background(), "vm-user-alice") {
-		t.Fatalf("expected runner to report active process_exit wakeup for sleep exemption")
-	}
-
-	// Advance clock 31 minutes -> both schedule (missed multiple ticks -> fires ONCE!) and wakeup fire
+	// Advance clock 31 minutes -> the schedule missed two ticks but fires ONCE.
 	var triggered []string
-	n := st.DispatchDue(context.Background(), now.Add(31*time.Minute), func(_ context.Context, sessionID, _ string, prompt string) error {
-		triggered = append(triggered, sessionID+"::"+prompt)
+	n := st.DispatchDue(context.Background(), now.Add(31*time.Minute), func(_ context.Context, sessionID, runnerID, name, prompt string) error {
+		triggered = append(triggered, sessionID+"::"+runnerID+"::"+name+"::"+prompt)
 		return nil
 	})
-	if n != 2 || len(triggered) != 2 {
-		t.Fatalf("expected 2 due triggers (1 schedule + 1 wakeup), got %d (%+v)", n, triggered)
+	if n != 1 || len(triggered) != 1 || triggered[0] != "sess_swe::vm-user-alice::每15分钟巡检::检查 CI 状态" {
+		t.Fatalf("expected 1 due schedule trigger, got %d (%+v)", n, triggered)
 	}
-	if st.HasActiveProcessWakeupForRunner(context.Background(), "vm-user-alice") {
-		t.Fatalf("expected fired wakeup to clear runner sleep exemption")
+	if n := st.DispatchDue(context.Background(), now.Add(32*time.Minute), func(context.Context, string, string, string, string) error {
+		t.Fatal("schedule must not fire again before its next tick")
+		return nil
+	}); n != 0 {
+		t.Fatalf("expected no re-fire, got %d", n)
 	}
 	_ = sched
 }
 
-func TestReliableScheduleRetryMissedCatchupOnceAndEarlyProcessExit(t *testing.T) {
+func TestReliableScheduleRetry(t *testing.T) {
 	db, err := sql.Open("sqlite", ":memory:")
 	if err != nil {
 		t.Fatal(err)
@@ -191,7 +179,7 @@ func TestReliableScheduleRetryMissedCatchupOnceAndEarlyProcessExit(t *testing.T)
 	}
 
 	failErr := errors.New("quota exceeded")
-	if n := st.DispatchDue(context.Background(), onceTarget.Add(time.Second), func(_ context.Context, _, _, _ string) error {
+	if n := st.DispatchDue(context.Background(), onceTarget.Add(time.Second), func(_ context.Context, _, _, _, _ string) error {
 		return failErr
 	}); n != 0 {
 		t.Fatalf("expected 0 successful triggers on transient failure, got %d", n)
@@ -203,7 +191,7 @@ func TestReliableScheduleRetryMissedCatchupOnceAndEarlyProcessExit(t *testing.T)
 
 	// After 31s backoff elapses, retry succeeds and disables the one-shot schedule cleanly
 	var delivered int
-	if n := st.DispatchDue(context.Background(), onceTarget.Add(35*time.Second), func(_ context.Context, _, _, _ string) error {
+	if n := st.DispatchDue(context.Background(), onceTarget.Add(35*time.Second), func(_ context.Context, _, _, _, _ string) error {
 		delivered++
 		return nil
 	}); n != 1 || delivered != 1 {
@@ -212,37 +200,6 @@ func TestReliableScheduleRetryMissedCatchupOnceAndEarlyProcessExit(t *testing.T)
 	schedsAfter, _ := st.ListSchedules(context.Background(), alice, b.BotID)
 	if len(schedsAfter) != 1 || schedsAfter[0].Enabled || schedsAfter[0].LastStatus != "triggered" {
 		t.Fatalf("expected delivered one-shot schedule to disable itself, got %+v", schedsAfter)
-	}
-
-	// Early `process_exit` wakeup via probe fires BEFORE the 60-minute deadline!
-	_, err = st.RegisterWakeup(context.Background(), RegisterWakeupInput{
-		SessionID:    "sess_rel",
-		EventKind:    "process_exit",
-		TargetID:     "bg_99",
-		Minutes:      60,
-		Note:         "检查测试结果",
-		OriginPrompt: "运行全量集成测试",
-	}, baseNow)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var wakeMsg string
-	fired := st.DispatchDueWithProbe(
-		context.Background(),
-		baseNow.Add(10*time.Second),
-		func(_ context.Context, runnerID, procID string) (bool, int, bool) {
-			if runnerID == "vm-user-alice" && procID == "bg_99" {
-				return true, 0, false
-			}
-			return false, 0, false
-		},
-		func(_ context.Context, _, _, prompt string) error {
-			wakeMsg = prompt
-			return nil
-		},
-	)
-	if fired != 1 || !strings.Contains(wakeMsg, "退出码：0") || !strings.Contains(wakeMsg, "运行全量集成测试") {
-		t.Fatalf("expected early process_exit wakeup with exit code & origin prompt, got fired=%d msg=%q", fired, wakeMsg)
 	}
 }
 

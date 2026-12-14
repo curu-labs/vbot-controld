@@ -6,8 +6,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/sandbox-provider/model"
+	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 // View registers an active desktop viewer for `sandboxID`, exempting it from idle hibernation

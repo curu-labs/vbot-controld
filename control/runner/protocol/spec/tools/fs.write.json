@@ -1,0 +1,87 @@
+{
+  "name": "fs.write",
+  "model_names": [
+    "Write"
+  ],
+  "executor": "runner",
+  "capability": "fs.write",
+  "since": "1.0",
+  "effect": "sandbox",
+  "effect_escalation": "sensitive_paths",
+  "category": "edit",
+  "description": "Create or overwrite a text file inside the workspace.",
+  "activity": "Writing {file_path}",
+  "args": {
+    "type": "object",
+    "properties": {
+      "file_path": {
+        "type": "string",
+        "description": "Path inside the workspace"
+      },
+      "content": {
+        "type": "string",
+        "description": "Complete file content"
+      }
+    },
+    "required": [
+      "file_path",
+      "content"
+    ],
+    "additionalProperties": false
+  },
+  "result": {
+    "type": "object",
+    "required": [
+      "execution_id",
+      "status",
+      "output"
+    ],
+    "properties": {
+      "execution_id": {
+        "type": "string"
+      },
+      "status": {
+        "type": "string",
+        "enum": [
+          "ok",
+          "error",
+          "denied",
+          "cancelled"
+        ]
+      },
+      "output": {
+        "type": "string",
+        "description": "Short confirmation"
+      },
+      "exit_code": {
+        "type": "integer"
+      },
+      "cached": {
+        "type": "boolean"
+      },
+      "unified_diff": {
+        "type": "string",
+        "description": "Unified diff of the change, present when status is ok"
+      }
+    },
+    "additionalProperties": false,
+    "x-output-format": "text"
+  },
+  "examples": [
+    {
+      "name": "creates a file",
+      "arguments": {
+        "file_path": "out/new.txt",
+        "content": "fresh\n"
+      },
+      "expect": {
+        "status": "ok",
+        "output_contains": "new.txt",
+        "file": {
+          "path": "out/new.txt",
+          "content": "fresh\n"
+        }
+      }
+    }
+  ]
+}

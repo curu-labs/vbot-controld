@@ -16,8 +16,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/curu-labs/agent-core/cluster"
-	"github.com/curu-labs/agent-core/protocol"
+	"github.com/curu-labs/vbot-controld/control/runner/protocol"
+	"github.com/curu-labs/vbot-controld/control/storage/cluster"
 )
 
 type pooledRedisConn struct {

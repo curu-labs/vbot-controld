@@ -4,14 +4,14 @@
 
 ## 核心架构红线
 
-- **纯 Go 办公控制面纯度**：本仓库固定为 **100% 纯 Go 服务端仓库**（`cmd/controld`、`cmd/provisionerd`、`cmd/sandboxd` + 按领域划分的公开包 `control/*`、`sandbox/*`、`sandbox-provider/*`，不使用 `internal/`）。严禁在本仓重新引入前端 Web 构建（桌面客户端独立于 `curu-labs/vbot-app`）、Rust 工作区（`vcoder-runner` 权威源位于 `curu-labs/agent-core`）或嵌入式静态网页托管。
-- **控制与执行隔离**：模型请求、办公 Agent Loop、会话持久化、多用户协调与凭据保管全部位于 Go 控制面；工具副作用在 `vcoder-runner`（桌面端内嵌本地 Runner 或云端持久 Office VM）执行。**模型密钥与第三方明文 Token 严禁进入 Machine 镜像或终端环境变量**，且外部连接发现/准备阶段不得读取或解密 Vault 密文。
-- **Agent 内核来自 `agent-core`**：Agent Loop、模型网关、提示词、审批策略、命令队列、Runner Hub、会话存储、集群协调、`tenant` 鉴权原语、MCP/WebSearch/Hook，以及 `agent-rpc` 协议，统一由 `github.com/curu-labs/agent-core` 提供（版本见 `go.mod`）。**严禁在本仓复制或修补这些包**；内核改动提交到 agent-core，发版后在本仓升级版本。本仓通过 `loop.BotHooks` 接入业务，Bot 的 `Scenario` 为 `office`。
-- **契约与声明式目录外置**：跨边界消息与 RPC 修改先在 agent-core 的 `specs/agent-rpc/` 更新规范及黄金样本；预置岗位包、技能与 MCP 应用连接模板统一沉淀在 `curu-labs/vbot-hub`，**严禁硬编码或 `go:embed` 编译打包进控制面二进制**（控制面通过 `-hub-dir` / `VBOT_HUB_DIR` 运行时外部加载与增量热更新入库，或由管理员通过 `admin.*` 接口在线维护）。
-- **双核云端分工**：日常办公与跨系统协同由本仓 `controld` 驱动；仓库级重度代码开发、编译单测与 PR 提审通过 `control/vcodercloud` 以 HTTP 派发至 `curu-labs/vcoder-cloud`（唤醒用户常驻 K8s Coder Workspace + 锁定独立 Git Worktree）。两者只有这一条运行时服务调用，**不存在源码、Go module 或 CI 依赖**。
+- **纯 Go 办公控制面纯度**：本仓库固定为 **100% 纯 Go 服务端仓库**（`cmd/controld`、`cmd/provisionerd`、`cmd/sandboxd` + 按领域划分的公开包 `control/*`、`sandbox/*`、`sandbox-provider/*`，不使用 `internal/`）。严禁在本仓重新引入前端 Web 构建（桌面客户端独立于 `curu-labs/vbot-app`）、Rust 工作区（`vbot-runner` 与 C1 权威源位于纯 Rust 底层仓 `curu-labs/agent-core`，后续更名为 `vbot-runner`）或嵌入式静态网页托管。
+- **控制与执行隔离**：模型请求、办公 Agent Loop、会话持久化、多用户协调与凭据保管全部位于 Go 控制面；工具副作用在 `vbot-runner`（桌面端内嵌本地 Runner 或云端持久 Office VM）执行。**模型密钥与第三方明文 Token 严禁进入 Machine 镜像或终端环境变量**，且外部连接发现/准备阶段不得读取或解密 Vault 密文。
+- **数字员工运行时在本仓**：Agent 循环（一个员工 = 一个单线程循环 + 收件箱 + 笔记 + 一台电脑）、模型网关、审批策略、Runner Hub、会话存储与 `agent-rpc` 协议类型均在本仓 `control/*`（`control/agent` 为运行时，设计见 [数字员工设计](docs/design/digital-employee.md)），**不再依赖 `agent-core` Go 模块**。`vbot-runner` 执行器与 C1 规范由瘦身后的 `curu-labs/agent-core`（`v0.4.0+`，后续更名为 `vbot-runner`）单向发布。
+- **契约与声明式目录外置**：与 `vbot-runner` 之间的线上协议（C1）以 `curu-labs/agent-core/specs/agent-rpc/runner/` 为唯一权威源（单向依赖，不反向依赖 `vbot-app`）；预置岗位包、技能与 MCP 应用连接模板统一沉淀在 `curu-labs/vbot-hub`，**严禁硬编码或 `go:embed` 编译打包进控制面二进制**（控制面通过 `-hub-dir` / `VBOT_HUB_DIR` 运行时外部加载与增量热更新入库，或由管理员通过 `admin.*` 接口在线维护）。
+- **双核云端分工**：日常办公与跨系统协同由本仓 `controld` 驱动；仓库级重度代码开发、编译单测与 PR 提审通过 `control/vcoder` 以 HTTP 派发至 `curu-labs/vcoder-cloud`（唤醒用户常驻 K8s Coder Workspace + 锁定独立 Git Worktree）。两者只有这一条运行时服务调用，**不存在源码、Go module 或 CI 依赖**。
 
 ## 开发与修改约定
 
 1. 修改前检查 `git status`，保留无关工作区改动；按可独立验收的粒度拆分提交。
 2. 严禁在多 Pod 控制面（`controld`）中引入单机进程锁承载跨请求业务状态；协调状态统一落入 PostgreSQL / Redis。
-3. 提交前确保 `go test -count=1 -race ./...` 全绿。真实 Runner E2E 需设置 `VCODER_RUNNER_BIN`，否则自动跳过；CI 会按 `go.mod` 中的 agent-core 版本编译 Runner 并始终运行 E2E。纯文档改动检查相对链接有效性、命令准确性及 `git diff --check`。
+3. 本仓库的编译、单元测试与镜像构建必须在本仓内部自包含闭环，禁止依赖或隐式读取外部/相邻仓库目录（`vbot-deploy` 仅负责 Helm Chart 与部署编排，不负责构建）。提交前确保 `go test -count=1 -race ./...` 全绿；可选的跨进程 Runner E2E 仅在显式设置 `VBOT_RUNNER_BIN` 时运行，未设置时自动跳过。纯文档改动检查相对链接有效性、命令准确性及 `git diff --check`。

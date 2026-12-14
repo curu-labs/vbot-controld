@@ -1,0 +1,84 @@
+{
+  "name": "bash.task_output",
+  "model_names": [
+    "TaskOutput"
+  ],
+  "legacy_name": "TaskOutput",
+  "executor": "runner",
+  "capability": "bash.background",
+  "since": "1.1",
+  "effect": "none",
+  "category": "read",
+  "description": "Read output and completion status of a background task started by bash.exec.",
+  "activity": "Checking background task {task_id}",
+  "args": {
+    "type": "object",
+    "properties": {
+      "task_id": {
+        "type": "string"
+      },
+      "offset": {
+        "type": "integer",
+        "description": "Byte offset to read from"
+      },
+      "block": {
+        "type": "boolean",
+        "description": "Wait for new output or completion"
+      },
+      "timeout": {
+        "type": "integer",
+        "description": "Maximum wait in milliseconds when block is true"
+      }
+    },
+    "required": [
+      "task_id"
+    ],
+    "additionalProperties": false
+  },
+  "result": {
+    "type": "object",
+    "required": [
+      "execution_id",
+      "status",
+      "output"
+    ],
+    "properties": {
+      "execution_id": {
+        "type": "string"
+      },
+      "status": {
+        "type": "string",
+        "enum": [
+          "ok",
+          "error",
+          "denied",
+          "cancelled"
+        ]
+      },
+      "output": {
+        "type": "string",
+        "description": "JSON snapshot of the background task"
+      },
+      "exit_code": {
+        "type": "integer"
+      },
+      "cached": {
+        "type": "boolean"
+      }
+    },
+    "additionalProperties": false,
+    "x-output-format": "json"
+  },
+  "examples": [
+    {
+      "name": "unknown task",
+      "arguments": {
+        "task_id": "task_missing"
+      },
+      "expect": {
+        "status": "error",
+        "output_contains": "not found"
+      }
+    }
+  ]
+}

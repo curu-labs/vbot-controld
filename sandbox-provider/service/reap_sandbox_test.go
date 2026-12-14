@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/curu-labs/agent-core/tenant"
 	providerdb "github.com/curu-labs/vbot-controld/sandbox-provider/db"
 	"github.com/curu-labs/vbot-controld/sandbox-provider/model"
 	"github.com/curu-labs/vbot-controld/sandbox-provider/service"
+	"github.com/curu-labs/vbot-controld/tenant"
 	_ "modernc.org/sqlite"
 )
 

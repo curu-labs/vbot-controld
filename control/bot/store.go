@@ -12,7 +12,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/curu-labs/agent-core/tenant"
+	"github.com/curu-labs/vbot-controld/control/storage/migrations"
+	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
 )
 
@@ -36,16 +37,16 @@ var reservedBotNames = map[string]bool{
 }
 
 type Bot struct {
-	BotID           string   `json:"bot_id"`
-	OrgID           string   `json:"org_id"`
-	UserID          string   `json:"user_id"`
-	SessionID       string   `json:"session_id"`
-	Name            string   `json:"name"`
-	Avatar          string   `json:"avatar"`
-	Role            string   `json:"role"`
-	FirstSkill      string   `json:"first_skill,omitempty"`
-	Instructions    string   `json:"instructions"`
-	Model           string   `json:"model"`
+	BotID        string `json:"bot_id"`
+	OrgID        string `json:"org_id"`
+	UserID       string `json:"user_id"`
+	SessionID    string `json:"session_id"`
+	Name         string `json:"name"`
+	Avatar       string `json:"avatar"`
+	Role         string `json:"role"`
+	FirstSkill   string `json:"first_skill,omitempty"`
+	Instructions string `json:"instructions"`
+
 	RunnerID        string   `json:"runner_id"`
 	ToolsAllowlist  []string `json:"tools_allowlist"`
 	RequireRules    []string `json:"require_rules"`
@@ -65,13 +66,13 @@ type Bot struct {
 }
 
 type CreateBotInput struct {
-	TemplateID     string   `json:"template_id,omitempty"`
-	Name           string   `json:"name"`
-	Avatar         string   `json:"avatar"`
-	Role           string   `json:"role"`
-	FirstSkill     string   `json:"first_skill,omitempty"`
-	Instructions   string   `json:"instructions"`
-	Model          string   `json:"model"`
+	TemplateID   string `json:"template_id,omitempty"`
+	Name         string `json:"name"`
+	Avatar       string `json:"avatar"`
+	Role         string `json:"role"`
+	FirstSkill   string `json:"first_skill,omitempty"`
+	Instructions string `json:"instructions"`
+
 	RunnerID       string   `json:"runner_id"`
 	ToolsAllowlist []string `json:"tools_allowlist"`
 	RequireRules   []string `json:"require_rules"`
@@ -80,11 +81,11 @@ type CreateBotInput struct {
 }
 
 type UpdateBotInput struct {
-	BotID          string    `json:"bot_id"`
-	Name           *string   `json:"name,omitempty"`
-	Avatar         *string   `json:"avatar,omitempty"`
-	Instructions   *string   `json:"instructions,omitempty"`
-	Model          *string   `json:"model,omitempty"`
+	BotID        string  `json:"bot_id"`
+	Name         *string `json:"name,omitempty"`
+	Avatar       *string `json:"avatar,omitempty"`
+	Instructions *string `json:"instructions,omitempty"`
+
 	RunnerID       *string   `json:"runner_id,omitempty"`
 	ToolsAllowlist *[]string `json:"tools_allowlist,omitempty"`
 	RequireRules   *[]string `json:"require_rules,omitempty"`
@@ -127,21 +128,6 @@ type Schedule struct {
 	CreatedAtMs     int64  `json:"created_at_ms"`
 }
 
-type Wakeup struct {
-	WakeupID     string `json:"wakeup_id"`
-	BotID        string `json:"bot_id"`
-	SessionID    string `json:"session_id"`
-	OrgID        string `json:"org_id"`
-	UserID       string `json:"user_id"`
-	EventKind    string `json:"event_kind"` // "timer" | "process_exit"
-	TargetID     string `json:"target_id,omitempty"`
-	Note         string `json:"note"`
-	OriginPrompt string `json:"origin_prompt,omitempty"`
-	DeadlineMs   int64  `json:"deadline_ms"`
-	Status       string `json:"status"` // "waiting" | "fired" | "cancelled"
-	CreatedAtMs  int64  `json:"created_at_ms"`
-}
-
 type SQLStore struct {
 	db             *sql.DB
 	postgres       bool
@@ -154,7 +140,7 @@ func NewSQLStore(db *sql.DB, postgres bool) (*SQLStore, error) {
 		return nil, errors.New("nil database handle")
 	}
 	s := &SQLStore{db: db, postgres: postgres}
-	if err := s.initSchema(); err != nil {
+	if err := migrations.Apply(db, postgres); err != nil {
 		return nil, err
 	}
 	return s, nil
@@ -177,101 +163,6 @@ func (s *SQLStore) rebind(query string) string {
 		}
 	}
 	return out.String()
-}
-
-func (s *SQLStore) initSchema() error {
-	stmts := []string{
-		`CREATE TABLE IF NOT EXISTS bots (
-			bot_id TEXT PRIMARY KEY,
-			org_id TEXT NOT NULL,
-			user_id TEXT NOT NULL,
-			session_id TEXT NOT NULL UNIQUE,
-			name TEXT NOT NULL,
-			avatar TEXT NOT NULL DEFAULT '🤖',
-			role TEXT NOT NULL DEFAULT 'general',
-			first_skill TEXT NOT NULL DEFAULT '',
-			instructions TEXT NOT NULL DEFAULT '',
-			model TEXT NOT NULL DEFAULT '',
-			runner_id TEXT NOT NULL DEFAULT '',
-			tools_json TEXT NOT NULL DEFAULT '[]',
-			require_rules_json TEXT NOT NULL DEFAULT '[]',
-			allow_rules_json TEXT NOT NULL DEFAULT '[]',
-			is_primary INTEGER NOT NULL DEFAULT 0,
-			last_finished_seq BIGINT NOT NULL DEFAULT 0,
-			last_quiet_seq BIGINT NOT NULL DEFAULT 0,
-			created_at_ms BIGINT NOT NULL,
-			updated_at_ms BIGINT NOT NULL
-		);`,
-		`CREATE INDEX IF NOT EXISTS idx_bots_owner ON bots(org_id, user_id, is_primary DESC, created_at_ms ASC);`,
-		`CREATE TABLE IF NOT EXISTS user_facts (
-			org_id TEXT NOT NULL,
-			user_id TEXT NOT NULL,
-			fact_key TEXT NOT NULL,
-			fact_value TEXT NOT NULL,
-			updated_at_ms BIGINT NOT NULL,
-			PRIMARY KEY (org_id, user_id, fact_key)
-		);`,
-		`CREATE TABLE IF NOT EXISTS bot_memories (
-			memory_id TEXT PRIMARY KEY,
-			bot_id TEXT NOT NULL,
-			org_id TEXT NOT NULL,
-			user_id TEXT NOT NULL,
-			content TEXT NOT NULL,
-			created_at_ms BIGINT NOT NULL
-		);`,
-		`CREATE INDEX IF NOT EXISTS idx_bot_memories_bot ON bot_memories(bot_id, created_at_ms DESC);`,
-		`CREATE TABLE IF NOT EXISTS bot_schedules (
-			schedule_id TEXT PRIMARY KEY,
-			bot_id TEXT NOT NULL,
-			org_id TEXT NOT NULL,
-			user_id TEXT NOT NULL,
-			name TEXT NOT NULL DEFAULT '',
-			cron_expr TEXT NOT NULL DEFAULT '',
-			interval_minutes INTEGER NOT NULL DEFAULT 0,
-			once_at_ms BIGINT NOT NULL DEFAULT 0,
-			prompt TEXT NOT NULL,
-			enabled INTEGER NOT NULL DEFAULT 1,
-			next_run_ms BIGINT NOT NULL,
-			claim_until_ms BIGINT NOT NULL DEFAULT 0,
-			retry_count INTEGER NOT NULL DEFAULT 0,
-			last_run_ms BIGINT NOT NULL DEFAULT 0,
-			last_status TEXT NOT NULL DEFAULT '',
-			created_at_ms BIGINT NOT NULL
-		);`,
-		`CREATE INDEX IF NOT EXISTS idx_bot_schedules_due ON bot_schedules(enabled, next_run_ms);`,
-		`CREATE TABLE IF NOT EXISTS bot_wakeups (
-			wakeup_id TEXT PRIMARY KEY,
-			bot_id TEXT NOT NULL,
-			session_id TEXT NOT NULL,
-			org_id TEXT NOT NULL,
-			user_id TEXT NOT NULL,
-			event_kind TEXT NOT NULL,
-			target_id TEXT NOT NULL DEFAULT '',
-			note TEXT NOT NULL,
-			origin_prompt TEXT NOT NULL DEFAULT '',
-			deadline_ms BIGINT NOT NULL,
-			claim_until_ms BIGINT NOT NULL DEFAULT 0,
-			retry_count INTEGER NOT NULL DEFAULT 0,
-			status TEXT NOT NULL DEFAULT 'waiting',
-			created_at_ms BIGINT NOT NULL
-		);`,
-		`CREATE INDEX IF NOT EXISTS idx_bot_wakeups_waiting ON bot_wakeups(status, deadline_ms);`,
-	}
-	for _, stmt := range stmts {
-		if _, err := s.db.Exec(stmt); err != nil {
-			return err
-		}
-	}
-	// Idempotent migrations for databases created before two-phase schedule/wakeup claim leases.
-	_, _ = s.db.Exec(`ALTER TABLE bot_schedules ADD COLUMN claim_until_ms BIGINT NOT NULL DEFAULT 0`)
-	_, _ = s.db.Exec(`ALTER TABLE bot_schedules ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0`)
-	_, _ = s.db.Exec(`ALTER TABLE bot_wakeups ADD COLUMN claim_until_ms BIGINT NOT NULL DEFAULT 0`)
-	_, _ = s.db.Exec(`ALTER TABLE bot_wakeups ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0`)
-	_, _ = s.db.Exec(`ALTER TABLE bots ADD COLUMN first_skill TEXT NOT NULL DEFAULT ''`)
-	if err := s.initM5Schema(); err != nil {
-		return err
-	}
-	return s.initMemoryGovSchema()
 }
 
 func ValidateBotName(name string) error {
@@ -368,11 +259,11 @@ func (s *SQLStore) CreateBot(ctx context.Context, caller tenant.Principal, sessi
 
 	_, err = tx.ExecContext(
 		ctx,
-		s.rebind(`INSERT INTO bots (bot_id, org_id, user_id, session_id, name, avatar, role, first_skill, instructions, model, runner_id, tools_json, require_rules_json, allow_rules_json, is_primary, last_finished_seq, last_quiet_seq, created_at_ms, updated_at_ms)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`),
+		s.rebind(`INSERT INTO bots (bot_id, org_id, user_id, session_id, name, avatar, role, first_skill, instructions, runner_id, tools_json, require_rules_json, allow_rules_json, is_primary, last_finished_seq, last_quiet_seq, created_at_ms, updated_at_ms)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`),
 		botID, caller.OrgID, caller.UserID, sessionID,
 		strings.TrimSpace(in.Name), avatar, role, firstSkill, strings.TrimSpace(in.Instructions),
-		strings.TrimSpace(in.Model), strings.TrimSpace(in.RunnerID),
+		strings.TrimSpace(in.RunnerID),
 		string(toolsJSON), string(reqJSON), string(allowJSON), primInt,
 		nowMs, nowMs,
 	)
@@ -384,16 +275,16 @@ func (s *SQLStore) CreateBot(ctx context.Context, caller tenant.Principal, sessi
 	}
 
 	return Bot{
-		BotID:          botID,
-		OrgID:          caller.OrgID,
-		UserID:         caller.UserID,
-		SessionID:      sessionID,
-		Name:           strings.TrimSpace(in.Name),
-		Avatar:         avatar,
-		Role:           role,
-		FirstSkill:     firstSkill,
-		Instructions:   strings.TrimSpace(in.Instructions),
-		Model:          strings.TrimSpace(in.Model),
+		BotID:        botID,
+		OrgID:        caller.OrgID,
+		UserID:       caller.UserID,
+		SessionID:    sessionID,
+		Name:         strings.TrimSpace(in.Name),
+		Avatar:       avatar,
+		Role:         role,
+		FirstSkill:   firstSkill,
+		Instructions: strings.TrimSpace(in.Instructions),
+
 		RunnerID:       strings.TrimSpace(in.RunnerID),
 		ToolsAllowlist: nonNilStrings(in.ToolsAllowlist),
 		RequireRules:   nonNilStrings(in.RequireRules),
@@ -407,7 +298,7 @@ func (s *SQLStore) CreateBot(ctx context.Context, caller tenant.Principal, sessi
 func (s *SQLStore) GetBot(ctx context.Context, caller tenant.Principal, botID string) (Bot, error) {
 	row := s.db.QueryRowContext(
 		ctx,
-		s.rebind(`SELECT bot_id, org_id, user_id, session_id, name, avatar, role, first_skill, instructions, model, runner_id, tools_json, require_rules_json, allow_rules_json, is_primary, last_finished_seq, last_quiet_seq, created_at_ms, updated_at_ms FROM bots WHERE bot_id = ?`),
+		s.rebind(`SELECT bot_id, org_id, user_id, session_id, name, avatar, role, first_skill, instructions, runner_id, tools_json, require_rules_json, allow_rules_json, is_primary, last_finished_seq, last_quiet_seq, created_at_ms, updated_at_ms FROM bots WHERE bot_id = ?`),
 		botID,
 	)
 	b, err := scanBotRow(row)
@@ -426,7 +317,7 @@ func (s *SQLStore) GetBot(ctx context.Context, caller tenant.Principal, botID st
 func (s *SQLStore) GetBotBySession(ctx context.Context, sessionID string) (Bot, bool, error) {
 	row := s.db.QueryRowContext(
 		ctx,
-		s.rebind(`SELECT bot_id, org_id, user_id, session_id, name, avatar, role, first_skill, instructions, model, runner_id, tools_json, require_rules_json, allow_rules_json, is_primary, last_finished_seq, last_quiet_seq, created_at_ms, updated_at_ms FROM bots WHERE session_id = ?`),
+		s.rebind(`SELECT bot_id, org_id, user_id, session_id, name, avatar, role, first_skill, instructions, runner_id, tools_json, require_rules_json, allow_rules_json, is_primary, last_finished_seq, last_quiet_seq, created_at_ms, updated_at_ms FROM bots WHERE session_id = ?`),
 		sessionID,
 	)
 	b, err := scanBotRow(row)
@@ -437,16 +328,6 @@ func (s *SQLStore) GetBotBySession(ctx context.Context, sessionID string) (Bot, 
 		return Bot{}, false, err
 	}
 	return b, true, nil
-}
-
-func (s *SQLStore) UpdateBotModelBySession(ctx context.Context, caller tenant.Principal, sessionID, model string) error {
-	nowMs := time.Now().UnixMilli()
-	_, err := s.db.ExecContext(
-		ctx,
-		s.rebind(`UPDATE bots SET model = ?, updated_at_ms = ? WHERE session_id = ? AND org_id = ? AND user_id = ?`),
-		strings.TrimSpace(model), nowMs, strings.TrimSpace(sessionID), caller.OrgID, caller.UserID,
-	)
-	return err
 }
 
 // SetFirstSkill sets `first_skill` on a newly imported Bot if the target skill is visible to `caller`.
@@ -512,7 +393,7 @@ func (s *SQLStore) ClearFirstSkillBySession(ctx context.Context, sessionID strin
 func (s *SQLStore) ListBots(ctx context.Context, caller tenant.Principal) ([]Bot, error) {
 	rows, err := s.db.QueryContext(
 		ctx,
-		s.rebind(`SELECT bot_id, org_id, user_id, session_id, name, avatar, role, first_skill, instructions, model, runner_id, tools_json, require_rules_json, allow_rules_json, is_primary, last_finished_seq, last_quiet_seq, created_at_ms, updated_at_ms FROM bots WHERE org_id = ? AND user_id = ? ORDER BY is_primary DESC, created_at_ms ASC`),
+		s.rebind(`SELECT bot_id, org_id, user_id, session_id, name, avatar, role, first_skill, instructions, runner_id, tools_json, require_rules_json, allow_rules_json, is_primary, last_finished_seq, last_quiet_seq, created_at_ms, updated_at_ms FROM bots WHERE org_id = ? AND user_id = ? ORDER BY is_primary DESC, created_at_ms ASC`),
 		caller.OrgID, caller.UserID,
 	)
 	if err != nil {
@@ -550,9 +431,6 @@ func (s *SQLStore) UpdateBot(ctx context.Context, caller tenant.Principal, in Up
 	}
 	if in.Instructions != nil {
 		cur.Instructions = strings.TrimSpace(*in.Instructions)
-	}
-	if in.Model != nil {
-		cur.Model = strings.TrimSpace(*in.Model)
 	}
 	if in.RunnerID != nil {
 		cur.RunnerID = strings.TrimSpace(*in.RunnerID)
@@ -597,8 +475,8 @@ func (s *SQLStore) UpdateBot(ctx context.Context, caller tenant.Principal, in Up
 
 	if _, err := tx.ExecContext(
 		ctx,
-		s.rebind(`UPDATE bots SET name = ?, avatar = ?, instructions = ?, model = ?, runner_id = ?, tools_json = ?, require_rules_json = ?, allow_rules_json = ?, is_primary = ?, updated_at_ms = ? WHERE bot_id = ?`),
-		cur.Name, cur.Avatar, cur.Instructions, cur.Model, cur.RunnerID,
+		s.rebind(`UPDATE bots SET name = ?, avatar = ?, instructions = ?, runner_id = COALESCE(?, runner_id), tools_json = ?, require_rules_json = ?, allow_rules_json = ?, is_primary = ?, updated_at_ms = ? WHERE bot_id = ?`),
+		cur.Name, cur.Avatar, cur.Instructions, in.RunnerID,
 		string(toolsJSON), string(reqJSON), string(allowJSON), primInt, cur.UpdatedAtMs, cur.BotID,
 	); err != nil {
 		return Bot{}, err
@@ -609,7 +487,36 @@ func (s *SQLStore) UpdateBot(ctx context.Context, caller tenant.Principal, in Up
 	return cur, nil
 }
 
-// DeleteBot permanently removes a Bot and all its private memories, schedules, and wakeups
+// RestoreCloudBinding moves a legacy employee and its resident session together.
+// An old approval was issued for a different workspace, so it cannot be replayed.
+func (s *SQLStore) RestoreCloudBinding(ctx context.Context, caller tenant.Principal, sessionID, previous, machineID string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := time.Now().UnixMilli()
+	for _, query := range []string{
+		`UPDATE agent_sessions SET runner_id = ?, updated_at_ms = ? WHERE session_id = ? AND org_id = ? AND user_id = ? AND runner_id = ?`,
+		`UPDATE bots SET runner_id = ?, updated_at_ms = ? WHERE session_id = ? AND org_id = ? AND user_id = ? AND (runner_id = ? OR runner_id = '')`,
+	} {
+		result, err := tx.ExecContext(ctx, s.rebind(query), machineID, now, sessionID, caller.OrgID, caller.UserID, previous)
+		if err != nil {
+			return err
+		}
+		if n, err := result.RowsAffected(); err != nil || n != 1 {
+			return fmt.Errorf("员工的电脑绑定已变更，请重新加载")
+		}
+	}
+	_, err = tx.ExecContext(ctx, s.rebind(`UPDATE agent_actions SET status = 'expired', decided_at_ms = ?, feedback = ?
+        WHERE session_id = ? AND kind = 'approval' AND status IN ('pending','approved')`), now, "主电脑已变更，请重新发起操作", sessionID)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// DeleteBot permanently removes a Bot and all its private memories, and schedules
 // (workspace files in shared `/workspace` remain intact, matching `bot-lite` `0001`).
 func (s *SQLStore) DeleteBot(ctx context.Context, caller tenant.Principal, botID string) (sessionID string, err error) {
 	b, err := s.GetBot(ctx, caller, botID)
@@ -623,10 +530,10 @@ func (s *SQLStore) DeleteBot(ctx context.Context, caller tenant.Principal, botID
 	defer func() { _ = tx.Rollback() }()
 
 	for _, q := range []string{
+		`DELETE FROM bot_authorizations WHERE bot_id = ?`,
 		`DELETE FROM bot_memories WHERE bot_id = ?`,
 		`DELETE FROM bot_memory_journal WHERE scope = 'bot' AND bot_id = ?`,
 		`DELETE FROM bot_schedules WHERE bot_id = ?`,
-		`DELETE FROM bot_wakeups WHERE bot_id = ?`,
 		`DELETE FROM bot_deliverables WHERE bot_id = ?`,
 		`DELETE FROM bot_skill_uses WHERE bot_id = ?`,
 		`DELETE FROM bot_shares WHERE bot_id = ?`,
@@ -676,7 +583,6 @@ func (s *SQLStore) DeleteAllUserDataAdmin(ctx context.Context, orgID, userID str
 		`DELETE FROM bot_memories WHERE org_id = ? AND user_id = ?`,
 		`DELETE FROM bot_memory_journal WHERE org_id = ? AND user_id = ?`,
 		`DELETE FROM bot_schedules WHERE org_id = ? AND user_id = ?`,
-		`DELETE FROM bot_wakeups WHERE org_id = ? AND user_id = ?`,
 		`DELETE FROM bot_deliverables WHERE org_id = ? AND user_id = ?`,
 		`DELETE FROM bot_budgets WHERE org_id = ? AND user_id = ?`,
 		`DELETE FROM bot_usage_daily WHERE org_id = ? AND user_id = ?`,
@@ -862,7 +768,7 @@ func scanBotRow(r rowScanner) (Bot, error) {
 	err := r.Scan(
 		&b.BotID, &b.OrgID, &b.UserID, &b.SessionID,
 		&b.Name, &b.Avatar, &b.Role, &b.FirstSkill, &b.Instructions,
-		&b.Model, &b.RunnerID,
+		&b.RunnerID,
 		&toolsRaw, &reqRaw, &allowRaw, &primInt,
 		&b.LastFinishedSeq, &b.LastQuietSeq,
 		&b.CreatedAtMs, &b.UpdatedAtMs,

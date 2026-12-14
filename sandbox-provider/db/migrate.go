@@ -14,6 +14,7 @@ const pgMigrationAdvisoryLockID int64 = 0x76626f745f73706d
 // schemaModels lists all GORM models managed by `sandbox-provider/db` in dependency order.
 var schemaModels = []any{
 	&SandboxRecord{},
+	&SandboxLockRecord{},
 }
 
 // Migrate synchronizes the database schema with all registered GORM models (`AutoMigrate`)

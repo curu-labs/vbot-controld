@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/sandbox-provider/kubernetes"
 	"github.com/curu-labs/vbot-controld/sandbox-provider/model"
 	"github.com/curu-labs/vbot-controld/sandbox-provider/service"
+	"github.com/curu-labs/vbot-controld/tenant"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -22,7 +22,7 @@ func TestKubernetesSandboxPoolProvisionQuotaOwnershipAndIdleReap(t *testing.T) {
 	cs := fake.NewSimpleClientset()
 	driver := kubernetes.NewDriver(kubernetes.Config{
 		Clientset:        cs,
-		Namespace:        "vcoder-sandboxes",
+		Namespace:        "vbot-sandboxes",
 		RuntimeClassName: "kata",
 	})
 
@@ -49,7 +49,7 @@ func TestKubernetesSandboxPoolProvisionQuotaOwnershipAndIdleReap(t *testing.T) {
 	}
 
 	// Verify hardened Kata K8s Pod created via client-go (automountServiceAccountToken=false + git-bootstrap initContainer)
-	podObj, err := cs.CoreV1().Pods("vcoder-sandboxes").Get(context.Background(), "vcoder-"+sb1.SandboxID, metav1.GetOptions{})
+	podObj, err := cs.CoreV1().Pods("vbot-sandboxes").Get(context.Background(), "vcoder-"+sb1.SandboxID, metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get created pod via client-go: %v", err)
 	}
@@ -113,7 +113,7 @@ func TestKubernetesSandboxPoolProvisionQuotaOwnershipAndIdleReap(t *testing.T) {
 	if reaped != 1 {
 		t.Fatalf("expected 1 expired sandbox reaped, got %d", reaped)
 	}
-	podList, err := cs.CoreV1().Pods("vcoder-sandboxes").List(context.Background(), metav1.ListOptions{})
+	podList, err := cs.CoreV1().Pods("vbot-sandboxes").List(context.Background(), metav1.ListOptions{})
 	if err != nil {
 		t.Fatalf("list pods: %v", err)
 	}
@@ -126,7 +126,7 @@ func TestKubernetesDriverPersistentOfficePVCHibernationStatusAndStorageRetention
 	cs := fake.NewSimpleClientset()
 	driver := kubernetes.NewDriver(kubernetes.Config{
 		Clientset:        cs,
-		Namespace:        "vcoder-sandboxes",
+		Namespace:        "vbot-sandboxes",
 		StorageClassName: "gp3",
 	})
 	mgr := service.NewManager(driver, tenant.NewAuthenticator("jwt-sec"), nil, service.ManagerConfig{
@@ -142,20 +142,20 @@ func TestKubernetesDriverPersistentOfficePVCHibernationStatusAndStorageRetention
 
 	pvcName := "vcoder-ws-" + inst.SandboxID
 	podName := "vcoder-" + inst.SandboxID
-	pvcObj, err := cs.CoreV1().PersistentVolumeClaims("vcoder-sandboxes").Get(context.Background(), pvcName, metav1.GetOptions{})
+	pvcObj, err := cs.CoreV1().PersistentVolumeClaims("vbot-sandboxes").Get(context.Background(), pvcName, metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("expected office PVC %s to exist: %v", pvcName, err)
 	}
 	if pvcObj.Spec.StorageClassName == nil || *pvcObj.Spec.StorageClassName != "gp3" {
 		t.Fatalf("expected storageClassName=gp3, got %+v", pvcObj.Spec.StorageClassName)
 	}
-	podObj, err := cs.CoreV1().Pods("vcoder-sandboxes").Get(context.Background(), podName, metav1.GetOptions{})
+	podObj, err := cs.CoreV1().Pods("vbot-sandboxes").Get(context.Background(), podName, metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("expected pod %s to exist: %v", podName, err)
 	}
 	podObj.Status.Phase = corev1.PodRunning
 	podObj.Spec.NodeName = "node-worker-01"
-	_, _ = cs.CoreV1().Pods("vcoder-sandboxes").Update(context.Background(), podObj, metav1.UpdateOptions{})
+	_, _ = cs.CoreV1().Pods("vbot-sandboxes").Update(context.Background(), podObj, metav1.UpdateOptions{})
 
 	st, err := driver.StatusSandbox(context.Background(), inst.SandboxID)
 	if err != nil || st.State != model.RuntimeStateRunning || st.Node != "node-worker-01" {
@@ -175,10 +175,10 @@ func TestKubernetesDriverPersistentOfficePVCHibernationStatusAndStorageRetention
 	if reaped != 1 {
 		t.Fatalf("expected 1 persistent office VM hibernated, got %d", reaped)
 	}
-	if _, err := cs.CoreV1().Pods("vcoder-sandboxes").Get(context.Background(), podName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := cs.CoreV1().Pods("vbot-sandboxes").Get(context.Background(), podName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected compute pod deleted on hibernate, got err=%v", err)
 	}
-	if _, err := cs.CoreV1().PersistentVolumeClaims("vcoder-sandboxes").Get(context.Background(), pvcName, metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().PersistentVolumeClaims("vbot-sandboxes").Get(context.Background(), pvcName, metav1.GetOptions{}); err != nil {
 		t.Fatalf("expected office PVC preserved on hibernate: %v", err)
 	}
 
@@ -198,10 +198,10 @@ func TestKubernetesDriverPersistentOfficePVCHibernationStatusAndStorageRetention
 	if err := mgr.Release(context.Background(), alice, inst.SandboxID); err != nil {
 		t.Fatalf("release persistent machine: %v", err)
 	}
-	if _, err := cs.CoreV1().Pods("vcoder-sandboxes").Get(context.Background(), podName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := cs.CoreV1().Pods("vbot-sandboxes").Get(context.Background(), podName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected pod deleted on release, got err=%v", err)
 	}
-	if _, err := cs.CoreV1().PersistentVolumeClaims("vcoder-sandboxes").Get(context.Background(), pvcName, metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().PersistentVolumeClaims("vbot-sandboxes").Get(context.Background(), pvcName, metav1.GetOptions{}); err != nil {
 		t.Fatalf("expected persistent PVC retained on release (purgeStorage=false): %v", err)
 	}
 

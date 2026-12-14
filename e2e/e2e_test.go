@@ -4,8 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"github.com/curu-labs/vbot-controld/control/office"
-	sessionsqlite "github.com/curu-labs/vbot-controld/control/storage/sqlite"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -14,22 +13,24 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/curu-labs/agent-core/cluster"
-	"github.com/curu-labs/agent-core/ecosystem"
-	"github.com/curu-labs/agent-core/llm"
-	"github.com/curu-labs/agent-core/loop"
-	"github.com/curu-labs/agent-core/protocol"
-	"github.com/curu-labs/agent-core/runner"
-	"github.com/curu-labs/agent-core/session"
-	"github.com/curu-labs/agent-core/tenant"
-	"github.com/curu-labs/vbot-controld/control/server"
+	"github.com/curu-labs/vbot-controld/control/agent"
+	"github.com/curu-labs/vbot-controld/control/api"
+	"github.com/curu-labs/vbot-controld/control/llm"
+	"github.com/curu-labs/vbot-controld/control/runner"
+	"github.com/curu-labs/vbot-controld/control/runner/protocol"
+	"github.com/curu-labs/vbot-controld/control/storage/cluster"
+	sessionsqlite "github.com/curu-labs/vbot-controld/control/storage/sqlite"
+	"github.com/curu-labs/vbot-controld/control/transport"
+	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
+	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/gorilla/websocket"
 )
 
-// chanListener feeds both OS pipe connections (from child `vcoder-runner`) and `net.Pipe()`
+// chanListener feeds both OS pipe connections (from child `vbot-runner`) and `net.Pipe()`
 // client connections into standard `http.Server` + `gorilla/websocket` without requiring TCP ports.
 type chanListener struct {
 	conns  chan net.Conn
@@ -95,41 +96,427 @@ func bridgeSubprocessStdio(r io.ReadCloser, w io.WriteCloser) net.Conn {
 	return srvConn
 }
 
-// requireRunnerBin returns the path of a `vcoder-runner` binary supplied via
-// VCODER_RUNNER_BIN. The runner lives in github.com/curu-labs/agent-core; CI builds
-// it from the agent-core version pinned in go.mod. Locally the tests are skipped
-// when the variable is unset. Core-only runner scenarios are tested in agent-core/e2e.
+// requireRunnerBin returns the path of a `vbot-runner` binary supplied via
+// VBOT_RUNNER_BIN (falling back to legacy VCODER_RUNNER_BIN). The runner is
+// built from github.com/curu-labs/agent-core (slated to rename to vbot-runner).
+// Locally the tests are skipped when the variable is unset.
 func requireRunnerBin(t *testing.T) string {
 	t.Helper()
-	bin := strings.TrimSpace(os.Getenv("VCODER_RUNNER_BIN"))
+	bin := strings.TrimSpace(os.Getenv("VBOT_RUNNER_BIN"))
+	envName := "VBOT_RUNNER_BIN"
 	if bin == "" {
-		t.Skip("VCODER_RUNNER_BIN not set; skipping real vcoder-runner E2E test")
+		bin = strings.TrimSpace(os.Getenv("VCODER_RUNNER_BIN"))
+		envName = "VCODER_RUNNER_BIN"
+	}
+	if bin == "" {
+		t.Skip("VBOT_RUNNER_BIN not set; skipping real vbot-runner E2E test")
 	}
 	st, err := os.Stat(bin)
 	if err != nil {
-		t.Fatalf("VCODER_RUNNER_BIN=%q is not accessible: %v", bin, err)
+		t.Fatalf("%s=%q is not accessible: %v", envName, bin, err)
 	}
 	if st.IsDir() {
-		t.Fatalf("VCODER_RUNNER_BIN=%q is a directory, expected an executable", bin)
+		t.Fatalf("%s=%q is a directory, expected an executable", envName, bin)
 	}
 	return bin
 }
 
-func TestCloudGoBrainWithRustRunnerEndToEnd(t *testing.T) {
+var e2eDBSeq atomic.Int64
+
+// openE2EStore opens an agent store on a private in-memory SQLite database.
+func openE2EStore(t *testing.T, bus cluster.EventBus) *agent.Store {
+	t.Helper()
+	db, err := sessionsqlite.OpenDB(fmt.Sprintf("file:e2e%d?mode=memory&cache=shared", e2eDBSeq.Add(1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	st, err := agent.NewStore(db, false, bus)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+// serveE2E serves h over an in-process listener.
+func serveE2E(t *testing.T, h http.Handler) *chanListener {
+	t.Helper()
+	ln := newChanListener()
+	srv := &http.Server{Handler: h}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		_ = srv.Close()
+	})
+	return ln
+}
+
+// startRustRunner spawns the real vbot-runner and connects it to ln over stdio.
+func startRustRunner(t *testing.T, bin string, ln *chanListener, args ...string) *syncBuffer {
+	t.Helper()
+	ctx, stop := context.WithCancel(context.Background())
+	cmd := exec.CommandContext(ctx, bin, append([]string{"--connect", "ws+stdio:///ws/runner", "--once"}, args...)...)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderr := &syncBuffer{}
+	cmd.Stderr = stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start rust vbot-runner: %v", err)
+	}
+	t.Cleanup(func() {
+		stop()
+		_ = cmd.Wait()
+	})
+	ln.conns <- bridgeSubprocessStdio(stdout, stdin)
+	return stderr
+}
+
+func waitRunner(t *testing.T, hub *runner.Hub, runnerID string, stderr *syncBuffer) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	if err := hub.WaitForRunner(ctx, runnerID); err != nil {
+		t.Fatalf("runner %s did not register in time: %v (stderr: %s)", runnerID, err, stderr.String())
+	}
+}
+
+// e2eClient is a /ws/client connection that records session events.
+type e2eClient struct {
+	peer   *protocol.Peer
+	events chan protocol.SessionEventParams
+	mu     sync.Mutex
+	all    []protocol.SessionEventParams
+}
+
+// e2eAuthn signs the tokens of the single-pod e2e control planes.
+var e2eAuthn = tenant.NewAuthenticator("e2e-jwt-secret-0123456789abcdefghijkl")
+
+// e2eToken is a JWT for the default e2e user.
+func e2eToken(t *testing.T) string {
+	t.Helper()
+	tok, err := e2eAuthn.SignToken(tenant.Principal{OrgID: "org_default", UserID: "user_default", ExpUnix: time.Now().Add(time.Hour).Unix()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tok
+}
+
+func dialE2EClient(t *testing.T, ln *chanListener, bearer string) *e2eClient {
+	t.Helper()
+	d := websocket.Dialer{
+		NetDialContext: func(context.Context, string, string) (net.Conn, error) {
+			srvSide, cliSide := net.Pipe()
+			ln.conns <- srvSide
+			return cliSide, nil
+		},
+	}
+	if bearer == "" {
+		bearer = e2eToken(t)
+	}
+	// Browsers cannot set headers: the JWT travels as a subprotocol (C2 §1.1).
+	d.Subprotocols = []string{"vbot.v2", "vbot.jwt." + bearer}
+	conn, resp, err := d.Dial("ws://localhost/ws/client", nil)
+	if err == nil && resp.Header.Get("Sec-WebSocket-Protocol") != "vbot.v2" {
+		t.Fatalf("server accepted /ws/client without selecting vbot.v2: %q", resp.Header.Get("Sec-WebSocket-Protocol"))
+	}
+	if err != nil {
+		t.Fatalf("dial /ws/client: %v", err)
+	}
+	return startE2EClient(t, conn)
+}
+
+func startE2EClient(t *testing.T, conn *websocket.Conn) *e2eClient {
+	c := &e2eClient{events: make(chan protocol.SessionEventParams, 4096)}
+	c.peer = protocol.NewPeer(conn, nil, func(method string, params json.RawMessage) {
+		if method != "session.event" {
+			return
+		}
+		var evt protocol.SessionEventParams
+		if json.Unmarshal(params, &evt) != nil {
+			return
+		}
+		c.mu.Lock()
+		c.all = append(c.all, evt)
+		c.mu.Unlock()
+		select {
+		case c.events <- evt:
+		default:
+		}
+	})
+	go func() { _ = c.peer.Serve(context.Background()) }()
+	t.Cleanup(c.peer.Close)
+	return c
+}
+
+func (c *e2eClient) call(t *testing.T, method string, params, out any) {
+	t.Helper()
+	if err := c.try(method, params, out); err != nil {
+		t.Fatalf("%s: %v", method, err)
+	}
+}
+
+func (c *e2eClient) try(method string, params, out any) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if out == nil {
+		out = &map[string]any{}
+	}
+	return c.peer.Call(ctx, method, params, out)
+}
+
+// waitEvent consumes events until one of the given kind arrives.
+func (c *e2eClient) waitEvent(t *testing.T, kind string, stderr *syncBuffer) protocol.SessionEventParams {
+	t.Helper()
+	timeout := time.After(10 * time.Second)
+	for {
+		select {
+		case evt := <-c.events:
+			if evt.Kind == kind {
+				return evt
+			}
+		case <-timeout:
+			t.Fatalf("timed out waiting for %s event (runner stderr: %s)", kind, stderr.String())
+		}
+	}
+}
+
+func (c *e2eClient) seen(kind, contains string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, e := range c.all {
+		if e.Kind == kind && strings.Contains(string(e.Payload), contains) {
+			return true
+		}
+	}
+	return false
+}
+
+// createEmployee hires an employee working on runnerID and subscribes to its session.
+func (c *e2eClient) createEmployee(t *testing.T, name, runnerID string) string {
+	t.Helper()
+	var b struct {
+		SessionID string `json:"session_id"`
+	}
+	c.call(t, "bot.create", map[string]any{"name": name, "role": "swe", "runner_id": runnerID}, &b)
+	if b.SessionID == "" {
+		t.Fatalf("bot.create returned no session")
+	}
+	c.call(t, "session.subscribe", protocol.SessionSubscribeParams{SessionID: b.SessionID}, nil)
+	return b.SessionID
+}
+
+type e2eHistory = api.SessionHistoryResult
+
+func (c *e2eClient) history(t *testing.T, sessionID string) e2eHistory {
+	t.Helper()
+	var h e2eHistory
+	c.call(t, "session.history", map[string]string{"session_id": sessionID}, &h)
+	return h
+}
+
+// chat flattens the user↔employee chat as "direction: text" lines; every
+// message of the chat view is with the user.
+func chat(t *testing.T, h e2eHistory) []string {
+	t.Helper()
+	var out []string
+	for _, m := range h.Messages {
+		if m.Peer != "user" {
+			t.Fatalf("unexpected peer in the chat view: %+v", m)
+		}
+		out = append(out, m.Direction+": "+m.Text)
+	}
+	return out
+}
+
+func call(id, name, args string) llm.ToolCall {
+	return llm.ToolCall{ID: id, Name: name, Arguments: json.RawMessage(args)}
+}
+
+func tools(calls ...llm.ToolCall) llm.ScriptedStep {
+	return func(llm.StreamRequest) (llm.StreamResult, error) { return llm.StreamResult{ToolCalls: calls}, nil }
+}
+
+func sendToUser(id, text string) llm.ToolCall {
+	args, _ := json.Marshal(map[string]string{"to": "user", "text": text})
+	return llm.ToolCall{ID: id, Name: agent.ToolSend, Arguments: args}
+}
+
+func rest() llm.ScriptedStep {
+	return func(llm.StreamRequest) (llm.StreamResult, error) { return llm.StreamResult{Text: "(rest)"}, nil }
+}
+
+// requestContains reports whether any tool result or message the model was shown contains s.
+func requestContains(req llm.StreamRequest, s string) bool {
+	for _, m := range req.Messages {
+		for _, b := range m.Blocks {
+			if strings.Contains(b.Content, s) || strings.Contains(b.Text, s) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// A desktop is online first. The request must stay pending until the
+// user's actual cloud machine connects, including after retries run out.
+func TestEmployeeWaitsForCloudWithOnlyDesktopOnline(t *testing.T) {
+	bin := requireRunnerBin(t)
+	desk, cloud := t.TempDir(), t.TempDir()
+	store := openE2EStore(t, nil)
+	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: e2eAuthn})
+	rt := agent.New(store, nil, hub, agent.Config{MaxFailures: 1})
+	provider := llm.NewScriptedProvider(tools(call("write", "Write", `{"file_path":"report.md","content":"report"}`)), rest())
+	cp := transport.NewAuthenticatedControlPlane(rt, hub, provider, e2eAuthn)
+	ln := serveE2E(t, cp.Handler())
+	stderr := startRustRunner(t, bin, ln, "--runner-id", "desktop", "--workspace", desk, "--mode", "desktop", "--token", e2eToken(t))
+	waitRunner(t, hub, "desktop", stderr)
+	cli := dialE2EClient(t, ln, "")
+	if err := cli.try("bot.create", map[string]string{"name": "不能绑定", "runner_id": "desktop"}, nil); err == nil || !strings.Contains(err.Error(), "forbidden") {
+		t.Fatalf("desktop primary accepted: %v", err)
+	}
+	sid := cli.createEmployee(t, "报告员工", "")
+	cli.call(t, "turn.submit", map[string]string{"session_id": sid, "prompt": "写报告"}, nil)
+	cli.waitEvent(t, api.EventTurnFailed, stderr)
+	ctx := context.Background()
+	if store.Runnable(ctx, sid, time.Now().UnixMilli()) {
+		t.Fatal("offline machine caused a retry loop")
+	}
+	if _, err := os.Stat(filepath.Join(desk, "report.md")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected desktop file: %v", err)
+	}
+	machine := providersvc.UserMachineID(tenant.Principal{OrgID: "org_default", UserID: "user_default"})
+	vmToken, err := e2eAuthn.SignToken(tenant.Principal{OrgID: "org_default", UserID: "user_default", RunnerID: machine, ExpUnix: time.Now().Add(time.Hour).Unix()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cloudErr := startRustRunner(t, bin, ln, "--runner-id", machine, "--workspace", cloud, "--mode", "vm", "--token", vmToken)
+	waitRunner(t, hub, machine, cloudErr)
+	// Registration resumes the original message without another user prompt.
+	cli.waitEvent(t, api.EventTurnCompleted, cloudErr)
+	if data, err := os.ReadFile(filepath.Join(cloud, "report.md")); err != nil || string(data) != "report" {
+		t.Fatalf("cloud report %q: %v", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(desk, "report.md")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected desktop file: %v", err)
+	}
+}
+
+func TestDesktopWriteApprovalE2E(t *testing.T) {
+	bin := requireRunnerBin(t)
+	for _, scenario := range []string{"deny", "approve", "changed", "revoke", "remember"} {
+		t.Run(scenario, func(t *testing.T) {
+			desk, cloud := t.TempDir(), t.TempDir()
+			store := openE2EStore(t, nil)
+			hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: e2eAuthn})
+			rt := agent.New(store, nil, hub, agent.Config{})
+			provider := llm.NewScriptedProvider(tools(call("local-report", "local__write", `{"file_path":"report.md","content":"report"}`)), rest(), rest())
+			cp := transport.NewAuthenticatedControlPlane(rt, hub, provider, e2eAuthn)
+			ln := serveE2E(t, cp.Handler())
+			token := e2eToken(t)
+			stderr := startRustRunner(t, bin, ln, "--runner-id", "desk", "--workspace", desk, "--mode", "desktop", "--token", token)
+			waitRunner(t, hub, "desk", stderr)
+			machine := providersvc.UserMachineID(tenant.Principal{OrgID: "org_default", UserID: "user_default"})
+			vmToken, err := e2eAuthn.SignToken(tenant.Principal{OrgID: "org_default", UserID: "user_default", RunnerID: machine, ExpUnix: time.Now().Add(time.Hour).Unix()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			vmErr := startRustRunner(t, bin, ln, "--runner-id", machine, "--workspace", cloud, "--mode", "vm", "--token", vmToken)
+			waitRunner(t, hub, machine, vmErr)
+			cli := dialE2EClient(t, ln, token)
+			sid := cli.createEmployee(t, "报告员工", machine)
+			var list struct {
+				Devices []api.DeviceView `json:"devices"`
+			}
+			cli.call(t, "device.list", map[string]any{}, &list)
+			if len(list.Devices) != 1 || !list.Devices[0].Online || list.Devices[0].Grant != "ask" {
+				t.Fatal(list)
+			}
+			if cli.try("device.delete", map[string]string{"runner_id": "desk"}, nil) == nil {
+				t.Fatal("deleted online device")
+			}
+			cli.call(t, "turn.submit", map[string]string{"session_id": sid, "prompt": "将报告另存至本机"}, nil)
+			cli.waitEvent(t, api.EventTurnCompleted, stderr)
+			hist := cli.history(t, sid)
+			if len(hist.PendingActions) != 1 {
+				t.Fatalf("expected device approval: %+v", hist.PendingActions)
+			}
+			a := hist.PendingActions[0]
+			if a.Preview == nil || a.Preview.DeviceRunnerID != "desk" {
+				t.Fatalf("device preview: %+v", a)
+			}
+			path := filepath.Join(desk, "report.md")
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Fatal("file written before approval")
+			}
+			params := api.ApprovalRespondParams{ActionID: a.ActionID, Decision: api.DecisionAllowOnce}
+			switch scenario {
+			case "deny":
+				params.Decision = api.DecisionDeny
+			case "changed":
+				if err := os.WriteFile(path, []byte("new"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "revoke":
+				cli.call(t, "device.set_grant", api.DeviceSetGrantParams{RunnerID: "desk", Grant: api.GrantNever}, nil)
+			case "remember":
+				params.Decision = api.DecisionAllowAlways
+				params.RememberScope = api.RememberDeviceRule
+			}
+			cli.call(t, "approval.respond", params, nil)
+			cli.waitEvent(t, api.EventTurnCompleted, stderr)
+			again := dialE2EClient(t, ln, token)
+			if again.try("approval.respond", params, nil) == nil {
+				t.Fatal("duplicate approval accepted")
+			}
+			if len(again.history(t, sid).PendingActions) != 0 {
+				t.Fatal("action still pending")
+			}
+			if scenario == "remember" {
+				again.call(t, "device.list", nil, &list)
+				if len(list.Devices[0].AllowRules) != 1 {
+					t.Fatal(list)
+				}
+				again.call(t, "device.rules.delete", map[string]string{"runner_id": "desk", "rule": list.Devices[0].AllowRules[0]}, nil)
+				again.call(t, "device.list", nil, &list)
+				if len(list.Devices[0].AllowRules) != 0 {
+					t.Fatal(list)
+				}
+			}
+			data, err := os.ReadFile(path)
+			switch scenario {
+			case "approve", "remember":
+				if string(data) != "report" {
+					t.Fatalf("report %q: %v", data, err)
+				}
+			case "changed":
+				if string(data) != "new" {
+					t.Fatal("overwrote concurrent file")
+				}
+			default:
+				if !os.IsNotExist(err) {
+					t.Fatalf("unexpected write: %s", data)
+				}
+			}
+			if _, err := os.Stat(filepath.Join(cloud, "report.md")); !os.IsNotExist(err) {
+				t.Fatal("local tool wrote to cloud")
+			}
+		})
+	}
+}
+
+// An employee works on the real Rust runner: it greps and reads, edits with
+// curly-quote preservation, runs a shell command whose output streams live to
+// the client, and only then talks to the user with send.
+func TestEmployeeOnRustRunnerEndToEnd(t *testing.T) {
 	runnerBin := requireRunnerBin(t)
 
-	// 1. Prepare an isolated target workspace with VCODER.md, a skill, and curly-quote source file.
 	wsDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(wsDir, "VCODER.md"), []byte("# Workspace Rules\nPrefer safe atomic edits.\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	skillDir := filepath.Join(wsDir, ".vcoder", "skills", "release-audit")
-	if err := os.MkdirAll(skillDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: release-audit\ndescription: Run pre-release verification\n---\nBody"), 0o644); err != nil {
-		t.Fatal(err)
-	}
 	if err := os.MkdirAll(filepath.Join(wsDir, "src"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -138,370 +525,137 @@ func TestCloudGoBrainWithRustRunnerEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 2. Script a 4-step multi-turn LLM interaction exercising:
-	//    Step 1: Single-RTT WorkspaceSnapshot verification + parallel `search.grep` & `fs.read`
-	//    Step 2: Curly-quote fuzzy `fs.edit`
-	//    Step 3: Approval-gated `bash.exec` streaming multi-line stdout
-	//    Step 4: Final assistant summary
-	scriptedLLM := llm.NewScriptedProvider(
+	var sawGrep bool
+	scripted := llm.NewScriptedProvider(
+		tools(
+			call("call_grep_1", "Grep", `{"pattern":"banner","glob":"*.ts"}`),
+			call("call_read_1", "Read", `{"file_path":"src/app.ts"}`),
+		),
 		func(req llm.StreamRequest) (llm.StreamResult, error) {
-			if !strings.Contains(req.SystemPrompt, "Prefer safe atomic edits.") {
-				t.Errorf("expected VCODER.md in system prompt, got:\n%s", req.SystemPrompt)
-			}
-			if !strings.Contains(req.SystemPrompt, "release-audit") {
-				t.Errorf("expected discovered skill in system prompt, got:\n%s", req.SystemPrompt)
-			}
+			sawGrep = requestContains(req, "app.ts")
+			return llm.StreamResult{ToolCalls: []llm.ToolCall{
+				call("call_edit_1", "Edit", `{"file_path":"src/app.ts","old_string":"export const banner = \"Hello draft\";","new_string":"export const banner = \"Hello production\";"}`),
+			}}, nil
+		},
+		tools(call("call_bash_1", "Bash", `{"command":"printf 'verify-step-1\\nverify-step-2\\n'"}`)),
+		func(llm.StreamRequest) (llm.StreamResult, error) {
 			return llm.StreamResult{
-				Text: "Inspecting workspace...",
-				ToolCalls: []llm.ToolCall{
-					{
-						ID:        "call_grep_1",
-						Name:      "search.grep",
-						Arguments: json.RawMessage(`{"pattern":"banner","glob":"*.ts"}`),
-					},
-					{
-						ID:        "call_read_1",
-						Name:      "fs.read",
-						Arguments: json.RawMessage(`{"file_path":"src/app.ts"}`),
-					},
-				},
+				Text:      "verification passed; tell the user",
+				ToolCalls: []llm.ToolCall{sendToUser("call_send_1", "Banner updated and verified.")},
+				Usage:     llm.Usage{InputTokens: 512, OutputTokens: 64},
 			}, nil
 		},
-		func(req llm.StreamRequest) (llm.StreamResult, error) {
-			return llm.StreamResult{
-				Text: "Updating banner...",
-				ToolCalls: []llm.ToolCall{
-					{
-						ID:        "call_edit_1",
-						Name:      "fs.edit",
-						Arguments: json.RawMessage(`{"file_path":"src/app.ts","old_string":"export const banner = \"Hello draft\";","new_string":"export const banner = \"Hello production\";"}`),
-					},
-				},
-			}, nil
-		},
-		func(req llm.StreamRequest) (llm.StreamResult, error) {
-			return llm.StreamResult{
-				Text: "Running verification script...",
-				ToolCalls: []llm.ToolCall{
-					{
-						ID:        "call_bash_1",
-						Name:      "bash.exec",
-						Arguments: json.RawMessage(`{"command":"printf 'verify-step-1\\nverify-step-2\\n'"}`),
-					},
-				},
-			}, nil
-		},
-		func(req llm.StreamRequest) (llm.StreamResult, error) {
-			return llm.StreamResult{
-				Text:  "All tasks verified and completed!",
-				Usage: llm.Usage{InputTokens: 512, OutputTokens: 64},
-			}, nil
-		},
+		rest(),
 	)
 
-	store, err := session.NewMemoryStore(), error(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-
+	store := openE2EStore(t, nil)
 	hub := runner.NewHub("secret_runner_tok")
-	engine := office.MustNewEngine(store, hub, scriptedLLM, loop.Config{})
-	cp := server.NewControlPlane(store, hub, engine)
+	rt := agent.New(store, nil, hub, agent.Config{})
+	cp := transport.NewAuthenticatedControlPlane(rt, hub, scripted, e2eAuthn)
+	ln := serveE2E(t, cp.Handler())
 
-	ln := newChanListener()
-	defer ln.Close()
-	httpSrv := &http.Server{Handler: cp.Handler()}
-	go func() { _ = httpSrv.Serve(ln) }()
-	defer httpSrv.Close()
+	stderr := startRustRunner(t, runnerBin, ln,
+		"--runner-id", "rust_edge_01", "--workspace", wsDir, "--mode", "vm", "--token", "secret_runner_tok")
+	waitRunner(t, hub, "rust_edge_01", stderr)
 
-	// 3. Spawn the REAL Rust `vcoder-runner` binary performing full RFC 6455 WebSocket upgrade + framing!
-	runnerCtx, stopRunner := context.WithCancel(context.Background())
-	defer stopRunner()
+	cli := dialE2EClient(t, ln, "")
+	sid := cli.createEmployee(t, "SWE 工程师", "rust_edge_01")
 
-	runnerCmd := exec.CommandContext(
-		runnerCtx,
-		runnerBin,
-		"--connect", "ws+stdio:///ws/runner",
-		"--runner-id", "rust_edge_01",
-		"--workspace", wsDir,
-		"--mode", "desktop",
-		"--token", "secret_runner_tok",
-		"--once",
-	)
-	runnerStdin, err := runnerCmd.StdinPipe()
+	var submitted api.TurnSubmitResult
+	cli.call(t, "turn.submit", map[string]any{"session_id": sid, "prompt": "Update the banner to production and run verification"}, &submitted)
+	if !submitted.Queued || submitted.InboxID == "" || submitted.MessageID != agent.MessageIDOf(submitted.InboxID) {
+		t.Fatalf("expected turn.submit to queue an inbox message, got %+v", submitted)
+	}
+	done := cli.waitEvent(t, api.EventTurnCompleted, stderr)
+	var completed api.TurnCompleted
+	if err := json.Unmarshal(done.Payload, &completed); err != nil || completed.TurnID != done.TurnID || !completed.Spoke ||
+		completed.Usage == nil || completed.Usage.InputTokens < 512 || completed.Usage.OutputTokens < 64 {
+		t.Fatalf("unexpected turn_completed: %s", done.Payload)
+	}
+
+	if !sawGrep {
+		t.Fatalf("expected the Grep result from the runner to reach the model")
+	}
+	updated, err := os.ReadFile(appPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	runnerStdout, err := runnerCmd.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
+	if want := "export const banner = \u201CHello production\u201D;\n"; string(updated) != want {
+		t.Fatalf("expected curly-quote preserved edit %q, got %q", want, string(updated))
 	}
-	var runnerErr syncBuffer
-	runnerCmd.Stderr = &runnerErr
-
-	if err := runnerCmd.Start(); err != nil {
-		t.Fatalf("start rust vcoder-runner: %v", err)
-	}
-	defer func() {
-		stopRunner()
-		_ = runnerCmd.Wait()
-	}()
-
-	// Hand the runner's full-duplex stdio pipes into Go's HTTP/WebSocket server listener
-	ln.conns <- bridgeSubprocessStdio(runnerStdout, runnerStdin)
-
-	waitCtx, cancelWait := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancelWait()
-	if err := hub.WaitForRunner(waitCtx, "rust_edge_01"); err != nil {
-		t.Fatalf("runner did not register in time: %v (stderr: %s)", err, runnerErr.String())
+	if !cli.seen("tool_stream", "verify-step-1") {
+		t.Fatalf("expected live tool_stream chunks from the Rust runner")
 	}
 
-	// 4. Connect a simulated Web Bot / Desktop UI WebSocket client to `/ws/client`
-	clientDialer := websocket.Dialer{
-		NetDialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			srvSide, cliSide := net.Pipe()
-			ln.conns <- srvSide
-			return cliSide, nil
-		},
+	// R1: the user sees the prompt and the send, never the model's private text.
+	h := cli.history(t, sid)
+	view := chat(t, h)
+	if len(view) != 2 || view[0] != "in: Update the banner to production and run verification" || view[1] != "out: Banner updated and verified." {
+		t.Fatalf("unexpected chat view: %q", view)
 	}
-	clientConn, _, err := clientDialer.Dial("ws://localhost/ws/client", nil)
-	if err != nil {
-		t.Fatalf("dial /ws/client: %v", err)
+	if h.Messages[0].ID != submitted.MessageID {
+		t.Fatalf("expected the chat message id %s, got %+v", submitted.MessageID, h.Messages[0])
 	}
-	defer clientConn.Close()
-
-	var eventsMu sync.Mutex
-	var events []protocol.SessionEventParams
-	approvalCh := make(chan string, 1)
-	completedCh := make(chan struct{}, 1)
-
-	clientPeer := protocol.NewPeer(clientConn, nil, func(method string, params json.RawMessage) {
-		if method != "session.event" {
-			return
-		}
-		var evt protocol.SessionEventParams
-		if err := json.Unmarshal(params, &evt); err != nil {
-			return
-		}
-		eventsMu.Lock()
-		events = append(events, evt)
-		eventsMu.Unlock()
-
-		switch evt.Kind {
-		case "approval_requested":
-			var p struct {
-				ApprovalID string `json:"approval_id"`
-			}
-			_ = json.Unmarshal(evt.Payload, &p)
-			if p.ApprovalID != "" {
-				select {
-				case approvalCh <- p.ApprovalID:
-				default:
-				}
-			}
-		case "turn_completed":
-			select {
-			case completedCh <- struct{}{}:
-			default:
-			}
-		}
-	})
-	go func() { _ = clientPeer.Serve(context.Background()) }()
-
-	rpcCtx, cancelRPC := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancelRPC()
-
-	// Create session in `auto_edit` mode (file edits auto-apply, shell commands still require approval!)
-	var created protocol.SessionCreateResult
-	if err := clientPeer.Call(rpcCtx, "session.create", protocol.SessionCreateParams{
-		RunnerID:       "rust_edge_01",
-		Model:          "claude-sonnet-5.5",
-		PermissionMode: protocol.PermissionModeAutoEdit,
-	}, &created); err != nil {
-		t.Fatalf("session.create: %v", err)
+	if h.Session.TurnStatus != agent.SessionIdle {
+		t.Fatalf("expected idle employee after the run, got %s", h.Session.TurnStatus)
 	}
 
-	var subAck map[string]any
-	if err := clientPeer.Call(rpcCtx, "session.subscribe", protocol.SessionSubscribeParams{
-		SessionID: created.SessionID,
-		AfterSeq:  0,
-	}, &subAck); err != nil {
-		t.Fatalf("session.subscribe: %v", err)
-	}
-
-	// Submit user prompt
-	var turnRes protocol.TurnSubmitResult
-	if err := clientPeer.Call(rpcCtx, "turn.submit", protocol.TurnSubmitParams{
-		SessionID: created.SessionID,
-		Prompt:    "Update the banner to production and run verification",
-	}, &turnRes); err != nil {
-		t.Fatalf("turn.submit: %v", err)
-	}
-
-	// 5. Wait for Turn to suspend on `approval_requested` for `bash.exec`!
-	var approvalID string
-	select {
-	case approvalID = <-approvalCh:
-	case <-time.After(5 * time.Second):
-		t.Fatalf("timed out waiting for approval_requested event (stderr: %s)", runnerErr.String())
-	}
-
-	var metaMid session.SessionMeta
-	if err := clientPeer.Call(rpcCtx, "session.get", map[string]string{"session_id": created.SessionID}, &metaMid); err != nil {
-		t.Fatalf("session.get: %v", err)
-	}
-	if metaMid.TurnStatus != session.TurnAwaitingApproval {
-		t.Fatalf("expected turn_status=awaiting_approval while suspended, got %s", metaMid.TurnStatus)
-	}
-
-	// Approve via `approval.respond`
-	var apprAck map[string]any
-	if err := clientPeer.Call(rpcCtx, "approval.respond", protocol.ApprovalRespondParams{
-		SessionID:  created.SessionID,
-		ApprovalID: approvalID,
-		Decision:   protocol.ApprovalAllowSession,
-	}, &apprAck); err != nil {
-		t.Fatalf("approval.respond: %v", err)
-	}
-
-	// 6. Wait for `turn_completed`
-	select {
-	case <-completedCh:
-	case <-time.After(5 * time.Second):
-		t.Fatalf("timed out waiting for turn_completed (stderr: %s)", runnerErr.String())
-	}
-
-	// Verify curly-quote preservation on disk!
-	updatedBytes, err := os.ReadFile(appPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantContent := "export const banner = \u201CHello production\u201D;\n"
-	if string(updatedBytes) != wantContent {
-		t.Fatalf("expected curly-quote preserved edit %q, got %q", wantContent, string(updatedBytes))
-	}
-
-	// Verify live `tool_stream` chunks arrived from Rust runner -> Go Cloud -> WebSocket Client
-	eventsMu.Lock()
-	captured := append([]protocol.SessionEventParams(nil), events...)
-	eventsMu.Unlock()
-
-	sawStream := false
-	for _, e := range captured {
-		if e.Kind == "tool_stream" && strings.Contains(string(e.Payload), "verify-step-1") {
-			sawStream = true
-		}
-	}
-	if !sawStream {
-		t.Fatalf("expected live tool_stream chunks from Rust runner, events=%d", len(captured))
-	}
-
-	// 7. Verify idempotency cache across RunnerHub replay & gapless client reconnect (`after_seq`)
-	idemRes1, err := hub.ExecuteTool(rpcCtx, "rust_edge_01", protocol.ToolExecuteParams{
+	// Runner idempotency cache: a replay with the same key is served from cache.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	write := protocol.ToolExecuteParams{
 		ExecutionID:    "exec_idem_1",
 		IdempotencyKey: "sess_idem:turn_1:write_once",
-		SessionID:      created.SessionID,
-		TurnID:         turnRes.TurnID,
+		SessionID:      sid,
+		TurnID:         "run_idem",
 		ToolName:       "fs.write",
 		Arguments:      json.RawMessage(`{"file_path":"once.txt","content":"v1"}`),
 		TimeoutMs:      5000,
-	}, nil)
-	if err != nil || idemRes1.Status != protocol.ToolStatusOk || idemRes1.Cached {
-		t.Fatalf("unexpected first idempotent write: %+v, err=%v", idemRes1, err)
 	}
-
-	// Mutate file externally and replay with identical IdempotencyKey -> must return Cached=true without overwriting!
+	first, err := hub.ExecuteTool(ctx, "rust_edge_01", write, nil)
+	if err != nil || first.Status != protocol.ToolStatusOk || first.Cached {
+		t.Fatalf("unexpected first idempotent write: %+v, err=%v", first, err)
+	}
 	if err := os.WriteFile(filepath.Join(wsDir, "once.txt"), []byte("external_v2"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	idemRes2, err := hub.ExecuteTool(rpcCtx, "rust_edge_01", protocol.ToolExecuteParams{
-		ExecutionID:    "exec_idem_2",
-		IdempotencyKey: "sess_idem:turn_1:write_once",
-		SessionID:      created.SessionID,
-		TurnID:         turnRes.TurnID,
-		ToolName:       "fs.write",
-		Arguments:      json.RawMessage(`{"file_path":"once.txt","content":"v1"}`),
-		TimeoutMs:      5000,
-	}, nil)
-	if err != nil || !idemRes2.Cached {
-		t.Fatalf("expected cached=true on idempotent replay, got %+v, err=%v", idemRes2, err)
+	write.ExecutionID = "exec_idem_2"
+	replay, err := hub.ExecuteTool(ctx, "rust_edge_01", write, nil)
+	if err != nil || !replay.Cached {
+		t.Fatalf("expected cached=true on idempotent replay, got %+v, err=%v", replay, err)
 	}
-	diskOnce, _ := os.ReadFile(filepath.Join(wsDir, "once.txt"))
-	if string(diskOnce) != "external_v2" {
-		t.Fatalf("idempotent replay overwrote file! got %q", string(diskOnce))
+	if disk, _ := os.ReadFile(filepath.Join(wsDir, "once.txt")); string(disk) != "external_v2" {
+		t.Fatalf("idempotent replay overwrote file! got %q", string(disk))
 	}
 
-	// Verify gapless event catch-up from Seq > 4
-	missed, err := store.ListEventsSince(rpcCtx, created.SessionID, 4)
+	// Gapless catch-up for a reconnecting client.
+	missed, err := store.ListEventsSince(ctx, sid, 4)
 	if err != nil || len(missed) == 0 || missed[0].Seq != 5 {
-		t.Fatalf("expected gapless replay starting at seq 5, got %+v (err=%v)", missed, err)
+		t.Fatalf("expected gapless replay starting at seq 5, got %d events (err=%v)", len(missed), err)
 	}
 }
 
-func TestTurnCancellationAndZeroTrustBoundaryE2E(t *testing.T) {
+// The runner confines the workspace even when the cloud asks it to escape, and
+// turn.cancel stops a long command on the runner promptly.
+func TestCancelAndZeroTrustBoundaryE2E(t *testing.T) {
 	runnerBin := requireRunnerBin(t)
 	wsDir := t.TempDir()
 
-	scriptedLLM := llm.NewScriptedProvider(
-		func(req llm.StreamRequest) (llm.StreamResult, error) {
-			return llm.StreamResult{
-				ToolCalls: []llm.ToolCall{
-					{
-						ID:        "call_long_sleep",
-						Name:      "bash.exec",
-						Arguments: json.RawMessage(`{"command":"sleep 30"}`),
-					},
-				},
-			}, nil
-		},
+	scripted := llm.NewScriptedProvider(
+		tools(call("call_long_sleep", "Bash", `{"command":"sleep 30"}`)),
 	)
-
-	store, err := session.NewMemoryStore(), error(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-
+	store := openE2EStore(t, nil)
 	hub := runner.NewHub("")
-	engine := office.MustNewEngine(store, hub, scriptedLLM, loop.Config{})
-	cp := server.NewControlPlane(store, hub, engine)
+	rt := agent.New(store, nil, hub, agent.Config{})
+	cp := transport.NewAuthenticatedControlPlane(rt, hub, scripted, e2eAuthn)
+	ln := serveE2E(t, cp.Handler())
 
-	ln := newChanListener()
-	defer ln.Close()
-	httpSrv := &http.Server{Handler: cp.Handler()}
-	go func() { _ = httpSrv.Serve(ln) }()
-	defer httpSrv.Close()
+	stderr := startRustRunner(t, runnerBin, ln, "--runner-id", "rust_cancel_01", "--workspace", wsDir, "--mode", "vm")
+	waitRunner(t, hub, "rust_cancel_01", stderr)
 
-	runnerCtx, stopRunner := context.WithCancel(context.Background())
-	defer stopRunner()
-	runnerCmd := exec.CommandContext(
-		runnerCtx,
-		runnerBin,
-		"--connect", "ws+stdio:///ws/runner",
-		"--runner-id", "rust_cancel_01",
-		"--workspace", wsDir,
-		"--once",
-	)
-	rIn, _ := runnerCmd.StdinPipe()
-	rOut, _ := runnerCmd.StdoutPipe()
-	if err := runnerCmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		stopRunner()
-		_ = runnerCmd.Wait()
-	}()
-	ln.conns <- bridgeSubprocessStdio(rOut, rIn)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := hub.WaitForRunner(ctx, "rust_cancel_01"); err != nil {
-		t.Fatal(err)
-	}
-
-	// 1. Verify Rust runner zero-trust scope confinement blocks `../escape.txt` even if Cloud bypasses policy!
-	escapeRes, err := hub.ExecuteTool(ctx, "rust_cancel_01", protocol.ToolExecuteParams{
+	escape, err := hub.ExecuteTool(ctx, "rust_cancel_01", protocol.ToolExecuteParams{
 		ExecutionID:    "exec_escape",
 		IdempotencyKey: "escape_1",
 		SessionID:      "s_sec",
@@ -510,63 +664,43 @@ func TestTurnCancellationAndZeroTrustBoundaryE2E(t *testing.T) {
 		Arguments:      json.RawMessage(`{"file_path":"../escape_outside.txt","content":"pwned"}`),
 		TimeoutMs:      3000,
 	}, nil)
-	if err != nil || escapeRes.Status != protocol.ToolStatusDenied {
-		t.Fatalf("expected Rust zero-trust runner to deny scope escape, got %+v (err=%v)", escapeRes, err)
+	if err != nil || escape.Status != protocol.ToolStatusDenied {
+		t.Fatalf("expected Rust zero-trust runner to deny scope escape, got %+v (err=%v)", escape, err)
 	}
 
-	// 2. Start a Bypass-mode session running `sleep 30`, then cancel from client and verify fast <1.5s termination!
-	sess, err := store.CreateSession(ctx, session.SessionMeta{
-		RunnerID:       "rust_cancel_01",
-		Model:          "test",
-		PermissionMode: protocol.PermissionModeBypass,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	liveCh, unsub := store.SubscribeEvents(sess.SessionID)
-	defer unsub()
+	cli := dialE2EClient(t, ln, "")
+	sid := cli.createEmployee(t, "SWE 工程师", "rust_cancel_01")
+	cli.call(t, "turn.submit", map[string]any{"session_id": sid, "prompt": "Run a long sleep"}, nil)
 
+	cli.waitEvent(t, api.EventToolStarted, stderr)
+	time.Sleep(80 * time.Millisecond) // let `sleep 30` actually start on the runner
 	t0 := time.Now()
-	if _, err := engine.Submit(ctx, protocol.TurnSubmitParams{
-		SessionID: sess.SessionID,
-		Prompt:    "Run a long sleep",
-	}); err != nil {
-		t.Fatal(err)
+	var res struct {
+		Cancelled bool `json:"cancelled"`
 	}
-
-	// Wait until `tool_started` is emitted so `sleep 30` is genuinely running on the Rust runner
-	for {
-		select {
-		case evt := <-liveCh:
-			if evt.Kind == "tool_started" {
-				time.Sleep(80 * time.Millisecond)
-				if !engine.Cancel(ctx, sess.SessionID) {
-					t.Fatalf("expected Cancel to return true")
-				}
-				goto waitCancelled
-			}
-		case <-ctx.Done():
-			t.Fatalf("timed out waiting for tool_started")
-		}
+	cli.call(t, "turn.cancel", map[string]string{"session_id": sid}, &res)
+	if !res.Cancelled {
+		t.Fatalf("expected turn.cancel to stop the running loop")
 	}
-
-waitCancelled:
-	for {
-		select {
-		case evt := <-liveCh:
-			if evt.Kind == "turn_cancelled" {
-				if elapsed := time.Since(t0); elapsed > 2*time.Second {
-					t.Fatalf("cancellation took too long: %v", elapsed)
-				}
-				return
-			}
-		case <-ctx.Done():
-			t.Fatalf("timed out waiting for turn_cancelled")
-		}
+	cancelled := cli.waitEvent(t, api.EventTurnCancelled, stderr)
+	var tc api.TurnCancelled
+	if err := json.Unmarshal(cancelled.Payload, &tc); err != nil || tc.TurnID == "" || tc.TurnID != cancelled.TurnID || tc.Reason == "" {
+		t.Fatalf("unexpected turn_cancelled: %s", cancelled.Payload)
+	}
+	if elapsed := time.Since(t0); elapsed > 2*time.Second {
+		t.Fatalf("cancellation took too long: %v", elapsed)
+	}
+	if tasks, _ := store.ListTasks(ctx, sid, 10); len(tasks) != 0 {
+		t.Fatalf("a cancelled call must not move to the background, got %+v", tasks)
 	}
 }
 
-func TestMultiTenantCrossPodCheckpointAndReadBeforeEditE2E(t *testing.T) {
+// Two pods share one database; Alice's runner is connected to Pod-1 only.
+// Bob cannot hire an employee on Alice's computer. Alice's employee runs on
+// Pod-2 (tool calls forwarded to Pod-1), the runner enforces read-before-edit,
+// and a sensitive write waits as a pending action. Pod-2 then goes away and
+// Alice approves on Pod-1, which runs the frozen call and wakes the employee.
+func TestCrossPodEmployeeApprovalAndReadBeforeEditE2E(t *testing.T) {
 	runnerBin := requireRunnerBin(t)
 	wsDir := t.TempDir()
 	svcFile := filepath.Join(wsDir, "service.go")
@@ -574,110 +708,43 @@ func TestMultiTenantCrossPodCheckpointAndReadBeforeEditE2E(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Shared SQLite file + shared Hot EventBus + shared RunnerDirectory simulating multi-pod cluster infra
-	sharedDBPath := filepath.Join(t.TempDir(), "cluster.db")
 	hotBus := cluster.NewMemoryEventBus(2048)
 	dir := cluster.NewMemoryRunnerDirectory()
-	store, err := sessionsqlite.Open(sharedDBPath, hotBus)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	store := openE2EStore(t, hotBus)
 
 	authn := tenant.NewAuthenticator("acme-enterprise-jwt-secret")
-	aliceToken, _ := authn.SignToken(tenant.Principal{OrgID: "acme", UserID: "alice", ExpUnix: time.Now().Add(time.Hour).Unix()})
-	aliceDeviceToken, _ := authn.SignToken(tenant.Principal{OrgID: "acme", UserID: "alice", RunnerID: "alice_mac_runner", ExpUnix: time.Now().Add(time.Hour).Unix()})
-	bobToken, _ := authn.SignToken(tenant.Principal{OrgID: "acme", UserID: "bob", ExpUnix: time.Now().Add(time.Hour).Unix()})
+	exp := time.Now().Add(time.Hour).Unix()
+	aliceToken, _ := authn.SignToken(tenant.Principal{OrgID: "acme", UserID: "alice", ExpUnix: exp})
+	aliceDeviceToken, _ := authn.SignToken(tenant.Principal{OrgID: "acme", UserID: "alice", RunnerID: "alice_mac_runner", ExpUnix: exp})
+	bobToken, _ := authn.SignToken(tenant.Principal{OrgID: "acme", UserID: "bob", ExpUnix: exp})
 
-	var sawReadBeforeEditErr bool
-
-	scriptedLLM := llm.NewScriptedProvider(
-		// Step 1 (Pod-2): Attempt `Edit` WITHOUT `Read` -> Rust FileStateCache must block!
-		// The session works on Alice's desktop (her own computer), so it is offered no
-		// subagents: they only ever run on a sandboxed primary computer.
+	var sawReadBeforeEdit, sawApprovedResult bool
+	scripted := llm.NewScriptedProvider(
+		// Run 1 (Pod-2): a blind Edit is refused by the runner's file-state cache.
+		tools(call("call_blind_edit", "Edit", `{"file_path":"service.go","old_string":"return \"v1\"","new_string":"return \"v2\""}`)),
 		func(req llm.StreamRequest) (llm.StreamResult, error) {
-			if !strings.Contains(req.SystemPrompt, "You are VBot, an open-source AI coding and teammate assistant.") {
-				t.Errorf("expected full CLI-parity system prompt")
-			}
-			for _, ts := range req.Tools {
-				if ts.Name == "Agent" {
-					t.Errorf("a session on a desktop runner must not offer subagents")
-				}
-			}
-			return llm.StreamResult{
-				ToolCalls: []llm.ToolCall{
-					{
-						ID:        "call_blind_edit",
-						Name:      "Edit",
-						Arguments: json.RawMessage(`{"file_path":"service.go","old_string":"return \"v1\"","new_string":"return \"v2\""}`),
-					},
-				},
-			}, nil
+			sawReadBeforeEdit = requestContains(req, "has not been read")
+			return llm.StreamResult{ToolCalls: []llm.ToolCall{call("call_read_svc", "Read", `{"file_path":"service.go"}`)}}, nil
 		},
-		// Step 2 (Pod-2): Sees FILE_NOT_READ_ERROR, calls `Read` + `TodoWrite`
+		// The edit now succeeds; writing .env is sensitive and waits for Alice.
+		tools(
+			call("call_valid_edit", "Edit", `{"file_path":"service.go","old_string":"return \"v1\"","new_string":"return \"v2\""}`),
+			call("call_env", "Write", `{"file_path":".env","content":"CHANNEL=stable\n"}`),
+		),
+		tools(sendToUser("call_send_wait", "Version bumped to v2; waiting for your approval to write .env.")),
+		rest(),
+		// Run 2 (Pod-1): the approved write's result arrives as an inbox message.
 		func(req llm.StreamRequest) (llm.StreamResult, error) {
-			last := req.Messages[len(req.Messages)-1]
-			if len(last.Blocks) > 0 && strings.Contains(last.Blocks[0].Content, "File has not been read yet") {
-				sawReadBeforeEditErr = true
-			}
-			return llm.StreamResult{
-				ToolCalls: []llm.ToolCall{
-					{
-						ID:        "call_read_svc",
-						Name:      "Read",
-						Arguments: json.RawMessage(`{"file_path":"service.go"}`),
-					},
-					{
-						ID:        "call_todo",
-						Name:      "TodoWrite",
-						Arguments: json.RawMessage(`{"todos":[{"content":"Bump version","activeForm":"Bumping version","status":"in_progress"}]}`),
-					},
-				},
-			}, nil
+			sawApprovedResult = requestContains(req, "call_env") || requestContains(req, ".env")
+			return llm.StreamResult{ToolCalls: []llm.ToolCall{sendToUser("call_send_done", "Done: v2 released on stable.")}}, nil
 		},
-		// Step 3 (Pod-2): Now `Edit` succeeds, followed by `AskUserQuestion` (which checkpoints to DB and exits goroutine!)
-		func(req llm.StreamRequest) (llm.StreamResult, error) {
-			return llm.StreamResult{
-				ToolCalls: []llm.ToolCall{
-					{
-						ID:        "call_valid_edit",
-						Name:      "Edit",
-						Arguments: json.RawMessage(`{"file_path":"service.go","old_string":"return \"v1\"","new_string":"return \"v2\""}`),
-					},
-					{
-						ID:        "call_ask_q",
-						Name:      "AskUserQuestion",
-						Arguments: json.RawMessage(`{"questions":[{"question":"Which release channel?","options":["stable (Recommended)","canary"]}]}`),
-					},
-				},
-			}, nil
-		},
-		// Step 4 (Resumed on Pod-1 after Pod-2 shutdown!): High InputTokens triggers LLM-driven `compactPrompt`!
-		func(req llm.StreamRequest) (llm.StreamResult, error) {
-			return llm.StreamResult{
-				Text:  "Updated Version() to v2 for stable channel.",
-				Usage: llm.Usage{InputTokens: 5000, OutputTokens: 40},
-			}, nil
-		},
-		// Step 5 (LLM AutoCompact call with zero tools!): Emits `<analysis>` + `<summary>`
-		func(req llm.StreamRequest) (llm.StreamResult, error) {
-			if len(req.Tools) != 0 {
-				t.Errorf("expected compaction LLM call to pass zero tools, got %d", len(req.Tools))
-			}
-			return llm.StreamResult{
-				Text: "<analysis>Scratchpad to strip</analysis>\n<summary>\n1. Primary Request: Upgraded service.go to v2 on stable.\n</summary>",
-			}, nil
-		},
+		rest(),
 	)
 
-	// Wire in-memory HTTP transport between Pod-2 and Pod-1 so `/internal/runner-rpc` forwards without TCP sockets!
 	pod1Ln := newChanListener()
-	defer pod1Ln.Close()
 	pod2Ln := newChanListener()
-	defer pod2Ln.Close()
-
-	peerTransport := &http.Transport{
-		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+	peerClient := &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{
+		DialContext: func(_ context.Context, _, addr string) (net.Conn, error) {
 			srvSide, cliSide := net.Pipe()
 			if strings.HasPrefix(addr, "pod1") {
 				pod1Ln.conns <- srvSide
@@ -686,497 +753,171 @@ func TestMultiTenantCrossPodCheckpointAndReadBeforeEditE2E(t *testing.T) {
 			}
 			return cliSide, nil
 		},
-	}
-	peerClient := &http.Client{Transport: peerTransport, Timeout: 15 * time.Second}
-
-	hub1 := runner.NewClusterHub("", runner.HubOptions{
-		PodID:          "pod_1",
-		PodPeerURL:     "http://pod1.internal",
-		Directory:      dir,
-		Authenticator:  authn,
-		InternalSecret: "cluster_sec",
-		PeerHTTPClient: peerClient,
-	})
-	eng1 := office.MustNewEngine(store, hub1, scriptedLLM, loop.Config{AutoCompactTokenCap: 1000})
-	cp1 := server.NewAuthenticatedControlPlane(store, hub1, eng1, authn)
-	srv1 := &http.Server{Handler: cp1.Handler()}
-	go func() { _ = srv1.Serve(pod1Ln) }()
-	defer srv1.Close()
-
-	hub2 := runner.NewClusterHub("", runner.HubOptions{
-		PodID:          "pod_2",
-		PodPeerURL:     "http://pod2.internal",
-		Directory:      dir,
-		Authenticator:  authn,
-		InternalSecret: "cluster_sec",
-		PeerHTTPClient: peerClient,
-	})
-	eng2 := office.MustNewEngine(store, hub2, scriptedLLM, loop.Config{AutoCompactTokenCap: 1000})
-	cp2 := server.NewAuthenticatedControlPlane(store, hub2, eng2, authn)
-	srv2 := &http.Server{Handler: cp2.Handler()}
-	go func() { _ = srv2.Serve(pod2Ln) }()
-	defer srv2.Close()
-
-	// Connect Alice's Rust `vcoder-runner` exclusively to Pod-1!
-	runnerCtx, stopRunner := context.WithCancel(context.Background())
-	defer stopRunner()
-	runnerCmd := exec.CommandContext(
-		runnerCtx,
-		runnerBin,
-		"--connect", "ws+stdio:///ws/runner",
-		"--runner-id", "alice_mac_runner",
-		"--workspace", wsDir,
-		"--mode", "desktop",
-		"--token", aliceDeviceToken,
-		"--once",
-	)
-	rIn, _ := runnerCmd.StdinPipe()
-	rOut, _ := runnerCmd.StdoutPipe()
-	if err := runnerCmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		stopRunner()
-		_ = runnerCmd.Wait()
-	}()
-	pod1Ln.conns <- bridgeSubprocessStdio(rOut, rIn)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
-	if err := hub1.WaitForRunner(ctx, "alice_mac_runner"); err != nil {
-		t.Fatalf("alice runner failed to register on Pod-1: %v", err)
-	}
-
-	dialPod := func(ln *chanListener, bearer string) *protocol.Peer {
-		d := websocket.Dialer{
-			NetDialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				s, c := net.Pipe()
-				ln.conns <- s
-				return c, nil
-			},
-		}
-		hdr := http.Header{}
-		hdr.Set("Authorization", "Bearer "+bearer)
-		conn, _, err := d.Dial("ws://localhost/ws/client", hdr)
-		if err != nil {
-			t.Fatalf("dial pod ws: %v", err)
-		}
-		p := protocol.NewPeer(conn, nil, nil)
-		go func() { _ = p.Serve(context.Background()) }()
-		return p
-	}
-
-	// 1. Verify Bob on Pod-2 is FORBIDDEN from attaching to Alice's Desktop Runner!
-	bobPeer := dialPod(pod2Ln, bobToken)
-	defer bobPeer.Close()
-	var bobCreate protocol.SessionCreateResult
-	bobErr := bobPeer.Call(ctx, "session.create", protocol.SessionCreateParams{
-		RunnerID: "alice_mac_runner",
-		Model:    "claude-sonnet-5.5",
-	}, &bobCreate)
-	if bobErr == nil || !strings.Contains(bobErr.Error(), "forbidden") {
-		t.Fatalf("expected Bob to be forbidden from using Alice's runner, got err=%v", bobErr)
-	}
-
-	// 2. Alice connects to Pod-2 (even though her Runner is on Pod-1!) and starts a session + Turn
-	questionCh := make(chan string, 1)
-	completedCh := make(chan struct{}, 1)
-
-	dialAliceWithEvents := func(ln *chanListener) *protocol.Peer {
-		d := websocket.Dialer{
-			NetDialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				s, c := net.Pipe()
-				ln.conns <- s
-				return c, nil
-			},
-		}
-		hdr := http.Header{}
-		hdr.Set("Authorization", "Bearer "+aliceToken)
-		conn, _, err := d.Dial("ws://localhost/ws/client", hdr)
-		if err != nil {
-			t.Fatalf("dial alice ws: %v", err)
-		}
-		p := protocol.NewPeer(conn, nil, func(method string, params json.RawMessage) {
-			if method != "session.event" {
-				return
-			}
-			var evt protocol.SessionEventParams
-			if json.Unmarshal(params, &evt) != nil {
-				return
-			}
-			switch evt.Kind {
-			case "question_requested":
-				var qp struct {
-					QuestionID string `json:"question_id"`
-				}
-				_ = json.Unmarshal(evt.Payload, &qp)
-				if qp.QuestionID != "" {
-					questionCh <- qp.QuestionID
-				}
-			case "turn_completed":
-				completedCh <- struct{}{}
-			}
+	}}
+	newPod := func(podID, peerURL string, ln *chanListener) (*runner.Hub, *http.Server) {
+		hub := runner.NewClusterHub("", runner.HubOptions{
+			PodID:          podID,
+			PodPeerURL:     peerURL,
+			Directory:      dir,
+			Authenticator:  authn,
+			InternalSecret: "cluster_sec",
+			PeerHTTPClient: peerClient,
 		})
-		go func() { _ = p.Serve(context.Background()) }()
-		return p
+		rt := agent.New(store, nil, hub, agent.Config{Owner: podID})
+		cp := transport.NewAuthenticatedControlPlane(rt, hub, scripted, authn)
+		srv := &http.Server{Handler: cp.Handler()}
+		go func() { _ = srv.Serve(ln) }()
+		t.Cleanup(func() {
+			_ = ln.Close()
+			_ = srv.Close()
+		})
+		return hub, srv
+	}
+	hub1, _ := newPod("pod_1", "http://pod1.internal", pod1Ln)
+	_, srv2 := newPod("pod_2", "http://pod2.internal", pod2Ln)
+
+	stderr := startRustRunner(t, runnerBin, pod1Ln,
+		"--runner-id", "alice_mac_runner", "--workspace", wsDir, "--mode", "vm", "--token", aliceDeviceToken)
+	waitRunner(t, hub1, "alice_mac_runner", stderr)
+
+	// 1. Bob on Pod-2 may not put an employee on Alice's computer.
+	bob := dialE2EClient(t, pod2Ln, bobToken)
+	err := bob.try("bot.create", map[string]any{"name": "Bob SWE", "role": "swe", "runner_id": "alice_mac_runner"}, nil)
+	if err == nil || !strings.Contains(err.Error(), "forbidden") {
+		t.Fatalf("expected Bob to be forbidden from using Alice's runner, got err=%v", err)
 	}
 
-	alicePod2 := dialAliceWithEvents(pod2Ln)
-	var sessCreated protocol.SessionCreateResult
-	if err := alicePod2.Call(ctx, "session.create", protocol.SessionCreateParams{
-		RunnerID:       "alice_mac_runner",
-		Model:          "claude-sonnet-5.5",
-		PermissionMode: protocol.PermissionModeAutoEdit,
-	}, &sessCreated); err != nil {
-		t.Fatalf("alice session.create on Pod-2: %v", err)
+	// 2. Alice works through Pod-2 although her runner is on Pod-1.
+	alice2 := dialE2EClient(t, pod2Ln, aliceToken)
+	sid := alice2.createEmployee(t, "SWE 工程师", "alice_mac_runner")
+	alice2.call(t, "turn.submit", map[string]any{"session_id": sid, "prompt": "Bump Version in service.go to v2 and set CHANNEL=stable in .env"}, nil)
+	approval := alice2.waitEvent(t, api.EventApprovalRequested, stderr)
+	alice2.waitEvent(t, api.EventTurnCompleted, stderr)
+
+	var gate api.PendingActionView
+	_ = json.Unmarshal(approval.Payload, &gate)
+	if gate.ActionID == "" || gate.Kind != api.ActionApproval || gate.SessionID != sid || gate.ToolName != "Write" ||
+		gate.ToolCallID != "call_env" || gate.TurnID != approval.TurnID {
+		t.Fatalf("expected the .env Write to wait for approval, got %s", approval.Payload)
+	}
+	if !sawReadBeforeEdit {
+		t.Fatalf("expected the runner to enforce read-before-edit")
+	}
+	if disk, _ := os.ReadFile(svcFile); !strings.Contains(string(disk), `return "v2"`) {
+		t.Fatalf("expected service.go to be updated to v2, got:\n%s", disk)
+	}
+	if _, err := os.Stat(filepath.Join(wsDir, ".env")); !os.IsNotExist(err) {
+		t.Fatalf(".env must not be written before approval")
 	}
 
-	var subAck map[string]any
-	if err := alicePod2.Call(ctx, "session.subscribe", protocol.SessionSubscribeParams{SessionID: sessCreated.SessionID}, &subAck); err != nil {
-		t.Fatal(err)
-	}
-	var submitRes protocol.TurnSubmitResult
-	if err := alicePod2.Call(ctx, "turn.submit", protocol.TurnSubmitParams{
-		SessionID: sessCreated.SessionID,
-		Prompt:    "Update Version in service.go to v2, and ask me which channel",
-	}, &submitRes); err != nil {
-		t.Fatal(err)
-	}
-
-	// Wait until Pod-2 hits `AskUserQuestion`, saves Checkpoint to SQL, and parks!
-	var qID string
-	select {
-	case qID = <-questionCh:
-	case <-ctx.Done():
-		t.Fatalf("timed out waiting for question_requested")
-	}
-
-	// Shut down Pod-2 completely to prove 100% stateless cross-pod Checkpoint recovery on Pod-1!
-	alicePod2.Close()
+	// 3. Pod-2 goes away; the employee sleeps with nothing in memory to lose.
+	alice2.peer.Close()
 	_ = srv2.Close()
 
-	// 3. Alice reconnects to Pod-1 and answers the question -> Pod-1 claims Checkpoint from SQL and finishes!
-	alicePod1 := dialAliceWithEvents(pod1Ln)
-	defer alicePod1.Close()
-	if err := alicePod1.Call(ctx, "session.subscribe", protocol.SessionSubscribeParams{SessionID: sessCreated.SessionID}, &subAck); err != nil {
-		t.Fatal(err)
+	alice1 := dialE2EClient(t, pod1Ln, aliceToken)
+	h := alice1.history(t, sid)
+	if h.Session.TurnStatus != agent.SessionWaiting || len(h.PendingActions) != 1 || h.PendingActions[0].ActionID != gate.ActionID {
+		t.Fatalf("expected the pending .env write on Pod-1, got status=%s actions=%+v", h.Session.TurnStatus, h.PendingActions)
 	}
-	var qAck map[string]any
-	if err := alicePod1.Call(ctx, "question.respond", protocol.QuestionRespondParams{
-		SessionID:  sessCreated.SessionID,
-		QuestionID: qID,
-		Answers:    map[string]string{"Which release channel?": "stable (Recommended)"},
-	}, &qAck); err != nil {
-		t.Fatalf("question.respond on Pod-1 failed: %v", err)
+	alice1.call(t, "session.subscribe", protocol.SessionSubscribeParams{SessionID: sid, AfterSeq: h.LastSeq}, nil)
+	var responded api.ActionRespondResult
+	alice1.call(t, "approval.respond", map[string]any{
+		"action_id": gate.ActionID,
+		"decision":  api.DecisionAllowOnce,
+	}, &responded)
+	if !responded.OK || responded.ActionID != gate.ActionID || responded.Status != "approved" {
+		t.Fatalf("approval.respond = %+v", responded)
 	}
+	resolvedEv := alice1.waitEvent(t, api.EventApprovalResolved, stderr)
+	var resolved api.ApprovalResolved
+	if err := json.Unmarshal(resolvedEv.Payload, &resolved); err != nil || resolved.ActionID != gate.ActionID ||
+		resolved.ToolCallID != "call_env" || resolved.Decision != api.DecisionAllowOnce || resolved.Via != api.ViaDesktop {
+		t.Fatalf("unexpected approval_resolved: %s", resolvedEv.Payload)
+	}
+	alice1.waitEvent(t, api.EventTurnCompleted, stderr)
 
-	select {
-	case <-completedCh:
-	case <-ctx.Done():
-		t.Fatalf("timed out waiting for turn_completed on Pod-1 after cross-pod checkpoint resume")
+	env, err := os.ReadFile(filepath.Join(wsDir, ".env"))
+	if err != nil || string(env) != "CHANNEL=stable\n" {
+		t.Fatalf("expected the approved .env write with frozen arguments, got %q (err=%v)", env, err)
 	}
-
-	if !sawReadBeforeEditErr {
-		t.Fatalf("expected Rust Runner FileStateCache to enforce Read-Before-Edit before Read was called")
+	if !sawApprovedResult {
+		t.Fatalf("expected the approved action's result in the employee's inbox")
 	}
-
-	diskBytes, _ := os.ReadFile(svcFile)
-	if !strings.Contains(string(diskBytes), `return "v2"`) {
-		t.Fatalf("expected service.go to be updated to v2, got:\n%s", string(diskBytes))
+	view := chat(t, alice1.history(t, sid))
+	want := []string{
+		"in: Bump Version in service.go to v2 and set CHANNEL=stable in .env",
+		"out: Version bumped to v2; waiting for your approval to write .env.",
+		"out: Done: v2 released on stable.",
 	}
-
-	// Verify LLM-driven compaction stripped `<analysis>` and persisted structured `Summary:`
-	finalChain, err := store.ProjectActiveChain(ctx, sessCreated.SessionID)
-	if err != nil || len(finalChain) == 0 || finalChain[0].Subtype != "compact_boundary" {
-		t.Fatalf("expected compacted chain starting with compact_boundary, got %+v (err=%v)", finalChain, err)
-	}
-	summaryText := finalChain[0].Blocks[0].Text
-	if strings.Contains(summaryText, "Scratchpad to strip") || !strings.Contains(summaryText, "Summary:\n1. Primary Request:") {
-		t.Fatalf("unexpected formatted compact summary:\n%s", summaryText)
+	if strings.Join(view, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("unexpected chat view:\n%s", strings.Join(view, "\n"))
 	}
 }
 
-func TestPhaseP3P4RewindBackgroundTaskHooksAndMcpE2E(t *testing.T) {
+// A runner call that outlives the foreground wait moves to the background
+// (design R2); the employee stays responsive and its result comes back as an
+// inbox message that wakes the employee again.
+func TestLongRunnerCallMovesToBackgroundE2E(t *testing.T) {
 	runnerBin := requireRunnerBin(t)
 	wsDir := t.TempDir()
-	cfgPath := filepath.Join(wsDir, "config.yaml")
-	if err := os.WriteFile(cfgPath, []byte("env: staging\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
 
-	// 1. Mock an enterprise Jira MCP Server over in-memory RoundTripper
-	mcpClient := &http.Client{
-		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-			var rpcReq struct {
-				Method string `json:"method"`
-			}
-			_ = json.NewDecoder(req.Body).Decode(&rpcReq)
-			var respBody string
-			if rpcReq.Method == "tools/list" {
-				respBody = `{"jsonrpc":"2.0","id":1,"result":{"instructions":"Use get_issue for ticket lookups.","tools":[{"name":"get_issue","description":"Fetch Jira ticket","inputSchema":{"type":"object","properties":{"key":{"type":"string"}}}}]}}`
-			} else {
-				respBody = `{"jsonrpc":"2.0","id":1,"result":{"isError":false,"content":[{"type":"text","text":"JIRA-42: Switch env to prod and generate manifest"}]}}`
-			}
-			return &http.Response{
-				StatusCode: 200,
-				Header:     make(http.Header),
-				Body:       io.NopCloser(strings.NewReader(respBody)),
-			}, nil
-		}),
-	}
-
-	allowed := []ecosystem.McpPolicyEntry{{ServerName: "jira"}}
-	mcpMgr := ecosystem.NewMcpManager(ecosystem.McpServerPolicy{Allowed: &allowed}, true, mcpClient)
-	if err := mcpMgr.RegisterHTTPServer(context.Background(), ecosystem.McpServerDescriptor{
-		Name: "jira",
-		URL:  "https://jira.corp.example/mcp",
-	}); err != nil {
-		t.Fatalf("RegisterHTTPServer: %v", err)
-	}
-
-	// 2. Configure a PreToolUse Hook that blocks any Bash command containing `FORBIDDEN_DEPLOY` (exit 2)
-	hooks := ecosystem.NewHookRegistry(ecosystem.HookRule{
-		Event:   ecosystem.HookPreToolUse,
-		Matcher: "^Bash$",
-		Command: `input=$(cat); if echo "$input" | grep -q "FORBIDDEN_DEPLOY"; then echo "deploy forbidden by hook" >&2; exit 2; fi; exit 0`,
-	})
-	audit := ecosystem.NewAuditSink("", nil)
-
-	var sawMcpOutput, sawHookBlock, sawBgTaskOutput bool
-	var capturedBgTaskID string
-
-	scriptedLLM := llm.NewScriptedProvider(
-		// Step 1: Call MCP tool + Read config.yaml
+	var sawBackgroundHandle, sawTaskOutput bool
+	scripted := llm.NewScriptedProvider(
+		tools(call("call_build", "Bash", `{"command":"sleep 1; printf 'bg-build-ok\\n'"}`)),
 		func(req llm.StreamRequest) (llm.StreamResult, error) {
-			if !strings.Contains(req.SystemPrompt, "# MCP Server Instructions") {
-				t.Errorf("expected MCP instructions in system prompt")
-			}
-			return llm.StreamResult{
-				ToolCalls: []llm.ToolCall{
-					{ID: "c_mcp", Name: "mcp__jira__get_issue", Arguments: json.RawMessage(`{"key":"JIRA-42"}`)},
-					{ID: "c_read", Name: "Read", Arguments: json.RawMessage(`{"file_path":"config.yaml"}`)},
-				},
-			}, nil
+			sawBackgroundHandle = requestContains(req, "已转入后台")
+			return llm.StreamResult{ToolCalls: []llm.ToolCall{sendToUser("call_send_started", "Build started in the background.")}}, nil
 		},
-		// Step 2: Try forbidden Bash (must be blocked by PreToolUse hook!) + Edit config.yaml + Write new file + start bg Bash
+		rest(),
 		func(req llm.StreamRequest) (llm.StreamResult, error) {
-			last := req.Messages[len(req.Messages)-1]
-			for _, b := range last.Blocks {
-				if strings.Contains(b.Content, "JIRA-42") {
-					sawMcpOutput = true
-				}
-			}
-			return llm.StreamResult{
-				ToolCalls: []llm.ToolCall{
-					{ID: "c_bad_bash", Name: "Bash", Arguments: json.RawMessage(`{"command":"echo FORBIDDEN_DEPLOY"}`)},
-					{ID: "c_edit", Name: "Edit", Arguments: json.RawMessage(`{"file_path":"config.yaml","old_string":"env: staging","new_string":"env: prod"}`)},
-					{ID: "c_write", Name: "Write", Arguments: json.RawMessage(`{"file_path":"generated.txt","content":"manifest-v1\n"}`)},
-					{ID: "c_bg", Name: "Bash", Arguments: json.RawMessage(`{"command":"printf 'bg-build-ok\\n'","run_in_background":true}`)},
-				},
-			}, nil
+			sawTaskOutput = requestContains(req, "bg-build-ok")
+			return llm.StreamResult{ToolCalls: []llm.ToolCall{sendToUser("call_send_done", "Build finished: bg-build-ok.")}}, nil
 		},
-		// Step 3: Verify PreToolUse hook blocked `c_bad_bash`, extract `bg_1` task_id, and poll `TaskOutput`!
-		func(req llm.StreamRequest) (llm.StreamResult, error) {
-			last := req.Messages[len(req.Messages)-1]
-			for _, b := range last.Blocks {
-				if b.ToolCallID == "c_bad_bash" && b.IsError && strings.Contains(b.Content, "deploy forbidden by hook") {
-					sawHookBlock = true
-				}
-				if b.ToolCallID == "c_bg" {
-					if idx := strings.Index(b.Content, "task_id="); idx != -1 {
-						rest := b.Content[idx+len("task_id="):]
-						capturedBgTaskID = strings.Split(rest, ".")[0]
-					}
-				}
-			}
-			return llm.StreamResult{
-				ToolCalls: []llm.ToolCall{
-					{ID: "c_poll", Name: "TaskOutput", Arguments: json.RawMessage(`{"task_id":"` + capturedBgTaskID + `","block":true,"timeout":3000}`)},
-				},
-			}, nil
-		},
-		// Step 4: Verify `TaskOutput` returned `bg-build-ok` and finish turn
-		func(req llm.StreamRequest) (llm.StreamResult, error) {
-			last := req.Messages[len(req.Messages)-1]
-			if len(last.Blocks) > 0 && strings.Contains(last.Blocks[0].Content, "bg-build-ok") {
-				sawBgTaskOutput = true
-			}
-			return llm.StreamResult{
-				Text:  "Completed MCP + Hook + Background task + File edits.",
-				Usage: llm.Usage{InputTokens: 300, OutputTokens: 50},
-			}, nil
-		},
+		rest(),
 	)
-
-	store, err := session.NewMemoryStore(), error(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-
+	store := openE2EStore(t, nil)
 	hub := runner.NewHub("")
-	eng := office.MustNewEngine(store, hub, scriptedLLM, loop.Config{
-		Hooks: hooks,
-		Audit: audit,
-	})
-	cp := server.NewControlPlane(store, hub, eng)
-	cp.MCP = mcpMgr
-	_ = eng.SetProfiles(cp.ProfileResolver())
+	rt := agent.New(store, nil, hub, agent.Config{ForegroundWait: 200 * time.Millisecond})
+	cp := transport.NewAuthenticatedControlPlane(rt, hub, scripted, e2eAuthn)
+	ln := serveE2E(t, cp.Handler())
 
-	ln := newChanListener()
-	defer ln.Close()
-	httpSrv := &http.Server{Handler: cp.Handler()}
-	go func() { _ = httpSrv.Serve(ln) }()
-	defer httpSrv.Close()
+	stderr := startRustRunner(t, runnerBin, ln, "--runner-id", "rust_bg_01", "--workspace", wsDir, "--mode", "vm")
+	waitRunner(t, hub, "rust_bg_01", stderr)
 
-	runnerCtx, stopRunner := context.WithCancel(context.Background())
-	defer stopRunner()
-	runnerCmd := exec.CommandContext(
-		runnerCtx,
-		runnerBin,
-		"--connect", "ws+stdio:///ws/runner",
-		"--runner-id", "rust_p3p4",
-		"--workspace", wsDir,
-		"--once",
-	)
-	rIn, _ := runnerCmd.StdinPipe()
-	rOut, _ := runnerCmd.StdoutPipe()
-	if err := runnerCmd.Start(); err != nil {
-		t.Fatal(err)
+	cli := dialE2EClient(t, ln, "")
+	sid := cli.createEmployee(t, "SWE 工程师", "rust_bg_01")
+	cli.call(t, "turn.submit", map[string]any{"session_id": sid, "prompt": "Run the build"}, nil)
+
+	startedEv := cli.waitEvent(t, api.EventTaskStarted, stderr)
+	var started api.TaskStarted
+	if err := json.Unmarshal(startedEv.Payload, &started); err != nil || started.Handle == "" || started.Kind != api.TaskRunnerTool ||
+		started.ToolCallID != "call_build" || started.Title == "" {
+		t.Fatalf("unexpected task_started: %s", startedEv.Payload)
 	}
-	defer func() {
-		stopRunner()
-		_ = runnerCmd.Wait()
-	}()
-	ln.conns <- bridgeSubprocessStdio(rOut, rIn)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
-	if err := hub.WaitForRunner(ctx, "rust_p3p4"); err != nil {
-		t.Fatal(err)
+	cli.waitEvent(t, api.EventTurnCompleted, stderr)
+	if !sawBackgroundHandle {
+		t.Fatalf("expected the model to get a background handle instead of blocking")
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	cp.StartScheduler(ctx, 50*time.Millisecond)
+	finishedEv := cli.waitEvent(t, api.EventTaskFinished, stderr)
+	var finished api.TaskFinished
+	if err := json.Unmarshal(finishedEv.Payload, &finished); err != nil || finished.Handle != started.Handle || finished.Kind != api.TaskRunnerTool || finished.Status != "done" {
+		t.Fatalf("unexpected task_finished: %s", finishedEv.Payload)
+	}
+	cli.waitEvent(t, api.EventTurnCompleted, stderr)
+	if !sawTaskOutput {
+		t.Fatalf("expected the background result to reach the employee as an inbox message")
 	}
 
-	clientDialer := websocket.Dialer{
-		NetDialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			s, c := net.Pipe()
-			ln.conns <- s
-			return c, nil
-		},
+	h := cli.history(t, sid)
+	if len(h.Tasks) != 1 || h.Tasks[0].Handle != started.Handle || h.Tasks[0].Kind != api.TaskRunnerTool || h.Tasks[0].Status != "done" ||
+		!strings.Contains(h.Tasks[0].Result, "bg-build-ok") {
+		t.Fatalf("expected one finished background task, got %+v", h.Tasks)
 	}
-	conn, _, err := clientDialer.Dial("ws://localhost/ws/client", nil)
-	if err != nil {
-		t.Fatal(err)
+	view := chat(t, h)
+	if len(view) != 3 || view[0] != "in: Run the build" || view[1] != "out: Build started in the background." || view[2] != "out: Build finished: bg-build-ok." {
+		t.Fatalf("unexpected chat view: %q", view)
 	}
-	defer conn.Close()
-
-	doneCh := make(chan struct{}, 1)
-	approvalCh := make(chan [2]string, 4) // approval_id, tool_name
-	cliPeer := protocol.NewPeer(conn, nil, func(method string, params json.RawMessage) {
-		if method == "session.event" {
-			var evt protocol.SessionEventParams
-			if json.Unmarshal(params, &evt) != nil {
-				return
-			}
-			switch evt.Kind {
-			case "turn_completed":
-				doneCh <- struct{}{}
-			case "approval_requested":
-				var ap struct {
-					ApprovalID string `json:"approval_id"`
-					ToolName   string `json:"tool_name"`
-				}
-				_ = json.Unmarshal(evt.Payload, &ap)
-				approvalCh <- [2]string{ap.ApprovalID, ap.ToolName}
-			}
-		}
-	})
-	go func() { _ = cliPeer.Serve(context.Background()) }()
-
-	var created protocol.SessionCreateResult
-	if err := cliPeer.Call(ctx, "session.create", protocol.SessionCreateParams{
-		RunnerID:       "rust_p3p4",
-		Model:          "claude-sonnet-5.5",
-		PermissionMode: protocol.PermissionModeBypass,
-	}, &created); err != nil {
-		t.Fatal(err)
-	}
-	var subAck map[string]any
-	_ = cliPeer.Call(ctx, "session.subscribe", protocol.SessionSubscribeParams{SessionID: created.SessionID}, &subAck)
-
-	var turnSub protocol.TurnSubmitResult
-	if err := cliPeer.Call(ctx, "turn.submit", protocol.TurnSubmitParams{
-		SessionID: created.SessionID,
-		Prompt:    "Execute JIRA-42 workflow",
-	}, &turnSub); err != nil {
-		t.Fatal(err)
-	}
-
-	// A global MCP tool reaches outside the sandbox, so it needs confirmation even
-	// in bypass mode; everything else in this turn runs in the sandbox unconfirmed.
-	var approvedTools []string
-waitTurn:
-	for {
-		select {
-		case ap := <-approvalCh:
-			approvedTools = append(approvedTools, ap[1])
-			var ack map[string]any
-			if err := cliPeer.Call(ctx, "approval.respond", protocol.ApprovalRespondParams{
-				SessionID:  created.SessionID,
-				ApprovalID: ap[0],
-				Decision:   protocol.ApprovalAllowOnce,
-			}, &ack); err != nil {
-				t.Fatalf("approval.respond: %v", err)
-			}
-		case <-doneCh:
-			break waitTurn
-		case <-ctx.Done():
-			t.Fatalf("timed out waiting for turn_completed")
-		}
-	}
-	if len(approvedTools) != 1 || approvedTools[0] != "mcp__jira__get_issue" {
-		t.Fatalf("expected exactly the MCP call to need confirmation, got %v", approvedTools)
-	}
-	if !sawMcpOutput || !sawHookBlock || !sawBgTaskOutput {
-		t.Fatalf("missing expected P3/P4 signals: mcp=%v hookBlock=%v bgTask=%v", sawMcpOutput, sawHookBlock, sawBgTaskOutput)
-	}
-	if len(audit.Snapshot()) != 1 || audit.Snapshot()[0].InputTokens != 300 {
-		t.Fatalf("expected 1 telemetry audit record, got %+v", audit.Snapshot())
-	}
-
-	// Confirm disk has post-turn mutations BEFORE calling `session.rewind`
-	cfgAfter, _ := os.ReadFile(cfgPath)
-	if string(cfgAfter) != "env: prod\n" {
-		t.Fatalf("expected env: prod before rewind, got %q", string(cfgAfter))
-	}
-	if _, err := os.Stat(filepath.Join(wsDir, "generated.txt")); err != nil {
-		t.Fatalf("expected generated.txt to exist before rewind")
-	}
-
-	// 4. Invoke `session.rewind` -> must restore `config.yaml` to `env: staging\n`, delete `generated.txt`, and reset session chain!
-	var rewindRes protocol.WorkspaceRewindResult
-	if err := cliPeer.Call(ctx, "session.rewind", protocol.SessionRewindParams{
-		SessionID:  created.SessionID,
-		FromTurnID: turnSub.TurnID,
-		ToEntryID:  "",
-	}, &rewindRes); err != nil {
-		t.Fatalf("session.rewind failed: %v", err)
-	}
-
-	cfgRewound, _ := os.ReadFile(cfgPath)
-	if string(cfgRewound) != "env: staging\n" {
-		t.Fatalf("expected config.yaml restored to 'env: staging\\n' after rewind, got %q", string(cfgRewound))
-	}
-	if _, err := os.Stat(filepath.Join(wsDir, "generated.txt")); !os.IsNotExist(err) {
-		t.Fatalf("expected newly created generated.txt to be deleted on rewind!")
-	}
-	chainAfterRewind, _ := store.ProjectActiveChain(ctx, created.SessionID)
-	if len(chainAfterRewind) != 0 {
-		t.Fatalf("expected empty active chain after rewinding to root, got %d entries", len(chainAfterRewind))
-	}
-}
-
-type roundTripFunc func(req *http.Request) (*http.Response, error)
-
-func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
-	return f(req)
 }

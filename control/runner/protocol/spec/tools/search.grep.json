@@ -1,0 +1,103 @@
+{
+  "name": "search.grep",
+  "model_names": [
+    "Grep"
+  ],
+  "executor": "runner",
+  "capability": "search.grep",
+  "since": "1.0",
+  "effect": "none",
+  "category": "read",
+  "description": "Regex search over workspace file contents.",
+  "activity": "Searching for {pattern}",
+  "args": {
+    "type": "object",
+    "properties": {
+      "pattern": {
+        "type": "string",
+        "description": "Regular expression"
+      },
+      "path": {
+        "type": "string",
+        "description": "Optional file or subdirectory"
+      },
+      "glob": {
+        "type": "string",
+        "description": "Optional file glob filter"
+      },
+      "output_mode": {
+        "type": "string",
+        "enum": [
+          "content",
+          "files_with_matches",
+          "count"
+        ]
+      },
+      "case_insensitive": {
+        "type": "boolean"
+      },
+      "context": {
+        "type": "integer",
+        "description": "Context lines around each match"
+      },
+      "head_limit": {
+        "type": "integer",
+        "description": "Maximum output rows (default 200)"
+      }
+    },
+    "required": [
+      "pattern"
+    ],
+    "additionalProperties": false
+  },
+  "result": {
+    "type": "object",
+    "required": [
+      "execution_id",
+      "status",
+      "output"
+    ],
+    "properties": {
+      "execution_id": {
+        "type": "string"
+      },
+      "status": {
+        "type": "string",
+        "enum": [
+          "ok",
+          "error",
+          "denied",
+          "cancelled"
+        ]
+      },
+      "output": {
+        "type": "string",
+        "description": "Matches in the requested output mode"
+      },
+      "exit_code": {
+        "type": "integer"
+      },
+      "cached": {
+        "type": "boolean"
+      }
+    },
+    "additionalProperties": false,
+    "x-output-format": "text"
+  },
+  "examples": [
+    {
+      "name": "finds a match",
+      "setup_files": {
+        "src/lib.go": "func NeedleFunc() {}\n"
+      },
+      "arguments": {
+        "pattern": "Needle\\w+",
+        "output_mode": "files_with_matches"
+      },
+      "expect": {
+        "status": "ok",
+        "output_contains": "lib.go"
+      }
+    }
+  ]
+}

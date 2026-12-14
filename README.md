@@ -7,37 +7,39 @@
 
 `vbot-controld` 承载常驻 AI 同事的会话循环（Agent Loop）、SSO 登录与租户鉴权、双层记忆、统一待办收件箱（Pending Hub）、周期与事件自唤醒调度、跨同事防环委派、AES-256-GCM 凭据金库、飞书渠道以及外部 MCP 连接；桌面客户端统一由独立仓库 **[`vbot-app`](https://github.com/curu-labs/vbot-app)** 提供，仓库级软件工程任务可委托 **[`vcoder-cloud`](https://github.com/curu-labs/vcoder-cloud)**（依托 K8s Coder）执行。
 
-Agent 内核（Agent Loop、模型网关、提示词、审批策略、Runner Hub、会话存储）与 `vcoder-runner` 执行器来自共享库 **[`agent-core`](https://github.com/curu-labs/agent-core)**，本仓通过 `loop.BotHooks` 接入办公业务。
+数字员工运行时（`control/agent`：一个员工 = 一个单线程循环 + 收件箱 + 笔记 + 一台电脑，见 [设计](docs/design/digital-employee.md)）在本仓实现；`vbot-runner` 执行器与 C1 协议规范来自纯 Rust 底层仓 **[`agent-core`](https://github.com/curu-labs/agent-core)**（后续更名为 `vbot-runner`）。
 
 ## 目录结构
 
 本仓库为开源纯 Go 项目，按三大服务领域划分顶层目录（不使用 `internal/`，支持外部复用与扩展），保持高内聚、单向低耦合：
 
-- **`control/`（Bot 与用户管理）**：承载企业 OIDC 登录与租户鉴权、Bot 生命周期/记忆/技能/调度/市场、办公提示词与工具解析、跨同事防环委派、飞书渠道、凭据金库与 MCP/BYOK 生态、PR 评审、人工接管租约、远端桥接、存储及 HTTP/JSON-RPC 控制面服务。
-- **`sandbox/`（Bot 和用户沙箱环境）**：承载持久办公沙箱内的远程桌面与应用环境服务，零控制面反向依赖。
-- **`sandbox-provider/`（沙箱环境供应商）**：承载沙箱核心契约、多租户生命周期编排、对外供给接口、元数据持久化，以及 Kubernetes 与远端 Docker 双渠道计算后端。
+- **`control/`（Bot 与用户管理）**：HTTP/WS/JSON-RPC 控制面编排（`transport`）、C2 客户端契约镜像（`api`）、数字员工运行时与办公提示词/联网搜索（`agent`、`agent/office`、`agent/websearch`）、模型网关（`llm`）、审批策略（`policy`）、Runner Hub 与协议（`runner`、`runner/protocol`）、企业 OIDC（`identity/sso`）、岗位/记忆/技能/调度/市场（`bot`）、远程桌面接管（`devices`）、飞书/GitForge/SSRF 防护（`connectors/{channel,gitforge,ssrf}`）、MCP/OAuth 目录/BYOK/本地账号（`ecosystem`）、凭据金库（`vault`）、`vcoder-cloud` 远端桥接（`vcoder`）及跨 Pod 总线与 SQL/Redis 存储（`storage`）。
+- **`tenant/`**：租户主体与 JWT 鉴权原语，控制面与沙箱供应商共用的无依赖叶子包。
+- **`sandbox/`（Bot 和用户沙箱环境）**：持久办公沙箱内的桌面与应用环境服务（`package sandbox`，含每 Bot 独立 Xvnc + XFCE 远程桌面生命周期、CDP 浏览器控制及后续沙箱内应用扩展），零控制面依赖。
+- **`sandbox-provider/`（沙箱环境供应商）**：沙箱核心契约（`model`）、多租户配额与休眠唤醒生命周期编排（`service`）、Gin 分层 HTTP 供给接口与零依赖客户端（`api/http`）、GORM 双方言元数据与分布式租约存储（`db`），以及 Kubernetes Pod + 持久 PVC 驱动（`kubernetes`）和远端多节点 Docker TCP `IP:Port` 驱动（`docker`）。
 
 ## 二进制入口（`cmd/`）
 
 | 二进制 | 职责 | 部署位置 |
 | :--- | :--- | :--- |
-| [`cmd/controld`](cmd/controld/) | 无状态控制面服务（PostgreSQL/SQLite + Redis Streams）：账号鉴权、办公 Agent Loop、`TurnCheckpoint` 挂起恢复、岗位/记忆/技能、Pending 审批、Cron 调度、飞书与 MCP、轻办公 VM 生命周期控制 | K8s / Docker 控制层（`:8787`） |
+| [`cmd/controld`](cmd/controld/) | 无状态控制面服务（PostgreSQL/SQLite + Redis Streams）：账号鉴权、数字员工循环与收件箱、待批动作、岗位/记忆/技能、Pending 审批、Cron 调度、飞书与 MCP、轻办公 VM 生命周期控制 | K8s / Docker 控制层（`:8787`） |
 | [`cmd/provisionerd`](cmd/provisionerd/) | 独立 K8s 部署的沙箱供给守护（基于 Gin，强制 `PROVISIONER_TOKEN` 鉴权）：对外暴露 `/api/v1/machines/:id` 统一状态机 API，后端支持 `-driver=k8s`（`client-go` Pod/PVC）与 `-driver=docker`（远端 Docker `IP:Port` 节点池）双渠道 | K8s 集群（`:8795`） |
 | [`cmd/sandboxd`](cmd/sandboxd/) | 沙箱内环境服务守护：承载沙箱容器内的本地应用与桌面管理（当前含 CDP 浏览器 `browser_*`、Xvnc 远程桌面与人工接管回环接口，可按应用子包扩展） | 持久办公 VM 容器内（`127.0.0.1:9330`） |
 
 ## 本地构建与启动
 
-需要 **Go ≥ 1.26.2**（见 [`go.mod`](go.mod)）。若本机使用本地进程执行器模式，还需准备一个 `vcoder-runner` 二进制：从 [`agent-core` Releases](https://github.com/curu-labs/agent-core/releases) 下载与 `go.mod` 中 agent-core 版本一致的预编译文件，或在 agent-core 仓库内用 `cargo build -p vcoder-runner` 编译。
+需要 **Go ≥ 1.26.2**（见 [`go.mod`](go.mod)）。本仓库编译与单元测试完全自包含闭环，不依赖其他仓库；若本机需启用本地进程执行器模式或运行可选的跨进程 E2E，可从 [`agent-core` Releases](https://github.com/curu-labs/agent-core/releases) 下载预编译 `vbot-runner` 二进制。
 
 ```bash
-go build -o bin/controld ./cmd/controld
+# -tags devsso enables the dev login (-dev-sso); release builds refuse it.
+go build -tags devsso -o bin/controld ./cmd/controld
 
 mkdir -p data
 ./bin/controld \
   -addr 127.0.0.1:8787 \
   -db ./data/vbot.sqlite \
   -hub-dir ../vbot-hub \
-  -dev-sso
+  -dev-sso   # anyone can log in as anyone; set VBOT_ADMIN_USERS=dev@localhost for admin
 ```
 
 随后启动 **[`vbot-app`](https://github.com/curu-labs/vbot-app)** 桌面工作台连接 `http://127.0.0.1:8787`。
@@ -47,16 +49,36 @@ mkdir -p data
 ```bash
 go test -count=1 -race ./...
 
-# （可选）连同真实 Rust Runner 的端到端测试；未设置时 e2e 用例自动跳过（CI 始终运行）
-VCODER_RUNNER_BIN=/absolute/path/to/vcoder-runner go test -count=1 -race ./e2e/...
+# （可选）连同外部 vbot-runner 二进制的端到端测试；未设置时 e2e 用例自动跳过
+VBOT_RUNNER_BIN=/absolute/path/to/vbot-runner go test -count=1 -race ./e2e/...
 ```
 
 ## 关联仓库
 
 - **[`vbot-app`](https://github.com/curu-labs/vbot-app)**：Tauri 2 原生桌面工作台客户端与内嵌本地执行器
-- **[`agent-core`](https://github.com/curu-labs/agent-core)**：共享 Go Agent 内核、Rust `vcoder-runner` 执行器与 `agent-rpc` 协议
+- **[`agent-core`](https://github.com/curu-labs/agent-core)**（后续更名为 `vbot-runner`）：纯 Rust `vbot-*` 执行器与 C1（`specs/agent-rpc/runner`）协议规范唯一权威源
 - **[`vcoder-cloud`](https://github.com/curu-labs/vcoder-cloud)**：K8s Coder 云端编程控制面
 - **[`vbot-hub`](https://github.com/curu-labs/vbot-hub)**：声明式岗位包（`bots/`）、技能（`skills/`）与 MCP 应用目录（`mcp/*.json`）
-- **[`vbot-deploy`](https://github.com/curu-labs/vbot-deploy)**：Docker 镜像、Helm / K8s 部署清单与 Coder Terraform 模块
+- **[`vbot-deploy`](https://github.com/curu-labs/vbot-deploy)**：Helm Chart 与集群部署编排仓库（仅负责部署，镜像构建在本仓库内闭环完成）
 
 基于 [PolyForm Noncommercial License 1.0.0](LICENSE) 发布，仅限非商业用途。
+
+### 研发派单
+
+设置 `VBOT_VCODER_CLOUD_URL` 和服务间凭证 `VCODER_SERVICE_TOKEN`，并给员工授权 Coder 工作区。需要建 PR 时另授 GitHub 或 Gitea 连接。默认按数据库租约轮询。启用回调需同时设置 `VBOT_VCODER_WEBHOOK_URL`（本服务可达的完整 `/webhooks/vcoder` 地址）和 `VBOT_VCODER_WEBHOOK_SECRET`（独立随机密钥，至少 32 字节，各副本一致）。建议使用 HTTPS。内网地址需符合编程服务的出站限制。
+
+签名覆盖原始请求体，允许五分钟时钟差。收到回调后按租户和任务号重新读取服务端状态。用户通过 `vcoder.tasks.get` 读取 `pending_gate`，再向 `vcoder.tasks.approve` 提交相同的 `task_id`、`gate_id` 和明确的决定或回答。提问和审批期间后台任务保持运行，每个关卡只提醒一次。停用回调或更换密钥后，旧任务可通过轮询完成。
+
+### 多副本调度和配额
+
+所有副本应使用相同配置和同步的时钟。以下正整数配置也可用同名命令行参数覆盖。
+
+| 环境变量 | 参数 | 默认值 | 行为 |
+| --- | --- | ---: | --- |
+| `VBOT_MAX_TURNS_PER_USER` | `-max-turns-per-user` | 5 | 同一组织下每个用户同时持有的活跃员工租约。超出时保留收件箱，后续调度继续尝试 |
+| `VBOT_MAX_TPM_PER_USER` | `-max-tpm-per-user` | 250000 | 每用户固定 UTC 分钟的模型额度 |
+| `VBOT_MAX_TPM_PER_ORG` | `-max-tpm-per-org` | 2500000 | 全组织共享的模型额度 |
+
+主模型、压缩和记忆调用共用 SQL 额度。按请求内容的 UTF-8 字节数除以三向上取整估算输入，并预留输出上限。额度不足时先缩小输出，无法容纳输入则拒绝本次模型调用。返回后按服务商报告的输入与输出结算，缓存读取包含在输入中。估算误差可能让实际用量高于预留值，后续请求按结算后的余额准入。跨分钟返回的结果只调整请求开始时的窗口。进程退出后，未结算的占用最迟在下一分钟失效。账单仍以模型报告的用量为准。
+
+记忆整理的 45 秒空闲等待、目录摘要、执行租约和重试时间保存在 `vbot_jobs`。每个实例每秒查找待整理的会话，最多并行处理 4 个。单次执行限时 2 分钟，150 秒后可由其他实例接管。失败从 1 分钟起指数退避，最长 30 分钟。目录同步依赖所有实例挂载同一版本的 Hub。作业租约避免并发消费，进程在写入部分记忆后退出仍可能导致模型重算。

@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -53,5 +54,29 @@ QUOTED_WITH_HASH="val # keep"
 	}
 	if got := getenv("SETTINGS_ONLY"); got != "from-settings" {
 		t.Fatalf("settings.json fallback failed, got %q", got)
+	}
+}
+
+func TestCheckSecretsFailsClosed(t *testing.T) {
+	a := strings.Repeat("a", 32)
+	b := strings.Repeat("b", 32)
+	c := strings.Repeat("c", 32)
+	for name, tc := range map[string]struct {
+		jwt, vault, state string
+		oidc, ok          bool
+	}{
+		"all set":            {a, b, c, true, true},
+		"no oidc":            {a, b, "", false, true},
+		"missing jwt":        {"", b, "", false, false},
+		"short jwt":          {"short", b, "", false, false},
+		"missing vault":      {a, "", "", false, false},
+		"vault equals jwt":   {a, a, "", false, false},
+		"oidc no state":      {a, b, "", true, false},
+		"state equals jwt":   {a, b, a, true, false},
+		"state equals vault": {a, b, b, true, false},
+	} {
+		if err := checkSecrets(tc.jwt, tc.vault, tc.state, tc.oidc); (err == nil) != tc.ok {
+			t.Errorf("%s: checkSecrets err = %v, want ok=%v", name, err, tc.ok)
+		}
 	}
 }

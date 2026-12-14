@@ -1,0 +1,85 @@
+{
+  "name": "search.glob",
+  "model_names": [
+    "Glob"
+  ],
+  "executor": "runner",
+  "capability": "search.glob",
+  "since": "1.0",
+  "effect": "none",
+  "category": "read",
+  "description": "List workspace files matching a glob pattern.",
+  "activity": "Finding files matching {pattern}",
+  "args": {
+    "type": "object",
+    "properties": {
+      "pattern": {
+        "type": "string",
+        "description": "Glob pattern"
+      },
+      "path": {
+        "type": "string",
+        "description": "Optional subdirectory"
+      },
+      "limit": {
+        "type": "integer",
+        "description": "Maximum number of paths (default 200)"
+      }
+    },
+    "required": [
+      "pattern"
+    ],
+    "additionalProperties": false
+  },
+  "result": {
+    "type": "object",
+    "required": [
+      "execution_id",
+      "status",
+      "output"
+    ],
+    "properties": {
+      "execution_id": {
+        "type": "string"
+      },
+      "status": {
+        "type": "string",
+        "enum": [
+          "ok",
+          "error",
+          "denied",
+          "cancelled"
+        ]
+      },
+      "output": {
+        "type": "string",
+        "description": "Newline-separated relative paths"
+      },
+      "exit_code": {
+        "type": "integer"
+      },
+      "cached": {
+        "type": "boolean"
+      }
+    },
+    "additionalProperties": false,
+    "x-output-format": "text"
+  },
+  "examples": [
+    {
+      "name": "matches by extension",
+      "setup_files": {
+        "src/a.go": "package a\n",
+        "src/b.txt": "b\n"
+      },
+      "arguments": {
+        "pattern": "**/*.go"
+      },
+      "expect": {
+        "status": "ok",
+        "output_contains": "a.go",
+        "output_excludes": "b.txt"
+      }
+    }
+  ]
+}

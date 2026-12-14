@@ -116,6 +116,13 @@ type MetadataStore interface {
 	ListExpiredPersistentSandboxes(ctx context.Context, nowMs int64) ([]SandboxInstance, error)
 }
 
+// DistributedLocker coordinates sandbox lifecycle transitions (create, wake, hibernate, reap)
+// across multiple Control Plane pods sharing a SQL database.
+type DistributedLocker interface {
+	TryAcquireLock(ctx context.Context, key, leaseID string, nowMs, ttlMs int64) (bool, error)
+	ReleaseLock(ctx context.Context, key, leaseID string) error
+}
+
 var validSandboxIDRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{1,62}$`)
 
 // ValidateSandboxID checks that a sandbox identifier is safe for K8s object names, Docker container/volume names, and URL paths.

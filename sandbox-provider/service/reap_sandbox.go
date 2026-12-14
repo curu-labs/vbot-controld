@@ -13,6 +13,12 @@ func (m *Manager) Hibernate(ctx context.Context, sandboxID string) error {
 	if m == nil || m.driver == nil || strings.TrimSpace(sandboxID) == "" {
 		return nil
 	}
+	unlock, err := m.acquireKeyLock(ctx, "sandbox:"+sandboxID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	metaStore := m.getMetaStore()
 	var inst model.SandboxInstance
 	found := false
@@ -29,6 +35,9 @@ func (m *Manager) Hibernate(ctx context.Context, sandboxID string) error {
 			found = true
 		}
 		m.mu.Unlock()
+	}
+	if found && inst.Status == model.StatusStopped {
+		return nil
 	}
 	if hib, ok := m.driver.(model.HibernatableDriver); ok {
 		if err := hib.StopSandbox(ctx, sandboxID); err != nil {
@@ -108,11 +117,25 @@ func (m *Manager) ReapExpired(ctx context.Context, now time.Time) int {
 	hibernated := 0
 	hibDriver, canHib := m.driver.(model.HibernatableDriver)
 	for _, inst := range candidatePersistent {
+		unlock, acquired := m.tryAcquireKeyLock(ctx, "sandbox:"+inst.SandboxID)
+		if !acquired {
+			// Another pod or goroutine is currently waking/hibernating this Machine.
+			continue
+		}
+		if metaStore != nil {
+			fresh, found, err := metaStore.GetSandbox(ctx, inst.SandboxID)
+			if err != nil || !found || fresh.Status != model.StatusReady || fresh.ExpiresAtMs > nowMs {
+				unlock()
+				continue
+			}
+			inst = fresh
+		}
+
 		m.mu.Lock()
-		busy := m.viewers[inst.SandboxID] > 0 || m.flights[inst.SandboxID] != nil
+		hasViewer := m.viewers[inst.SandboxID] > 0
 		m.mu.Unlock()
-		if busy || (guard != nil && guard(ctx, inst.SandboxID)) {
-			// Active desktop viewer, wake flight, process_exit wakeup, or turn keeps Machine awake; extend lease
+		if hasViewer || (guard != nil && guard(ctx, inst.SandboxID)) {
+			// Active desktop viewer, process_exit wakeup, or turn keeps Machine awake; extend lease
 			newExp := nowMs + ttlMs
 			m.mu.Lock()
 			if mem := m.sandboxes[inst.SandboxID]; mem != nil {
@@ -123,6 +146,7 @@ func (m *Manager) ReapExpired(ctx context.Context, now time.Time) int {
 			if metaStore != nil {
 				_ = metaStore.TouchSandbox(ctx, inst.SandboxID, nowMs, newExp)
 			}
+			unlock()
 			continue
 		}
 
@@ -139,6 +163,7 @@ func (m *Manager) ReapExpired(ctx context.Context, now time.Time) int {
 		if metaStore != nil {
 			_ = metaStore.SaveSandbox(ctx, inst)
 		}
+		unlock()
 		hibernated++
 	}
 

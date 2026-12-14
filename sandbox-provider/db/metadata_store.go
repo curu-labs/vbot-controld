@@ -16,7 +16,10 @@ type SQLMetadataStore struct {
 	dialect Dialect
 }
 
-var _ model.MetadataStore = (*SQLMetadataStore)(nil)
+var (
+	_ model.MetadataStore     = (*SQLMetadataStore)(nil)
+	_ model.DistributedLocker = (*SQLMetadataStore)(nil)
+)
 
 // Open opens a standalone GORM-backed `SQLMetadataStore` by auto-detecting PostgreSQL vs SQLite from `cfg.DSN`
 // and running declarative schema migration unless `cfg.SkipAutoMigrate` is set.
@@ -135,21 +138,53 @@ func (s *SQLMetadataStore) DeleteSandbox(ctx context.Context, sandboxID string) 
 		Delete(&SandboxRecord{}).Error
 }
 
+func (s *SQLMetadataStore) TryAcquireLock(ctx context.Context, key, leaseID string, nowMs, ttlMs int64) (bool, error) {
+	if ttlMs <= 0 {
+		ttlMs = 60_000
+	}
+	rec := SandboxLockRecord{
+		LockKey:      key,
+		LeaseID:      leaseID,
+		LeaseUntilMs: nowMs + ttlMs,
+	}
+	res := s.gdb.WithContext(ctx).
+		Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "lock_key"}},
+			DoUpdates: clause.Assignments(map[string]any{
+				"lease_id":       rec.LeaseID,
+				"lease_until_ms": rec.LeaseUntilMs,
+			}),
+			Where: clause.Where{
+				Exprs: []clause.Expression{
+					clause.Expr{SQL: "cloud_sandbox_locks.lease_until_ms <= ?", Vars: []any{nowMs}},
+				},
+			},
+		}).
+		Create(&rec)
+	if res.Error != nil {
+		return false, res.Error
+	}
+	return res.RowsAffected == 1, nil
+}
+
+func (s *SQLMetadataStore) ReleaseLock(ctx context.Context, key, leaseID string) error {
+	return s.gdb.WithContext(ctx).
+		Where("lock_key = ? AND lease_id = ?", key, leaseID).
+		Delete(&SandboxLockRecord{}).Error
+}
+
 func (s *SQLMetadataStore) TakeExpiredSandboxes(ctx context.Context, nowMs int64) ([]string, error) {
-	var ids []string
-	err := s.gdb.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Model(&SandboxRecord{}).
-			Where("expires_at_ms <= ? AND persistent = ?", nowMs, false).
-			Pluck("sandbox_id", &ids).Error; err != nil {
-			return err
-		}
-		if len(ids) == 0 {
-			return nil
-		}
-		return tx.Where("sandbox_id IN ?", ids).Delete(&SandboxRecord{}).Error
-	})
+	var deleted []SandboxRecord
+	err := s.gdb.WithContext(ctx).
+		Clauses(clause.Returning{Columns: []clause.Column{{Name: "sandbox_id"}}}).
+		Where("expires_at_ms <= ? AND persistent = ?", nowMs, false).
+		Delete(&deleted).Error
 	if err != nil {
 		return nil, err
+	}
+	ids := make([]string, len(deleted))
+	for i := range deleted {
+		ids[i] = deleted[i].SandboxID
 	}
 	return ids, nil
 }

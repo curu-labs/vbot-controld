@@ -1,0 +1,213 @@
+{
+  "contract": "vbot-runner-rpc-c1",
+  "version": "1.1.0",
+  "runner_register_cloud_vm_request": {
+    "jsonrpc": "2.0",
+    "id": "req_reg_vm_01",
+    "method": "runner.register",
+    "params": {
+      "runner_id": "vm-org_default-user_01",
+      "mode": "cloud_vm",
+      "hostname": "vbot-office-vm-01",
+      "os": "linux",
+      "arch": "x86_64",
+      "workspace_root": "/workspace",
+      "capabilities": [
+        "fs.read",
+        "fs.write",
+        "fs.edit",
+        "search.glob",
+        "search.grep",
+        "bash.exec",
+        "bash.background",
+        "workspace.snapshot",
+        "pty"
+      ],
+      "auth_token": "tok_vm_device_jwt",
+      "protocol_version": "1.1",
+      "runner_version": "0.4.0",
+      "sandboxed": true
+    }
+  },
+  "runner_register_desktop_local_request": {
+    "jsonrpc": "2.0",
+    "id": "req_reg_desk_01",
+    "method": "runner.register",
+    "params": {
+      "runner_id": "desktop:user_01:macbook",
+      "mode": "desktop_local",
+      "hostname": "kwean-mbp",
+      "os": "macos",
+      "arch": "aarch64",
+      "workspace_root": "/Users/kwean",
+      "capabilities": [
+        "fs.read",
+        "fs.write",
+        "fs.edit",
+        "search.glob",
+        "search.grep",
+        "bash.exec",
+        "bash.background",
+        "workspace.snapshot",
+        "pty"
+      ],
+      "auth_token": "tok_desktop_device_jwt",
+      "protocol_version": "1.1",
+      "runner_version": "0.4.0",
+      "sandboxed": false
+    }
+  },
+  "runner_register_request_legacy_1_0": {
+    "jsonrpc": "2.0",
+    "id": "reg_init",
+    "method": "runner.register",
+    "params": {
+      "runner_id": "vm:alice:office-01",
+      "mode": "cloud_vm",
+      "hostname": "office-01",
+      "os": "linux",
+      "arch": "x86_64",
+      "workspace_root": "/workspace",
+      "capabilities": [
+        "fs.read",
+        "fs.write",
+        "fs.edit",
+        "search.glob",
+        "search.grep",
+        "bash.exec",
+        "workspace.snapshot",
+        "pty"
+      ],
+      "auth_token": "tok_test_secret"
+    }
+  },
+  "runner_register_response": {
+    "jsonrpc": "2.0",
+    "id": "req_reg_vm_01",
+    "result": {
+      "lease_id": "lease_99a1",
+      "heartbeat_interval_ms": 10000,
+      "server_version": "0.4.0",
+      "protocol_version": "1.1"
+    }
+  },
+  "runner_register_response_legacy_1_0": {
+    "jsonrpc": "2.0",
+    "id": "reg_init",
+    "result": {
+      "lease_id": "lease_77b2",
+      "heartbeat_interval_ms": 5000,
+      "server_version": "0.4.0"
+    }
+  },
+  "runner_register_rejected": {
+    "jsonrpc": "2.0",
+    "id": "req_reg_02",
+    "error": {
+      "code": -32010,
+      "message": "vbot-runner speaks agent-rpc 2.0 but controld only supports protocol 1.x; upgrade the control plane or use vbot-runner 0.4.0",
+      "data": {
+        "runner_protocol_version": "2.0",
+        "server_protocol_version": "1.1",
+        "supported_majors": [
+          1
+        ],
+        "server_version": "0.4.0",
+        "upgrade": "server"
+      }
+    }
+  },
+  "tool_execute_request": {
+    "jsonrpc": "2.0",
+    "id": "req_exec_42",
+    "method": "tool.execute",
+    "params": {
+      "execution_id": "exec_42",
+      "idempotency_key": "sess_chief_01:run_01:call_edit_01",
+      "session_id": "sess_chief_01",
+      "turn_id": "run_01",
+      "tool_name": "fs.edit",
+      "arguments": {
+        "file_path": "bots/bot_chief_01/weekly-summary.md",
+        "old_string": "状态：草稿",
+        "new_string": "状态：已定稿",
+        "replace_all": false
+      },
+      "timeout_ms": 30000,
+      "sandbox_policy": {
+        "enforce_os_sandbox": false,
+        "allow_network": true,
+        "writable_roots": [
+          "/workspace/bots/bot_chief_01",
+          "/workspace/shared"
+        ]
+      }
+    }
+  },
+  "tool_execute_response": {
+    "jsonrpc": "2.0",
+    "id": "req_exec_42",
+    "result": {
+      "execution_id": "exec_42",
+      "status": "ok",
+      "output": "Updated bots/bot_chief_01/weekly-summary.md (1 replacement)",
+      "unified_diff": "--- a/bots/bot_chief_01/weekly-summary.md\n+++ b/bots/bot_chief_01/weekly-summary.md\n@@ -1 +1 @@\n-状态：草稿\n+状态：已定稿\n",
+      "exit_code": 0,
+      "cached": false
+    }
+  },
+  "tool_execute_background_bash_request": {
+    "jsonrpc": "2.0",
+    "id": "req_exec_bg_01",
+    "method": "tool.execute",
+    "params": {
+      "execution_id": "exec_bg_01",
+      "idempotency_key": "sess_chief_01:run_03:call_bash_09",
+      "session_id": "sess_chief_01",
+      "turn_id": "run_03",
+      "tool_name": "bash.exec",
+      "arguments": {
+        "command": "python3 scripts/aggregate_weekly.py",
+        "cwd": "bots/bot_chief_01",
+        "run_in_background": true
+      },
+      "timeout_ms": 1800000,
+      "sandbox_policy": {
+        "enforce_os_sandbox": false,
+        "allow_network": true,
+        "writable_roots": [
+          "/workspace/bots/bot_chief_01",
+          "/workspace/shared"
+        ]
+      }
+    }
+  },
+  "tool_cancel_request": {
+    "jsonrpc": "2.0",
+    "id": "req_cancel_01",
+    "method": "tool.cancel",
+    "params": {
+      "execution_id": "exec_42",
+      "reason": "user_cancelled"
+    }
+  },
+  "tool_cancel_response": {
+    "jsonrpc": "2.0",
+    "id": "req_cancel_01",
+    "result": {
+      "cancelled": true
+    }
+  },
+  "tool_stream_notification": {
+    "jsonrpc": "2.0",
+    "method": "tool.stream",
+    "params": {
+      "execution_id": "exec_99",
+      "idempotency_key": "sess_chief_01:run_01:call_bash_01",
+      "stream": "stdout",
+      "seq": 1,
+      "chunk": "processed 120 rows...\n",
+      "eof": false
+    }
+  }
+}

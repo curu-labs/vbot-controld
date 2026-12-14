@@ -1,0 +1,409 @@
+package transport
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+
+	"github.com/curu-labs/vbot-controld/control/agent"
+	"github.com/curu-labs/vbot-controld/control/agent/office"
+	"github.com/curu-labs/vbot-controld/control/api"
+	"github.com/curu-labs/vbot-controld/control/connectors/gitforge"
+	"github.com/curu-labs/vbot-controld/control/ecosystem"
+	"github.com/curu-labs/vbot-controld/control/identity/sso"
+	"github.com/curu-labs/vbot-controld/control/policy"
+	"github.com/curu-labs/vbot-controld/control/runner/protocol"
+	"github.com/curu-labs/vbot-controld/tenant"
+)
+
+// autoResolvePendingToolGate approves the user's pending toolName actions for
+// appSlug once the app got connected out of band.
+func (cp *ControlPlane) autoResolvePendingToolGate(ctx context.Context, caller tenant.Principal, toolName, appSlug string) {
+	if cp.Agent == nil {
+		return
+	}
+	acts, err := cp.Agent.Store().PendingActionsForUser(ctx, caller.OrgID, caller.UserID)
+	if err != nil {
+		return
+	}
+	for _, a := range acts {
+		if a.ToolName != toolName {
+			continue
+		}
+		if appSlug != "" {
+			var p struct {
+				App string `json:"app"`
+			}
+			_ = json.Unmarshal(a.Arguments, &p)
+			if !strings.EqualFold(strings.TrimSpace(p.App), appSlug) {
+				continue
+			}
+		}
+		_ = cp.respondAction(ctx, a.ActionID, agent.Decision{Allow: true, Via: api.ViaSystem})
+	}
+}
+
+func (cp *ControlPlane) prepareAppCatalogTool(
+	ctx context.Context,
+	caller tenant.Principal,
+	prof office.BotRuntimeProfile,
+	toolName string,
+	rawArgs json.RawMessage,
+) (bool, policy.Verdict, string, any, error) {
+	switch toolName {
+	case office.ToolAppRevoke:
+		return true, policy.VerdictAllow, "", nil, nil
+
+	case office.ToolAppConnect:
+		apps := cp.ensureAppStore()
+		if apps == nil {
+			return true, "", "", nil, errors.New("app store unavailable")
+		}
+		var p struct {
+			App string `json:"app"`
+		}
+		if jerr := json.Unmarshal(rawArgs, &p); jerr != nil || strings.TrimSpace(p.App) == "" {
+			return true, "", "", nil, errors.New("app_connect requires app slug")
+		}
+		cat, cerr := apps.GetCatalogApp(ctx, p.App)
+		if cerr != nil {
+			return true, "", "", nil, fmt.Errorf("未找到平台预置应用 %q", p.App)
+		}
+		if conns, _ := apps.ListConnections(ctx, caller); len(conns) > 0 {
+			for _, c := range conns {
+				if strings.EqualFold(c.Slug, cat.Slug) {
+					return true, "", "", nil, fmt.Errorf("用户已连接「%s」，无需再弹连接卡片，请直接调用 app_grant(app=%q) 申请授权", cat.Title, cat.Slug)
+				}
+			}
+		}
+		if cat.AuthType == "none" {
+			return true, policy.VerdictAllow, "", nil, nil
+		}
+		// The card collects the credential itself (apps.catalog.connect /
+		// apps.oauth.start), so it never passes through tool arguments or the
+		// event log; connecting resolves this gate.
+		preview := map[string]any{
+			"kind":              "app_connect",
+			"app_id":            cat.AppID,
+			"slug":              cat.Slug,
+			"title":             cat.Title,
+			"auth_type":         cat.AuthType,
+			"description":       cat.Description,
+			"token_hint":        cat.TokenHint,
+			"endpoint_url":      cat.EndpointURL,
+			"needs_user_client": cat.AuthType == "oauth" && (cat.NeedsUserClient || cat.OAuthClientID == ""),
+		}
+		return true, policy.VerdictAsk, fmt.Sprintf("连接外部应用「%s」（在集成面板填入凭据或登录后将自动继续）", cat.Title), preview, nil
+
+	case office.ToolAppGrant:
+		apps := cp.ensureAppStore()
+		if apps == nil {
+			return true, "", "", nil, errors.New("app store unavailable")
+		}
+		var p struct {
+			App string `json:"app"`
+		}
+		if jerr := json.Unmarshal(rawArgs, &p); jerr != nil || strings.TrimSpace(p.App) == "" {
+			return true, "", "", nil, errors.New("app_grant requires app")
+		}
+		conns, _ := apps.ListConnections(ctx, caller)
+		var matched *ecosystem.AppConnection
+		q := strings.ToLower(strings.TrimSpace(p.App))
+		for i := range conns {
+			if strings.ToLower(conns[i].Slug) == q || strings.ToLower(conns[i].Name) == q || conns[i].ConnectionID == p.App {
+				matched = &conns[i]
+				break
+			}
+		}
+		if matched == nil {
+			return true, "", "", nil, fmt.Errorf("用户尚未连接应用 %q，请先调用 app_connect 引导用户连接", p.App)
+		}
+		preview := map[string]any{
+			"kind":          "app_grant",
+			"connection_id": matched.ConnectionID,
+			"app":           matched.Slug,
+			"title":         matched.Name,
+			"bot_id":        prof.BotID,
+		}
+		return true, policy.VerdictAsk, fmt.Sprintf("授权同事「%s」使用外部应用「%s」", prof.Name, matched.Name), preview, nil
+
+	case office.ToolPRResolveThread:
+		apps := cp.ensureAppStore()
+		if apps == nil {
+			return true, "", "", nil, errors.New("app store unavailable")
+		}
+		var p struct {
+			Repo         string `json:"repo"`
+			PRNumber     int    `json:"pr_number"`
+			ThreadID     string `json:"thread_id"`
+			Note         string `json:"note"`
+			ConnectionID string `json:"connection_id"`
+		}
+		if jerr := json.Unmarshal(rawArgs, &p); jerr != nil {
+			return true, "", "", nil, fmt.Errorf("invalid pr_resolve_thread arguments: %w", jerr)
+		}
+		if _, _, rerr := gitforge.ValidateRepoSlug(p.Repo); rerr != nil {
+			return true, "", "", nil, rerr
+		}
+		if p.PRNumber <= 0 || strings.TrimSpace(p.ThreadID) == "" {
+			return true, "", "", nil, errors.New("repo, pr_number, and thread_id are required")
+		}
+		conn, ferr := apps.LookupGrantedForgeConnection(ctx, caller, prof.BotID, p.ConnectionID)
+		if ferr != nil {
+			return true, "", "", nil, ferr
+		}
+		preview := map[string]any{
+			"kind":            "pr_resolve_thread",
+			"connection_name": conn.Name,
+			"repo":            p.Repo,
+			"pr_number":       p.PRNumber,
+			"thread_id":       p.ThreadID,
+		}
+		return true, policy.VerdictAsk, fmt.Sprintf("将 %s#%d 评审线程 %s 标记为已解决", p.Repo, p.PRNumber, p.ThreadID), preview, nil
+	}
+	return false, "", "", nil, nil
+}
+
+func (cp *ControlPlane) executeAppCatalogTool(
+	ctx context.Context,
+	caller tenant.Principal,
+	_, _ string,
+	prof office.BotRuntimeProfile,
+	toolName string,
+	rawArgs json.RawMessage,
+) (bool, string, bool, bool, error) {
+	apps := cp.ensureAppStore()
+
+	switch toolName {
+	case office.ToolAppConnect:
+		if apps == nil {
+			return true, "", true, false, errors.New("app store unavailable")
+		}
+		var p struct {
+			App string `json:"app"`
+		}
+		_ = json.Unmarshal(rawArgs, &p)
+		cat, cerr := apps.GetCatalogApp(ctx, p.App)
+		if cerr != nil {
+			return true, "", true, false, cerr
+		}
+		if cat.AuthType == "none" {
+			if _, err := apps.ConnectCatalogApp(ctx, caller, cat.Slug, "", ""); err != nil {
+				return true, "", true, false, err
+			}
+		}
+		conns, _ := apps.ListConnections(ctx, caller)
+		for _, c := range conns {
+			if strings.EqualFold(c.Slug, cat.Slug) {
+				return true, fmt.Sprintf(`{"status":"connected","app":%q}。已连接「%s」，请继续调用 app_grant(app=%q) 申请授权。`, cat.Slug, cat.Title, cat.Slug), false, false, nil
+			}
+		}
+		return true, `{"status":"cancelled"}`, false, false, nil
+
+	case office.ToolAppGrant:
+		if apps == nil {
+			return true, "", true, false, errors.New("app store unavailable")
+		}
+		var p struct {
+			App string `json:"app"`
+		}
+		_ = json.Unmarshal(rawArgs, &p)
+		conns, _ := apps.ListConnections(ctx, caller)
+		q := strings.ToLower(strings.TrimSpace(p.App))
+		for _, c := range conns {
+			if strings.ToLower(c.Slug) == q || strings.ToLower(c.Name) == q || c.ConnectionID == p.App {
+				if err := apps.SaveBotGrant(ctx, caller, ecosystem.BotConnectionGrant{
+					BotID:        prof.BotID,
+					ConnectionID: c.ConnectionID,
+					Enabled:      true,
+				}); err != nil {
+					return true, "", true, false, err
+				}
+				return true, fmt.Sprintf("已获得外部应用「%s」的访问授权，下一轮起即可调用其工具。", c.Name), false, false, nil
+			}
+		}
+		return true, "", true, false, fmt.Errorf("未找到已连接应用 %q", p.App)
+
+	case office.ToolAppRevoke:
+		if apps == nil {
+			return true, "", true, false, errors.New("app store unavailable")
+		}
+		var p struct {
+			App string `json:"app"`
+		}
+		_ = json.Unmarshal(rawArgs, &p)
+		conns, _ := apps.ListConnections(ctx, caller)
+		q := strings.ToLower(strings.TrimSpace(p.App))
+		for _, c := range conns {
+			if strings.ToLower(c.Slug) == q || strings.ToLower(c.Name) == q || c.ConnectionID == p.App {
+				_ = apps.SaveBotGrant(ctx, caller, ecosystem.BotConnectionGrant{
+					BotID:        prof.BotID,
+					ConnectionID: c.ConnectionID,
+					Enabled:      false,
+				})
+				return true, fmt.Sprintf("已取消对外部应用「%s」的访问授权。", c.Name), false, false, nil
+			}
+		}
+		return true, "该应用当前未授权给本 Bot。", false, false, nil
+
+	case office.ToolPRResolveThread:
+		if apps == nil {
+			return true, "", true, false, errors.New("app store unavailable")
+		}
+		var p struct {
+			Repo         string `json:"repo"`
+			PRNumber     int    `json:"pr_number"`
+			ThreadID     string `json:"thread_id"`
+			Note         string `json:"note"`
+			ConnectionID string `json:"connection_id"`
+		}
+		if jerr := json.Unmarshal(rawArgs, &p); jerr != nil {
+			return true, "", true, false, jerr
+		}
+		var msg string
+		err := apps.WithGrantedForgeSecret(ctx, caller, prof.BotID, p.ConnectionID, func(conn ecosystem.AppConnection, secret string) error {
+			var rerr error
+			msg, rerr = cp.ensureForgeClient().ResolveReviewThread(ctx, conn, secret, p.Repo, p.PRNumber, p.ThreadID, p.Note)
+			return rerr
+		})
+		if err != nil {
+			return true, "", true, false, err
+		}
+		return true, msg, false, false, nil
+	}
+	return false, "", false, false, nil
+}
+
+func (cp *ControlPlane) serveMcpOAuthCallbackHTTP(w http.ResponseWriter, r *http.Request) {
+	apps := cp.ensureAppStore()
+	if apps == nil {
+		http.Error(w, "ecosystem store unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	state := r.URL.Query().Get("state")
+	code := r.URL.Query().Get("code")
+	conn, returnOrigin, err := apps.CompleteOAuthCallback(r.Context(), state, code)
+	if err != nil {
+		http.Error(w, "OAuth 授权失败: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if strings.TrimSpace(returnOrigin) != "" {
+		if safeOrigin, oerr := sso.SanitizeAllowedReturnOrigin(returnOrigin, cp.AllowedOrigins, len(cp.AllowedOrigins) > 0); oerr == nil && safeOrigin != "" {
+			http.Redirect(w, r, safeOrigin, http.StatusFound)
+			return
+		}
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = fmt.Fprintf(w, "<!doctype html><html><body><h3>✅ 已成功连接外部应用：%s</h3><p>可以关闭此窗口返回 VBot 工作台。</p></body></html>", conn.Name)
+}
+
+func (cp *ControlPlane) handleAppCatalogRPC(ctx context.Context, caller tenant.Principal, method string, params json.RawMessage) (any, *protocol.RpcError, bool) {
+	apps := cp.ensureAppStore()
+
+	switch method {
+	case "apps.catalog.list":
+		if apps == nil {
+			return map[string]any{"apps": []ecosystem.CatalogApp{}}, nil, true
+		}
+		list, err := apps.ListCatalogForUser(ctx, caller)
+		if err != nil {
+			return nil, mapDomainError(err), true
+		}
+		return map[string]any{"apps": list}, nil, true
+
+	case "apps.catalog.connect":
+		if apps == nil {
+			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "ecosystem store unavailable"}, true
+		}
+		var p struct {
+			Slug        string  `json:"slug"`
+			Token       string  `json:"token"`
+			EndpointURL *string `json:"endpoint_url"`
+			BotID       string  `json:"bot_id"`
+		}
+		if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.Slug) == "" {
+			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "请指定要连接的应用标识（slug）"}, true
+		}
+		endpointOverride := ""
+		if p.EndpointURL != nil {
+			endpointOverride = strings.TrimSpace(*p.EndpointURL)
+			if endpointOverride == "" {
+				return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "请填写连接服务地址"}, true
+			}
+		}
+		conn, err := apps.ConnectCatalogApp(ctx, caller, p.Slug, p.Token, endpointOverride)
+		if err != nil {
+			return nil, mapDomainError(err), true
+		}
+		if strings.TrimSpace(p.BotID) != "" {
+			_ = apps.SaveBotGrant(ctx, caller, ecosystem.BotConnectionGrant{
+				BotID:        strings.TrimSpace(p.BotID),
+				ConnectionID: conn.ConnectionID,
+				Enabled:      true,
+			})
+		}
+		return conn, nil, true
+
+	case "apps.oauth.start":
+		if apps == nil {
+			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "ecosystem store unavailable"}, true
+		}
+		var p struct {
+			Slug         string `json:"slug"`
+			ClientID     string `json:"client_id"`
+			ClientSecret string `json:"client_secret"`
+			RedirectURI  string `json:"redirect_uri"`
+			ReturnOrigin string `json:"return_origin"`
+		}
+		if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.Slug) == "" {
+			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "slug is required"}, true
+		}
+		authURL, err := apps.BeginOAuthFlow(ctx, caller, p.Slug, p.ClientID, p.ClientSecret, p.RedirectURI, p.ReturnOrigin)
+		if err != nil {
+			return nil, mapDomainError(err), true
+		}
+		return map[string]any{"authorize_url": authURL}, nil, true
+
+	case "apps.device.start":
+		if apps == nil {
+			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "ecosystem store unavailable"}, true
+		}
+		var p struct {
+			ClientID string `json:"client_id"`
+		}
+		if len(params) > 0 {
+			_ = json.Unmarshal(params, &p)
+		}
+		st, err := apps.StartGitHubDeviceFlow(ctx, caller, p.ClientID)
+		if err != nil {
+			return nil, mapDomainError(err), true
+		}
+		return st, nil, true
+
+	case "apps.device.status":
+		if apps == nil {
+			return ecosystem.DeviceFlowStatus{State: "none"}, nil, true
+		}
+		var p struct {
+			Slug string `json:"slug"`
+		}
+		if len(params) > 0 {
+			_ = json.Unmarshal(params, &p)
+		}
+		return apps.GetDeviceFlowStatus(caller, p.Slug), nil, true
+
+	case "apps.device.cancel":
+		if apps != nil {
+			var p struct {
+				Slug string `json:"slug"`
+			}
+			_ = json.Unmarshal(params, &p)
+			apps.CancelDeviceFlow(caller, p.Slug)
+		}
+		return map[string]any{"cancelled": true}, nil, true
+	}
+	return nil, nil, false
+}

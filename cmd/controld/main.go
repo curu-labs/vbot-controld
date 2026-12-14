@@ -7,35 +7,35 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
-	"github.com/curu-labs/agent-core/cluster"
-	coreeco "github.com/curu-labs/agent-core/ecosystem"
-	"github.com/curu-labs/agent-core/llm"
-	"github.com/curu-labs/agent-core/loop"
-	"github.com/curu-labs/agent-core/runner"
-	"github.com/curu-labs/agent-core/tenant"
-	"github.com/curu-labs/vbot-controld/control/ecosystem"
-	"github.com/curu-labs/vbot-controld/control/office"
-	"github.com/curu-labs/vbot-controld/control/server"
-	"github.com/curu-labs/vbot-controld/control/sso"
+	"github.com/curu-labs/vbot-controld/control/agent"
+	"github.com/curu-labs/vbot-controld/control/agent/websearch"
+	"github.com/curu-labs/vbot-controld/control/identity/sso"
+	"github.com/curu-labs/vbot-controld/control/llm"
+	"github.com/curu-labs/vbot-controld/control/runner"
+	"github.com/curu-labs/vbot-controld/control/storage/cluster"
 	sessionpg "github.com/curu-labs/vbot-controld/control/storage/postgres"
 	clusterredis "github.com/curu-labs/vbot-controld/control/storage/redis"
 	sessionsqlite "github.com/curu-labs/vbot-controld/control/storage/sqlite"
-	"github.com/curu-labs/vbot-controld/control/storage/sqlstore"
+	"github.com/curu-labs/vbot-controld/control/transport"
+	"github.com/curu-labs/vbot-controld/control/vault"
 	providerclient "github.com/curu-labs/vbot-controld/sandbox-provider/api/http/client"
 	providerdb "github.com/curu-labs/vbot-controld/sandbox-provider/db"
 	"github.com/curu-labs/vbot-controld/sandbox-provider/docker"
 	"github.com/curu-labs/vbot-controld/sandbox-provider/kubernetes"
 	providermodel "github.com/curu-labs/vbot-controld/sandbox-provider/model"
 	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
+	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 func main() {
@@ -50,8 +50,6 @@ func main() {
 	jwtSecret := flag.String("jwt-secret", "", "HMAC-SHA256 JWT secret for multi-tenant auth")
 	internalSecret := flag.String("internal-secret", "", "Shared secret for /internal/runner-rpc")
 	runnerToken := flag.String("runner-token", "", "Static runner token (when jwt-secret is unset)")
-	maxTurnsPerUser := flag.Int("max-turns-per-user", 5, "Maximum concurrent running turns per user")
-	maxTPMPerUser := flag.Int("max-tpm-per-user", 250000, "Maximum tokens per minute per user")
 	providerKind := flag.String("provider", "anthropic", "LLM provider: anthropic | openai (env VBOT_LLM_PROVIDER)")
 	baseURL := flag.String("llm-base-url", "", "LLM gateway base URL")
 	webDist := flag.String("web-dist", "", "Optional Web Bot static dist directory to serve at /")
@@ -84,11 +82,14 @@ func main() {
 	sandboxDriverName := flag.String("sandbox-driver", "", "Cloud sandbox VM driver: provisioner | k8s | docker | none")
 	sandboxK8sNS := flag.String("sandbox-k8s-ns", "", "Kubernetes namespace for sandbox runner Pods")
 	sandboxRuntimeClass := flag.String("sandbox-runtime-class", "", "K8s RuntimeClassName (e.g. kata | gvisor)")
-	sandboxRunnerImage := flag.String("sandbox-runner-image", "", "Container image for Cloud VM vcoder-runner")
+	sandboxRunnerImage := flag.String("sandbox-runner-image", "", "Container image for Cloud VM vbot-runner")
 	sandboxDockerHosts := flag.String("sandbox-docker-hosts", "", "Comma-separated remote Docker Engine IP:Port endpoints when -sandbox-driver=docker")
-	provisionerURL := flag.String("provisioner-url", "", "HTTP base URL of standalone K8s provisionerd when -sandbox-driver=provisioner")
+	provisionerURL := flag.String("provisioner-url", "", "HTTP base URL of standalone provisionerd when -sandbox-driver=provisioner")
 	provisionerToken := flag.String("provisioner-token", "", "Bearer secret for standalone provisionerd")
 	sandboxWSURL := flag.String("sandbox-ws-url", "", "Control plane /ws/runner URL injected into sandbox VMs")
+	maxTurns := flag.Int("max-turns-per-user", 5, "Active employee loops per user")
+	maxUserTPM := flag.Int("max-tpm-per-user", 250000, "Model tokens per user per UTC minute")
+	maxOrgTPM := flag.Int("max-tpm-per-org", 2500000, "Model tokens per organization per UTC minute")
 	maxSandboxesPerUser := flag.Int("max-sandboxes-per-user", 3, "Maximum concurrent Cloud Sandbox VMs per user")
 	sandboxIdleTTL := flag.Duration("sandbox-idle-ttl", 30*time.Minute, "Idle TTL before Cloud Sandbox VMs are reaped")
 
@@ -97,9 +98,10 @@ func main() {
 	webSearchBaseURL := flag.String("websearch-base-url", "", "Anthropic-compatible WebSearch gateway base URL")
 	webSearchModel := flag.String("websearch-model", "", "WebSearch orchestration model")
 	webSearchMaxResults := flag.Int("websearch-max-results", 0, "Maximum results per WebSearch call")
-	vaultMasterKey := flag.String("vault-key", "", "AES-256-GCM master key material for encrypting stored user credentials")
+	vaultMasterKey := flag.String("vault-key", "", "AES-256-GCM master key material for encrypting stored user credentials (required, distinct from -jwt-secret)")
+	oidcStateSecret := flag.String("oidc-state-secret", "", "HMAC key for OIDC/OAuth login state (required with OIDC, distinct from -jwt-secret)")
 	allowPrivateMCP := flag.Bool("allow-private-mcp", false, "Allow private/internal IPs for self-hosted Gitea/MCP in trusted networks")
-	vcoderCloudURL := flag.String("vcoder-cloud-url", "", "VCoder Cloud SWE control-plane URL (e.g. http://vcoder-cloudd.vcoder-system.svc.cluster.local:8788)")
+	vcoderCloudURL := flag.String("vcoder-cloud-url", "", "VCoder Cloud SWE control-plane URL (e.g. http://vcoder-cloudd.vbot-system.svc.cluster.local:8788)")
 	vcoderServiceToken := flag.String("vcoder-service-token", "", "Shared service token between controld and vcoder-cloudd")
 	trustedCoderURL := flag.String("coder-url", "", "Trusted cluster K8s Coder base URL (e.g. http://coder.coder.svc.cluster.local)")
 	hubDir := flag.String("hub-dir", "", "Optional external vbot-hub root directory containing bots/, skills/, mcp/ (hot-reloaded at runtime)")
@@ -151,19 +153,36 @@ func main() {
 		}
 	}
 
-	applyEnvString("pg-dsn", pgDSN, "VCODER_PG_DSN")
+	quotaLimit := func(name, key string, dst *int) {
+		if raw := strings.TrimSpace(getenv(key)); !explicit[name] && raw != "" {
+			n, err := strconv.Atoi(raw)
+			if err != nil {
+				log.Fatalf("%s must be a positive integer", key)
+			}
+			*dst = n
+		}
+		if *dst <= 0 {
+			log.Fatalf("-%s must be positive", name)
+		}
+	}
+	quotaLimit("max-turns-per-user", "VBOT_MAX_TURNS_PER_USER", maxTurns)
+	quotaLimit("max-tpm-per-user", "VBOT_MAX_TPM_PER_USER", maxUserTPM)
+	quotaLimit("max-tpm-per-org", "VBOT_MAX_TPM_PER_ORG", maxOrgTPM)
+
+	applyEnvString("pg-dsn", pgDSN, "VBOT_PG_DSN", "VCODER_PG_DSN")
 	applyEnvString("db", dbPath, "VBOT_DB_PATH", "VCODER_DB_PATH")
-	applyEnvString("redis-addr", redisAddr, "VCODER_REDIS_ADDR")
-	applyEnvString("redis-pass", redisPass, "VCODER_REDIS_PASS")
+	applyEnvString("redis-addr", redisAddr, "VBOT_REDIS_ADDR", "VCODER_REDIS_ADDR")
+	applyEnvString("redis-pass", redisPass, "VBOT_REDIS_PASS", "VCODER_REDIS_PASS")
 	applyEnvString("pod-id", podID, "POD_NAME")
-	applyEnvString("pod-peer-url", podPeerURL, "VCODER_POD_PEER_URL")
-	applyEnvString("jwt-secret", jwtSecret, "VCODER_JWT_SECRET")
-	applyEnvString("internal-secret", internalSecret, "VCODER_INTERNAL_SECRET")
-	applyEnvString("runner-token", runnerToken, "VCODER_RUNNER_TOKEN")
+	applyEnvString("pod-peer-url", podPeerURL, "VBOT_POD_PEER_URL", "VCODER_POD_PEER_URL")
+	applyEnvString("jwt-secret", jwtSecret, "VBOT_JWT_SECRET", "VCODER_JWT_SECRET")
+	applyEnvString("oidc-state-secret", oidcStateSecret, "VBOT_OIDC_STATE_SECRET")
+	applyEnvString("internal-secret", internalSecret, "VBOT_INTERNAL_SECRET", "VCODER_INTERNAL_SECRET")
+	applyEnvString("runner-token", runnerToken, "VBOT_RUNNER_TOKEN", "VCODER_RUNNER_TOKEN")
 	applyEnvString("llm-base-url", baseURL, "VBOT_LLM_BASE_URL", "VCODER_LLM_BASE_URL")
 	providerChosen := explicit["provider"] || strings.TrimSpace(getenv("VBOT_LLM_PROVIDER")) != ""
 	applyEnvString("provider", providerKind, "VBOT_LLM_PROVIDER")
-	applyEnvString("web-dist", webDist, "VCODER_WEB_DIST")
+	applyEnvString("web-dist", webDist, "VBOT_WEB_DIST", "VCODER_WEB_DIST")
 	applyEnvString("oidc-issuer", oidcIssuer, "VBOT_OIDC_ISSUER", "VCODER_OIDC_ISSUER", "OIDC_ISSUER", "OIDC_ISSUER_URL")
 	applyEnvString("oidc-client-id", oidcClientID, "VBOT_OIDC_CLIENT_ID", "VCODER_OIDC_CLIENT_ID", "OIDC_CLIENT_ID")
 	applyEnvString("oidc-client-secret", oidcClientSecret, "VBOT_OIDC_CLIENT_SECRET", "VCODER_OIDC_CLIENT_SECRET", "OIDC_CLIENT_SECRET")
@@ -184,27 +203,33 @@ func main() {
 	applyEnvBool("oidc-insecure-skip-verify", oidcInsecureTLS, "VBOT_OIDC_INSECURE_SKIP_VERIFY", "VCODER_OIDC_INSECURE_SKIP_VERIFY", "OIDC_INSECURE_SKIP_VERIFY")
 	applyEnvString("allowed-origins", allowedOriginsFlag, "VBOT_ALLOWED_ORIGINS", "VCODER_ALLOWED_ORIGINS")
 	applyEnvBool("dev-sso", devSSO, "VBOT_DEV_SSO", "VCODER_DEV_SSO")
+	if *devSSO {
+		if !devSSOBuilt {
+			log.Fatalf("[controld] -dev-sso / VBOT_DEV_SSO needs a build with `-tags devsso`: it signs a JWT for any org/user without authentication")
+		}
+		log.Printf("[controld] WARNING: dev SSO is on — /auth/login issues a token for any org/user; never expose this server")
+	}
 	applyEnvString("admin-username", adminUsername, "ADMIN_USERNAME", "VBOT_ADMIN_USERNAME")
 	applyEnvString("admin-password", adminPassword, "ADMIN_PASSWORD", "VBOT_ADMIN_PASSWORD")
-	applyEnvString("sandbox-driver", sandboxDriverName, "VCODER_SANDBOX_DRIVER")
-	applyEnvString("sandbox-k8s-ns", sandboxK8sNS, "VCODER_SANDBOX_K8S_NS")
-	applyEnvString("sandbox-runtime-class", sandboxRuntimeClass, "VCODER_SANDBOX_RUNTIME_CLASS")
-	applyEnvString("sandbox-runner-image", sandboxRunnerImage, "VCODER_SANDBOX_IMAGE")
-	applyEnvString("sandbox-docker-hosts", sandboxDockerHosts, "VCODER_DOCKER_HOSTS", "DOCKER_HOSTS")
-	applyEnvString("provisioner-url", provisionerURL, "VCODER_PROVISIONER_URL")
-	applyEnvString("provisioner-token", provisionerToken, "VCODER_PROVISIONER_TOKEN")
-	applyEnvString("sandbox-ws-url", sandboxWSURL, "VCODER_SANDBOX_WS_URL")
-	applyEnvString("websearch-backend", webSearchBackend, "VCODER_WEBSEARCH_BACKEND")
-	applyEnvString("websearch-base-url", webSearchBaseURL, "VCODER_WEBSEARCH_BASE_URL")
-	applyEnvString("websearch-model", webSearchModel, "VCODER_WEBSEARCH_MODEL")
-	applyEnvString("vault-key", vaultMasterKey, "VCODER_MASTER_KEY")
+	applyEnvString("sandbox-driver", sandboxDriverName, "VBOT_SANDBOX_DRIVER", "VCODER_SANDBOX_DRIVER")
+	applyEnvString("sandbox-k8s-ns", sandboxK8sNS, "VBOT_SANDBOX_K8S_NS", "VCODER_SANDBOX_K8S_NS")
+	applyEnvString("sandbox-runtime-class", sandboxRuntimeClass, "VBOT_SANDBOX_RUNTIME_CLASS", "VCODER_SANDBOX_RUNTIME_CLASS")
+	applyEnvString("sandbox-runner-image", sandboxRunnerImage, "VBOT_SANDBOX_IMAGE", "VCODER_SANDBOX_IMAGE")
+	applyEnvString("sandbox-docker-hosts", sandboxDockerHosts, "VBOT_DOCKER_HOSTS", "VCODER_DOCKER_HOSTS", "DOCKER_HOSTS")
+	applyEnvString("provisioner-url", provisionerURL, "VBOT_PROVISIONER_URL", "VCODER_PROVISIONER_URL")
+	applyEnvString("provisioner-token", provisionerToken, "VBOT_PROVISIONER_TOKEN", "VCODER_PROVISIONER_TOKEN")
+	applyEnvString("sandbox-ws-url", sandboxWSURL, "VBOT_SANDBOX_WS_URL", "VCODER_SANDBOX_WS_URL")
+	applyEnvString("websearch-backend", webSearchBackend, "VBOT_WEBSEARCH_BACKEND", "VCODER_WEBSEARCH_BACKEND")
+	applyEnvString("websearch-base-url", webSearchBaseURL, "VBOT_WEBSEARCH_BASE_URL", "VCODER_WEBSEARCH_BASE_URL")
+	applyEnvString("websearch-model", webSearchModel, "VBOT_WEBSEARCH_MODEL", "VCODER_WEBSEARCH_MODEL")
+	applyEnvString("vault-key", vaultMasterKey, "VBOT_VAULT_KEY", "VCODER_MASTER_KEY")
 	applyEnvString("vcoder-cloud-url", vcoderCloudURL, "VBOT_VCODER_CLOUD_URL")
-	applyEnvString("vcoder-service-token", vcoderServiceToken, "VCODER_SERVICE_TOKEN")
+	applyEnvString("vcoder-service-token", vcoderServiceToken, "VBOT_VCODER_SERVICE_TOKEN", "VCODER_SERVICE_TOKEN")
 	applyEnvString("coder-url", trustedCoderURL, "VBOT_CODER_URL", "VCODER_CODER_URL")
 	applyEnvString("hub-dir", hubDir, "VBOT_HUB_DIR")
 	applyEnvString("hub-mcp-dir", hubMCPDir, "VBOT_HUB_MCP_DIR")
 	applyEnvDuration("hub-sync-interval", hubSyncInterval, "VBOT_HUB_SYNC_INTERVAL")
-	applyEnvBool("allow-private-mcp", allowPrivateMCP, "VCODER_ALLOW_PRIVATE_MCP")
+	applyEnvBool("allow-private-mcp", allowPrivateMCP, "VBOT_ALLOW_PRIVATE_MCP", "VCODER_ALLOW_PRIVATE_MCP")
 
 	appCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
@@ -228,29 +253,23 @@ func main() {
 		dir = cluster.NewMemoryRunnerDirectory()
 	}
 
-	storeOpts := sqlstore.Options{
-		TablePrefix: strings.TrimSpace(getenv("VBOT_TABLE_PREFIX")),
-	}
 	var rawDB *sql.DB
 	var isPostgres bool
-	var dialect sqlstore.Dialect
 	var err error
 	if *pgDSN != "" {
 		rawDB, err = sessionpg.OpenDB(*pgDSN)
 		isPostgres = true
-		dialect = sqlstore.DialectPostgres
 	} else {
 		rawDB, err = sessionsqlite.OpenDB(*dbPath)
-		dialect = sqlstore.DialectSQLite
 	}
 	if err != nil {
 		log.Fatalf("open database: %v", err)
 	}
 	defer rawDB.Close()
 
-	store, err := sqlstore.NewWithOptions(rawDB, dialect, hotBus, storeOpts)
+	store, err := agent.NewStore(rawDB, isPostgres, hotBus)
 	if err != nil {
-		log.Fatalf("init session store: %v", err)
+		log.Fatalf("init agent store: %v", err)
 	}
 
 	llmAuthToken := strings.TrimSpace(getenv("VBOT_AUTH_TOKEN"))
@@ -275,7 +294,7 @@ func main() {
 		if resolvedBaseURL == "" {
 			resolvedBaseURL = strings.TrimSpace(getenv("OPENAI_BASE_URL"))
 		}
-		modelProvider = llm.NewOpenAICompatibleProvider(resolvedBaseURL, apiKey)
+		modelProvider = llm.NewOpenAI(resolvedBaseURL, apiKey)
 	case "anthropic":
 		apiKey := llmCred
 		useBearer := llmAuthToken != ""
@@ -290,8 +309,8 @@ func main() {
 		if resolvedBaseURL == "" {
 			resolvedBaseURL = strings.TrimSpace(getenv("ANTHROPIC_BASE_URL"))
 		}
-		prov := llm.NewAnthropicProvider(resolvedBaseURL, apiKey)
-		prov.UseBearerAuth = useBearer
+		prov := llm.NewAnthropic(resolvedBaseURL, apiKey)
+		prov.BearerAuth = useBearer
 		modelProvider = prov
 	default:
 		log.Fatalf("unknown LLM provider %q (VBOT_LLM_PROVIDER / -provider): want anthropic or openai", *providerKind)
@@ -310,6 +329,9 @@ func main() {
 		}
 	}
 
+	if err := checkSecrets(*jwtSecret, *vaultMasterKey, *oidcStateSecret, *oidcClientID != ""); err != nil {
+		log.Fatalf("[controld] %v", err)
+	}
 	authn := tenant.NewAuthenticator(*jwtSecret)
 	var oidcProv *sso.OIDCProvider
 	if *oidcClientID != "" && (*oidcIssuer != "" || (*oidcAuthURL != "" && *oidcTokenURL != "")) {
@@ -341,19 +363,11 @@ func main() {
 			SkipIssuerCheck:    *oidcSkipIssuerCheck,
 			CACertPath:         *oidcCACert,
 			InsecureSkipVerify: *oidcInsecureTLS,
-			// Same seed as before the sso/tenant split: the cluster-shared JWT secret.
-			StateSecret: *jwtSecret,
+			StateSecret:        *oidcStateSecret,
 		}, authn)
 		oidcProv.AttachSQLStore(rawDB, isPostgres)
-		if !authn.Enabled() {
-			log.Printf("[controld] warning: OIDC is configured without -jwt-secret (VCODER_JWT_SECRET); configure a 32+ byte secret in production")
-		}
 	}
 
-	limiter := tenant.NewLimiter(tenant.QuotaConfig{
-		MaxConcurrentTurnsPerUser: *maxTurnsPerUser,
-		MaxTokensPerMinutePerUser: *maxTPMPerUser,
-	})
 	hub := runner.NewClusterHub(*runnerToken, runner.HubOptions{
 		PodID:          *podID,
 		PodPeerURL:     *podPeerURL,
@@ -400,31 +414,23 @@ func main() {
 		sandboxMgr.StartReaper(appCtx, time.Minute)
 	}
 
-	webSearchMgr := coreeco.NewWebSearchFromEnvOptions(coreeco.WebSearchEnvOptions{
-		Backend:     *webSearchBackend,
-		BaseURL:     *webSearchBaseURL,
-		Model:       *webSearchModel,
-		MaxResults:  *webSearchMaxResults,
-		EnvPrefixes: []string{"VBOT"},
-		Getenv:      getenv,
+	webSearchMgr := websearch.FromEnv(getenv, websearch.Config{
+		Backend:    *webSearchBackend,
+		BaseURL:    *webSearchBaseURL,
+		Model:      *webSearchModel,
+		MaxResults: *webSearchMaxResults,
 	})
 
-	catalog, defaultModel := server.LoadPlatformCatalogFromEnv(getenv)
-	engine, err := loop.NewEngine(store, hub, modelProvider, loop.Config{
-		Profiles:     office.DefaultCodingResolver(),
-		DefaultModel: defaultModel,
-		Catalog:      catalog,
-		Limiter:      limiter,
-	})
-	if err != nil {
-		log.Fatalf("init loop engine: %v", err)
-	}
-	cp := server.NewAuthenticatedControlPlane(store, hub, engine, authn)
-	cp.AttachSQLDB(rawDB, isPostgres)
+	catalog, defaultModel := transport.LoadPlatformCatalogFromEnv(getenv)
+	rt := agent.New(store, nil, hub, agent.Config{Owner: *podID, MaxTurnsPerUser: *maxTurns})
+	cp := transport.NewAuthenticatedControlPlane(rt, hub, modelProvider, authn)
 	cp.WebSearch = webSearchMgr
 	cp.Catalog = catalog
 	cp.DefaultModel = defaultModel
-	_ = engine.SetProfiles(cp.ProfileResolver())
+	cp.CompactModel = strings.TrimSpace(getenv("VBOT_COMPACT_MODEL"))
+	cp.MemoryModel = strings.TrimSpace(getenv("VBOT_MEMORY_MODEL"))
+	cp.TokenLimits.PerOrg = *maxOrgTPM
+	cp.TokenLimits.PerUser = *maxUserTPM
 	cp.OIDC = oidcProv
 	cp.DevSSO = *devSSO
 	cp.DefaultLocalOrg = strings.TrimSpace(*oidcDefaultOrg)
@@ -435,11 +441,7 @@ func main() {
 	cp.AllowedOrigins = allowedOrigins
 	cp.Sandboxes = sandboxMgr
 	cp.WebDistDir = *webDist
-	vKey := strings.TrimSpace(*vaultMasterKey)
-	if vKey == "" {
-		vKey = strings.TrimSpace(*jwtSecret)
-	}
-	cp.SetVault(ecosystem.NewVault(vKey))
+	cp.SetVault(vault.New(strings.TrimSpace(*vaultMasterKey)))
 	if strings.TrimSpace(*adminUsername) != "" && *adminPassword != "" {
 		if created, berr := cp.BootstrapAdminFromEnv(appCtx, *adminUsername, *adminPassword); berr != nil {
 			log.Printf("[controld] warning: bootstrap local admin %q failed: %v", *adminUsername, berr)
@@ -450,6 +452,9 @@ func main() {
 	cp.AllowPrivateEndpoints = *allowPrivateMCP
 	cp.VCoderCloudURL = strings.TrimSpace(*vcoderCloudURL)
 	cp.VCoderServiceToken = strings.TrimSpace(*vcoderServiceToken)
+	if err := cp.ConfigureVCoderWebhook(getenv("VBOT_VCODER_WEBHOOK_URL"), getenv("VBOT_VCODER_WEBHOOK_SECRET")); err != nil {
+		log.Fatal(err)
+	}
 	cp.TrustedCoderURL = strings.TrimSpace(*trustedCoderURL)
 	cp.HubDir = strings.TrimSpace(*hubDir)
 	cp.HubMCPDir = strings.TrimSpace(*hubMCPDir)
@@ -573,4 +578,32 @@ func parseDotEnvFile(path string) (map[string]string, error) {
 		}
 	}
 	return out, scanner.Err()
+}
+
+// minSecretBytes is the shortest accepted JWT, vault or state secret.
+const minSecretBytes = 32
+
+// checkSecrets fails closed: the server does not start without its secrets,
+// and each secret protects one thing only (JWTs, the credential vault, login
+// state), so one leak does not open the others.
+func checkSecrets(jwtSecret, vaultKey, stateSecret string, oidc bool) error {
+	jwtSecret, vaultKey, stateSecret = strings.TrimSpace(jwtSecret), strings.TrimSpace(vaultKey), strings.TrimSpace(stateSecret)
+	if len(jwtSecret) < minSecretBytes {
+		return fmt.Errorf("-jwt-secret (VBOT_JWT_SECRET) must be at least %d bytes", minSecretBytes)
+	}
+	if len(vaultKey) < minSecretBytes {
+		return fmt.Errorf("-vault-key (VBOT_VAULT_KEY) must be at least %d bytes", minSecretBytes)
+	}
+	if vaultKey == jwtSecret {
+		return errors.New("-vault-key must differ from -jwt-secret")
+	}
+	if oidc {
+		if len(stateSecret) < minSecretBytes {
+			return fmt.Errorf("-oidc-state-secret (VBOT_OIDC_STATE_SECRET) must be at least %d bytes when OIDC is configured", minSecretBytes)
+		}
+		if stateSecret == jwtSecret || stateSecret == vaultKey {
+			return errors.New("-oidc-state-secret must differ from -jwt-secret and -vault-key")
+		}
+	}
+	return nil
 }

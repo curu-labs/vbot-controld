@@ -1,0 +1,73 @@
+{
+  "name": "fs.read_raw",
+  "model_names": [],
+  "executor": "runner",
+  "capability": "fs.read",
+  "since": "1.0",
+  "effect": "none",
+  "category": "read",
+  "description": "Read any file inside the workspace as base64 (10 MiB limit). Used by services, never exposed to the model.",
+  "activity": "Reading {file_path}",
+  "args": {
+    "type": "object",
+    "properties": {
+      "file_path": {
+        "type": "string",
+        "description": "Path inside the workspace"
+      }
+    },
+    "required": [
+      "file_path"
+    ],
+    "additionalProperties": false
+  },
+  "result": {
+    "type": "object",
+    "required": [
+      "execution_id",
+      "status",
+      "output"
+    ],
+    "properties": {
+      "execution_id": {
+        "type": "string"
+      },
+      "status": {
+        "type": "string",
+        "enum": [
+          "ok",
+          "error",
+          "denied",
+          "cancelled"
+        ]
+      },
+      "output": {
+        "type": "string",
+        "description": "Base64 (standard alphabet) file bytes"
+      },
+      "exit_code": {
+        "type": "integer"
+      },
+      "cached": {
+        "type": "boolean"
+      }
+    },
+    "additionalProperties": false,
+    "x-output-format": "base64"
+  },
+  "examples": [
+    {
+      "name": "reads bytes as base64",
+      "setup_files": {
+        "a.bin": "hi"
+      },
+      "arguments": {
+        "file_path": "a.bin"
+      },
+      "expect": {
+        "status": "ok",
+        "output_equals": "aGk="
+      }
+    }
+  ]
+}

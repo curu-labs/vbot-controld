@@ -1,6 +1,4 @@
 # Owners follow TEAM_OWNERSHIP.md §4 (吴 @BigJinBigJin, 夏宇航 @xyh-123).
-# The Agent core lives in curu-labs/agent-core; bumping its version in go.mod also
-# requests 夏宇航's review.
 *        @BigJinBigJin
 /go.mod  @BigJinBigJin @xyh-123
 /go.sum  @BigJinBigJin @xyh-123

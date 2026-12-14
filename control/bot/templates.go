@@ -184,3 +184,43 @@ func (s *SQLStore) SyncTemplatesFromDir(ctx context.Context, dir string) (int, e
 	}
 	return synced, nil
 }
+
+// RemoveHubTemplates deletes tombstoned `vbot-hub` templates whose source is `hub:*` or `seed:*`,
+// preserving any template customized or created online by admins (`source = 'admin'`).
+func (s *SQLStore) RemoveHubTemplates(ctx context.Context, slugs []string) (int, error) {
+	removed := 0
+	for _, rawSlug := range slugs {
+		slug := strings.TrimPrefix(strings.TrimSpace(rawSlug), "builtin-")
+		if slug == "" {
+			continue
+		}
+		tplID := "builtin-" + slug
+		var src string
+		err := s.db.QueryRowContext(
+			ctx,
+			s.rebind(`SELECT source FROM bot_market_templates WHERE template_id = ?`),
+			tplID,
+		).Scan(&src)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return removed, err
+		}
+		if !isHubOrSeedSource(src) {
+			continue
+		}
+		res, derr := s.db.ExecContext(
+			ctx,
+			s.rebind(`DELETE FROM bot_market_templates WHERE template_id = ? AND source = ?`),
+			tplID, src,
+		)
+		if derr != nil {
+			return removed, derr
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			removed++
+		}
+	}
+	return removed, nil
+}

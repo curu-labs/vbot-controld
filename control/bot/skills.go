@@ -21,7 +21,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/curu-labs/agent-core/tenant"
+	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
 )
 
@@ -132,42 +132,6 @@ func ParseSkillMarkdown(text string) (string, string, string, error) {
 	return ValidateSkill(name, desc, after)
 }
 
-func (s *SQLStore) initSkillsAndMarketSchema() error {
-	stmts := []string{
-		`CREATE TABLE IF NOT EXISTS bot_skills (
-			skill_id TEXT PRIMARY KEY,
-			scope TEXT NOT NULL,
-			org_id TEXT NOT NULL DEFAULT '',
-			user_id TEXT NOT NULL DEFAULT '',
-			name TEXT NOT NULL,
-			description TEXT NOT NULL,
-			body TEXT NOT NULL,
-			sha256 TEXT NOT NULL,
-			prev_name TEXT NOT NULL DEFAULT '',
-			prev_description TEXT NOT NULL DEFAULT '',
-			prev_body TEXT NOT NULL DEFAULT '',
-			enabled INTEGER NOT NULL DEFAULT 1,
-			source TEXT NOT NULL DEFAULT '',
-			created_at_ms BIGINT NOT NULL,
-			updated_at_ms BIGINT NOT NULL,
-			UNIQUE (scope, org_id, user_id, name)
-		);`,
-		`CREATE INDEX IF NOT EXISTS idx_bot_skills_lookup ON bot_skills(scope, org_id, user_id, enabled);`,
-		`CREATE TABLE IF NOT EXISTS bot_skill_uses (
-			bot_id TEXT NOT NULL,
-			skill_id TEXT NOT NULL,
-			updated_at_ms BIGINT NOT NULL,
-			PRIMARY KEY (bot_id, skill_id)
-		);`,
-	}
-	for _, stmt := range stmts {
-		if _, err := s.db.Exec(stmt); err != nil {
-			return err
-		}
-	}
-	return s.initMarketShareSchema()
-}
-
 // SyncPublicSkillsFromDir loads declarative `skills/*.md` definitions (from `vbot-hub/skills`) into `bot_skills`.
 // Following `bot-lite` (`SeedPublicSkills` & `skills.LoadSeeds`):
 // - Missing directory is a no-op; malformed individual `.md` files are logged and skipped without blocking startup.
@@ -246,6 +210,45 @@ func (s *SQLStore) SyncPublicSkillsFromDir(ctx context.Context, dir string) (int
 		}
 	}
 	return synced, nil
+}
+
+// RemoveHubPublicSkills deletes tombstoned `vbot-hub` public skills whose source is `hub:*` or `seed:*`,
+// preserving any public skill edited or created online by admins (`source = 'admin'`).
+func (s *SQLStore) RemoveHubPublicSkills(ctx context.Context, names []string) (int, error) {
+	removed := 0
+	for _, rawName := range names {
+		name := strings.TrimSpace(rawName)
+		if name == "" {
+			continue
+		}
+		var skillID, src string
+		err := s.db.QueryRowContext(
+			ctx,
+			s.rebind(`SELECT skill_id, source FROM bot_skills WHERE scope = 'public' AND name = ?`),
+			name,
+		).Scan(&skillID, &src)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return removed, err
+		}
+		if !isHubOrSeedSource(src) {
+			continue
+		}
+		res, derr := s.db.ExecContext(
+			ctx,
+			s.rebind(`DELETE FROM bot_skills WHERE skill_id = ? AND source = ?`),
+			skillID, src,
+		)
+		if derr != nil {
+			return removed, derr
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			removed++
+		}
+	}
+	return removed, nil
 }
 
 func (s *SQLStore) ListVisibleSkills(ctx context.Context, caller tenant.Principal, botID string, includeBody bool) ([]Skill, error) {
