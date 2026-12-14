@@ -119,9 +119,15 @@ func NewClusterHub(staticToken string, o HubOptions) *Hub {
 		authn:          o.Authenticator,
 		internalSecret: o.InternalSecret,
 		peerClient:     o.PeerHTTPClient,
-		upgrader:       websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }},
-		runners:        map[string]*conn{},
-		waiters:        map[string][]chan struct{}{},
+		upgrader: websocket.Upgrader{
+			// Runners are non-browser daemons (vbot-runner) that never send an Origin header;
+			// rejecting non-empty Origins blocks cross-site browser WebSocket CSRF probing.
+			CheckOrigin: func(r *http.Request) bool {
+				return strings.TrimSpace(r.Header.Get("Origin")) == ""
+			},
+		},
+		runners: map[string]*conn{},
+		waiters: map[string][]chan struct{}{},
 	}
 }
 

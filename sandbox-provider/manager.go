@@ -121,6 +121,7 @@ type Manager struct {
 	metaStore     MetadataStore
 	activityGuard ActivityGuard
 	sandboxes     map[string]*SandboxInstance
+	localLocks    map[string]chan struct{}
 }
 
 func NewManager(driver Driver, authn *tenant.Authenticator, waiter RunnerWaiter, cfg ManagerConfig) *Manager {
@@ -146,13 +147,100 @@ func NewManager(driver Driver, authn *tenant.Authenticator, waiter RunnerWaiter,
 		cfg.ReconnectGrace = 3 * time.Second
 	}
 	return &Manager{
-		driver:    driver,
-		authn:     authn,
-		waiter:    waiter,
-		cfg:       cfg,
-		metaStore: cfg.MetadataStore,
-		sandboxes: make(map[string]*SandboxInstance),
+		driver:     driver,
+		authn:      authn,
+		waiter:     waiter,
+		cfg:        cfg,
+		metaStore:  cfg.MetadataStore,
+		sandboxes:  make(map[string]*SandboxInstance),
+		localLocks: make(map[string]chan struct{}),
 	}
+}
+
+func (m *Manager) lockTTLMs() int64 {
+	ttl := m.cfg.ReadyTimeout + 30*time.Second
+	if ttl < time.Minute {
+		ttl = time.Minute
+	}
+	return ttl.Milliseconds()
+}
+
+func (m *Manager) localLockChan(key string) chan struct{} {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.localLocks == nil {
+		m.localLocks = make(map[string]chan struct{})
+	}
+	ch, ok := m.localLocks[key]
+	if !ok {
+		ch = make(chan struct{}, 1)
+		m.localLocks[key] = ch
+	}
+	return ch
+}
+
+// acquireKeyLock serializes sandbox operations for `key` within this process and,
+// when a SQL DistributedLocker is attached, across all Control Plane pods.
+func (m *Manager) acquireKeyLock(ctx context.Context, key string) (func(), error) {
+	ch := m.localLockChan(key)
+	select {
+	case ch <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
+	locker, hasDist := m.getMetaStore().(DistributedLocker)
+	if !hasDist {
+		return func() { <-ch }, nil
+	}
+
+	leaseID := uuid.NewString()
+	ttlMs := m.lockTTLMs()
+	for {
+		ok, err := locker.TryAcquireLock(ctx, key, leaseID, time.Now().UnixMilli(), ttlMs)
+		if err != nil {
+			<-ch
+			return nil, err
+		}
+		if ok {
+			return func() {
+				_ = locker.ReleaseLock(context.Background(), key, leaseID)
+				<-ch
+			}, nil
+		}
+		select {
+		case <-ctx.Done():
+			<-ch
+			return nil, ctx.Err()
+		case <-time.After(15 * time.Millisecond):
+		}
+	}
+}
+
+// tryAcquireKeyLock attempts a non-blocking local + distributed lock acquisition.
+func (m *Manager) tryAcquireKeyLock(ctx context.Context, key string) (func(), bool, error) {
+	ch := m.localLockChan(key)
+	select {
+	case ch <- struct{}{}:
+	default:
+		return nil, false, nil
+	}
+
+	locker, hasDist := m.getMetaStore().(DistributedLocker)
+	if !hasDist {
+		return func() { <-ch }, true, nil
+	}
+
+	leaseID := uuid.NewString()
+	ok, err := locker.TryAcquireLock(ctx, key, leaseID, time.Now().UnixMilli(), m.lockTTLMs())
+	if err != nil || !ok {
+		<-ch
+		return nil, false, err
+	}
+	return func() {
+		_ = locker.ReleaseLock(context.Background(), key, leaseID)
+		<-ch
+	}, true, nil
 }
 
 // AttachSQLStore binds shared SQL persistence (`cloud_sandboxes`) idempotently so sandbox
@@ -201,10 +289,45 @@ func (m *Manager) Provision(ctx context.Context, caller tenant.Principal, req Pr
 	}
 
 	metaStore := m.getMetaStore()
+	userLockKey := "user:" + caller.OrgID + ":" + caller.UserID
+	releaseUser, err := m.acquireKeyLock(ctx, userLockKey)
+	if err != nil {
+		return SandboxInstance{}, err
+	}
+	userLocked := true
+	unlockUser := func() {
+		if userLocked {
+			userLocked = false
+			releaseUser()
+		}
+	}
+	defer unlockUser()
+
 	if metaStore != nil {
 		if existingList, err := metaStore.ListSandboxesForUser(ctx, caller.OrgID, caller.UserID); err == nil {
 			for _, inst := range existingList {
 				if !req.ForceNew && inst.RepoURL == normRepo && inst.GitBranch == normBranch {
+					if inst.Status == StatusProvisioning {
+						// Wait for the peer pod currently provisioning this warm VM.
+						unlockUser()
+						relSB, lerr := m.acquireKeyLock(ctx, "sandbox:"+inst.SandboxID)
+						if lerr != nil {
+							return SandboxInstance{}, lerr
+						}
+						fresh, found, ferr := metaStore.GetSandbox(ctx, inst.SandboxID)
+						relSB()
+						if ferr == nil && found && fresh.Status == StatusReady {
+							fresh.LastActiveMs = time.Now().UnixMilli()
+							fresh.ExpiresAtMs = fresh.LastActiveMs + ttlMs
+							_ = metaStore.TouchSandbox(ctx, fresh.SandboxID, fresh.LastActiveMs, fresh.ExpiresAtMs)
+							m.mu.Lock()
+							cp := fresh
+							m.sandboxes[fresh.SandboxID] = &cp
+							m.mu.Unlock()
+							return fresh, nil
+						}
+						return m.Provision(ctx, caller, req)
+					}
 					inst.LastActiveMs = nowMs
 					inst.ExpiresAtMs = nowMs + ttlMs
 					_ = metaStore.TouchSandbox(ctx, inst.SandboxID, inst.LastActiveMs, inst.ExpiresAtMs)
@@ -267,9 +390,19 @@ func (m *Manager) Provision(ctx context.Context, caller tenant.Principal, req Pr
 	m.sandboxes[sandboxID] = placeholder
 	placeholderCopy := *placeholder
 	m.mu.Unlock()
+
+	releaseSandbox, err := m.acquireKeyLock(ctx, "sandbox:"+sandboxID)
+	if err != nil {
+		m.removeSandboxRecord(sandboxID)
+		return SandboxInstance{}, err
+	}
+	defer releaseSandbox()
+
 	if metaStore != nil {
 		_ = metaStore.SaveSandbox(ctx, placeholderCopy)
 	}
+	// Quota placeholder is committed; release per-user lock before slow container/pod creation.
+	unlockUser()
 
 	deviceTok, err := m.signMachineToken(caller.OrgID, caller.UserID, sandboxID)
 	if err != nil {
@@ -444,6 +577,12 @@ func (m *Manager) Release(ctx context.Context, caller tenant.Principal, sandboxI
 	if m == nil || m.driver == nil {
 		return ErrSandboxNotFound
 	}
+	releaseLock, err := m.acquireKeyLock(ctx, "sandbox:"+sandboxID)
+	if err != nil {
+		return err
+	}
+	defer releaseLock()
+
 	metaStore := m.getMetaStore()
 	if metaStore != nil {
 		inst, found, err := metaStore.GetSandbox(ctx, sandboxID)
@@ -499,6 +638,12 @@ func (m *Manager) EnsureUserMachine(ctx context.Context, caller tenant.Principal
 		return SandboxInstance{}, errors.New("cloud machine pool is not configured")
 	}
 	machineID := UserMachineID(caller)
+	releaseLock, err := m.acquireKeyLock(ctx, "sandbox:"+machineID)
+	if err != nil {
+		return SandboxInstance{}, err
+	}
+	defer releaseLock()
+
 	nowMs := time.Now().UnixMilli()
 	ttlMs := m.cfg.IdleTTL.Milliseconds()
 	metaStore := m.getMetaStore()
@@ -509,7 +654,7 @@ func (m *Manager) EnsureUserMachine(ctx context.Context, caller tenant.Principal
 			existing = &dbInst
 		}
 	}
-	if existing == nil {
+	if existing == nil && metaStore == nil {
 		m.mu.Lock()
 		if memInst, ok := m.sandboxes[machineID]; ok && memInst != nil && memInst.Status != StatusTerminated {
 			cp := *memInst
@@ -604,6 +749,12 @@ func (m *Manager) WakeIfStopped(ctx context.Context, sandboxID string) (SandboxI
 	if m == nil || m.driver == nil || !strings.HasPrefix(sandboxID, "vm-") {
 		return SandboxInstance{}, false, nil
 	}
+	releaseLock, err := m.acquireKeyLock(ctx, "sandbox:"+sandboxID)
+	if err != nil {
+		return SandboxInstance{}, false, err
+	}
+	defer releaseLock()
+
 	metaStore := m.getMetaStore()
 	if metaStore != nil {
 		if inst, found, err := metaStore.GetSandbox(ctx, sandboxID); err == nil && found {
@@ -725,6 +876,12 @@ func (m *Manager) Hibernate(ctx context.Context, sandboxID string) error {
 	if m == nil || m.driver == nil || strings.TrimSpace(sandboxID) == "" {
 		return nil
 	}
+	releaseLock, err := m.acquireKeyLock(ctx, "sandbox:"+sandboxID)
+	if err != nil {
+		return err
+	}
+	defer releaseLock()
+
 	metaStore := m.getMetaStore()
 	var inst SandboxInstance
 	found := false
@@ -734,13 +891,16 @@ func (m *Manager) Hibernate(ctx context.Context, sandboxID string) error {
 			found = true
 		}
 	}
-	if !found {
+	if !found && metaStore == nil {
 		m.mu.Lock()
 		if mem := m.sandboxes[sandboxID]; mem != nil {
 			inst = *mem
 			found = true
 		}
 		m.mu.Unlock()
+	}
+	if found && inst.Status == StatusStopped {
+		return nil
 	}
 	if hib, ok := m.driver.(HibernatableDriver); ok {
 		if err := hib.StopSandbox(ctx, sandboxID); err != nil {
@@ -820,34 +980,51 @@ func (m *Manager) ReapExpired(ctx context.Context, now time.Time) int {
 	hibernated := 0
 	hibDriver, canHib := m.driver.(HibernatableDriver)
 	for _, inst := range candidatePersistent {
-		if guard != nil && guard(ctx, inst.SandboxID) {
+		releaseLock, acquired, lerr := m.tryAcquireKeyLock(ctx, "sandbox:"+inst.SandboxID)
+		if lerr != nil || !acquired {
+			continue
+		}
+		// Re-check authoritative state inside the distributed lock so a concurrent wake/touch
+		// or peer reaper cannot be clobbered.
+		current := inst
+		if metaStore != nil {
+			fresh, ok, gerr := metaStore.GetSandbox(ctx, inst.SandboxID)
+			if gerr != nil || !ok || fresh.Status != StatusReady || nowMs < fresh.ExpiresAtMs {
+				releaseLock()
+				continue
+			}
+			current = fresh
+		}
+		if guard != nil && guard(ctx, current.SandboxID) {
 			// Active process_exit wakeup or turn keeps Machine awake; extend lease
 			newExp := nowMs + ttlMs
 			m.mu.Lock()
-			if mem := m.sandboxes[inst.SandboxID]; mem != nil {
+			if mem := m.sandboxes[current.SandboxID]; mem != nil {
 				mem.LastActiveMs = nowMs
 				mem.ExpiresAtMs = newExp
 			}
 			m.mu.Unlock()
 			if metaStore != nil {
-				_ = metaStore.TouchSandbox(ctx, inst.SandboxID, nowMs, newExp)
+				_ = metaStore.TouchSandbox(ctx, current.SandboxID, nowMs, newExp)
 			}
+			releaseLock()
 			continue
 		}
 
 		if canHib {
-			_ = hibDriver.StopSandbox(ctx, inst.SandboxID)
+			_ = hibDriver.StopSandbox(ctx, current.SandboxID)
 		} else {
-			_ = m.driver.DestroySandbox(ctx, inst.SandboxID)
+			_ = m.driver.DestroySandbox(ctx, current.SandboxID)
 		}
-		inst.Status = StatusStopped
+		current.Status = StatusStopped
 		m.mu.Lock()
-		cp := inst
-		m.sandboxes[inst.SandboxID] = &cp
+		cp := current
+		m.sandboxes[current.SandboxID] = &cp
 		m.mu.Unlock()
 		if metaStore != nil {
-			_ = metaStore.SaveSandbox(ctx, inst)
+			_ = metaStore.SaveSandbox(ctx, current)
 		}
+		releaseLock()
 		hibernated++
 	}
 

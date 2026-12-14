@@ -9,6 +9,9 @@ package channel
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,21 +35,15 @@ type FeishuQRScanStatus struct {
 	Error       string `json:"error,omitempty"`
 }
 
-type feishuScanJob struct {
-	mu      sync.Mutex
-	status  string
-	qrURL   string
-	expires time.Time
-	appID   string
-	openID  string
-	errMsg  string
-	cancel  context.CancelFunc
+type feishuScanCancel struct {
+	runID  string
+	cancel context.CancelFunc
 }
 
 type feishuScanRuntime struct {
 	mu              sync.Mutex
 	registrationURL string
-	jobs            map[string]*feishuScanJob
+	cancels         map[string]feishuScanCancel
 	onConnected     func(ctx context.Context, caller tenant.Principal, appID string, paired bool)
 }
 
@@ -152,26 +149,42 @@ func (b *FeishuBridge) StartQRScan(ctx context.Context, caller tenant.Principal)
 	}
 
 	exp := time.Now().Add(time.Duration(beginResp.ExpiresIn) * time.Second)
-	pollCtx, cancel := context.WithDeadline(context.Background(), exp.Add(15*time.Second))
-	job := &feishuScanJob{
-		status:  "pending",
-		qrURL:   qr,
-		expires: exp,
-		cancel:  cancel,
+	var runBytes [16]byte
+	_, _ = rand.Read(runBytes[:])
+	runID := hex.EncodeToString(runBytes[:])
+	nowMs := time.Now().UnixMilli()
+	if _, err := b.db.ExecContext(
+		ctx,
+		b.rebind(`INSERT INTO feishu_qr_scans (
+			org_id, user_id, run_id, status, qr_url, expires_at_ms, app_id, bound_open_id, error_msg, updated_at_ms
+		) VALUES (?, ?, ?, 'pending', ?, ?, '', '', '', ?)
+		ON CONFLICT (org_id, user_id) DO UPDATE SET
+			run_id = EXCLUDED.run_id,
+			status = 'pending',
+			qr_url = EXCLUDED.qr_url,
+			expires_at_ms = EXCLUDED.expires_at_ms,
+			app_id = '',
+			bound_open_id = '',
+			error_msg = '',
+			updated_at_ms = EXCLUDED.updated_at_ms`),
+		caller.OrgID, caller.UserID, runID, qr, exp.UnixMilli(), nowMs,
+	); err != nil {
+		return FeishuQRScanStatus{}, err
 	}
 
+	pollCtx, cancel := context.WithDeadline(context.Background(), exp.Add(15*time.Second))
 	key := feishuUserKey(caller)
 	b.scan.mu.Lock()
-	if b.scan.jobs == nil {
-		b.scan.jobs = make(map[string]*feishuScanJob)
+	if b.scan.cancels == nil {
+		b.scan.cancels = make(map[string]feishuScanCancel)
 	}
-	if old := b.scan.jobs[key]; old != nil {
+	if old, ok := b.scan.cancels[key]; ok && old.cancel != nil {
 		old.cancel()
 	}
-	b.scan.jobs[key] = job
+	b.scan.cancels[key] = feishuScanCancel{runID: runID, cancel: cancel}
 	b.scan.mu.Unlock()
 
-	go b.pollQRScan(pollCtx, caller, regURL, beginResp.DeviceCode, time.Duration(beginResp.Interval)*time.Second, job)
+	go b.pollQRScan(pollCtx, caller, regURL, beginResp.DeviceCode, time.Duration(beginResp.Interval)*time.Second, runID, cancel)
 	return FeishuQRScanStatus{
 		Status:    "pending",
 		QRURL:     qr,
@@ -179,8 +192,37 @@ func (b *FeishuBridge) StartQRScan(ctx context.Context, caller tenant.Principal)
 	}, nil
 }
 
-func (b *FeishuBridge) pollQRScan(ctx context.Context, caller tenant.Principal, regURL, deviceCode string, interval time.Duration, job *feishuScanJob) {
-	defer job.cancel()
+func (b *FeishuBridge) qrScanPendingForRun(ctx context.Context, caller tenant.Principal, runID string) bool {
+	var curRun, curStatus string
+	err := b.db.QueryRowContext(
+		ctx,
+		b.rebind(`SELECT run_id, status FROM feishu_qr_scans WHERE org_id = ? AND user_id = ?`),
+		caller.OrgID, caller.UserID,
+	).Scan(&curRun, &curStatus)
+	return err == nil && curRun == runID && curStatus == "pending"
+}
+
+func (b *FeishuBridge) updateQRScanStatus(ctx context.Context, caller tenant.Principal, runID, status, appID, openID, errMsg string) {
+	_, _ = b.db.ExecContext(
+		ctx,
+		b.rebind(`UPDATE feishu_qr_scans
+			SET status = ?, app_id = ?, bound_open_id = ?, error_msg = ?, updated_at_ms = ?
+			WHERE org_id = ? AND user_id = ? AND run_id = ? AND status = 'pending'`),
+		status, appID, openID, errMsg, time.Now().UnixMilli(),
+		caller.OrgID, caller.UserID, runID,
+	)
+}
+
+func (b *FeishuBridge) pollQRScan(ctx context.Context, caller tenant.Principal, regURL, deviceCode string, interval time.Duration, runID string, cancel context.CancelFunc) {
+	defer func() {
+		cancel()
+		key := feishuUserKey(caller)
+		b.scan.mu.Lock()
+		if cur, ok := b.scan.cancels[key]; ok && cur.runID == runID {
+			delete(b.scan.cancels, key)
+		}
+		b.scan.mu.Unlock()
+	}()
 	if strings.HasPrefix(regURL, "http://127.0.0.1") || strings.HasPrefix(regURL, "http://localhost") {
 		interval = 40 * time.Millisecond
 	}
@@ -190,14 +232,12 @@ func (b *FeishuBridge) pollQRScan(ctx context.Context, caller tenant.Principal, 
 	for {
 		select {
 		case <-ctx.Done():
-			job.mu.Lock()
-			if job.status == "pending" {
-				job.status = "expired"
-				job.errMsg = "二维码已过期，请重新生成"
-			}
-			job.mu.Unlock()
+			b.updateQRScanStatus(context.Background(), caller, runID, "expired", "", "", "二维码已过期，请重新生成")
 			return
 		case <-ticker.C:
+			if !b.qrScanPendingForRun(ctx, caller, runID) {
+				return
+			}
 			pollBody, _ := json.Marshal(map[string]any{
 				"action":      "poll",
 				"device_code": deviceCode,
@@ -236,48 +276,41 @@ func (b *FeishuBridge) pollQRScan(ctx context.Context, caller tenant.Principal, 
 			switch {
 			case appID != "" && secret != "":
 				bg := context.Background()
+				if !b.qrScanPendingForRun(bg, caller, runID) {
+					return
+				}
 				_, serr := b.SaveConfig(bg, caller, SaveFeishuConfigInput{
 					AppID:      appID,
 					AppSecret:  &secret,
 					APIBaseURL: pr.APIBaseURL,
 				})
-				if serr == nil && strings.TrimSpace(pr.OpenID) != "" {
+				openID := strings.TrimSpace(pr.OpenID)
+				if serr == nil && openID != "" {
 					_, _ = b.db.ExecContext(
 						bg,
 						b.rebind(`UPDATE feishu_configs SET bound_open_id = ?, updated_at_ms = ? WHERE org_id = ? AND user_id = ?`),
-						strings.TrimSpace(pr.OpenID), time.Now().UnixMilli(), caller.OrgID, caller.UserID,
+						openID, time.Now().UnixMilli(), caller.OrgID, caller.UserID,
 					)
 				}
-				job.mu.Lock()
 				if serr != nil {
-					job.status = "error"
-					job.errMsg = serr.Error()
+					b.updateQRScanStatus(bg, caller, runID, "error", "", "", serr.Error())
 				} else {
-					job.status = "connected"
-					job.appID = appID
-					job.openID = strings.TrimSpace(pr.OpenID)
+					b.updateQRScanStatus(bg, caller, runID, "connected", appID, openID, "")
 				}
-				job.mu.Unlock()
 				if serr == nil {
 					b.scan.mu.Lock()
 					cb := b.scan.onConnected
 					b.scan.mu.Unlock()
 					if cb != nil {
-						cb(bg, caller, appID, strings.TrimSpace(pr.OpenID) != "")
+						cb(bg, caller, appID, openID != "")
 					}
 				}
 				return
 			case pr.Status == "denied" || pr.Error == "access_denied":
-				job.mu.Lock()
-				job.status = "denied"
-				job.errMsg = "用户在飞书端取消了扫码授权"
-				job.mu.Unlock()
+				b.updateQRScanStatus(context.Background(), caller, runID, "denied", "", "", "用户在飞书端取消了扫码授权")
 				return
 			case pr.Status == "expired" || pr.Error == "expired_token":
-				job.mu.Lock()
-				job.status = "expired"
-				job.errMsg = "二维码已过期"
-				job.mu.Unlock()
+				b.updateQRScanStatus(context.Background(), caller, runID, "expired", "", "", "二维码已过期")
 				return
 			}
 		}
@@ -285,24 +318,27 @@ func (b *FeishuBridge) pollQRScan(ctx context.Context, caller tenant.Principal, 
 }
 
 func (b *FeishuBridge) GetQRScanStatus(caller tenant.Principal) FeishuQRScanStatus {
-	b.scan.mu.Lock()
-	job := b.scan.jobs[feishuUserKey(caller)]
-	b.scan.mu.Unlock()
-	if job == nil {
+	var (
+		st        FeishuQRScanStatus
+		expiresMs int64
+	)
+	err := b.db.QueryRowContext(
+		context.Background(),
+		b.rebind(`SELECT status, qr_url, expires_at_ms, app_id, bound_open_id, error_msg
+			FROM feishu_qr_scans WHERE org_id = ? AND user_id = ?`),
+		caller.OrgID, caller.UserID,
+	).Scan(&st.Status, &st.QRURL, &expiresMs, &st.AppID, &st.BoundOpenID, &st.Error)
+	if errors.Is(err, sql.ErrNoRows) || err != nil {
 		return FeishuQRScanStatus{Status: "none"}
 	}
-	job.mu.Lock()
-	defer job.mu.Unlock()
-	rem := int(time.Until(job.expires).Seconds())
+	rem := int(time.Until(time.UnixMilli(expiresMs)).Seconds())
 	if rem < 0 {
 		rem = 0
 	}
-	return FeishuQRScanStatus{
-		Status:      job.status,
-		QRURL:       job.qrURL,
-		ExpiresIn:   rem,
-		AppID:       job.appID,
-		BoundOpenID: job.openID,
-		Error:       job.errMsg,
+	st.ExpiresIn = rem
+	if st.Status == "pending" && expiresMs > 0 && time.Now().UnixMilli() > expiresMs {
+		st.Status = "expired"
+		st.Error = "二维码已过期，请重新生成"
 	}
+	return st
 }

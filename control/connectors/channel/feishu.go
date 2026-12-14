@@ -65,15 +65,9 @@ type FeishuBridge struct {
 	vault      *vault.Vault
 	httpClient *http.Client
 
-	mu        sync.Mutex
-	bindCodes map[string]bindTicket // 6-char code -> principal + expiry
-	tokCache  map[string]cachedTenantToken
-	scan      feishuScanRuntime
-}
-
-type bindTicket struct {
-	caller  tenant.Principal
-	expires time.Time
+	mu       sync.Mutex
+	tokCache map[string]cachedTenantToken
+	scan     feishuScanRuntime
 }
 
 type cachedTenantToken struct {
@@ -96,7 +90,6 @@ func NewFeishuBridge(db *sql.DB, postgres bool, v *vault.Vault, client *http.Cli
 		postgres:   postgres,
 		vault:      v,
 		httpClient: client,
-		bindCodes:  make(map[string]bindTicket),
 		tokCache:   make(map[string]cachedTenantToken),
 	}
 	if err := migrations.Apply(db, postgres); err != nil {
@@ -184,35 +177,50 @@ func (b *FeishuBridge) GetConfig(ctx context.Context, caller tenant.Principal) (
 	return cfg, nil
 }
 
-// GenerateBindCode creates a 10-minute one-time 6-hex-char code (`绑定 a1b2c3`) so a Feishu DM user
-// can securely bind their `open_id` to their VBot `(org_id, user_id)` account (`0006` §3).
+// GenerateBindCode creates a 10-minute one-time 6-hex-char code (`绑定 a1b2c3`) persisted in SQL
+// so a Feishu DM user can redeem it on any Control Plane replica (`0006` §3).
 func (b *FeishuBridge) GenerateBindCode(caller tenant.Principal) string {
 	var raw [3]byte
 	_, _ = rand.Read(raw[:])
 	code := strings.ToUpper(hex.EncodeToString(raw[:]))
-	b.mu.Lock()
-	b.bindCodes[code] = bindTicket{caller: caller, expires: time.Now().Add(10 * time.Minute)}
-	b.mu.Unlock()
+	nowMs := time.Now().UnixMilli()
+	expMs := time.Now().Add(10 * time.Minute).UnixMilli()
+	ctx := context.Background()
+	_, _ = b.db.ExecContext(ctx, b.rebind(`DELETE FROM feishu_bind_codes WHERE expires_at_ms <= ?`), nowMs)
+	_, _ = b.db.ExecContext(
+		ctx,
+		b.rebind(`INSERT INTO feishu_bind_codes (code, org_id, user_id, expires_at_ms)
+			VALUES (?, ?, ?, ?)
+			ON CONFLICT (code) DO UPDATE SET org_id = EXCLUDED.org_id, user_id = EXCLUDED.user_id, expires_at_ms = EXCLUDED.expires_at_ms`),
+		code, caller.OrgID, caller.UserID, expMs,
+	)
 	return code
 }
 
 func (b *FeishuBridge) RedeemBindCode(ctx context.Context, code, openID string) (tenant.Principal, bool) {
 	clean := strings.ToUpper(strings.TrimSpace(code))
-	b.mu.Lock()
-	ticket, ok := b.bindCodes[clean]
-	if ok {
-		delete(b.bindCodes, clean)
+	cleanOpenID := strings.TrimSpace(openID)
+	if clean == "" || cleanOpenID == "" {
+		return tenant.Principal{}, false
 	}
-	b.mu.Unlock()
-	if !ok || time.Now().After(ticket.expires) || strings.TrimSpace(openID) == "" {
+	var (
+		caller tenant.Principal
+		expMs  int64
+	)
+	err := b.db.QueryRowContext(
+		ctx,
+		b.rebind(`DELETE FROM feishu_bind_codes WHERE code = ? RETURNING org_id, user_id, expires_at_ms`),
+		clean,
+	).Scan(&caller.OrgID, &caller.UserID, &expMs)
+	if errors.Is(err, sql.ErrNoRows) || err != nil || time.Now().UnixMilli() > expMs {
 		return tenant.Principal{}, false
 	}
 	_, _ = b.db.ExecContext(
 		ctx,
 		b.rebind(`UPDATE feishu_configs SET bound_open_id = ?, updated_at_ms = ? WHERE org_id = ? AND user_id = ?`),
-		strings.TrimSpace(openID), time.Now().UnixMilli(), ticket.caller.OrgID, ticket.caller.UserID,
+		cleanOpenID, time.Now().UnixMilli(), caller.OrgID, caller.UserID,
 	)
-	return ticket.caller, true
+	return caller, true
 }
 
 func (b *FeishuBridge) LookupPrincipalByOpenID(ctx context.Context, appID, openID string) (tenant.Principal, bool) {
