@@ -17,7 +17,7 @@
 | **`curu-labs/vbot-app`** | **VBot 桌面客户端**：Tauri 2 原生壳（`crates/vbot-desktop`）、`apps/desktop-web` 工作台界面、本机内嵌 `vbot-runner` | TypeScript（React 19 / Vite）+ Rust（Tauri 2） | 按版本（Cargo `git + tag`）单向引用 `agent-core`（`vbot-runner`）与 `vbot-controld` C2；`packages/{core-contracts,shared,ui}`（`@vbot/*`）自主维护 |
 | **`curu-labs/vbot-controld`（本仓）** | **7×24 轻办公 AI 同事控制面、沙箱环境供应商与沙箱内环境服务**：`controld`、`provisionerd`、`sandboxd` | 100% Go | 无状态多 Pod 水平扩展（PostgreSQL + Redis），定义客户端契约 C2，单向消费 `agent-core` 的 C1 与 `vbot-runner` |
 | **`curu-labs/vcoder-cloud`** | **K8s Coder 云端 SWE 编程控制面**：`vcoder-cloudd` | 100% Go | 过渡期锁定 `agent-core v0.3.2`，终态在 Coder Workspace 内直接运行官方 headless `vcoder cli` |
-| **`curu-labs/agent-core`**（后续更名为 `vbot-runner`） | **纯 Rust 执行器与 C1 契约底座**：`crates/vbot-*` 6 个 Crate、`vbot-runner` 二进制、`specs/agent-rpc/runner`（C1 1.1） | 100% Rust + JSON Spec | 历史 `v0.3.2` tag 冻结供 `vcoder-cloud` 过渡；`v0.4.0+` 仅保留办公执行器与 C1，所有下游单向依赖本仓 |
+| **`curu-labs/agent-core`** | **纯 Rust 执行器与 C1 契约底座**：`crates/vbot-*` 6 个 Crate、`vbot-runner` 二进制、`specs/agent-rpc/runner`（C1 1.1） | 100% Rust + JSON Spec | 历史 `v0.3.2` tag 冻结供 `vcoder-cloud` 过渡；`v0.4.0+` 仅保留办公执行器与 C1，仓库名保持不变，所有下游单向依赖本仓 |
 | **`curu-labs/vbot-hub`** | **声明式集市**：官方与社区 `bots/*.json`、`skills/*.md`、`mcp/*.json` 与 `catalog.json` | JSON + Markdown | 不编译打入二进制或控制面镜像；通过外部挂载 `VBOT_HUB_DIR` 运行时动态同步与热更新入库 |
 | **`curu-labs/vbot-deploy`** | **镜像与集群编排**：多阶段 Dockerfiles、Docker Compose、K8s 清单与 Coder Terraform 自启动模块 | Docker / K8s YAML / HCL | 统一编排双层云工作区与沙箱 `NetworkPolicy` |
 | **`VCoder`（原仓）** | 开发者本地轻量编码工具：**CLI + VSCode 插件** + 自用对话 UI（`@vcoder/shared`、`@vcoder/ui`，与 `vbot-app` 的 `@vbot/*` 各自独立演进） | 100% TypeScript（Node / Bun） | 专注本地进程内实时结对编码体验 |
@@ -62,7 +62,7 @@
 | [`control/api`](../control/api/) | 客户端 API 契约 C2（[`api/`](../api/)）的 Go 镜像与黄金样本往返测试 | 只随 C2 规范变更，禁止引入本仓其他包 |
 | [`control/agent`](../control/agent/) + [`office`](../control/agent/office/) / [`websearch`](../control/agent/websearch/) | 数字员工运行时（单线程循环 + 收件箱 + 笔记 + 待批动作，见 [设计](design/digital-employee.md)）、办公提示词与工具、联网搜索 | 业务能力经 `agent.Host` 接入，禁止反向依赖 `control/transport` |
 | [`control/llm`](../control/llm/)、[`control/policy`](../control/policy/) | 模型网关（流式、重试、Prompt Caching、Thinking 签名）；Effect + Taint 审批策略 | 禁止在日志或事件中输出模型密钥 |
-| [`control/runner`](../control/runner/) + [`protocol`](../control/runner/protocol/) | `vbot-runner` WSS Hub 与跨 Pod 转发；`agent-rpc` 协议类型与内嵌 spec（C1 消费方，权威定义在 `agent-core/specs/agent-rpc/runner`，后续更名为 `vbot-runner`） | 协议变更须与 C1 规范和黄金样本保持一致 |
+| [`control/runner`](../control/runner/) + [`protocol`](../control/runner/protocol/) | `vbot-runner` WSS Hub 与跨 Pod 转发；`agent-rpc` 协议类型与内嵌 spec（C1 消费方，权威定义在 `agent-core/specs/agent-rpc/runner`） | 协议变更须与 C1 规范和黄金样本保持一致 |
 | [`control/identity/sso`](../control/identity/sso/) | 企业 OIDC 登录（授权码 + PKCE、跨 Pod 无状态 state、外部 ID Token 校验），签发 `tenant` JWT | 禁止在 state 中存放明文令牌；跨 Pod 部署必须共享 `StateSecret`（默认取 JWT secret） |
 | [`control/bot`](../control/bot/) | 岗位/记忆/技能/调度/市场与用量汇总 | 禁止反向依赖 `control/transport` |
 | [`control/devices`](../control/devices/) | 远程桌面接管租约协调（后续扩展设备表与 4 档授权） | 接管只能由远程桌面 `takeover.release` 交还 |
