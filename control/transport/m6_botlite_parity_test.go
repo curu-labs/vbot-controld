@@ -553,28 +553,29 @@ func TestM6_FeishuQRScanAndAwayMode(t *testing.T) {
 	feishuSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Path == "/oauth/v1/app/registration" {
-			var req struct {
-				Action string `json:"action"`
-			}
-			_ = json.NewDecoder(r.Body).Decode(&req)
-			if req.Action == "begin" {
+			_ = r.ParseForm()
+			action := r.FormValue("action")
+			if action == "begin" {
+				if r.FormValue("archetype") != "PersonalAgent" || r.FormValue("auth_method") != "client_secret" {
+					http.Error(w, "missing form registration params", http.StatusBadRequest)
+					return
+				}
 				_ = json.NewEncoder(w).Encode(map[string]any{
-					"device_code": "fs_dev_123",
-					"qr_url":      "https://accounts.feishu.cn/qr/mock123",
-					"expires_in":  120,
-					"interval":    1,
+					"device_code":               "fs_dev_123",
+					"verification_uri_complete": "https://open.feishu.cn/page/launcher?user_code=MOCK-1234",
+					"expires_in":                120,
+					"interval":                  1,
 				})
 				return
 			}
 			if scanPolls.Add(1) == 1 {
-				_ = json.NewEncoder(w).Encode(map[string]any{"status": "pending"})
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": "authorization_pending"})
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"status":        "connected",
 				"client_id":     "cli_scan_auto_888",
 				"client_secret": "sec_scan_auto_999",
-				"open_id":       "ou_alice_feishu",
+				"user_info":     map[string]any{"open_id": "ou_alice_feishu", "tenant_brand": "feishu"},
 				"api_base_url":  feishuSrvURL,
 			})
 			return

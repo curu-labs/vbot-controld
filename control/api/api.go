@@ -359,17 +359,27 @@ type QuestionSpec struct {
 }
 
 type ActionPreview struct {
-	Kind           string         `json:"kind,omitempty"` // mcp_call | app_connect | web_search | device_call | questions | takeover
-	ServerName     string         `json:"server_name,omitempty"`
-	ToolName       string         `json:"tool_name,omitempty"`
-	Description    string         `json:"description,omitempty"`
-	AppID          string         `json:"app_id,omitempty"`
-	DeviceRunnerID string         `json:"device_runner_id,omitempty"`
-	CanRemember    *bool          `json:"can_remember,omitempty"`
-	DeviceRevision string         `json:"device_revision,omitempty"`
-	DeviceName     string         `json:"device_name,omitempty"`
-	Questions      []QuestionSpec `json:"questions,omitempty"`
-	TargetURL      string         `json:"target_url,omitempty"`
+	Kind            string         `json:"kind,omitempty"` // mcp_call | app_connect | app_grant | feishu_connect | feishu_pair | schedule_create | schedule_update | schedule_delete | skill_save | skill_delete | web_search | device_call | questions | takeover
+	ServerName      string         `json:"server_name,omitempty"`
+	ToolName        string         `json:"tool_name,omitempty"`
+	Description     string         `json:"description,omitempty"`
+	AppID           string         `json:"app_id,omitempty"`
+	Slug            string         `json:"slug,omitempty"`
+	Title           string         `json:"title,omitempty"`
+	AuthType        string         `json:"auth_type,omitempty"`
+	EndpointURL     string         `json:"endpoint_url,omitempty"`
+	TokenHint       string         `json:"token_hint,omitempty"`
+	NeedsUserClient bool           `json:"needs_user_client,omitempty"`
+	BotID           string         `json:"bot_id,omitempty"`
+	Code            string         `json:"code,omitempty"`
+	Instruction     string         `json:"instruction,omitempty"`
+	ExpiresInMin    int            `json:"expires_in_min,omitempty"`
+	DeviceRunnerID  string         `json:"device_runner_id,omitempty"`
+	CanRemember     *bool          `json:"can_remember,omitempty"`
+	DeviceRevision  string         `json:"device_revision,omitempty"`
+	DeviceName      string         `json:"device_name,omitempty"`
+	Questions       []QuestionSpec `json:"questions,omitempty"`
+	TargetURL       string         `json:"target_url,omitempty"`
 }
 
 type QueuedInboxView struct {

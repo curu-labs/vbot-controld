@@ -7,7 +7,6 @@ package channel
 //   and invokes `onConnected` so any parked `request_feishu_connect` gate resumes automatically without exposing secrets to LLM.
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -17,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -24,7 +24,10 @@ import (
 	"github.com/curu-labs/vbot-controld/tenant"
 )
 
-const defaultFeishuRegistrationURL = "https://open.feishu.cn/oauth/v1/app/registration"
+const (
+	defaultFeishuRegistrationURL = "https://accounts.feishu.cn/oauth/v1/app/registration"
+	larkAPIBaseURL               = "https://open.larksuite.com"
+)
 
 type FeishuQRScanStatus struct {
 	Status      string `json:"status"` // none | pending | connected | denied | expired | error
@@ -100,6 +103,126 @@ func (b *FeishuBridge) ClearAwayIfActive(ctx context.Context, caller tenant.Prin
 	return true
 }
 
+// SavePushPolicy updates a user's Feishu push toggle (`push_enabled`) and timeout delay (`push_delay_sec`).
+func (b *FeishuBridge) SavePushPolicy(ctx context.Context, caller tenant.Principal, enabled *bool, delaySec *int) (FeishuConfig, error) {
+	cur, err := b.GetConfig(ctx, caller)
+	if err != nil {
+		return FeishuConfig{}, err
+	}
+	nextEnabled := cur.PushEnabled
+	if enabled != nil {
+		nextEnabled = *enabled
+	}
+	nextDelay := cur.PushDelaySec
+	if delaySec != nil {
+		if *delaySec < 0 || *delaySec > MaxFeishuPushDelaySec {
+			return FeishuConfig{}, fmt.Errorf("push_delay_sec must be between 0 and %d", MaxFeishuPushDelaySec)
+		}
+		nextDelay = *delaySec
+	}
+	enabledInt := 0
+	if nextEnabled {
+		enabledInt = 1
+	}
+	nowMs := time.Now().UnixMilli()
+	res, err := b.db.ExecContext(
+		ctx,
+		b.rebind(`UPDATE feishu_configs SET push_enabled = ?, push_delay_sec = ?, updated_at_ms = ? WHERE org_id = ? AND user_id = ?`),
+		enabledInt, nextDelay, nowMs, caller.OrgID, caller.UserID,
+	)
+	if err != nil {
+		return FeishuConfig{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		_, err = b.db.ExecContext(
+			ctx,
+			b.rebind(`INSERT INTO feishu_configs (org_id, user_id, app_id, push_enabled, push_delay_sec, updated_at_ms) VALUES (?, ?, '', ?, ?, ?)`),
+			caller.OrgID, caller.UserID, enabledInt, nextDelay, nowMs,
+		)
+		if err != nil {
+			return FeishuConfig{}, err
+		}
+	}
+	return b.GetConfig(ctx, caller)
+}
+
+// ListPushEnabledConfigs returns all bound, secret-configured Feishu accounts with push enabled.
+func (b *FeishuBridge) ListPushEnabledConfigs(ctx context.Context) ([]FeishuConfig, error) {
+	rows, err := b.db.QueryContext(
+		ctx,
+		`SELECT org_id, user_id, app_id, app_secret_cipher, secret_mask, verification_token, api_base_url, bound_open_id, away_mode, push_enabled, push_delay_sec, updated_at_ms
+		 FROM feishu_configs
+		 WHERE push_enabled = 1 AND bound_open_id <> '' AND app_secret_cipher <> ''`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []FeishuConfig
+	for rows.Next() {
+		var cfg FeishuConfig
+		var awayInt, pushEnabledInt int
+		if err := rows.Scan(
+			&cfg.OrgID, &cfg.UserID, &cfg.AppID, &cfg.appSecretCipher, &cfg.SecretMask,
+			&cfg.VerificationToken, &cfg.APIBaseURL, &cfg.BoundOpenID,
+			&awayInt, &pushEnabledInt, &cfg.PushDelaySec, &cfg.UpdatedAtMs,
+		); err != nil {
+			return nil, err
+		}
+		cfg.HasSecret = cfg.appSecretCipher != ""
+		cfg.Away = awayInt != 0
+		cfg.PushEnabled = pushEnabledInt != 0
+		if cfg.PushDelaySec < 0 {
+			cfg.PushDelaySec = 0
+		}
+		out = append(out, cfg)
+	}
+	return out, rows.Err()
+}
+
+// ClaimActionPush atomically reserves an action ID so only one pod or tick ever pushes it to Feishu.
+func (b *FeishuBridge) ClaimActionPush(ctx context.Context, caller tenant.Principal, sessionID, actionID string) bool {
+	if b == nil || strings.TrimSpace(actionID) == "" {
+		return false
+	}
+	res, err := b.db.ExecContext(
+		ctx,
+		b.rebind(`INSERT INTO feishu_approval_cards (approval_id, session_id, org_id, user_id, message_id, status, updated_at_ms)
+			VALUES (?, ?, ?, ?, '', 'claiming', ?)
+			ON CONFLICT (approval_id) DO NOTHING`),
+		strings.TrimSpace(actionID), sessionID, caller.OrgID, caller.UserID, time.Now().UnixMilli(),
+	)
+	if err != nil {
+		return false
+	}
+	n, _ := res.RowsAffected()
+	return n > 0
+}
+
+// MarkActionNotified updates a claimed Feishu notification record (e.g. for takeover text notices).
+func (b *FeishuBridge) MarkActionNotified(ctx context.Context, actionID, status string) {
+	if b == nil || strings.TrimSpace(actionID) == "" {
+		return
+	}
+	_, _ = b.db.ExecContext(
+		ctx,
+		b.rebind(`UPDATE feishu_approval_cards SET status = ?, updated_at_ms = ? WHERE approval_id = ?`),
+		status, time.Now().UnixMilli(), strings.TrimSpace(actionID),
+	)
+}
+
+// ReleaseActionPush releases an unfinished claim if the outbound Feishu call failed so a future tick can retry.
+func (b *FeishuBridge) ReleaseActionPush(ctx context.Context, actionID string) {
+	if b == nil || strings.TrimSpace(actionID) == "" {
+		return
+	}
+	_, _ = b.db.ExecContext(
+		ctx,
+		b.rebind(`DELETE FROM feishu_approval_cards WHERE approval_id = ? AND status = 'claiming'`),
+		strings.TrimSpace(actionID),
+	)
+}
+
 func (b *FeishuBridge) StartQRScan(ctx context.Context, caller tenant.Principal) (FeishuQRScanStatus, error) {
 	b.scan.mu.Lock()
 	regURL := b.scan.registrationURL
@@ -108,36 +231,56 @@ func (b *FeishuBridge) StartQRScan(ctx context.Context, caller tenant.Principal)
 		regURL = defaultFeishuRegistrationURL
 	}
 
-	beginBody, _ := json.Marshal(map[string]any{"action": "begin"})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, regURL, bytes.NewReader(beginBody))
+	form := url.Values{
+		"action":            {"begin"},
+		"archetype":         {"PersonalAgent"},
+		"auth_method":       {"client_secret"},
+		"request_user_info": {"open_id"},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, regURL, strings.NewReader(form.Encode()))
 	if err != nil {
 		return FeishuQRScanStatus{}, err
 	}
-	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	resp, err := b.httpClient.Do(req)
 	if err != nil {
 		return FeishuQRScanStatus{}, err
 	}
 	defer resp.Body.Close()
 
+	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, 128<<10))
+	if err != nil {
+		return FeishuQRScanStatus{}, err
+	}
 	var beginResp struct {
 		DeviceCode      string `json:"device_code"`
 		QRURL           string `json:"qr_url"`
 		VerificationURI string `json:"verification_uri_complete"`
 		ExpiresIn       int    `json:"expires_in"`
 		Interval        int    `json:"interval"`
-		Error           string `json:"error_description"`
+		ErrorCode       string `json:"error"`
+		ErrorDesc       string `json:"error_description"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 128<<10)).Decode(&beginResp); err != nil {
-		return FeishuQRScanStatus{}, err
+	if err := json.Unmarshal(rawBody, &beginResp); err != nil {
+		snippet := strings.TrimSpace(string(rawBody))
+		if len(snippet) > 200 {
+			snippet = snippet[:200]
+		}
+		if snippet != "" {
+			return FeishuQRScanStatus{}, fmt.Errorf("飞书扫码初始化失败 (HTTP %d): %s", resp.StatusCode, snippet)
+		}
+		return FeishuQRScanStatus{}, fmt.Errorf("飞书扫码初始化失败 (HTTP %d): %w", resp.StatusCode, err)
 	}
 	qr := strings.TrimSpace(beginResp.QRURL)
 	if qr == "" {
 		qr = strings.TrimSpace(beginResp.VerificationURI)
 	}
 	if beginResp.DeviceCode == "" || qr == "" {
-		if beginResp.Error != "" {
-			return FeishuQRScanStatus{}, errors.New(beginResp.Error)
+		if msg := strings.TrimSpace(beginResp.ErrorDesc); msg != "" {
+			return FeishuQRScanStatus{}, errors.New(msg)
+		}
+		if code := strings.TrimSpace(beginResp.ErrorCode); code != "" {
+			return FeishuQRScanStatus{}, fmt.Errorf("飞书扫码初始化失败: %s", code)
 		}
 		return FeishuQRScanStatus{}, fmt.Errorf("飞书扫码初始化失败 (HTTP %d)", resp.StatusCode)
 	}
@@ -238,28 +381,34 @@ func (b *FeishuBridge) pollQRScan(ctx context.Context, caller tenant.Principal, 
 			if !b.qrScanPendingForRun(ctx, caller, runID) {
 				return
 			}
-			pollBody, _ := json.Marshal(map[string]any{
-				"action":      "poll",
-				"device_code": deviceCode,
-			})
-			req, err := http.NewRequestWithContext(ctx, http.MethodPost, regURL, bytes.NewReader(pollBody))
+			pollForm := url.Values{
+				"action":      {"poll"},
+				"device_code": {deviceCode},
+			}
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, regURL, strings.NewReader(pollForm.Encode()))
 			if err != nil {
 				continue
 			}
-			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 			resp, err := b.httpClient.Do(req)
 			if err != nil {
 				continue
 			}
 			var pr struct {
-				Status     string `json:"status"` // pending | connected | denied | expired
-				ClientID   string `json:"client_id"`
-				AppID      string `json:"app_id"`
-				AppSecret  string `json:"client_secret"`
-				SecretAlt  string `json:"app_secret"`
-				OpenID     string `json:"open_id"`
-				APIBaseURL string `json:"api_base_url"`
-				Error      string `json:"error"`
+				Status      string `json:"status"` // pending | connected | denied | expired
+				ClientID    string `json:"client_id"`
+				AppID       string `json:"app_id"`
+				AppSecret   string `json:"client_secret"`
+				SecretAlt   string `json:"app_secret"`
+				OpenID      string `json:"open_id"`
+				APIBaseURL  string `json:"api_base_url"`
+				TenantBrand string `json:"tenant_brand"`
+				UserInfo    *struct {
+					OpenID      string `json:"open_id"`
+					TenantBrand string `json:"tenant_brand"`
+				} `json:"user_info"`
+				Error     string `json:"error"`
+				ErrorDesc string `json:"error_description"`
 			}
 			_ = json.NewDecoder(io.LimitReader(resp.Body, 128<<10)).Decode(&pr)
 			resp.Body.Close()
@@ -272,6 +421,20 @@ func (b *FeishuBridge) pollQRScan(ctx context.Context, caller tenant.Principal, 
 			if secret == "" {
 				secret = strings.TrimSpace(pr.AppSecret)
 			}
+			openID := strings.TrimSpace(pr.OpenID)
+			if openID == "" && pr.UserInfo != nil {
+				openID = strings.TrimSpace(pr.UserInfo.OpenID)
+			}
+			apiBase := strings.TrimSpace(pr.APIBaseURL)
+			if apiBase == "" {
+				brand := strings.ToLower(strings.TrimSpace(pr.TenantBrand))
+				if brand == "" && pr.UserInfo != nil {
+					brand = strings.ToLower(strings.TrimSpace(pr.UserInfo.TenantBrand))
+				}
+				if brand == "lark" {
+					apiBase = larkAPIBaseURL
+				}
+			}
 
 			switch {
 			case appID != "" && secret != "":
@@ -282,9 +445,8 @@ func (b *FeishuBridge) pollQRScan(ctx context.Context, caller tenant.Principal, 
 				_, serr := b.SaveConfig(bg, caller, SaveFeishuConfigInput{
 					AppID:      appID,
 					AppSecret:  &secret,
-					APIBaseURL: pr.APIBaseURL,
+					APIBaseURL: apiBase,
 				})
-				openID := strings.TrimSpace(pr.OpenID)
 				if serr == nil && openID != "" {
 					_, _ = b.db.ExecContext(
 						bg,
@@ -306,11 +468,21 @@ func (b *FeishuBridge) pollQRScan(ctx context.Context, caller tenant.Principal, 
 					}
 				}
 				return
+			case pr.Error == "slow_down":
+				interval += 5 * time.Second
+				ticker.Reset(interval)
 			case pr.Status == "denied" || pr.Error == "access_denied":
 				b.updateQRScanStatus(context.Background(), caller, runID, "denied", "", "", "用户在飞书端取消了扫码授权")
 				return
 			case pr.Status == "expired" || pr.Error == "expired_token":
 				b.updateQRScanStatus(context.Background(), caller, runID, "expired", "", "", "二维码已过期")
+				return
+			case pr.Error != "" && pr.Error != "authorization_pending":
+				msg := strings.TrimSpace(pr.ErrorDesc)
+				if msg == "" {
+					msg = pr.Error
+				}
+				b.updateQRScanStatus(context.Background(), caller, runID, "error", "", "", msg)
 				return
 			}
 		}

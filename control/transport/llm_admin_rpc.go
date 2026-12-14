@@ -17,6 +17,9 @@ import (
 )
 
 func (cp *ControlPlane) isAdminPrincipal(ctx context.Context, caller tenant.Principal) bool {
+	if fixed := strings.TrimSpace(cp.SingleOrgID); fixed != "" && caller.OrgID != fixed {
+		return false
+	}
 	for _, entry := range cp.AdminUsers {
 		t := strings.TrimSpace(entry)
 		if t != "" && (strings.EqualFold(t, caller.UserID) || strings.EqualFold(t, caller.Email)) {
@@ -31,7 +34,7 @@ func (cp *ControlPlane) isAdminPrincipal(ctx context.Context, caller tenant.Prin
 			}
 		}
 	}
-	if caller.UserID == "admin_root" && (cp.OIDC == nil || caller.OrgID == cp.defaultLocalOrg()) {
+	if caller.UserID == "admin_root" && cp.OIDC == nil && strings.TrimSpace(cp.SingleOrgID) == "" {
 		return true
 	}
 	if local := cp.ensureLocalAuthStore(); local != nil && local.IsUserAdmin(ctx, caller) {
@@ -123,7 +126,7 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 		if local == nil {
 			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "localauth store unavailable"}, true
 		}
-		users, err := local.ListTenantUsersAdmin(ctx)
+		users, err := local.ListUsersForOrgAdmin(ctx, caller.OrgID)
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}
@@ -197,9 +200,10 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "invalid params"}, true
 		}
 		org := strings.TrimSpace(p.OrgID)
-		if org == "" {
-			org = caller.OrgID
+		if org != "" && org != caller.OrgID {
+			return nil, &protocol.RpcError{Code: CodeForbidden, Message: "cross-org admin action denied"}, true
 		}
+		org = caller.OrgID
 		if org == "" {
 			org = cp.defaultLocalOrg()
 		}
@@ -226,9 +230,10 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 		if err := json.Unmarshal(params, &p); err != nil || p.UserID == "" {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "user_id is required"}, true
 		}
-		if p.OrgID == "" {
-			p.OrgID = caller.OrgID
+		if p.OrgID != "" && p.OrgID != caller.OrgID {
+			return nil, &protocol.RpcError{Code: CodeForbidden, Message: "cross-org admin action denied"}, true
 		}
+		p.OrgID = caller.OrgID
 		if p.Disabled != nil && *p.Disabled && p.OrgID == caller.OrgID && p.UserID == caller.UserID {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "不能禁用当前管理员自身账号"}, true
 		}
@@ -245,11 +250,41 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 				return nil, mapDomainError(err), true
 			}
 		}
-		if p.Disabled != nil && *p.Disabled && cp.Sandboxes != nil {
-			mid := providersvc.UserMachineID(tenant.Principal{OrgID: p.OrgID, UserID: p.UserID})
-			_ = cp.Sandboxes.Hibernate(ctx, mid)
+		if p.Disabled != nil && *p.Disabled {
+			if cp.Sandboxes != nil {
+				mid := providersvc.UserMachineID(tenant.Principal{OrgID: p.OrgID, UserID: p.UserID})
+				_ = cp.Sandboxes.Hibernate(ctx, mid)
+			}
+			if cp.Runners != nil {
+				cp.Runners.DisconnectUserRunners(p.OrgID, p.UserID)
+			}
 		}
 		return map[string]any{"ok": true}, nil, true
+
+	case "admin.users.revoke_sessions":
+		if local == nil {
+			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "localauth store unavailable"}, true
+		}
+		var p struct {
+			OrgID  string `json:"org_id"`
+			UserID string `json:"user_id"`
+		}
+		if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.UserID) == "" {
+			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "user_id is required"}, true
+		}
+		if p.OrgID != "" && p.OrgID != caller.OrgID {
+			return nil, &protocol.RpcError{Code: CodeForbidden, Message: "cross-org admin action denied"}, true
+		}
+		org := caller.OrgID
+		uid := strings.TrimSpace(p.UserID)
+		n, err := local.RevokeUserSessions(ctx, org, uid)
+		if err != nil {
+			return nil, mapDomainError(err), true
+		}
+		if cp.Runners != nil {
+			cp.Runners.DisconnectUserRunners(org, uid)
+		}
+		return map[string]any{"ok": true, "revoked_sessions": n}, nil, true
 
 	case "admin.users.delete":
 		if local == nil {
@@ -262,9 +297,10 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 		if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.UserID) == "" {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "user_id is required"}, true
 		}
-		if p.OrgID == "" {
-			p.OrgID = caller.OrgID
+		if p.OrgID != "" && p.OrgID != caller.OrgID {
+			return nil, &protocol.RpcError{Code: CodeForbidden, Message: "cross-org admin action denied"}, true
 		}
+		p.OrgID = caller.OrgID
 		target := tenant.Principal{OrgID: p.OrgID, UserID: strings.TrimSpace(p.UserID)}
 		if target.OrgID == caller.OrgID && target.UserID == caller.UserID {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "不能删除当前管理员自身账号"}, true
@@ -307,6 +343,10 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 		if err := json.Unmarshal(params, &p); err != nil {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: err.Error()}, true
 		}
+		if p.OrgID != "" && p.OrgID != caller.OrgID {
+			return nil, &protocol.RpcError{Code: CodeForbidden, Message: "cross-org admin action denied"}, true
+		}
+		p.OrgID = caller.OrgID
 		mid := strings.TrimSpace(p.MachineID)
 		if mid == "" && p.UserID != "" {
 			org := p.OrgID

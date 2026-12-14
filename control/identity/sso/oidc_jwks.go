@@ -23,21 +23,31 @@ import (
 	"time"
 )
 
-// VerifyExternalIDToken validates an OIDC ID token (RS*/PS*/ES* against JWKS, or HS* with ClientSecret)
-// and issues a signed VBot session JWT.
-func (p *OIDCProvider) VerifyExternalIDToken(ctx context.Context, rawIDToken string) (tenant.Principal, string, error) {
+// AuthenticateExternalIDToken validates an external OIDC ID token and returns
+// its normalized ExternalIdentity without minting a session token yet.
+func (p *OIDCProvider) AuthenticateExternalIDToken(ctx context.Context, rawIDToken string) (ExternalIdentity, error) {
 	if !p.Enabled() {
-		return tenant.Principal{}, "", errors.New("OIDC SSO is not configured")
+		return ExternalIdentity{}, errors.New("OIDC SSO is not configured")
 	}
 	doc, err := p.ensureDiscovery(ctx)
 	if err != nil {
-		return tenant.Principal{}, "", err
+		return ExternalIdentity{}, err
 	}
 	claims, err := p.verifyIDTokenClaims(ctx, doc, rawIDToken)
 	if err != nil {
+		return ExternalIdentity{}, err
+	}
+	return p.extractExternalIdentity(claims)
+}
+
+// VerifyExternalIDToken validates an OIDC ID token (RS*/PS*/ES* against JWKS, or HS* with ClientSecret)
+// and issues a signed VBot session JWT.
+func (p *OIDCProvider) VerifyExternalIDToken(ctx context.Context, rawIDToken string) (tenant.Principal, string, error) {
+	id, err := p.AuthenticateExternalIDToken(ctx, rawIDToken)
+	if err != nil {
 		return tenant.Principal{}, "", err
 	}
-	return p.mintPrincipalAndToken(claims)
+	return p.mintPrincipalFromIdentity(id)
 }
 
 func (p *OIDCProvider) verifyIDTokenClaims(ctx context.Context, doc oidcDiscoveryDoc, rawIDToken string) (map[string]any, error) {
@@ -92,7 +102,7 @@ func (p *OIDCProvider) verifyIDTokenClaims(ctx context.Context, doc oidcDiscover
 			}
 		}
 	}
-	if !audienceMatches(claims["aud"], p.cfg.ClientID) {
+	if !p.cfg.SkipAudienceCheck && !audienceMatches(claims["aud"], p.cfg.ClientID) {
 		return nil, fmt.Errorf("%w: audience mismatch", tenant.ErrUnauthorized)
 	}
 	expUnix, hasExp := extractUnixTimestamp(claims["exp"])
@@ -199,30 +209,80 @@ func classifyJWSAlgorithm(alg string) (crypto.Hash, string, int, error) {
 	}
 }
 
-func (p *OIDCProvider) mintPrincipalAndToken(claims map[string]any) (tenant.Principal, string, error) {
-	orgKeys := []string{"org_id", "tenant_id", "hd"}
-	if customOrg := strings.TrimSpace(p.cfg.OrgClaim); customOrg != "" {
-		orgKeys = append([]string{customOrg}, orgKeys...)
+func (p *OIDCProvider) providerKey() string {
+	if iss := strings.TrimRight(strings.TrimSpace(p.cfg.IssuerURL), "/"); iss != "" {
+		return "oidc:" + strings.ToLower(iss)
 	}
-	orgID := firstStringClaim(claims, orgKeys...)
-	if orgID == "" {
-		orgID = p.cfg.DefaultOrgID
+	if auth := strings.TrimRight(strings.TrimSpace(p.cfg.AuthEndpoint), "/"); auth != "" {
+		return "oidc:" + strings.ToLower(auth)
+	}
+	return "oidc"
+}
+
+func (p *OIDCProvider) extractExternalIdentity(claims map[string]any) (ExternalIdentity, error) {
+	var orgID string
+	deptKeys := []string{"department", "dept_name", "dept", "dept_id"}
+	if customDept := strings.TrimSpace(p.cfg.DeptClaim); customDept != "" {
+		deptKeys = append([]string{customDept}, deptKeys...)
 	}
 
-	userKeys := []string{"preferred_username", "email", "sub", "username", "login", "id", "uid"}
+	if fixed := strings.TrimSpace(p.cfg.FixedOrgID); fixed != "" {
+		// Enterprise single-org deployment: OrgID is locked to the enterprise
+		// constant; any OrgClaim/DeptClaim is recorded as Department attribute.
+		orgID = fixed
+		if customOrg := strings.TrimSpace(p.cfg.OrgClaim); customOrg != "" {
+			deptKeys = append([]string{customOrg}, deptKeys...)
+		}
+	} else {
+		orgKeys := []string{"org_id", "tenant_id", "hd"}
+		if customOrg := strings.TrimSpace(p.cfg.OrgClaim); customOrg != "" {
+			orgKeys = append([]string{customOrg}, orgKeys...)
+		}
+		orgID = firstStringClaim(claims, orgKeys...)
+		if orgID == "" {
+			orgID = p.cfg.DefaultOrgID
+		}
+	}
+
+	userKeys := []string{"preferred_username", "email", "sub", "username", "login", "id", "uid", "userId", "user_id"}
 	if customUser := strings.TrimSpace(p.cfg.UserClaim); customUser != "" {
 		userKeys = append([]string{customUser}, userKeys...)
 	}
-	userID := firstStringClaim(claims, userKeys...)
-	if userID == "" {
-		return tenant.Principal{}, "", fmt.Errorf("%w: OIDC claims contain no user identifier", tenant.ErrUnauthorized)
+	preferredUserID := firstStringClaim(claims, userKeys...)
+	if preferredUserID == "" {
+		return ExternalIdentity{}, fmt.Errorf("%w: OIDC claims contain no user identifier", tenant.ErrUnauthorized)
 	}
 
+	// Immutable subject prioritizes explicit UserClaim (e.g. emp_id) or standard
+	// OIDC `sub` so changing email/display_name never splits user identity.
+	subKeys := []string{"sub", "uid", "id", "userId", "user_id", "preferred_username", "email"}
+	if customUser := strings.TrimSpace(p.cfg.UserClaim); customUser != "" {
+		subKeys = append([]string{customUser}, subKeys...)
+	}
+	subject := firstStringClaim(claims, subKeys...)
+	if subject == "" {
+		subject = preferredUserID
+	}
+
+	return ExternalIdentity{
+		Provider:        p.providerKey(),
+		Subject:         subject,
+		OrgID:           sanitizeSlug(orgID),
+		PreferredUserID: preferredUserID,
+		Username:        firstStringClaim(claims, "preferred_username", "username", "login", "emp_id", "email", "sub"),
+		Email:           firstStringClaim(claims, "email", "mail"),
+		DisplayName:     firstStringClaim(claims, "name", "display_name", "displayName", "nickname", "preferred_username"),
+		Department:      firstStringClaim(claims, deptKeys...),
+	}, nil
+}
+
+func (p *OIDCProvider) mintPrincipalFromIdentity(id ExternalIdentity) (tenant.Principal, string, error) {
 	prin := tenant.Principal{
-		OrgID:       sanitizeSlug(orgID),
-		UserID:      userID,
-		Email:       firstStringClaim(claims, "email"),
-		DisplayName: firstStringClaim(claims, "name", "display_name", "nickname", "preferred_username"),
+		OrgID:       id.OrgID,
+		UserID:      id.PreferredUserID,
+		Email:       id.Email,
+		DisplayName: id.DisplayName,
+		Department:  id.Department,
 		ExpUnix:     time.Now().Add(p.cfg.SessionTTL).Unix(),
 	}
 
@@ -451,9 +511,31 @@ func extractUnixTimestamp(raw any) (int64, bool) {
 	return 0, false
 }
 
+func lookupClaimValue(claims map[string]any, key string) (any, bool) {
+	if raw, ok := claims[key]; ok && raw != nil {
+		return raw, true
+	}
+	if !strings.Contains(key, ".") {
+		return nil, false
+	}
+	var cur any = claims
+	for _, seg := range strings.Split(key, ".") {
+		m, ok := cur.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		next, exists := m[seg]
+		if !exists || next == nil {
+			return nil, false
+		}
+		cur = next
+	}
+	return cur, true
+}
+
 func firstStringClaim(claims map[string]any, keys ...string) string {
 	for _, k := range keys {
-		raw, exists := claims[k]
+		raw, exists := lookupClaimValue(claims, k)
 		if !exists || raw == nil {
 			continue
 		}

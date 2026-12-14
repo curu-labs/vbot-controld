@@ -54,7 +54,10 @@ func main() {
 	baseURL := flag.String("llm-base-url", "", "LLM gateway base URL")
 	webDist := flag.String("web-dist", "", "Optional Web Bot static dist directory to serve at /")
 
-	// Enterprise OIDC / SSO flags
+	// Enterprise Single-Org Identity & OIDC / IAM flags
+	enterpriseOrgID := flag.String("org-id", "", "Fixed single-enterprise organization ID for private deployment (env VBOT_ORG_ID, default: default)")
+	accessTokenTTL := flag.Duration("access-token-ttl", 24*time.Hour, "Access JWT lifetime (env VBOT_ACCESS_TOKEN_TTL)")
+	refreshTokenTTL := flag.Duration("refresh-token-ttl", 30*24*time.Hour, "Revocable refresh session lifetime (env VBOT_REFRESH_TOKEN_TTL)")
 	oidcIssuer := flag.String("oidc-issuer", "", "Enterprise OIDC Issuer URL")
 	oidcClientID := flag.String("oidc-client-id", "", "Enterprise OIDC Client ID")
 	oidcClientSecret := flag.String("oidc-client-secret", "", "Enterprise OIDC Client Secret")
@@ -66,11 +69,14 @@ func main() {
 	oidcJWKSURL := flag.String("oidc-jwks-url", "", "Optional explicit OIDC JWKS endpoint")
 	oidcScopes := flag.String("oidc-scopes", "", "Comma- or space-separated OIDC scopes (default: openid,profile,email)")
 	oidcTokenAuth := flag.String("oidc-token-auth-method", "", "Token client auth method: auto | basic | post | none")
-	oidcDefaultOrg := flag.String("oidc-default-org", "", "Fallback organization ID when OIDC claims omit org_id/tenant_id")
-	oidcUserClaim := flag.String("oidc-user-claim", "", "Optional priority claim key for UserID (e.g. emp_id, uid, email, sub)")
-	oidcOrgClaim := flag.String("oidc-org-claim", "", "Optional priority claim key for OrgID (e.g. dept_id, tenant_id)")
+	oidcTokenBodyFormat := flag.String("oidc-token-body-format", "", "Token endpoint request body format: form | json")
+	oidcDefaultOrg := flag.String("oidc-default-org", "", "Legacy alias for -org-id in single-enterprise deployments")
+	oidcUserClaim := flag.String("oidc-user-claim", "", "Optional priority claim key for UserID (supports dotted paths e.g. emp_id, data.empNo)")
+	oidcOrgClaim := flag.String("oidc-org-claim", "", "Legacy org claim key (stored as department attribute in single-enterprise mode)")
+	oidcDeptClaim := flag.String("oidc-dept-claim", "", "Optional priority claim key for user department attribute (e.g. dept_id, department)")
 	oidcDisablePKCE := flag.Bool("oidc-disable-pkce", false, "Disable PKCE code_challenge for legacy OIDC/OAuth2 providers")
 	oidcSkipIssuerCheck := flag.Bool("oidc-skip-issuer-check", false, "Skip strict iss claim matching for split-horizon internal/external IdP URLs")
+	oidcSkipAudCheck := flag.Bool("oidc-skip-aud-check", false, "Skip strict aud==client_id check for internal IAM ID tokens")
 	oidcCACert := flag.String("oidc-ca-cert", "", "Optional PEM CA certificate path for internal enterprise OIDC TLS")
 	oidcInsecureTLS := flag.Bool("oidc-insecure-skip-verify", false, "Skip TLS certificate verification for internal OIDC endpoints (dev/testing only)")
 	allowedOriginsFlag := flag.String("allowed-origins", "", "Comma-separated allowed return origins for /auth/login redirects")
@@ -183,6 +189,9 @@ func main() {
 	providerChosen := explicit["provider"] || strings.TrimSpace(getenv("VBOT_LLM_PROVIDER")) != ""
 	applyEnvString("provider", providerKind, "VBOT_LLM_PROVIDER")
 	applyEnvString("web-dist", webDist, "VBOT_WEB_DIST", "VCODER_WEB_DIST")
+	applyEnvString("org-id", enterpriseOrgID, "VBOT_ORG_ID", "VBOT_OIDC_DEFAULT_ORG", "VCODER_OIDC_DEFAULT_ORG", "OIDC_DEFAULT_ORG")
+	applyEnvDuration("access-token-ttl", accessTokenTTL, "VBOT_ACCESS_TOKEN_TTL")
+	applyEnvDuration("refresh-token-ttl", refreshTokenTTL, "VBOT_REFRESH_TOKEN_TTL")
 	applyEnvString("oidc-issuer", oidcIssuer, "VBOT_OIDC_ISSUER", "VCODER_OIDC_ISSUER", "OIDC_ISSUER", "OIDC_ISSUER_URL")
 	applyEnvString("oidc-client-id", oidcClientID, "VBOT_OIDC_CLIENT_ID", "VCODER_OIDC_CLIENT_ID", "OIDC_CLIENT_ID")
 	applyEnvString("oidc-client-secret", oidcClientSecret, "VBOT_OIDC_CLIENT_SECRET", "VCODER_OIDC_CLIENT_SECRET", "OIDC_CLIENT_SECRET")
@@ -194,11 +203,14 @@ func main() {
 	applyEnvString("oidc-jwks-url", oidcJWKSURL, "VBOT_OIDC_JWKS_URL", "VCODER_OIDC_JWKS_URL", "OIDC_JWKS_URL")
 	applyEnvString("oidc-scopes", oidcScopes, "VBOT_OIDC_SCOPES", "VCODER_OIDC_SCOPES", "OIDC_SCOPES")
 	applyEnvString("oidc-token-auth-method", oidcTokenAuth, "VBOT_OIDC_TOKEN_AUTH_METHOD", "VCODER_OIDC_TOKEN_AUTH_METHOD", "OIDC_TOKEN_AUTH_METHOD")
+	applyEnvString("oidc-token-body-format", oidcTokenBodyFormat, "VBOT_OIDC_TOKEN_BODY_FORMAT", "VCODER_OIDC_TOKEN_BODY_FORMAT", "OIDC_TOKEN_BODY_FORMAT")
 	applyEnvString("oidc-default-org", oidcDefaultOrg, "VBOT_OIDC_DEFAULT_ORG", "VCODER_OIDC_DEFAULT_ORG", "OIDC_DEFAULT_ORG")
 	applyEnvString("oidc-user-claim", oidcUserClaim, "VBOT_OIDC_USER_CLAIM", "VCODER_OIDC_USER_CLAIM", "OIDC_USER_CLAIM")
 	applyEnvString("oidc-org-claim", oidcOrgClaim, "VBOT_OIDC_ORG_CLAIM", "VCODER_OIDC_ORG_CLAIM", "OIDC_ORG_CLAIM")
+	applyEnvString("oidc-dept-claim", oidcDeptClaim, "VBOT_OIDC_DEPT_CLAIM", "VCODER_OIDC_DEPT_CLAIM", "OIDC_DEPT_CLAIM")
 	applyEnvBool("oidc-disable-pkce", oidcDisablePKCE, "VBOT_OIDC_DISABLE_PKCE", "VCODER_OIDC_DISABLE_PKCE", "OIDC_DISABLE_PKCE")
 	applyEnvBool("oidc-skip-issuer-check", oidcSkipIssuerCheck, "VBOT_OIDC_SKIP_ISSUER_CHECK", "VCODER_OIDC_SKIP_ISSUER_CHECK", "OIDC_SKIP_ISSUER_CHECK")
+	applyEnvBool("oidc-skip-aud-check", oidcSkipAudCheck, "VBOT_OIDC_SKIP_AUD_CHECK", "VCODER_OIDC_SKIP_AUD_CHECK", "OIDC_SKIP_AUD_CHECK")
 	applyEnvString("oidc-ca-cert", oidcCACert, "VBOT_OIDC_CA_CERT", "VCODER_OIDC_CA_CERT", "OIDC_CA_CERT")
 	applyEnvBool("oidc-insecure-skip-verify", oidcInsecureTLS, "VBOT_OIDC_INSECURE_SKIP_VERIFY", "VCODER_OIDC_INSECURE_SKIP_VERIFY", "OIDC_INSECURE_SKIP_VERIFY")
 	applyEnvString("allowed-origins", allowedOriginsFlag, "VBOT_ALLOWED_ORIGINS", "VCODER_ALLOWED_ORIGINS")
@@ -329,6 +341,14 @@ func main() {
 		}
 	}
 
+	resolvedOrgID := strings.TrimSpace(*enterpriseOrgID)
+	if resolvedOrgID == "" {
+		resolvedOrgID = strings.TrimSpace(*oidcDefaultOrg)
+	}
+	if resolvedOrgID == "" {
+		resolvedOrgID = "default"
+	}
+
 	if err := checkSecrets(*jwtSecret, *vaultMasterKey, *oidcStateSecret, *oidcClientID != ""); err != nil {
 		log.Fatalf("[controld] %v", err)
 	}
@@ -354,16 +374,21 @@ func main() {
 			UserinfoEndpoint:   *oidcUserinfoURL,
 			JWKSURL:            *oidcJWKSURL,
 			TokenAuthMethod:    *oidcTokenAuth,
-			DefaultOrgID:       *oidcDefaultOrg,
+			TokenBodyFormat:    *oidcTokenBodyFormat,
+			FixedOrgID:         resolvedOrgID,
+			DefaultOrgID:       resolvedOrgID,
 			UserClaim:          *oidcUserClaim,
 			OrgClaim:           *oidcOrgClaim,
+			DeptClaim:          *oidcDeptClaim,
 			Scopes:             parsedScopes,
 			AllowedOrigins:     allowedOrigins,
 			DisablePKCE:        *oidcDisablePKCE,
 			SkipIssuerCheck:    *oidcSkipIssuerCheck,
+			SkipAudienceCheck:  *oidcSkipAudCheck,
 			CACertPath:         *oidcCACert,
 			InsecureSkipVerify: *oidcInsecureTLS,
 			StateSecret:        *oidcStateSecret,
+			SessionTTL:         *accessTokenTTL,
 		}, authn)
 		oidcProv.AttachSQLStore(rawDB, isPostgres)
 	}
@@ -433,10 +458,10 @@ func main() {
 	cp.TokenLimits.PerUser = *maxUserTPM
 	cp.OIDC = oidcProv
 	cp.DevSSO = *devSSO
-	cp.DefaultLocalOrg = strings.TrimSpace(*oidcDefaultOrg)
-	if cp.DefaultLocalOrg == "" {
-		cp.DefaultLocalOrg = "local"
-	}
+	cp.SingleOrgID = resolvedOrgID
+	cp.DefaultLocalOrg = resolvedOrgID
+	cp.AccessTokenTTL = *accessTokenTTL
+	cp.RefreshTokenTTL = *refreshTokenTTL
 	cp.AdminUsers = adminUsers
 	cp.AllowedOrigins = allowedOrigins
 	cp.Sandboxes = sandboxMgr

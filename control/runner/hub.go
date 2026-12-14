@@ -81,6 +81,7 @@ type Hub struct {
 
 	cloudOnline     func(orgID, userID, runnerID string)
 	registerDesktop func(context.Context, protocol.RunnerRegisterParams) error
+	principalGuard  func(context.Context, tenant.Principal) error
 	mu              sync.Mutex
 	runners         map[string]*conn
 	waiters         map[string][]chan struct{}
@@ -98,6 +99,29 @@ func (h *Hub) SetDesktopRegistration(f func(context.Context, protocol.RunnerRegi
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.registerDesktop = f
+}
+
+// SetPrincipalGuard validates authenticated user principals on desktop runner
+// connections (e.g. rejecting disabled accounts or revoked login sessions).
+func (h *Hub) SetPrincipalGuard(f func(context.Context, tenant.Principal) error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.principalGuard = f
+}
+
+// DisconnectUserRunners closes any runner connections currently owned by `(orgID, userID)`.
+func (h *Hub) DisconnectUserRunners(orgID, userID string) {
+	h.mu.Lock()
+	var victims []*protocol.Peer
+	for _, c := range h.runners {
+		if c.reg.OrgID == orgID && c.reg.OwnerUserID == userID && c.peer != nil {
+			victims = append(victims, c.peer)
+		}
+	}
+	h.mu.Unlock()
+	for _, peer := range victims {
+		peer.Close()
+	}
 }
 
 // NewHub is a single-pod hub; a non-empty token is required from runners when

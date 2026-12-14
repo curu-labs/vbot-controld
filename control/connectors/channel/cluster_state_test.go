@@ -93,28 +93,24 @@ func TestMultiReplica_FeishuQRScanAcrossPods(t *testing.T) {
 	var ready atomic.Bool
 	mux := http.NewServeMux()
 	mux.HandleFunc("/oauth/v1/app/registration", func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			Action string `json:"action"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		switch body.Action {
+		_ = r.ParseForm()
+		switch r.FormValue("action") {
 		case "begin":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"device_code": "feishu_dev_1",
-				"qr_url":      "https://open.feishu.cn/qr/scan-1",
-				"expires_in":  300,
-				"interval":    1,
+				"device_code":               "feishu_dev_1",
+				"verification_uri_complete": "https://open.feishu.cn/qr/scan-1",
+				"expires_in":                300,
+				"interval":                  1,
 			})
 		case "poll":
 			if !ready.Load() {
-				_ = json.NewEncoder(w).Encode(map[string]string{"status": "pending"})
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "authorization_pending"})
 				return
 			}
-			_ = json.NewEncoder(w).Encode(map[string]string{
-				"status":        "connected",
-				"app_id":        "cli_qr_app",
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"client_id":     "cli_qr_app",
 				"client_secret": "cli_qr_secret",
-				"open_id":       "ou_qr_alice",
+				"user_info":     map[string]any{"open_id": "ou_qr_alice", "tenant_brand": "feishu"},
 			})
 		}
 	})
