@@ -32,7 +32,7 @@ func TestKubernetesSandboxPoolProvisionQuotaOwnershipAndIdleReap(t *testing.T) {
 	createdPods := make(map[string]map[string]any)
 
 	k8sMux := http.NewServeMux()
-	k8sMux.HandleFunc("/api/v1/namespaces/vcoder-sandboxes/pods", func(w http.ResponseWriter, r *http.Request) {
+	k8sMux.HandleFunc("/api/v1/namespaces/vbot-sandboxes/pods", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
@@ -55,7 +55,7 @@ func TestKubernetesSandboxPoolProvisionQuotaOwnershipAndIdleReap(t *testing.T) {
 		w.WriteHeader(http.StatusCreated)
 		_, _ = w.Write(raw)
 	})
-	k8sMux.HandleFunc("/api/v1/namespaces/vcoder-sandboxes/pods/", func(w http.ResponseWriter, r *http.Request) {
+	k8sMux.HandleFunc("/api/v1/namespaces/vbot-sandboxes/pods/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodDelete {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
@@ -71,7 +71,7 @@ func TestKubernetesSandboxPoolProvisionQuotaOwnershipAndIdleReap(t *testing.T) {
 
 	driver := kubernetes.NewDriver(kubernetes.Config{
 		APIServerURL:     "https://k8s.internal",
-		Namespace:        "vcoder-sandboxes",
+		Namespace:        "vbot-sandboxes",
 		BearerToken:      "sa-token-secret",
 		RuntimeClassName: "kata",
 		HTTPClient:       &http.Client{Transport: memRoundTripper{handler: k8sMux}},
@@ -79,7 +79,7 @@ func TestKubernetesSandboxPoolProvisionQuotaOwnershipAndIdleReap(t *testing.T) {
 
 	authn := tenant.NewAuthenticator("cluster-jwt-secret")
 	mgr := sandboxprovider.NewManager(driver, authn, nil, sandboxprovider.ManagerConfig{
-		ControlPlaneWSURL:   "ws://agent-cored.vcoder.svc:8787/ws/runner",
+		ControlPlaneWSURL:   "ws://vbot-controld.vbot-system.svc:8787/ws/runner",
 		MaxSandboxesPerUser: 2,
 		IdleTTL:             10 * time.Minute,
 	})
@@ -175,7 +175,7 @@ func TestKubernetesDriverPersistentOfficePVCHibernationAndEnvAlignment(t *testin
 	pvcs := make(map[string]map[string]any)
 
 	k8sMux := http.NewServeMux()
-	k8sMux.HandleFunc("/api/v1/namespaces/vcoder-sandboxes/persistentvolumeclaims", func(w http.ResponseWriter, r *http.Request) {
+	k8sMux.HandleFunc("/api/v1/namespaces/vbot-sandboxes/persistentvolumeclaims", func(w http.ResponseWriter, r *http.Request) {
 		var obj map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&obj)
 		name := obj["metadata"].(map[string]any)["name"].(string)
@@ -192,7 +192,7 @@ func TestKubernetesDriverPersistentOfficePVCHibernationAndEnvAlignment(t *testin
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(obj)
 	})
-	k8sMux.HandleFunc("/api/v1/namespaces/vcoder-sandboxes/pods", func(w http.ResponseWriter, r *http.Request) {
+	k8sMux.HandleFunc("/api/v1/namespaces/vbot-sandboxes/pods", func(w http.ResponseWriter, r *http.Request) {
 		var obj map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&obj)
 		name := obj["metadata"].(map[string]any)["name"].(string)
@@ -202,7 +202,7 @@ func TestKubernetesDriverPersistentOfficePVCHibernationAndEnvAlignment(t *testin
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(obj)
 	})
-	k8sMux.HandleFunc("/api/v1/namespaces/vcoder-sandboxes/pods/", func(w http.ResponseWriter, r *http.Request) {
+	k8sMux.HandleFunc("/api/v1/namespaces/vbot-sandboxes/pods/", func(w http.ResponseWriter, r *http.Request) {
 		parts := strings.Split(r.URL.Path, "/")
 		name := parts[len(parts)-1]
 		mu.Lock()
@@ -213,12 +213,12 @@ func TestKubernetesDriverPersistentOfficePVCHibernationAndEnvAlignment(t *testin
 
 	driver := kubernetes.NewDriver(kubernetes.Config{
 		APIServerURL: "https://k8s.internal",
-		Namespace:    "vcoder-sandboxes",
+		Namespace:    "vbot-sandboxes",
 		BearerToken:  "sa-token",
 		HTTPClient:   &http.Client{Transport: memRoundTripper{handler: k8sMux}},
 	})
 	mgr := sandboxprovider.NewManager(driver, tenant.NewAuthenticator("jwt-sec"), nil, sandboxprovider.ManagerConfig{
-		ControlPlaneWSURL: "ws://agent-cored.vcoder-system.svc:8787/ws/runner",
+		ControlPlaneWSURL: "ws://vbot-controld.vbot-system.svc:8787/ws/runner",
 		IdleTTL:           10 * time.Minute,
 	})
 
@@ -236,6 +236,10 @@ func TestKubernetesDriverPersistentOfficePVCHibernationAndEnvAlignment(t *testin
 	mu.Unlock()
 	if !hasPVC || podObj == nil {
 		t.Fatalf("expected office PVC %s and pod %s to exist", pvcName, podName)
+	}
+	podLabels := podObj["metadata"].(map[string]any)["labels"].(map[string]any)
+	if podLabels["app.kubernetes.io/name"] != "vbot-sandbox-vm" || podLabels["app.kubernetes.io/managed-by"] != "vbot-controld" {
+		t.Fatalf("unexpected pod labels: %+v", podLabels)
 	}
 
 	// Verify `machine.Dockerfile`-compatible env vars (`VCODER_CONTROL_WS`, `VCODER_RUNNER_ID`, `VCODER_DEVICE_TOKEN`)

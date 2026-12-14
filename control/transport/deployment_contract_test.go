@@ -22,15 +22,15 @@ func TestCloudManifestProvidesRoutingAndRequiredPeerAuthentication(t *testing.T)
 	var deployment, service, policy string
 	for _, doc := range docs {
 		switch {
-		case strings.Contains(doc, "\nkind: Deployment\n"):
+		case strings.Contains(doc, "\nkind: Deployment\n") && strings.Contains(doc, "name: vbot-controld\n"):
 			deployment = doc
-		case strings.Contains(doc, "\nkind: Service\n"):
+		case strings.Contains(doc, "\nkind: Service\n") && strings.Contains(doc, "name: vbot-controld\n"):
 			service = doc
 		case strings.Contains(doc, "\nkind: NetworkPolicy\n"):
 			policy = doc
 		}
 	}
-	for _, required := range []string{"name: VCODER_INTERNAL_SECRET", "key: internal_secret"} {
+	for _, required := range []string{"name: VBOT_INTERNAL_SECRET", "key: internal_secret"} {
 		if !strings.Contains(deployment, required) {
 			t.Errorf("missing required peer authentication setting %q", required)
 		}
@@ -38,10 +38,13 @@ func TestCloudManifestProvidesRoutingAndRequiredPeerAuthentication(t *testing.T)
 	if strings.Contains(deployment, "key: internal_secret\n                  optional: true") {
 		t.Fatal("peer secret must not be optional")
 	}
-	for _, required := range []string{"name: agent-cored", "namespace: vcoder-system", "app.kubernetes.io/name: agent-cored", "port: 8787", "targetPort: 8787"} {
+	for _, required := range []string{"name: vbot-controld", "namespace: vbot-system", "app.kubernetes.io/name: vbot-controld", "port: 8787", "targetPort: 8787"} {
 		if !strings.Contains(service, required) {
 			t.Errorf("runner control-plane DNS target missing service contract %q", required)
 		}
+	}
+	if !strings.Contains(policy, "app.kubernetes.io/name: vbot-sandbox-vm") {
+		t.Fatal("sandbox NetworkPolicy must match vbot-sandbox-vm pod label")
 	}
 	dns := strings.Index(policy, "kubernetes.io/metadata.name: kube-system")
 	if dns < 0 {

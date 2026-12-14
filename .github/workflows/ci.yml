@@ -34,8 +34,8 @@ jobs:
           path: vbot-hub
 
       # The pure-Rust vbot-runner executor and Contract C1 (specs/agent-rpc/runner)
-      # live together in curu-labs/agent-core (slated for rename to vbot-runner),
-      # keeping dependencies strictly one-way (no cycle with vbot-app).
+      # live together in curu-labs/agent-core, keeping dependencies strictly one-way
+      # (no cycle with vbot-app).
       - name: Checkout agent-core (vbot-runner + C1 contract)
         uses: actions/checkout@v4
         with:
