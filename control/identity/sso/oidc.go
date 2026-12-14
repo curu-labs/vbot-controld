@@ -216,10 +216,6 @@ func (p *OIDCProvider) AttachSQLStore(db *sql.DB, postgres bool) {
 	if p == nil || db == nil {
 		return
 	}
-	_, _ = db.Exec(`CREATE TABLE IF NOT EXISTS oidc_consumed_states (
-		nonce TEXT PRIMARY KEY,
-		expires_at_ms BIGINT NOT NULL
-	)`)
 	p.dbMu.Lock()
 	p.db = db
 	p.dbPostgres = postgres

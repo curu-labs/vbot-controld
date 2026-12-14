@@ -107,7 +107,7 @@ func TestDecide(t *testing.T) {
 }
 
 func TestDecideReasons(t *testing.T) {
-	if got := Decide(bash("git push origin master"), Rules{ProtectedPushReason: "请用 swe_propose_pr"}); got.Reason != "请用 swe_propose_pr" {
+	if got := Decide(bash("git push origin master"), Rules{ProtectedPushReason: "请用 vcoder_task_dispatch"}); got.Reason != "请用 vcoder_task_dispatch" {
 		t.Fatalf("protected push reason: %q", got.Reason)
 	}
 	if got := Decide(service("app_connect", protocol.EffectExternal), Rules{}); !strings.Contains(got.Reason, "app_connect") {

@@ -209,7 +209,9 @@ func (c *OpCatalog) WireName(name, runnerProtocol string) string {
 // runners, which never advertised them — the capabilities of the operations
 // they ran under legacy names.
 func (c *OpCatalog) Capabilities(reported []string, runnerProtocol string) []string {
-	out := slices.Clone(reported)
+	out := slices.DeleteFunc(slices.Clone(reported), func(capability string) bool {
+		return capability == "worktree"
+	})
 	if atLeast(runnerProtocol, "1.1") {
 		return out
 	}
@@ -222,8 +224,8 @@ func (c *OpCatalog) Capabilities(reported []string, runnerProtocol string) []str
 }
 
 // Supports reports whether a runner with these capabilities can run name.
-// Names outside the catalogue are not the runner's concern.
+// Even if the shared executor advertises more operations, only C1 is routable.
 func (c *OpCatalog) Supports(name string, capabilities []string) bool {
 	o, ok := c.Lookup(name)
-	return !ok || slices.Contains(capabilities, o.Capability)
+	return ok && slices.Contains(capabilities, o.Capability)
 }

@@ -56,17 +56,12 @@ func (cp *ControlPlane) uploadFileToBotWorkspace(ctx context.Context, caller ten
 	if err != nil {
 		return "", err
 	}
-	runnerID := strings.TrimSpace(b.RunnerID)
-	if runnerID == "" {
-		runnerID, err = cp.resolveDefaultBotRunner(ctx, caller, "")
-		if err != nil || runnerID == "" {
-			return "", errors.New("当前同事尚未关联在线云电脑或本地 Runner")
-		}
+	runnerID, err := cp.resolveDefaultBotRunner(ctx, caller, b.RunnerID)
+	if err != nil {
+		return "", err
 	}
-	if cp.Sandboxes != nil && strings.HasPrefix(runnerID, "vm-") {
-		if _, _, werr := cp.Sandboxes.WakeIfStopped(ctx, runnerID); werr != nil {
-			return "", fmt.Errorf("唤醒云端电脑失败: %w", werr)
-		}
+	if runnerID == "" {
+		return "", errors.New("云电脑尚未连接")
 	}
 	exec := cp.resolveRunnerExecutor()
 	if exec == nil {
@@ -104,15 +99,13 @@ func (cp *ControlPlane) readDeliverableBytes(ctx context.Context, caller tenant.
 	if d.Kind != "file" {
 		return d, nil, "", errors.New("仅文件类交付物支持内容预览或下载")
 	}
-	if runnerID == "" {
-		runnerID, _ = cp.resolveDefaultBotRunner(ctx, caller, "")
-	}
-	if cp.Sandboxes != nil && strings.HasPrefix(runnerID, "vm-") {
-		_, _, _ = cp.Sandboxes.WakeIfStopped(ctx, runnerID)
+	runnerID, err = cp.resolveDefaultBotRunner(ctx, caller, runnerID)
+	if err != nil {
+		return d, nil, "", err
 	}
 	exec := cp.resolveRunnerExecutor()
 	if exec == nil || runnerID == "" {
-		return d, nil, "", errors.New("云端电脑或本地 Runner 当前不在线")
+		return d, nil, "", errors.New("云电脑当前不在线")
 	}
 	relTarget := strings.TrimPrefix(d.TargetRef, "/workspace/")
 	argsRaw, _ := json.Marshal(map[string]any{"file_path": relTarget})

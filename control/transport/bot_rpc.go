@@ -52,6 +52,7 @@ func (cp *ControlPlane) StartScheduler(ctx context.Context, interval time.Durati
 	if cp == nil || interval <= 0 || cp.Agent == nil {
 		return
 	}
+	go cp.runMemoryJobs(ctx, min(interval, time.Second))
 	go func() {
 		cp.TickScheduler(ctx, time.Now())
 		ticker := time.NewTicker(interval)
@@ -92,29 +93,53 @@ func (cp *ControlPlane) TickScheduler(ctx context.Context, now time.Time) int {
 
 // --- Client RPC handlers (`bot.*`, `user.facts.*`, `pending.list`, `machine.*`) ---
 
+// A managed employee always uses its owner's persistent machine. Without a
+// pool, an operator may supply an already registered cloud VM explicitly.
 func (cp *ControlPlane) resolveDefaultBotRunner(ctx context.Context, caller tenant.Principal, requested string) (string, error) {
-	req := strings.TrimSpace(requested)
-	if req != "" && req != "auto:machine" && req != "auto:vm" {
-		if err := cp.authorizeRunner(ctx, caller, req); err != nil {
-			return "", err
+	id := strings.TrimSpace(requested)
+	auto := id == "" || id == "auto:machine" || id == "auto:vm"
+	if cp.Sandboxes != nil {
+		cp.bindSandboxStore()
+		if !auto && id != sandboxprovider.UserMachineID(caller) {
+			return "", fmt.Errorf("%w: 仅可使用用户的持久云电脑", tenant.ErrForbidden)
 		}
-		return req, nil
+		inst, err := cp.Sandboxes.EnsureUserMachine(ctx, caller)
+		if err != nil {
+			return "", fmt.Errorf("云电脑暂不可用，请稍后重试: %w", err)
+		}
+		id = inst.SandboxID
+	} else if auto {
+		// A separately provisioned VM can connect later. Retain the stable
+		// target so the first message waits in the inbox while it is offline.
+		id = sandboxprovider.UserMachineID(caller)
+		if _, online := cp.Runners.RunnerInfo(ctx, id); !online {
+			return id, nil
+		}
+	}
+	if err := cp.checkCloudRunner(ctx, caller, id); err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
+func (cp *ControlPlane) checkCloudRunner(ctx context.Context, caller tenant.Principal, id string) error {
+	if err := cp.authorizeRunner(ctx, caller, id); err != nil {
+		return err
+	}
+	info, online := cp.Runners.RunnerInfo(ctx, id)
+	if online && !info.IsCloud() {
+		return fmt.Errorf("%w: 本机设备不能作为员工主电脑", tenant.ErrForbidden)
 	}
 	if cp.Sandboxes != nil {
-		inst, err := cp.Sandboxes.EnsureUserMachine(ctx, caller)
-		if err == nil {
-			return inst.SandboxID, nil
+		if id != sandboxprovider.UserMachineID(caller) {
+			return fmt.Errorf("%w: 员工需绑定用户的持久云电脑", tenant.ErrForbidden)
 		}
-		if req == "auto:machine" || req == "auto:vm" {
-			return "", err
-		}
+		return nil
 	}
-	if cp.Runners != nil {
-		if online := cp.Runners.ListRunners(ctx, caller); len(online) > 0 {
-			return online[0].RunnerID, nil
-		}
+	if !online {
+		return fmt.Errorf("%w: 无法确认云电脑身份，请检查云电脑连接", tenant.ErrForbidden)
 	}
-	return "", nil
+	return nil
 }
 
 func (cp *ControlPlane) createBotWithPrimarySession(ctx context.Context, caller tenant.Principal, in bot.CreateBotInput) (bot.Bot, error) {
@@ -133,7 +158,6 @@ func (cp *ControlPlane) createBotWithPrimarySession(ctx context.Context, caller 
 		OrgID:    caller.OrgID,
 		UserID:   caller.UserID,
 		RunnerID: runnerID,
-		Model:    in.Model,
 	})
 	if err != nil {
 		return bot.Bot{}, err
@@ -188,10 +212,12 @@ func (cp *ControlPlane) handleBotRPC(ctx context.Context, caller tenant.Principa
 				bootIn.Role = "chief"
 				bootIn.FirstSkill = "assistant-getting-started"
 			}
-			if seeded, serr := cp.createBotWithPrimarySession(ctx, caller, bootIn); serr == nil {
-				_, _, _ = cp.startBotOnboarding(ctx, caller, &seeded, true, false)
-				list = []bot.Bot{seeded}
+			seeded, serr := cp.createBotWithPrimarySession(ctx, caller, bootIn)
+			if serr != nil {
+				return nil, mapDomainError(serr), true
 			}
+			_, _, _ = cp.startBotOnboarding(ctx, caller, &seeded, true, false)
+			list = []bot.Bot{seeded}
 		}
 
 		// Live loop state, the last message to the user, and pending actions.
@@ -219,11 +245,9 @@ func (cp *ControlPlane) handleBotRPC(ctx context.Context, caller tenant.Principa
 		if err := json.Unmarshal(params, &in); err != nil {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: err.Error()}, true
 		}
-		model, rpcErr := cp.platformModel(ctx, caller, in.Model)
-		if rpcErr != nil {
-			return nil, rpcErr, true
+		if e := rejectBotModel(params); e != nil {
+			return nil, e, true
 		}
-		in.Model = model
 		created, err := cp.createBotWithPrimarySession(ctx, caller, in)
 		if err != nil {
 			return nil, mapDomainError(err), true
@@ -273,29 +297,25 @@ func (cp *ControlPlane) handleBotRPC(ctx context.Context, caller tenant.Principa
 		if err := json.Unmarshal(params, &in); err != nil || in.BotID == "" {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "invalid bot.update"}, true
 		}
-		if in.Model != nil {
-			model, rpcErr := cp.platformModel(ctx, caller, *in.Model)
-			if rpcErr != nil {
-				return nil, rpcErr, true
-			}
-			in.Model = &model
+		if e := rejectBotModel(params); e != nil {
+			return nil, e, true
 		}
-		if in.RunnerID != nil && *in.RunnerID != "" {
-			resolved, err := cp.resolveDefaultBotRunner(ctx, caller, *in.RunnerID)
+		if in.RunnerID != nil {
+			current, err := st.GetBot(ctx, caller, in.BotID)
 			if err != nil {
 				return nil, mapDomainError(err), true
 			}
-			in.RunnerID = &resolved
+			if *in.RunnerID != current.RunnerID || current.RunnerID == "" {
+				return nil, mapDomainError(fmt.Errorf("%w: 员工主电脑不可切换", tenant.ErrForbidden)), true
+			}
+			if err := cp.checkCloudRunner(ctx, caller, current.RunnerID); err != nil {
+				return nil, mapDomainError(err), true
+			}
+			in.RunnerID = nil
 		}
 		updated, err := st.UpdateBot(ctx, caller, in)
 		if err != nil {
 			return nil, mapDomainError(err), true
-		}
-		if in.Model != nil {
-			_ = cp.Agent.Store().SetModel(ctx, updated.SessionID, strings.TrimSpace(*in.Model))
-		}
-		if in.RunnerID != nil && updated.RunnerID != "" {
-			_ = cp.Agent.Store().SetRunner(ctx, updated.SessionID, updated.RunnerID)
 		}
 		return updated, nil, true
 
@@ -565,8 +585,8 @@ func (cp *ControlPlane) handleBotRPC(ctx context.Context, caller tenant.Principa
 			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "bot store unavailable"}, true
 		}
 		var p struct {
-			RawJSON      string `json:"raw_json"`
-			Model        string `json:"model"`
+			RawJSON string `json:"raw_json"`
+
 			RunnerID     string `json:"runner_id"`
 			IncludeChats *bool  `json:"include_chats"`
 		}
@@ -578,7 +598,7 @@ func (cp *ControlPlane) handleBotRPC(ctx context.Context, caller tenant.Principa
 			return nil, mapDomainError(err), true
 		}
 		includeChats := p.IncludeChats == nil || *p.IncludeChats
-		created, err := cp.importBotPackage(ctx, caller, pkg, p.Model, p.RunnerID, includeChats)
+		created, err := cp.importBotPackage(ctx, caller, pkg, p.RunnerID, includeChats)
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}

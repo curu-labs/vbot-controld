@@ -21,7 +21,7 @@ func (cp *ControlPlane) importBotPackage(
 	ctx context.Context,
 	caller tenant.Principal,
 	pkg bot.BotSpecPackage,
-	modelOverride, runnerOverride string,
+	runnerOverride string,
 	includeChats bool,
 ) (bot.Bot, error) {
 	st := cp.ensureBotStore()
@@ -29,11 +29,11 @@ func (cp *ControlPlane) importBotPackage(
 		return bot.Bot{}, bot.ErrBotNotFound
 	}
 	created, err := cp.createBotWithPrimarySession(ctx, caller, bot.CreateBotInput{
-		Name:           pkg.Name,
-		Avatar:         pkg.Avatar,
-		Role:           pkg.Role,
-		Instructions:   pkg.Instructions,
-		Model:          strings.TrimSpace(modelOverride),
+		Name:         pkg.Name,
+		Avatar:       pkg.Avatar,
+		Role:         pkg.Role,
+		Instructions: pkg.Instructions,
+
 		RunnerID:       strings.TrimSpace(runnerOverride),
 		ToolsAllowlist: pkg.ToolsAllowlist,
 		RequireRules:   pkg.RequireRules,
@@ -240,11 +240,11 @@ func (cp *ControlPlane) executeMarketShareTool(
 			}
 		}
 		created, cerr := cp.createBotWithPrimarySession(ctx, caller, bot.CreateBotInput{
-			Name:           strings.TrimSpace(p.Name),
-			Avatar:         avatar,
-			Role:           role,
-			Instructions:   strings.TrimSpace(p.Instructions),
-			Model:          creator.Model,
+			Name:         strings.TrimSpace(p.Name),
+			Avatar:       avatar,
+			Role:         role,
+			Instructions: strings.TrimSpace(p.Instructions),
+
 			RunnerID:       creator.RunnerID,
 			ToolsAllowlist: childAllow,
 			RequireRules:   append([]string(nil), creator.RequireRules...),
@@ -388,8 +388,8 @@ func (cp *ControlPlane) handleMarketShareRPC(ctx context.Context, caller tenant.
 			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "bot store unavailable"}, true
 		}
 		var p struct {
-			Code         string `json:"code"`
-			Model        string `json:"model"`
+			Code string `json:"code"`
+
 			RunnerID     string `json:"runner_id"`
 			IncludeChats *bool  `json:"include_chats"`
 		}
@@ -401,7 +401,7 @@ func (cp *ControlPlane) handleMarketShareRPC(ctx context.Context, caller tenant.
 			return nil, mapDomainError(err), true
 		}
 		includeChats := p.IncludeChats == nil || *p.IncludeChats
-		created, err := cp.importBotPackage(ctx, caller, pkg, p.Model, p.RunnerID, includeChats)
+		created, err := cp.importBotPackage(ctx, caller, pkg, p.RunnerID, includeChats)
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}
@@ -423,8 +423,8 @@ func (cp *ControlPlane) handleMarketShareRPC(ctx context.Context, caller tenant.
 		}
 		var p struct {
 			TemplateID string `json:"template_id"`
-			Model      string `json:"model"`
-			RunnerID   string `json:"runner_id"`
+
+			RunnerID string `json:"runner_id"`
 		}
 		if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.TemplateID) == "" {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "template_id is required"}, true
@@ -433,7 +433,7 @@ func (cp *ControlPlane) handleMarketShareRPC(ctx context.Context, caller tenant.
 		if err != nil || !tpl.Enabled {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "market template not found"}, true
 		}
-		created, err := cp.importBotPackage(ctx, caller, tpl.Package, p.Model, p.RunnerID, false)
+		created, err := cp.importBotPackage(ctx, caller, tpl.Package, p.RunnerID, false)
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}

@@ -21,7 +21,12 @@ func TestOpCatalogue(t *testing.T) {
 	category := map[string]ToolCategory{
 		"fs.read": CategoryRead, "fs.read_raw": CategoryRead, "search.glob": CategoryRead, "search.grep": CategoryRead, "bash.task_output": CategoryRead,
 		"fs.write": CategoryEdit, "fs.write_raw": CategoryEdit, "fs.edit": CategoryEdit,
-		"bash.exec": CategoryExec, "bash.task_stop": CategoryExec, "worktree.enter": CategoryExec, "worktree.exit": CategoryExec,
+		"bash.exec": CategoryExec, "bash.task_stop": CategoryExec,
+	}
+	for _, name := range []string{"worktree.enter", "worktree.exit", "EnterWorktree", "ExitWorktree"} {
+		if ops.Supports(name, []string{"worktree"}) {
+			t.Errorf("office control plane would route %q", name)
+		}
 	}
 	all := ops.All()
 	if len(all) != len(category) {
@@ -32,7 +37,7 @@ func TestOpCatalogue(t *testing.T) {
 			t.Errorf("%s: category %q want %q", o.Name, o.Category, category[o.Name])
 		}
 	}
-	for name, want := range map[string]string{"Read": "fs.read", "Bash": "bash.exec", "TaskOutput": "bash.task_output", "ExitWorktree": "worktree.exit"} {
+	for name, want := range map[string]string{"Read": "fs.read", "Bash": "bash.exec", "TaskOutput": "bash.task_output"} {
 		if o, ok := ops.Lookup(name); !ok || o.Name != want {
 			t.Errorf("Lookup(%q) = %q", name, o.Name)
 		}
@@ -48,13 +53,13 @@ func TestOpCatalogue(t *testing.T) {
 		}
 	}
 	legacy := ops.Capabilities([]string{"fs.read", "bash.exec"}, "")
-	if !slices.Contains(legacy, "bash.background") || !slices.Contains(legacy, "worktree") {
+	if !slices.Contains(legacy, "bash.background") || slices.Contains(legacy, "worktree") {
 		t.Errorf("1.0 runners imply the legacy-named capabilities: %v", legacy)
 	}
 	if got := ops.Capabilities([]string{"fs.read"}, "1.1"); !slices.Equal(got, []string{"fs.read"}) {
 		t.Errorf("1.1 capabilities are taken as reported: %v", got)
 	}
-	for name, want := range map[string]bool{"Read": true, "Bash": false, "TaskOutput": false, "mcp__x__y": true} {
+	for name, want := range map[string]bool{"Read": true, "Bash": false, "TaskOutput": false, "mcp__x__y": false} {
 		if got := ops.Supports(name, []string{"fs.read"}); got != want {
 			t.Errorf("Supports(%q) = %v", name, got)
 		}
@@ -135,15 +140,22 @@ func TestGoldenFrames(t *testing.T) {
 		return f
 	}
 
-	var reg RunnerRegisterParams
-	if f := frame("runner_register_request", &reg); !f.IsRequest() || f.Method != "runner.register" ||
-		reg.Mode != RunnerModeDesktopLocal || reg.ProtocolVersion != ProtocolVersion || reg.Sandboxed == nil || *reg.Sandboxed || reg.IsSandboxed() {
-		t.Fatalf("register: %+v %+v", f, reg)
+	var vmReg RunnerRegisterParams
+	if f := frame("runner_register_cloud_vm_request", &vmReg); !f.IsRequest() || f.Method != "runner.register" ||
+		vmReg.Mode != RunnerModeCloudVM || vmReg.ProtocolVersion != ProtocolVersion || vmReg.Sandboxed == nil || !*vmReg.Sandboxed || !vmReg.IsSandboxed() {
+		t.Fatalf("cloud_vm register: %+v %+v", f, vmReg)
 	}
-	for _, c := range reg.Capabilities {
-		known := c == "workspace.snapshot" || c == "pty" || slices.ContainsFunc(Ops().All(), func(o Op) bool { return o.Capability == c })
-		if !known {
-			t.Errorf("golden capability %q is not in the catalogue", c)
+	var reg RunnerRegisterParams
+	if f := frame("runner_register_desktop_local_request", &reg); !f.IsRequest() || f.Method != "runner.register" ||
+		reg.Mode != RunnerModeDesktopLocal || reg.ProtocolVersion != ProtocolVersion || reg.Sandboxed == nil || *reg.Sandboxed || reg.IsSandboxed() {
+		t.Fatalf("desktop_local register: %+v %+v", f, reg)
+	}
+	for _, caps := range [][]string{vmReg.Capabilities, reg.Capabilities} {
+		for _, c := range caps {
+			known := c == "workspace.snapshot" || c == "pty" || slices.ContainsFunc(Ops().All(), func(o Op) bool { return o.Capability == c })
+			if !known {
+				t.Errorf("golden capability %q is not in the catalogue", c)
+			}
 		}
 	}
 	var legacy RunnerRegisterParams
@@ -178,17 +190,19 @@ func TestGoldenFrames(t *testing.T) {
 	if exec.ToolName != "fs.edit" || exec.IdempotencyKey == "" {
 		t.Fatalf("tool.execute: %+v", exec)
 	}
-	var evt SessionEventParams
-	if f := frame("session_event_notification", &evt); !f.IsNotification() || evt.Kind != "approval_requested" || evt.Seq != 7 {
-		t.Fatalf("session.event: %+v", evt)
+	var bgExec ToolExecuteParams
+	frame("tool_execute_background_bash_request", &bgExec)
+	if bgExec.ToolName != "bash.exec" || bgExec.IdempotencyKey == "" {
+		t.Fatalf("tool.execute background: %+v", bgExec)
 	}
-	var act SessionEventParams
-	frame("activity_event_notification", &act)
-	dec := json.NewDecoder(strings.NewReader(string(act.Payload)))
-	dec.DisallowUnknownFields()
-	var payload ActivityPayload
-	if err := dec.Decode(&payload); err != nil || act.Kind != EventActivity || payload != (ActivityPayload{TurnID: "turn_01", Step: "Running npm test", Phase: ActivityWorking}) {
-		t.Fatalf("activity: %+v %v", payload, err)
+	var cancel ToolCancelParams
+	frame("tool_cancel_request", &cancel)
+	if cancel.ExecutionID != "exec_42" {
+		t.Fatalf("tool.cancel: %+v", cancel)
+	}
+	var stream ToolStreamParams
+	if f := frame("tool_stream_notification", &stream); !f.IsNotification() || stream.Stream != "stdout" || stream.Seq != 1 {
+		t.Fatalf("tool.stream: %+v %+v", f, stream)
 	}
 }
 

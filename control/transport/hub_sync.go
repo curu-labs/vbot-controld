@@ -4,12 +4,16 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"log"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/curu-labs/vbot-controld/control/storage/jobs"
 )
 
 // HubSyncStatus reports the current external `vbot-hub` hot-reload configuration and latest sync result.
@@ -85,9 +89,17 @@ func computeHubDigest(botsDir, skillsDir, mcpDir string) string {
 // GetHubSyncStatus returns the latest snapshot of external Hub hot-reload state.
 func (cp *ControlPlane) GetHubSyncStatus() HubSyncStatus {
 	botsDir, skillsDir, mcpDir, configured := cp.resolveHubDirs()
-	cp.hubMu.Lock()
-	defer cp.hubMu.Unlock()
-	st := cp.hubStatus
+	var st HubSyncStatus
+	if configured && cp.Agent != nil {
+		raw, err := cp.jobQueue().Result(context.Background(), jobs.Hub, "catalog")
+		if err != nil {
+			st.LastError = err.Error()
+		} else if raw != "" {
+			if err := json.Unmarshal([]byte(raw), &st); err != nil {
+				st.LastError = err.Error()
+			}
+		}
+	}
 	st.Configured = configured
 	st.HubDir = strings.TrimSpace(cp.HubDir)
 	st.BotsDir = botsDir
@@ -101,10 +113,7 @@ func (cp *ControlPlane) ensureHubSyncedOnce(ctx context.Context) {
 	if !configured {
 		return
 	}
-	cp.hubMu.Lock()
-	already := cp.hubSyncedOnce
-	cp.hubMu.Unlock()
-	if already {
+	if cp.GetHubSyncStatus().LastSyncedAtMs != 0 {
 		return
 	}
 	_, _ = cp.SyncHub(ctx, false)
@@ -117,22 +126,31 @@ func (cp *ControlPlane) SyncHub(ctx context.Context, force bool) (HubSyncStatus,
 	if !configured {
 		return HubSyncStatus{Configured: false}, nil
 	}
-	bots := cp.ensureBotStore()
-	apps := cp.ensureAppStore()
-
-	cp.hubMu.Lock()
-	defer cp.hubMu.Unlock()
-
+	if cp.Agent == nil {
+		return HubSyncStatus{}, errors.New("missing job database")
+	}
+	q := cp.jobQueue()
 	digest := computeHubDigest(botsDir, skillsDir, mcpDir)
-	if !force && cp.hubSyncedOnce && digest == cp.hubLastDigest && cp.hubStatus.LastError == "" {
-		st := cp.hubStatus
-		st.Configured = true
-		st.TemplatesUpdated = 0
-		st.SkillsUpdated = 0
-		st.AppsUpdated = 0
+	now := time.Now()
+	if err := q.Schedule(ctx, jobs.Hub, "catalog", digest, now, force); err != nil {
+		return HubSyncStatus{}, err
+	}
+	j, ok, err := q.Claim(ctx, jobs.Hub, "catalog", now)
+	if err != nil {
+		return HubSyncStatus{}, err
+	}
+	if !ok {
+		st := cp.GetHubSyncStatus()
+		if force {
+			return st, errors.New("catalog sync already in progress")
+		}
+		st.TemplatesUpdated, st.SkillsUpdated, st.AppsUpdated = 0, 0, 0
 		return st, nil
 	}
-
+	ctx, cancel := context.WithTimeout(ctx, jobs.Timeout)
+	defer cancel()
+	bots := cp.ensureBotStore()
+	apps := cp.ensureAppStore()
 	var errs []string
 	var nTpl, nSk, nApps int
 	if bots != nil && botsDir != "" {
@@ -161,11 +179,8 @@ func (cp *ControlPlane) SyncHub(ctx context.Context, force bool) (HubSyncStatus,
 	errText := strings.Join(errs, "; ")
 	if len(errs) > 0 {
 		firstErr = os.ErrInvalid
-	} else {
-		cp.hubLastDigest = digest
 	}
-	cp.hubSyncedOnce = true
-	cp.hubStatus = HubSyncStatus{
+	st := HubSyncStatus{
 		Configured:       true,
 		HubDir:           strings.TrimSpace(cp.HubDir),
 		BotsDir:          botsDir,
@@ -178,7 +193,10 @@ func (cp *ControlPlane) SyncHub(ctx context.Context, force bool) (HubSyncStatus,
 		Digest:           digest,
 		LastError:        errText,
 	}
-	return cp.hubStatus, firstErr
+	raw, _ := json.Marshal(st)
+	finishCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer stop()
+	return st, errors.Join(firstErr, q.Finish(finishCtx, j, time.Now(), string(raw), firstErr != nil))
 }
 
 // StartHubSync performs an initial non-blocking sync of `vbot-hub` on startup and polls for file changes
@@ -192,7 +210,7 @@ func (cp *ControlPlane) StartHubSync(ctx context.Context, interval time.Duration
 		log.Printf("[controld] hub directory not configured (-hub-dir / VBOT_HUB_DIR empty); starting without external hub seeds")
 		return
 	}
-	st, err := cp.SyncHub(ctx, true)
+	st, err := cp.SyncHub(ctx, false)
 	if err != nil {
 		log.Printf("[controld] initial hub sync completed with warnings (%s)", st.LastError)
 	} else {

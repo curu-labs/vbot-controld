@@ -53,7 +53,6 @@ const (
 	ToolPRFetch         = "pr_fetch"
 	ToolPRComment       = "pr_comment"
 	ToolPRResolveThread = "pr_resolve_thread"
-	ToolSWEProposePR    = "swe_propose_pr"
 
 	ToolBrowserOpen       = "browser_open"
 	ToolBrowserSnapshot   = "browser_snapshot"
@@ -134,17 +133,7 @@ func ComputerToolSpecs() []llm.ToolSpec {
 			Name: "Bash",
 			Description: `Executes shell or data-processing commands (e.g. python3 scripts for CSV/Excel/JSON analysis, jq, curl, health checks) inside the user's Office VM (/workspace).
 - For heavy multi-file repository compilation or software engineering tasks, dispatch to vcoder-cloud (K8s Coder Workspace) instead of compiling inside the Office VM.`,
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"command":{"type":"string","description":"Shell command to execute"},"cwd":{"type":"string","description":"Optional working directory within /workspace"},"description":{"type":"string","description":"Short 5-10 word summary"},"run_in_background":{"type":"boolean","description":"Run in background and inspect via TaskOutput"}},"required":["command"],"additionalProperties":false}`),
-		},
-		{
-			Name:        "TaskOutput",
-			Description: `Reads output and completion status from a background task started via Bash(run_in_background=true).`,
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"task_id":{"type":"string"},"offset":{"type":"integer"},"block":{"type":"boolean"},"timeout":{"type":"integer"}},"required":["task_id"],"additionalProperties":false}`),
-		},
-		{
-			Name:        "TaskStop",
-			Description: `Stops a running background shell task by task_id.`,
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"task_id":{"type":"string"}},"required":["task_id"],"additionalProperties":false}`),
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"command":{"type":"string","description":"Shell command to execute"},"cwd":{"type":"string","description":"Optional working directory within /workspace"},"description":{"type":"string","description":"Short 5-10 word summary"},"run_in_background":{"type":"boolean","description":"Run in background and inspect or cancel via tasks"}},"required":["command"],"additionalProperties":false}`),
 		},
 	}
 }
@@ -291,11 +280,6 @@ func BotForgeToolSpecs() []llm.ToolSpec {
 			Description: "在二次评审 PR 并确认上一轮指出的问题已修复后，将对应的历史行内评审线程标记为已解决（Gitea resolve_thread / GitHub 确认回复）。",
 			InputSchema: json.RawMessage(`{"type":"object","required":["repo","pr_number","thread_id"],"properties":{"repo":{"type":"string","description":"目标仓库 owner/repo"},"pr_number":{"type":"integer","description":"PR 编号"},"thread_id":{"type":"string","description":"pr_fetch 返回的 prior_threads[].thread_id"},"note":{"type":"string","description":"可选解决确认说明"},"connection_id":{"type":"string","description":"可选指定连接 ID"}}}`),
 		},
-		{
-			Name:        ToolSWEProposePR,
-			Description: "采集当前工作区/Worktree 中未提交的代码改动生成单卡 Diff 审批；用户批准后由控制面盲注凭据自动推送到新 swe/* 分支并创建 Pull Request（严禁直接 git push）。",
-			InputSchema: json.RawMessage(`{"type":"object","required":["repo","title","body"],"properties":{"repo":{"type":"string","description":"目标仓库 owner/repo"},"base_branch":{"type":"string","description":"目标基线分支，默认 main"},"branch_name":{"type":"string","description":"建议分支名，自动规范化为 swe/* 前缀"},"commit_message":{"type":"string","description":"Git 提交信息"},"title":{"type":"string","description":"Pull Request 标题"},"body":{"type":"string","description":"Pull Request 改动背景与测试验证摘要"},"connection_id":{"type":"string","description":"可选指定代码托管连接 ID"}}}`),
-		},
 	}
 }
 
@@ -399,7 +383,7 @@ func IsBrowserTool(toolName string) bool {
 
 func IsForgeCloudTool(toolName string) bool {
 	switch toolName {
-	case ToolRepoList, ToolPRList, ToolPRFetch, ToolPRComment, ToolPRResolveThread, ToolSWEProposePR:
+	case ToolRepoList, ToolPRList, ToolPRFetch, ToolPRComment, ToolPRResolveThread:
 		return true
 	default:
 		return false

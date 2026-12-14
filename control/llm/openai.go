@@ -144,10 +144,10 @@ func (p *OpenAI) StreamTurn(ctx context.Context, req StreamRequest, cb StreamCal
 		}
 	})
 	if err != nil {
-		return StreamResult{}, err
+		return StreamResult{Usage: out.Usage}, err
 	}
 	if !done && out.StopReason == "" {
-		return StreamResult{}, ErrIncomplete
+		return StreamResult{Usage: out.Usage}, ErrIncomplete
 	}
 	for _, c := range calls {
 		out.ToolCalls = append(out.ToolCalls, ToolCall{ID: c.id, Name: c.name, Arguments: argsOrEmpty(c.args.String()), Index: c.index})

@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/curu-labs/vbot-controld/control/storage/migrations"
 )
 
 const DefaultIdleTimeout = 3 * time.Minute
@@ -42,16 +44,7 @@ func NewCoordinator(db *sql.DB, postgres bool, idleTimeout time.Duration) (*Coor
 		idleTimeout = DefaultIdleTimeout
 	}
 	c := &Coordinator{db: db, postgres: postgres, idleTimeout: idleTimeout}
-	_, err := db.Exec(`CREATE TABLE IF NOT EXISTS desktop_takeovers (
-		bot_id TEXT PRIMARY KEY,
-		conn_id TEXT NOT NULL,
-		session_id TEXT NOT NULL DEFAULT '',
-		target_url TEXT NOT NULL DEFAULT '',
-		active INTEGER NOT NULL DEFAULT 1,
-		taken_at_ms BIGINT NOT NULL,
-		last_touch_ms BIGINT NOT NULL,
-		lease_until_ms BIGINT NOT NULL
-	)`)
+	err := migrations.Apply(db, postgres)
 	return c, err
 }
 

@@ -105,10 +105,18 @@ func TestAdminPanel_UserLifecycle_Apps_Bots_AndSkills(t *testing.T) {
 	if ov.SelfUserID != "admin_root" {
 		t.Fatalf("expected self_user_id=admin_root, got %q", ov.SelfUserID)
 	}
+	var adminSessions int
 	for _, u := range ov.Users {
+		if u.UserID == "admin_root" {
+			adminSessions = u.SessionCount
+		}
 		if u.UserID == "user_alice" {
 			t.Fatalf("expected deleted user_alice to be removed from overview")
 		}
+	}
+
+	if adminSessions != 1 {
+		t.Fatalf("expected one resident admin session, got %+v", ov.Users)
 	}
 
 	// 2. Toggle Hub-seeded app, skill, and market template without clobbering `hub:*` source!

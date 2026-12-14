@@ -201,53 +201,6 @@ type BotSpecPackage struct {
 	Chats          []BotSharedChatSession `json:"vcoder_chats,omitempty"`
 }
 
-func (s *SQLStore) initM5Schema() error {
-	stmts := []string{
-		`CREATE TABLE IF NOT EXISTS bot_deliverables (
-			deliverable_id TEXT PRIMARY KEY,
-			bot_id TEXT NOT NULL,
-			org_id TEXT NOT NULL,
-			user_id TEXT NOT NULL,
-			session_id TEXT NOT NULL,
-			kind TEXT NOT NULL DEFAULT 'file',
-			name TEXT NOT NULL,
-			target_ref TEXT NOT NULL,
-			note TEXT NOT NULL DEFAULT '',
-			updated_at_ms BIGINT NOT NULL,
-			UNIQUE (bot_id, kind, target_ref)
-		);`,
-		`CREATE INDEX IF NOT EXISTS idx_bot_deliverables_bot ON bot_deliverables(bot_id, updated_at_ms DESC);`,
-		`CREATE TABLE IF NOT EXISTS bot_usage_daily (
-			bot_id TEXT NOT NULL,
-			day_key TEXT NOT NULL,
-			org_id TEXT NOT NULL,
-			user_id TEXT NOT NULL,
-			input_tokens BIGINT NOT NULL DEFAULT 0,
-			output_tokens BIGINT NOT NULL DEFAULT 0,
-			turns_count BIGINT NOT NULL DEFAULT 0,
-			updated_at_ms BIGINT NOT NULL,
-			PRIMARY KEY (bot_id, day_key)
-		);`,
-		`CREATE INDEX IF NOT EXISTS idx_bot_usage_owner ON bot_usage_daily(org_id, user_id, day_key DESC);`,
-		`CREATE TABLE IF NOT EXISTS bot_budgets (
-			bot_id TEXT PRIMARY KEY,
-			org_id TEXT NOT NULL,
-			user_id TEXT NOT NULL,
-			daily_token_limit BIGINT NOT NULL DEFAULT 0,
-			updated_at_ms BIGINT NOT NULL
-		);`,
-	}
-	for _, stmt := range stmts {
-		if _, err := s.db.Exec(stmt); err != nil {
-			return err
-		}
-	}
-	if err := s.initUsageCallsSchema(); err != nil {
-		return err
-	}
-	return s.initSkillsAndMarketSchema()
-}
-
 // --- G1: First-Class Deliverables (`deliver_file` & PR Artifacts) ---
 
 // NormalizeDeliverPath normalizes `rawPath` strictly inside `wsRoot` (rejecting `..` escape and `wsRoot` itself),

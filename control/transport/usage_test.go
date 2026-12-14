@@ -53,17 +53,17 @@ func TestUserUsageSummary_CrossBotParityTimezoneAndValidation(t *testing.T) {
 		Now:             crossMidnightUTC,
 	})
 	botsStore.RecordSessionCallUsage(context.Background(), bot.RecordUsageCallInput{
-		SessionID:       botB.SessionID,
-		Model:           "gpt-5",
-		InputTokens:     800,
+		SessionID: botB.SessionID,
+		Model:     "gpt-5",
+		Purpose:   "memory", InputTokens: 800,
 		CacheReadTokens: 200,
 		OutputTokens:    250,
 		Now:             sameDayUTC,
 	})
 	botsStore.RecordSessionCallUsage(context.Background(), bot.RecordUsageCallInput{
-		SessionID:       botB.SessionID,
-		Model:           "claude-sonnet-4-5",
-		InputTokens:     500,
+		SessionID: botB.SessionID,
+		Model:     "claude-sonnet-4-5",
+		Purpose:   "compact", InputTokens: 500,
 		CacheReadTokens: 100,
 		OutputTokens:    150,
 		Now:             sameDayUTC,
@@ -99,6 +99,10 @@ func TestUserUsageSummary_CrossBotParityTimezoneAndValidation(t *testing.T) {
 		return
 	}
 	tIn, tCache, tOut, tCalls := sumRows(rep30.ByTime)
+	pIn, pCache, pOut, pCalls := sumRows(rep30.ByPurpose)
+	if len(rep30.ByPurpose) != 3 || pIn != tIn || pCache != tCache || pOut != tOut || pCalls != tCalls {
+		t.Fatalf("usage by purpose: %+v", rep30.ByPurpose)
+	}
 	mIn, mCache, mOut, mCalls := sumRows(rep30.ByModel)
 	bIn, bCache, bOut, bCalls := sumRows(rep30.ByBot)
 	var cIn, cCache, cOut, cCalls int64

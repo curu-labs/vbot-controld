@@ -34,12 +34,12 @@ type fakeHost struct {
 func (h *fakeHost) Employee(ctx context.Context, s Session) (Employee, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return Employee{BotID: s.BotID, Name: "小助", Provider: h.provider, Model: "test-model", Tools: h.tools, RunnerTools: h.runnerTools, Unsandboxed: h.unsandboxed}, nil
+	return Employee{BotID: s.BotID, Name: "小助", Provider: h.provider, Tools: h.tools, RunnerTools: h.runnerTools, Unsandboxed: h.unsandboxed}, nil
 }
-func (h *fakeHost) BeforeRun(context.Context, Session, string) error        { return nil }
-func (h *fakeHost) RecordUsage(context.Context, Session, string, llm.Usage) {}
-func (h *fakeHost) PollTask(context.Context, Session, Task) (bool, bool, string, error) {
-	return false, false, "", nil
+func (h *fakeHost) BeforeRun(context.Context, Session, string) error { return nil }
+
+func (h *fakeHost) PollTask(context.Context, Session, Task) (RemoteSnapshot, error) {
+	return RemoteSnapshot{}, nil
 }
 func (h *fakeHost) ResolveBot(_ context.Context, _ Session, name string) (string, string, string, error) {
 	b, ok := h.bots[name]
@@ -297,7 +297,7 @@ func TestLongToolMovesToBackground(t *testing.T) {
 		},
 	)
 	h.host.tools = []Tool{{
-		Spec:    llm.ToolSpec{Name: "crawl"},
+		Spec: llm.ToolSpec{Name: "crawl"}, Background: true,
 		Prepare: func(context.Context, Call) (Preflight, error) { return Preflight{Effect: protocol.EffectNone}, nil },
 		Run: func(ctx context.Context, _ Call) (Result, error) {
 			<-release
@@ -407,6 +407,9 @@ func TestWindowSlideFoldsIntoNotes(t *testing.T) {
 	h := newHarness(t, Config{DefaultContextWindow: 2000, WindowFraction: 0.5},
 		textStep("thinking "+big),
 		func(req llm.StreamRequest) (llm.StreamResult, error) {
+			if req.Purpose != llm.PurposeCompact {
+				t.Errorf("wrong fold purpose: %s", req.Purpose)
+			}
 			foldPrompt = lastUserText(req)
 			return llm.StreamResult{Text: "## 在做\n- 整理资料"}, nil
 		},

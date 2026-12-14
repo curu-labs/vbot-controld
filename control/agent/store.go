@@ -13,6 +13,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/control/storage/cluster"
+	"github.com/curu-labs/vbot-controld/control/storage/migrations"
 	"github.com/google/uuid"
 )
 
@@ -31,7 +32,7 @@ func NewStore(db *sql.DB, postgres bool, bus cluster.EventBus) (*Store, error) {
 		bus = cluster.NewMemoryEventBus(0)
 	}
 	s := &Store{db: db, postgres: postgres, bus: bus}
-	if err := s.initSchema(); err != nil {
+	if err := migrations.Apply(db, postgres); err != nil {
 		return nil, err
 	}
 	return s, nil
@@ -62,168 +63,6 @@ func (s *Store) exec(ctx context.Context, q string, args ...any) (sql.Result, er
 	return s.db.ExecContext(ctx, s.rebind(q), args...)
 }
 
-func (s *Store) initSchema() error {
-	stmts := []string{
-		`CREATE TABLE IF NOT EXISTS agent_sessions (
-			session_id TEXT PRIMARY KEY,
-			org_id TEXT NOT NULL,
-			user_id TEXT NOT NULL,
-			bot_id TEXT NOT NULL DEFAULT '',
-			runner_id TEXT NOT NULL DEFAULT '',
-			model TEXT NOT NULL DEFAULT '',
-			status TEXT NOT NULL DEFAULT 'idle',
-			active_run_id TEXT NOT NULL DEFAULT '',
-			loop_owner TEXT NOT NULL DEFAULT '',
-			lease_until_ms BIGINT NOT NULL DEFAULT 0,
-			cancel_requested INTEGER NOT NULL DEFAULT 0,
-			notes_md TEXT NOT NULL DEFAULT '',
-			notes_version BIGINT NOT NULL DEFAULT 0,
-			window_start_seq BIGINT NOT NULL DEFAULT 0,
-			resume_at_ms BIGINT NOT NULL DEFAULT 0,
-			fail_count INTEGER NOT NULL DEFAULT 0,
-			created_at_ms BIGINT NOT NULL,
-			updated_at_ms BIGINT NOT NULL
-		)`,
-		`CREATE INDEX IF NOT EXISTS idx_agent_sessions_user ON agent_sessions (org_id, user_id)`,
-		`CREATE TABLE IF NOT EXISTS agent_entries (
-			session_id TEXT NOT NULL,
-			seq BIGINT NOT NULL,
-			run_id TEXT NOT NULL DEFAULT '',
-			role TEXT NOT NULL,
-			kind TEXT NOT NULL,
-			blocks_json TEXT NOT NULL,
-			thinking TEXT NOT NULL DEFAULT '',
-			created_at_ms BIGINT NOT NULL,
-			PRIMARY KEY (session_id, seq)
-		)`,
-		`CREATE TABLE IF NOT EXISTS agent_messages (
-			id TEXT PRIMARY KEY,
-			session_id TEXT NOT NULL,
-			direction TEXT NOT NULL,
-			peer TEXT NOT NULL,
-			peer_name TEXT NOT NULL DEFAULT '',
-			text TEXT NOT NULL,
-			attachments_json TEXT NOT NULL DEFAULT '',
-			created_at_ms BIGINT NOT NULL
-		)`,
-		`CREATE INDEX IF NOT EXISTS idx_agent_messages_session ON agent_messages (session_id, created_at_ms)`,
-		`CREATE TABLE IF NOT EXISTS agent_events (
-			session_id TEXT NOT NULL,
-			seq BIGINT NOT NULL,
-			run_id TEXT NOT NULL DEFAULT '',
-			kind TEXT NOT NULL,
-			payload_json TEXT NOT NULL,
-			created_at_ms BIGINT NOT NULL,
-			PRIMARY KEY (session_id, seq)
-		)`,
-		`CREATE TABLE IF NOT EXISTS agent_inbox (
-			id TEXT PRIMARY KEY,
-			session_id TEXT NOT NULL,
-			kind TEXT NOT NULL,
-			sender TEXT NOT NULL,
-			sender_name TEXT NOT NULL DEFAULT '',
-			text TEXT NOT NULL,
-			data_json TEXT NOT NULL DEFAULT '',
-			depth INTEGER NOT NULL DEFAULT 0,
-			taint INTEGER NOT NULL DEFAULT 0,
-			deliver_at_ms BIGINT NOT NULL,
-			dedupe_key TEXT NOT NULL DEFAULT '',
-			status TEXT NOT NULL,
-			claimed_run_id TEXT NOT NULL DEFAULT '',
-			consumed_at_ms BIGINT NOT NULL DEFAULT 0,
-			created_at_ms BIGINT NOT NULL
-		)`,
-		`CREATE INDEX IF NOT EXISTS idx_agent_inbox_due ON agent_inbox (status, deliver_at_ms)`,
-		`CREATE INDEX IF NOT EXISTS idx_agent_inbox_session ON agent_inbox (session_id, status)`,
-		`CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_inbox_dedupe ON agent_inbox (dedupe_key) WHERE dedupe_key <> ''`,
-		`CREATE TABLE IF NOT EXISTS agent_tasks (
-			handle TEXT PRIMARY KEY,
-			session_id TEXT NOT NULL,
-			kind TEXT NOT NULL,
-			title TEXT NOT NULL DEFAULT '',
-			remote_id TEXT NOT NULL DEFAULT '',
-			status TEXT NOT NULL,
-			result TEXT NOT NULL DEFAULT '',
-			timeout_ms BIGINT NOT NULL DEFAULT 0,
-			started_at_ms BIGINT NOT NULL,
-			ended_at_ms BIGINT NOT NULL DEFAULT 0
-		)`,
-		`CREATE INDEX IF NOT EXISTS idx_agent_tasks_status ON agent_tasks (status)`,
-		`CREATE TABLE IF NOT EXISTS agent_actions (
-			id TEXT PRIMARY KEY,
-			session_id TEXT NOT NULL,
-			run_id TEXT NOT NULL DEFAULT '',
-			kind TEXT NOT NULL,
-			tool_call_id TEXT NOT NULL DEFAULT '',
-			tool_name TEXT NOT NULL,
-			args_json TEXT NOT NULL DEFAULT '',
-			reason TEXT NOT NULL DEFAULT '',
-			preview_json TEXT NOT NULL DEFAULT '',
-			tainted INTEGER NOT NULL DEFAULT 0,
-			precondition_hash TEXT NOT NULL DEFAULT '',
-			feedback TEXT NOT NULL DEFAULT '',
-			patched INTEGER NOT NULL DEFAULT 0,
-			status TEXT NOT NULL,
-			created_at_ms BIGINT NOT NULL,
-			decided_at_ms BIGINT NOT NULL DEFAULT 0
-		)`,
-		`CREATE INDEX IF NOT EXISTS idx_agent_actions_session ON agent_actions (session_id, status)`,
-	}
-	for _, q := range stmts {
-		if _, err := s.db.Exec(q); err != nil {
-			return err
-		}
-	}
-	// Columns added after the first release. Stopgap until versioned
-	// migrations: add each one to databases created before it.
-	for _, c := range [][3]string{
-		{"agent_sessions", "resume_at_ms", "BIGINT NOT NULL DEFAULT 0"},
-		{"agent_sessions", "fail_count", "INTEGER NOT NULL DEFAULT 0"},
-		{"agent_inbox", "claimed_run_id", "TEXT NOT NULL DEFAULT ''"},
-		{"agent_inbox", "consumed_at_ms", "BIGINT NOT NULL DEFAULT 0"},
-		{"agent_actions", "precondition_hash", "TEXT NOT NULL DEFAULT ''"},
-		{"agent_actions", "feedback", "TEXT NOT NULL DEFAULT ''"},
-		{"agent_actions", "patched", "INTEGER NOT NULL DEFAULT 0"},
-	} {
-		if err := s.ensureColumn(c[0], c[1], c[2]); err != nil {
-			return err
-		}
-	}
-	_, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_agent_sessions_resume ON agent_sessions (resume_at_ms)`)
-	return err
-}
-
-// ensureColumn adds table.column when it is missing.
-func (s *Store) ensureColumn(table, column, decl string) error {
-	if s.postgres {
-		_, err := s.db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN IF NOT EXISTS ` + column + ` ` + decl)
-		return err
-	}
-	rows, err := s.db.Query(`PRAGMA table_info(` + table + `)`)
-	if err != nil {
-		return err
-	}
-	found := false
-	for rows.Next() {
-		var (
-			cid, notNull, pk int
-			name, typ        string
-			dflt             sql.NullString
-		)
-		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
-			rows.Close()
-			return err
-		}
-		found = found || name == column
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil || found {
-		return err
-	}
-	_, err = s.db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + column + ` ` + decl)
-	return err
-}
-
 func nowMs() int64 { return time.Now().UnixMilli() }
 
 func newID(prefix string) string { return prefix + strings.ReplaceAll(uuid.NewString(), "-", "")[:20] }
@@ -237,11 +76,11 @@ func boolInt(b bool) int {
 
 // ── Sessions ────────────────────────────────────────────────────────────────
 
-const sessionCols = `session_id, org_id, user_id, bot_id, runner_id, model, status, active_run_id, notes_md, notes_version, window_start_seq, created_at_ms, updated_at_ms`
+const sessionCols = `session_id, org_id, user_id, bot_id, runner_id, status, active_run_id, notes_md, notes_version, window_start_seq, created_at_ms, updated_at_ms`
 
 func scanSession(row interface{ Scan(...any) error }) (Session, error) {
 	var m Session
-	err := row.Scan(&m.SessionID, &m.OrgID, &m.UserID, &m.BotID, &m.RunnerID, &m.Model, &m.Status, &m.ActiveRunID, &m.Notes, &m.NotesVersion, &m.WindowStartSeq, &m.CreatedAtMs, &m.UpdatedAtMs)
+	err := row.Scan(&m.SessionID, &m.OrgID, &m.UserID, &m.BotID, &m.RunnerID, &m.Status, &m.ActiveRunID, &m.Notes, &m.NotesVersion, &m.WindowStartSeq, &m.CreatedAtMs, &m.UpdatedAtMs)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Session{}, ErrSessionNotFound
 	}
@@ -255,8 +94,8 @@ func (s *Store) CreateSession(ctx context.Context, m Session) (Session, error) {
 	}
 	now := nowMs()
 	m.Status, m.CreatedAtMs, m.UpdatedAtMs = SessionIdle, now, now
-	_, err := s.exec(ctx, `INSERT INTO agent_sessions (session_id, org_id, user_id, bot_id, runner_id, model, status, created_at_ms, updated_at_ms)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, m.SessionID, m.OrgID, m.UserID, m.BotID, m.RunnerID, m.Model, m.Status, now, now)
+	_, err := s.exec(ctx, `INSERT INTO agent_sessions (session_id, org_id, user_id, bot_id, runner_id, status, created_at_ms, updated_at_ms)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, m.SessionID, m.OrgID, m.UserID, m.BotID, m.RunnerID, m.Status, now, now)
 	return m, err
 }
 
@@ -297,11 +136,6 @@ func (s *Store) SetRunner(ctx context.Context, sessionID, runnerID string) error
 	return err
 }
 
-func (s *Store) SetModel(ctx context.Context, sessionID, model string) error {
-	_, err := s.exec(ctx, `UPDATE agent_sessions SET model = ?, updated_at_ms = ? WHERE session_id = ?`, model, nowMs(), sessionID)
-	return err
-}
-
 // DeleteSession removes a session and everything it owns.
 func (s *Store) DeleteSession(ctx context.Context, sessionID string) error {
 	for _, t := range []string{"agent_entries", "agent_messages", "agent_events", "agent_inbox", "agent_tasks", "agent_actions", "agent_sessions"} {
@@ -314,20 +148,55 @@ func (s *Store) DeleteSession(ctx context.Context, sessionID string) error {
 
 // TryAcquire takes the session's loop lease when it is free or expired.
 func (s *Store) TryAcquire(ctx context.Context, sessionID, owner string, leaseMs int64) (bool, error) {
-	now := nowMs()
-	res, err := s.exec(ctx, `UPDATE agent_sessions SET loop_owner = ?, lease_until_ms = ?, cancel_requested = 0
-		WHERE session_id = ? AND (loop_owner = '' OR loop_owner = ? OR lease_until_ms < ?)`, owner, now+leaseMs, sessionID, owner, now)
+	return s.TryAcquireLimited(ctx, sessionID, owner, leaseMs, 0)
+}
+
+// TryAcquireLimited serializes admission per user, not the actual turn.
+// A full account leaves the inbox intact for the next scheduling pass.
+func (s *Store) TryAcquireLimited(ctx context.Context, sessionID, owner string, leaseMs int64, limit int) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
-	n, _ := res.RowsAffected()
-	return n == 1, nil
+	defer tx.Rollback()
+	if limit > 0 {
+		if s.postgres {
+			// The count runs in the next statement to see the preceding commit.
+			_, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended(org_id || ':' || user_id, 173))
+    FROM agent_sessions WHERE session_id=$1`, sessionID)
+		} else {
+			_, err = tx.ExecContext(ctx, "UPDATE agent_sessions SET loop_owner=loop_owner WHERE 0")
+		}
+		if err != nil {
+			return false, err
+		}
+		var active int
+		err = tx.QueryRowContext(ctx, s.rebind(`SELECT COUNT(*) FROM agent_sessions a JOIN agent_sessions b ON a.org_id=b.org_id AND a.user_id=b.user_id
+  WHERE b.session_id=? AND a.session_id<>b.session_id AND a.loop_owner<>'' AND a.lease_until_ms>=?`), sessionID, nowMs()).Scan(&active)
+		if err != nil || active >= limit {
+			return false, err
+		}
+	}
+	now := nowMs()
+	res, err := tx.ExecContext(ctx, s.rebind(`UPDATE agent_sessions SET loop_owner=?,lease_until_ms=?,cancel_requested=0
+ WHERE session_id=? AND (loop_owner='' OR lease_until_ms<?)`), owner, now+leaseMs, sessionID, now)
+	if err != nil {
+		return false, err
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return false, err
+	}
+	if err = tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // Renew extends a held lease and reports whether it is still held and whether
 // a cancel was requested.
 func (s *Store) Renew(ctx context.Context, sessionID, owner string, leaseMs int64) (held, cancel bool, err error) {
-	res, err := s.exec(ctx, `UPDATE agent_sessions SET lease_until_ms = ? WHERE session_id = ? AND loop_owner = ?`, nowMs()+leaseMs, sessionID, owner)
+	now := nowMs()
+	res, err := s.exec(ctx, `UPDATE agent_sessions SET lease_until_ms = ? WHERE session_id = ? AND loop_owner = ? AND lease_until_ms>=?`, now+leaseMs, sessionID, owner, now)
 	if err != nil {
 		return false, false, err
 	}
@@ -354,14 +223,15 @@ func (s *Store) Release(ctx context.Context, sessionID, owner string) error {
 // NoteFailure records a failed run of the loop owner holds: it backs the
 // session off (1m doubling, up to 30m) and returns the failure count and the
 // backoff. After maxFails consecutive failures it gives up instead: it clears
-// the resume and the count, and returns gaveUp.
+// the resume and keeps the failure count until new input resets it.
+// This also pauses failures before the first inbox claim (e.g. VM offline).
 func (s *Store) NoteFailure(ctx context.Context, sessionID, owner string, maxFails int) (count int, backoff time.Duration, gaveUp bool, err error) {
 	if err = s.db.QueryRowContext(ctx, s.rebind(`SELECT fail_count FROM agent_sessions WHERE session_id = ?`), sessionID).Scan(&count); err != nil {
 		return 0, 0, false, err
 	}
 	count++
 	if count >= maxFails {
-		_, err = s.exec(ctx, `UPDATE agent_sessions SET fail_count = 0, resume_at_ms = 0 WHERE session_id = ? AND loop_owner = ?`, sessionID, owner)
+		_, err = s.exec(ctx, `UPDATE agent_sessions SET fail_count = ?, resume_at_ms = 0 WHERE session_id = ? AND loop_owner = ?`, count, sessionID, owner)
 		return count, 0, true, err
 	}
 	backoff = min(time.Minute<<min(count-1, 5), 30*time.Minute)
@@ -374,8 +244,31 @@ func (s *Store) NoteFailure(ctx context.Context, sessionID, owner string, maxFai
 // cancel. It only applies while owner still holds the lease, so a run that
 // lost its lease does not clear a resume another pod now owns.
 func (s *Store) ClearResume(ctx context.Context, sessionID, owner string) error {
-	_, err := s.exec(ctx, `UPDATE agent_sessions SET resume_at_ms = 0, fail_count = 0 WHERE session_id = ? AND loop_owner = ?`, sessionID, owner)
+	_, err := s.exec(ctx, `UPDATE agent_sessions SET resume_at_ms = CASE WHEN EXISTS(
+        SELECT 1 FROM agent_actions a WHERE a.session_id=agent_sessions.session_id AND a.status='approved')
+        THEN CAST(? AS BIGINT) ELSE 0 END, fail_count = 0 WHERE session_id = ? AND loop_owner = ?`, nowMs(), sessionID, owner)
 	return err
+}
+
+func (s *Store) ResumeWaiting(ctx context.Context, orgID, userID, runnerID string) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, s.rebind(`UPDATE agent_sessions SET fail_count=0,resume_at_ms=?
+        WHERE org_id=? AND user_id=? AND runner_id=? AND fail_count>0
+        AND (EXISTS(SELECT 1 FROM agent_inbox i WHERE i.session_id=agent_sessions.session_id AND i.status='pending' AND deliver_at_ms<=?)
+        OR EXISTS(SELECT 1 FROM agent_actions a WHERE a.session_id=agent_sessions.session_id AND a.status='approved'))
+        RETURNING session_id`), nowMs(), orgID, userID, runnerID, nowMs())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 
 // RequestResume makes the session's loop run now on whichever pod picks it up
@@ -389,7 +282,7 @@ func (s *Store) RequestResume(ctx context.Context, sessionID string) error {
 // ResetBackoff gives the session a fresh attempt (new human input): it clears
 // the failure count and makes a pending resume due now.
 func (s *Store) ResetBackoff(ctx context.Context, sessionID string) error {
-	_, err := s.exec(ctx, `UPDATE agent_sessions SET fail_count = 0, resume_at_ms = CASE WHEN resume_at_ms > 0 THEN ? ELSE 0 END WHERE session_id = ?`, nowMs(), sessionID)
+	_, err := s.exec(ctx, `UPDATE agent_sessions SET fail_count = 0, resume_at_ms = CASE WHEN resume_at_ms > 0 THEN CAST(? AS BIGINT) ELSE 0 END WHERE session_id = ?`, nowMs(), sessionID)
 	return err
 }
 
@@ -734,7 +627,7 @@ func (s *Store) Runnable(ctx context.Context, sessionID string, at int64) bool {
 	var n int
 	_ = s.db.QueryRowContext(ctx, s.rebind(`SELECT COUNT(*) FROM agent_sessions a WHERE a.session_id = ? AND (
 		(a.resume_at_ms > 0 AND a.resume_at_ms <= ?)
-		OR ((a.fail_count = 0 OR a.resume_at_ms <= ?) AND EXISTS (
+		OR ((a.fail_count = 0 OR (a.resume_at_ms > 0 AND a.resume_at_ms <= ?)) AND EXISTS (
 			SELECT 1 FROM agent_inbox i WHERE i.session_id = a.session_id AND i.status IN (?, ?) AND i.deliver_at_ms <= ?)))`),
 		sessionID, at, at, statusPending, statusProcessing, at).Scan(&n)
 	return n > 0
@@ -787,7 +680,7 @@ func (s *Store) UpdateInboxText(ctx context.Context, sessionID, id, text string)
 // inbox items wait and the session is not backing off.
 func (s *Store) DueSessions(ctx context.Context, at int64, limit int) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx, s.rebind(`SELECT i.session_id FROM agent_inbox i JOIN agent_sessions a ON a.session_id = i.session_id
-		WHERE i.status IN (?, ?) AND i.deliver_at_ms <= ? AND (a.loop_owner = '' OR a.lease_until_ms < ?) AND (a.fail_count = 0 OR a.resume_at_ms <= ?)
+		WHERE i.status IN (?, ?) AND i.deliver_at_ms <= ? AND (a.loop_owner = '' OR a.lease_until_ms < ?) AND (a.fail_count = 0 OR (a.resume_at_ms > 0 AND a.resume_at_ms <= ?))
 		UNION
 		SELECT a.session_id FROM agent_sessions a
 		WHERE a.resume_at_ms > 0 AND a.resume_at_ms <= ? AND (a.loop_owner = '' OR a.lease_until_ms < ?)
@@ -824,20 +717,17 @@ func (s *Store) CreateTask(ctx context.Context, t Task) (Task, error) {
 	if t.StartedAtMs == 0 {
 		t.StartedAtMs = nowMs()
 	}
-	_, err := s.exec(ctx, `INSERT INTO agent_tasks (handle, session_id, kind, title, remote_id, status, timeout_ms, started_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		t.Handle, t.SessionID, t.Kind, t.Title, t.RemoteID, t.Status, t.TimeoutMs, t.StartedAtMs)
+	_, err := s.exec(ctx, `INSERT INTO agent_tasks (handle, session_id, kind, title, remote_id, status, timeout_ms, started_at_ms, runner_id, runner_lease, launch_key, poll_until_ms, foreground,desktop_key,device_revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,?,?)`,
+		t.Handle, t.SessionID, t.Kind, t.Title, t.RemoteID, t.Status, t.TimeoutMs, t.StartedAtMs, t.runnerID, t.runnerLease, t.launchKey, t.pollUntil, boolInt(t.foreground), t.desktopKey, t.deviceRevision)
 	return t, err
 }
 
-// FinishTask moves a running task to a final status; ok is false when it was
-// already final.
-func (s *Store) FinishTask(ctx context.Context, handle, status, result string) (bool, error) {
-	res, err := s.exec(ctx, `UPDATE agent_tasks SET status = ?, result = ?, ended_at_ms = ? WHERE handle = ? AND status = ?`, status, result, nowMs(), handle, taskRunning)
-	if err != nil {
-		return false, err
-	}
-	n, _ := res.RowsAffected()
-	return n == 1, nil
+// Under the employee session lease, block writes while an earlier shell
+// still owns this workspace. Read-only operations can proceed.
+func (s *Store) workspaceBusy(ctx context.Context, sid, runnerID string) bool {
+	var busy bool
+	err := s.db.QueryRowContext(ctx, s.rebind(`SELECT EXISTS(SELECT 1 FROM agent_tasks WHERE session_id=? AND runner_id=? AND status='running')`), sid, runnerID).Scan(&busy)
+	return err != nil || busy
 }
 
 func (s *Store) queryTasks(ctx context.Context, q string, args ...any) ([]Task, error) {
@@ -849,7 +739,7 @@ func (s *Store) queryTasks(ctx context.Context, q string, args ...any) ([]Task, 
 	var out []Task
 	for rows.Next() {
 		var t Task
-		if err := rows.Scan(&t.Handle, &t.SessionID, &t.Kind, &t.Title, &t.RemoteID, &t.Status, &t.Result, &t.TimeoutMs, &t.StartedAtMs, &t.EndedAtMs); err != nil {
+		if err := rows.Scan(&t.Handle, &t.SessionID, &t.Kind, &t.Title, &t.RemoteID, &t.Status, &t.Result, &t.TimeoutMs, &t.StartedAtMs, &t.EndedAtMs, &t.runnerID, &t.runnerLease, &t.launchKey, &t.outputOffset, &t.pollUntil, &t.foreground, &t.CancelRequested, &t.desktopKey, &t.deviceRevision); err != nil {
 			return nil, err
 		}
 		out = append(out, t)
@@ -857,14 +747,14 @@ func (s *Store) queryTasks(ctx context.Context, q string, args ...any) ([]Task, 
 	return out, rows.Err()
 }
 
-const taskCols = `handle, session_id, kind, title, remote_id, status, result, timeout_ms, started_at_ms, ended_at_ms`
+const taskCols = `handle, session_id, kind, title, remote_id, status, result, timeout_ms, started_at_ms, ended_at_ms, runner_id, runner_lease, launch_key, output_offset, poll_until_ms, foreground, cancel_requested, desktop_key, device_revision`
 
 // ListTasks lists a session's tasks, running first, then the latest finished.
 func (s *Store) ListTasks(ctx context.Context, sessionID string, limit int) ([]Task, error) {
 	if limit <= 0 {
 		limit = 20
 	}
-	return s.queryTasks(ctx, `SELECT `+taskCols+` FROM agent_tasks WHERE session_id = ? ORDER BY CASE WHEN status = 'running' THEN 0 ELSE 1 END, started_at_ms DESC LIMIT `+strconv.Itoa(limit), sessionID)
+	return s.queryTasks(ctx, `SELECT `+taskCols+` FROM agent_tasks WHERE session_id = ? AND foreground = 0 ORDER BY CASE WHEN status = 'running' THEN 0 ELSE 1 END, started_at_ms DESC LIMIT `+strconv.Itoa(limit), sessionID)
 }
 
 func (s *Store) GetTask(ctx context.Context, handle string) (Task, error) {
@@ -888,7 +778,7 @@ func (s *Store) RunningTasks(ctx context.Context, limit int) ([]Task, error) {
 func (s *Store) HasRunningTaskOnRunner(ctx context.Context, runnerID string) bool {
 	var n int
 	err := s.db.QueryRowContext(ctx, s.rebind(`SELECT COUNT(*) FROM agent_tasks t JOIN agent_sessions a ON a.session_id = t.session_id
-		WHERE t.status = ? AND a.runner_id = ?`), taskRunning, runnerID).Scan(&n)
+		WHERE t.status = ? AND COALESCE(NULLIF(t.runner_id, ''), a.runner_id) = ?`), taskRunning, runnerID).Scan(&n)
 	return err == nil && n > 0
 }
 
@@ -960,20 +850,40 @@ func (s *Store) DecideAction(ctx context.Context, id, status string) error {
 // session's loop. args (an edit by the user) replace the frozen arguments
 // when non-empty; feedback is the user's note for the employee.
 func (s *Store) ApproveAction(ctx context.Context, id string, args json.RawMessage, feedback string) error {
+	return s.approve(ctx, id, args, feedback, nil)
+}
+
+// RememberApproval commits a standing permission with the pending-action CAS.
+type RememberApproval func(context.Context, *sql.Tx) error
+
+func (s *Store) approve(ctx context.Context, id string, args json.RawMessage, feedback string, remember RememberApproval) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 	q := `UPDATE agent_actions SET status = ?, feedback = ?, decided_at_ms = ?`
 	params := []any{statusApproved, feedback, nowMs()}
 	if len(args) > 0 {
 		q += `, args_json = ?, patched = 1`
 		params = append(params, string(args))
 	}
-	res, err := s.exec(ctx, q+` WHERE id = ? AND status = ?`, append(params, id, statusPending)...)
+	res, err := tx.ExecContext(ctx, s.rebind(q+` WHERE id = ? AND status = ?`), append(params, id, statusPending)...)
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n != 1 {
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
 		return ErrActionDecided
 	}
-	return nil
+	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE agent_sessions SET fail_count=0,resume_at_ms=? WHERE session_id=(SELECT session_id FROM agent_actions WHERE id=?)`), nowMs(), id); err != nil {
+		return err
+	}
+	if remember != nil {
+		if err := remember(ctx, tx); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // MoveAction changes an action's status from one value to another; ok is

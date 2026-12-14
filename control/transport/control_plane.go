@@ -27,6 +27,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
+	"github.com/curu-labs/vbot-controld/control/storage/quota"
 	"github.com/curu-labs/vbot-controld/control/vault"
 	"github.com/curu-labs/vbot-controld/control/vcoder"
 	sandboxprovider "github.com/curu-labs/vbot-controld/sandbox-provider"
@@ -51,13 +52,16 @@ type ControlPlane struct {
 	IsPostgres bool
 	Runners    *runner.Hub
 	// Provider is the platform model provider for users without their own.
-	Provider llm.Provider
-	Authn    *tenant.Authenticator
+	Provider    llm.Provider
+	TokenLimits quota.Limits
+	Authn       *tenant.Authenticator
 	// verifyBearer replaces Authn's token check; only tests set it.
 	verifyBearer          func(token string) (tenant.Principal, error)
 	WebSearch             *websearch.Search
 	Catalog               *llm.ModelCatalog
 	DefaultModel          string
+	CompactModel          string
+	MemoryModel           string
 	OIDC                  *sso.OIDCProvider
 	SSO                   sso.SSOProvider
 	Sandboxes             *sandboxprovider.Manager
@@ -66,6 +70,8 @@ type ControlPlane struct {
 	Forge                 *gitforge.Client
 	Feishu                *channel.FeishuBridge
 	Takeovers             *devices.Coordinator
+	vcoderWebhookURL      string
+	vcoderWebhookSecret   string
 	VCoderCloud           *vcoder.Client
 	VCoderCloudURL        string
 	VCoderServiceToken    string
@@ -74,7 +80,7 @@ type ControlPlane struct {
 	HubMCPDir             string
 	FeishuHTTPClient      *http.Client
 	BrowserExecutor       func(ctx context.Context, runnerID, op string, rawArgs json.RawMessage) (string, error)
-	RunnerExec            gitforge.RunnerToolExecutor
+	RunnerExec            RunnerToolExecutor
 	AllowPrivateEndpoints bool
 	EnableAutoOnboarding  bool
 	vault                 *vault.Vault
@@ -82,17 +88,10 @@ type ControlPlane struct {
 	botsMu                sync.Mutex
 	appsMu                sync.Mutex
 	subsysMu              sync.Mutex
-	hubMu                 sync.Mutex
-	hubSyncedOnce         bool
-	hubLastDigest         string
-	hubStatus             HubSyncStatus
 	tidyMu                sync.Mutex
 	autoTidySet           bool
 	autoTidyOn            bool
 	tidyDelay             time.Duration
-	tidyTimers            map[string]*time.Timer
-	tidyRunning           map[string]bool
-	tidyPending           map[string]bool
 	DevSSO                bool
 	DefaultLocalOrg       string
 	AdminUsers            []string
@@ -116,6 +115,8 @@ func NewAuthenticatedControlPlane(rt *agent.Runtime, runners *runner.Hub, provid
 		Authn:        authn,
 		Catalog:      cat,
 		DefaultModel: defModel,
+		CompactModel: strings.TrimSpace(os.Getenv("VBOT_COMPACT_MODEL")),
+		MemoryModel:  strings.TrimSpace(os.Getenv("VBOT_MEMORY_MODEL")),
 	}
 	cp.upgrader = websocket.Upgrader{
 		CheckOrigin:  func(r *http.Request) bool { return cp.originAllowed(r, r.Header.Get("Origin")) },
@@ -124,6 +125,10 @@ func NewAuthenticatedControlPlane(rt *agent.Runtime, runners *runner.Hub, provid
 	if rt != nil {
 		rt.SetHost(cp)
 		cp.DB, cp.IsPostgres = rt.Store().DB()
+		if runners != nil {
+			runners.SetDesktopRegistration(devices.Registry{DB: cp.DB}.Register)
+			runners.SetCloudOnline(rt.CloudOnline)
+		}
 	}
 	_ = cp.ensureBotStore()
 	return cp
@@ -204,6 +209,7 @@ func (cp *ControlPlane) Handler() http.Handler {
 	mux.HandleFunc("/api/bots/", cp.serveBotUploadHTTP)
 	mux.HandleFunc("/api/sessions/", cp.serveSessionExportHTTP)
 	mux.HandleFunc("/api/deliverables/", cp.serveDeliverableContentHTTP)
+	mux.HandleFunc("/webhooks/vcoder", cp.serveVCoderWebhook)
 	mux.HandleFunc("/webhooks/feishu/events", cp.serveFeishuEvents)
 	mux.HandleFunc("/webhooks/feishu/card", cp.serveFeishuCardAction)
 	mux.HandleFunc("/ws/client", cp.serveClientWS)
@@ -216,7 +222,11 @@ func (cp *ControlPlane) Handler() http.Handler {
 
 // DefaultAllowedOrigins are the browser origins of the Tauri desktop app,
 // always allowed (C2 §1.1).
-var DefaultAllowedOrigins = []string{"tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"}
+var DefaultAllowedOrigins = []string{
+	"tauri://localhost", "http://tauri.localhost", "https://tauri.localhost",
+	// The packaged WebView loads its assets from the Rust loopback host.
+	"http://127.0.0.1:18787", "http://127.0.0.1:18788", "http://127.0.0.1:18789",
+}
 
 // originAllowed reports whether a browser origin may call the client API: the
 // desktop app, an origin listed in AllowedOrigins (VBOT_ALLOWED_ORIGINS), or
@@ -737,6 +747,8 @@ func (cp *ControlPlane) dispatchClientMethod(ctx context.Context, caller tenant.
 	}
 	for _, handler := range []func(context.Context, tenant.Principal, string, json.RawMessage) (any, *protocol.RpcError, bool){
 		cp.handleMemoryGovRPC,
+		cp.handleDeviceRPC,
+		cp.handleAuthorizationsRPC,
 		cp.handleBotRPC,
 		cp.handleEcosystemRPC,
 		cp.handleTakeoverRPC,
@@ -812,7 +824,7 @@ func (cp *ControlPlane) dispatchClientMethod(ctx context.Context, caller tenant.
 		}
 		return map[string]any{"released": true}, nil
 
-	case "session.get", "session.list", "session.history", "session.notes", "session.stream",
+	case "session.get", "session.list", "session.history", "session.notes", "session.stream", "tasks.list",
 		"turn.submit", "turn.cancel", "queue.remove", "queue.clear", "queue.update", "tasks.cancel",
 		"approval.respond", "question.respond":
 		return cp.handleSessionRPC(ctx, caller, method, params)
@@ -882,11 +894,11 @@ func mapDomainError(err error) *protocol.RpcError {
 		return &protocol.RpcError{Code: CodeUnauthorized, Message: err.Error()}
 	case errors.Is(err, tenant.ErrForbidden):
 		return &protocol.RpcError{Code: CodeForbidden, Message: err.Error()}
-	case errors.Is(err, tenant.ErrQuotaExceeded):
+	case errors.Is(err, tenant.ErrQuotaExceeded), errors.Is(err, bot.ErrBotDailyBudgetExceeded):
 		return &protocol.RpcError{Code: CodeQuotaExceeded, Message: err.Error()}
 	case errors.Is(err, agent.ErrSessionNotFound), errors.Is(err, agent.ErrActionNotFound), errors.Is(err, agent.ErrTaskNotFound):
 		return &protocol.RpcError{Code: CodeNotFound, Message: err.Error()}
-	case errors.Is(err, agent.ErrActionDecided):
+	case errors.Is(err, agent.ErrActionDecided), errors.Is(err, devices.ErrChanged):
 		return &protocol.RpcError{Code: CodeConflict, Message: err.Error()}
 	case ecosystem.IsValidationError(err):
 		return &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: err.Error()}

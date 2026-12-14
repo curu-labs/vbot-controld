@@ -7,7 +7,7 @@
 
 `vbot-controld` 承载常驻 AI 同事的会话循环（Agent Loop）、SSO 登录与租户鉴权、双层记忆、统一待办收件箱（Pending Hub）、周期与事件自唤醒调度、跨同事防环委派、AES-256-GCM 凭据金库、飞书渠道以及外部 MCP 连接；桌面客户端统一由独立仓库 **[`vbot-app`](https://github.com/curu-labs/vbot-app)** 提供，仓库级软件工程任务可委托 **[`vcoder-cloud`](https://github.com/curu-labs/vcoder-cloud)**（依托 K8s Coder）执行。
 
-数字员工运行时（`control/agent`：一个员工 = 一个单线程循环 + 收件箱 + 笔记 + 一台电脑，见 [设计](docs/design/digital-employee.md)）在本仓实现；`vcoder-runner` 执行器来自 **[`agent-core`](https://github.com/curu-labs/agent-core)**。
+数字员工运行时（`control/agent`：一个员工 = 一个单线程循环 + 收件箱 + 笔记 + 一台电脑，见 [设计](docs/design/digital-employee.md)）在本仓实现；`vbot-runner` 执行器与 C1 协议规范来自纯 Rust 底层仓 **[`agent-core`](https://github.com/curu-labs/agent-core)**（后续更名为 `vbot-runner`）。
 
 ## 目录结构
 
@@ -28,7 +28,7 @@
 
 ## 本地构建与启动
 
-需要 **Go ≥ 1.26.2**（见 [`go.mod`](go.mod)）。若本机使用本地进程执行器模式，还需准备一个 `vcoder-runner` 二进制：从 [`agent-core` Releases](https://github.com/curu-labs/agent-core/releases) 下载与 CI（`.github/workflows/ci.yml`）中锁定版本一致的预编译文件，或在 agent-core 仓库内用 `cargo build -p vcoder-runner` 编译。
+需要 **Go ≥ 1.26.2**（见 [`go.mod`](go.mod)）。若本机使用本地进程执行器模式，还需准备一个 `vbot-runner` 二进制：从 [`agent-core` Releases](https://github.com/curu-labs/agent-core/releases) 下载与 CI（`.github/workflows/ci.yml`）中锁定版本一致的预编译文件，或在 `agent-core` 仓库内用 `cargo build --manifest-path crates/Cargo.toml -p vbot-runner` 编译。
 
 ```bash
 # -tags devsso enables the dev login (-dev-sso); release builds refuse it.
@@ -50,15 +50,35 @@ mkdir -p data
 go test -count=1 -race ./...
 
 # （可选）连同真实 Rust Runner 的端到端测试；未设置时 e2e 用例自动跳过（CI 始终运行）
-VCODER_RUNNER_BIN=/absolute/path/to/vcoder-runner go test -count=1 -race ./e2e/...
+VBOT_RUNNER_BIN=/absolute/path/to/vbot-runner go test -count=1 -race ./e2e/...
 ```
 
 ## 关联仓库
 
 - **[`vbot-app`](https://github.com/curu-labs/vbot-app)**：Tauri 2 原生桌面工作台客户端与内嵌本地执行器
-- **[`agent-core`](https://github.com/curu-labs/agent-core)**：Rust `vcoder-runner` 执行器与 `agent-rpc` 协议规范
+- **[`agent-core`](https://github.com/curu-labs/agent-core)**（后续更名为 `vbot-runner`）：纯 Rust `vbot-*` 执行器与 C1（`specs/agent-rpc/runner`）协议规范唯一权威源
 - **[`vcoder-cloud`](https://github.com/curu-labs/vcoder-cloud)**：K8s Coder 云端编程控制面
 - **[`vbot-hub`](https://github.com/curu-labs/vbot-hub)**：声明式岗位包（`bots/`）、技能（`skills/`）与 MCP 应用目录（`mcp/*.json`）
 - **[`vbot-deploy`](https://github.com/curu-labs/vbot-deploy)**：Docker 镜像、Helm / K8s 部署清单与 Coder Terraform 模块
 
 基于 [PolyForm Noncommercial License 1.0.0](LICENSE) 发布，仅限非商业用途。
+
+### 研发派单
+
+设置 `VBOT_VCODER_CLOUD_URL` 和服务间凭证 `VCODER_SERVICE_TOKEN`，并给员工授权 Coder 工作区。需要建 PR 时另授 GitHub 或 Gitea 连接。默认按数据库租约轮询。启用回调需同时设置 `VBOT_VCODER_WEBHOOK_URL`（本服务可达的完整 `/webhooks/vcoder` 地址）和 `VBOT_VCODER_WEBHOOK_SECRET`（独立随机密钥，至少 32 字节，各副本一致）。建议使用 HTTPS。内网地址需符合编程服务的出站限制。
+
+签名覆盖原始请求体，允许五分钟时钟差。收到回调后按租户和任务号重新读取服务端状态。用户通过 `vcoder.tasks.get` 读取 `pending_gate`，再向 `vcoder.tasks.approve` 提交相同的 `task_id`、`gate_id` 和明确的决定或回答。提问和审批期间后台任务保持运行，每个关卡只提醒一次。停用回调或更换密钥后，旧任务可通过轮询完成。
+
+### 多副本调度和配额
+
+所有副本应使用相同配置和同步的时钟。以下正整数配置也可用同名命令行参数覆盖。
+
+| 环境变量 | 参数 | 默认值 | 行为 |
+| --- | --- | ---: | --- |
+| `VBOT_MAX_TURNS_PER_USER` | `-max-turns-per-user` | 5 | 同一组织下每个用户同时持有的活跃员工租约。超出时保留收件箱，后续调度继续尝试 |
+| `VBOT_MAX_TPM_PER_USER` | `-max-tpm-per-user` | 250000 | 每用户固定 UTC 分钟的模型额度 |
+| `VBOT_MAX_TPM_PER_ORG` | `-max-tpm-per-org` | 2500000 | 全组织共享的模型额度 |
+
+主模型、压缩和记忆调用共用 SQL 额度。按请求内容的 UTF-8 字节数除以三向上取整估算输入，并预留输出上限。额度不足时先缩小输出，无法容纳输入则拒绝本次模型调用。返回后按服务商报告的输入与输出结算，缓存读取包含在输入中。估算误差可能让实际用量高于预留值，后续请求按结算后的余额准入。跨分钟返回的结果只调整请求开始时的窗口。进程退出后，未结算的占用最迟在下一分钟失效。账单仍以模型报告的用量为准。
+
+记忆整理的 45 秒空闲等待、目录摘要、执行租约和重试时间保存在 `vbot_jobs`。每个实例每秒查找待整理的会话，最多并行处理 4 个。单次执行限时 2 分钟，150 秒后可由其他实例接管。失败从 1 分钟起指数退避，最长 30 分钟。目录同步依赖所有实例挂载同一版本的 Hub。作业租约避免并发消费，进程在写入部分记忆后退出仍可能导致模型重算。

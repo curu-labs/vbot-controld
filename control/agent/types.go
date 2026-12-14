@@ -86,7 +86,6 @@ type Session struct {
 	UserID         string `json:"user_id"`
 	BotID          string `json:"bot_id"`
 	RunnerID       string `json:"runner_id"`
-	Model          string `json:"model"`
 	Status         string `json:"turn_status"`
 	ActiveRunID    string `json:"active_turn_id,omitempty"`
 	Notes          string `json:"notes"`
@@ -152,27 +151,39 @@ type Action struct {
 }
 
 // Task is a background task: a long tool call or a remote job.
+// RemoteSnapshot is fetched from the execution service under a task lease.
+// A gate is an intermediate state, identified independently of the task.
+type RemoteSnapshot struct {
+	Status, Summary, GateID string
+}
+
 type Task struct {
-	Handle      string `json:"handle"`
-	SessionID   string `json:"session_id"`
-	Kind        string `json:"kind"` // api.TaskRunnerTool | api.TaskVCoder
-	Title       string `json:"title"`
-	RemoteID    string `json:"remote_id,omitempty"`
-	Status      string `json:"status"`
-	Result      string `json:"result,omitempty"`
-	TimeoutMs   int64  `json:"timeout_ms"`
-	StartedAtMs int64  `json:"started_at_ms"`
-	EndedAtMs   int64  `json:"ended_at_ms,omitempty"`
+	CancelRequested bool `json:"cancel_requested,omitempty"`
+	// Internal routing data is never accepted from or exposed to a client.
+	runnerID, runnerLease, launchKey string
+	desktopKey, deviceRevision       string
+	outputOffset, pollUntil          int64
+	foreground                       bool
+	Handle                           string `json:"handle"`
+	SessionID                        string `json:"session_id"`
+	Kind                             string `json:"kind"` // api.TaskRunnerTool | api.TaskVCoder
+	Title                            string `json:"title"`
+	RemoteID                         string `json:"remote_id,omitempty"`
+	Status                           string `json:"status"`
+	Result                           string `json:"result,omitempty"`
+	TimeoutMs                        int64  `json:"timeout_ms"`
+	StartedAtMs                      int64  `json:"started_at_ms"`
+	EndedAtMs                        int64  `json:"ended_at_ms,omitempty"`
 }
 
 // Employee is what the host resolves for a session before each step.
 type Employee struct {
-	BotID    string
-	Name     string
-	Role     string
-	IsChief  bool
-	Provider llm.Provider
-	Model    string
+	BotID         string
+	Name          string
+	Role          string
+	IsChief       bool
+	Provider      llm.Provider
+	ContextWindow int
 	// Instructions are the role instructions plus memories and connected apps.
 	Instructions string
 	// Tools are the host's service tools (memory, deliverables, skills, apps…).
@@ -201,6 +212,8 @@ type Call struct {
 
 // Preflight is a service tool's own view of a call before the gate.
 type Preflight struct {
+	Device        *policy.Device
+	Operation     string
 	Effect        protocol.ToolEffect
 	Reason        string
 	Preview       any
@@ -217,11 +230,22 @@ type Result struct {
 	Taint bool
 }
 
+// DesktopTarget is resolved only after policy and approval checks.
+type DesktopTarget struct {
+	ID, Workspace, Revision, Operation string
+	Args                               json.RawMessage
+}
+
 // Tool is a host service tool.
 type Tool struct {
-	Spec    llm.ToolSpec
-	Prepare func(ctx context.Context, c Call) (Preflight, error)
-	Run     func(ctx context.Context, c Call) (Result, error)
+	Desktop func(context.Context, Call) (DesktopTarget, error)
+	// Background is opt-in for long, interruptible service calls.
+	Background bool
+	// Fingerprint reads the current file state on the same device as Run.
+	Fingerprint func(context.Context, Call) (string, error)
+	Spec        llm.ToolSpec
+	Prepare     func(ctx context.Context, c Call) (Preflight, error)
+	Run         func(ctx context.Context, c Call) (Result, error)
 }
 
 // DeniedError makes a Prepare refuse a call outright.
@@ -235,7 +259,6 @@ type Host interface {
 	Employee(ctx context.Context, s Session) (Employee, error)
 	// BeforeRun runs when the loop wakes: budget checks, waking the computer.
 	BeforeRun(ctx context.Context, s Session, runID string) error
-	RecordUsage(ctx context.Context, s Session, model string, u llm.Usage)
 	// ResolveBot resolves a colleague named by the model to its bot id, name and session.
 	ResolveBot(ctx context.Context, s Session, name string) (botID, botName, sessionID string, err error)
 	// SentToUser runs after the employee sent the user a message (channel push).
@@ -248,8 +271,7 @@ type Host interface {
 	// RunEnded runs when the loop goes to sleep; spoke reports whether the user
 	// got a message during the run.
 	RunEnded(ctx context.Context, s Session, lastSeq uint64, spoke bool)
-	// PollTask checks a remote background task; done reports a final state.
-	PollTask(ctx context.Context, s Session, t Task) (done bool, failed bool, summary string, err error)
+	PollTask(ctx context.Context, s Session, t Task) (RemoteSnapshot, error)
 }
 
 // RunnerClient executes catalogue operations on a computer.

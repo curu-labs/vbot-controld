@@ -106,7 +106,7 @@ func TestControlPlaneWebBotEndpointsAndTenantIsolation(t *testing.T) {
 	// 2. Alice's and Bob's resident sessions, with a seeded chat exchange for Alice.
 	ctx := context.Background()
 	st := cp.Agent.Store()
-	aliceSess, err := st.CreateSession(ctx, agent.Session{OrgID: alice.OrgID, UserID: alice.UserID, RunnerID: "runner-desktop-alice", Model: "claude-sonnet-5.5"})
+	aliceSess, err := st.CreateSession(ctx, agent.Session{OrgID: alice.OrgID, UserID: alice.UserID, RunnerID: "runner-desktop-alice"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,8 +177,10 @@ func TestControlPlaneWebBotEndpointsAndTenantIsolation(t *testing.T) {
 	if got.SessionID != aliceSess.SessionID || got.RunnerID != "runner-desktop-alice" || got.TurnStatus != api.TurnIdle {
 		t.Fatalf("unexpected session.get: %+v", got)
 	}
-	if s, _ := st.GetSession(ctx, aliceSess.SessionID); s.Model != "claude-sonnet-5.5" {
-		t.Fatalf("expected the session model untouched, got %q", s.Model)
+	var fields map[string]any
+	_ = json.Unmarshal(callRPC(t, handler, aliceTok, "session.get", map[string]any{"session_id": aliceSess.SessionID}).Result, &fields)
+	if _, ok := fields["model"]; ok {
+		t.Fatal("session model should be absent")
 	}
 	_ = json.Unmarshal(callRPC(t, handler, aliceTok, "session.list", map[string]any{}).Result, &listed)
 	if len(listed.Sessions) != 1 {
@@ -235,7 +237,7 @@ func TestControlPlaneSSOLoginAndDynamicSandboxVMProvisioning(t *testing.T) {
 	}
 
 	// 4. Hiring an employee on `auto:vm` provisions the user's Cloud Machine.
-	botResp := callRPC(t, h, ssoJWT, "bot.create", map[string]any{"name": "研发助理", "runner_id": "auto:vm", "model": "claude-sonnet-5.5"})
+	botResp := callRPC(t, h, ssoJWT, "bot.create", map[string]any{"name": "研发助理", "runner_id": "auto:vm"})
 	if botResp.Error != nil {
 		t.Fatalf("bot.create(auto:vm) failed: %+v", botResp.Error)
 	}
@@ -341,9 +343,9 @@ func TestCrossPodAndRestartSandboxOwnershipAuthorization(t *testing.T) {
 	podB := buildPodHandler("pod_b") // Pod B has an empty in-memory sandbox map.
 
 	// 1. Alice provisions a Cloud Sandbox VM on Pod A.
-	provResp := callRPC(t, podA, aliceTok, "sandbox.provision", map[string]any{})
+	provResp := callRPC(t, podA, aliceTok, "machine.wake", map[string]any{})
 	if provResp.Error != nil {
-		t.Fatalf("podA sandbox.provision failed: %+v", provResp.Error)
+		t.Fatalf("podA machine.wake failed: %+v", provResp.Error)
 	}
 	var inst sandboxprovider.SandboxInstance
 	_ = json.Unmarshal(provResp.Result, &inst)

@@ -16,6 +16,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/policy"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
+	sandboxprovider "github.com/curu-labs/vbot-controld/sandbox-provider"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
 
@@ -58,6 +59,11 @@ func (cp *ControlPlane) Employee(ctx context.Context, s agent.Session) (agent.Em
 	caller := s.Principal()
 
 	tools := cp.serviceTools(ctx, caller, s.RunnerID, prof)
+	local, err := cp.desktopTools(ctx, caller, prof)
+	if err != nil {
+		return agent.Employee{}, err
+	}
+	tools = append(tools, local...)
 	var runnerTools []llm.ToolSpec
 	for _, spec := range office.ComputerToolSpecs() {
 		if office.IsToolPermittedForBot(spec.Name, prof) {
@@ -73,8 +79,8 @@ func (cp *ControlPlane) Employee(ctx context.Context, s agent.Session) (agent.Em
 	}
 
 	rules := policy.Rules{AllowRules: prof.AllowRules, RequireRules: prof.RequireRules}
-	if offered[office.ToolSWEProposePR] {
-		rules.ProtectedPushReason = "direct git push to protected branch or force-push is forbidden; use swe_propose_pr for controlled branch PR publishing"
+	if offered[office.ToolVCoderTaskDispatch] {
+		rules.ProtectedPushReason = "禁止向保护分支推送或强制推送，请通过 vcoder_task_dispatch 委托研发任务。"
 	}
 	emp := agent.Employee{
 		BotID:        b.BotID,
@@ -86,30 +92,12 @@ func (cp *ControlPlane) Employee(ctx context.Context, s agent.Session) (agent.Em
 		RunnerTools:  runnerTools,
 		Rules:        rules,
 	}
-	if s.RunnerID != "" && cp.Runners != nil {
-		if info, ok := cp.Runners.RunnerInfo(ctx, s.RunnerID); ok && !info.Sandboxed {
-			// The user's own computer. Until device grants exist (VBOT-44) the
-			// employee gets everything that hard rules and taint do not gate.
-			emp.Unsandboxed = true
-			emp.Device = &policy.Device{RunnerID: s.RunnerID, Grant: policy.GrantAll, AllowRules: prof.AllowRules}
-		}
+	gateway, err := cp.gateway(ctx, s)
+	if err != nil {
+		return agent.Employee{}, err
 	}
-
-	prov, def := cp.ResolveUserProvider(ctx, caller)
-	if prov == nil {
-		prov = cp.Provider
-	}
-	if prov == nil {
-		return agent.Employee{}, errors.New("no model provider configured")
-	}
-	emp.Provider = prov
-	emp.Model = strings.TrimSpace(s.Model)
-	if emp.Model == "" {
-		emp.Model = strings.TrimSpace(def)
-	}
-	if emp.Model == "" {
-		emp.Model = cp.DefaultModel
-	}
+	emp.Provider = gateway
+	emp.ContextWindow = gateway.models[llm.PurposeMain].ContextWindow
 	return emp, nil
 }
 
@@ -156,7 +144,7 @@ var readOnlyCloudTools = map[string]bool{
 }
 
 var alwaysConfirmTools = map[string]bool{
-	office.ToolSWEProposePR: true, office.ToolPRComment: true, office.ToolRequestTakeover: true, office.ToolScheduleCreate: true,
+	office.ToolPRComment: true, office.ToolRequestTakeover: true, office.ToolScheduleCreate: true,
 }
 
 func (cp *ControlPlane) cloudTool(spec llm.ToolSpec, prof office.BotRuntimeProfile) agent.Tool {
@@ -196,7 +184,7 @@ func (cp *ControlPlane) cloudTool(spec llm.ToolSpec, prof office.BotRuntimeProfi
 
 func (cp *ControlPlane) webSearchTool() agent.Tool {
 	return agent.Tool{
-		Spec: cp.WebSearch.Spec(time.Now()),
+		Spec: cp.WebSearch.Spec(time.Now()), Background: true,
 		Prepare: func(_ context.Context, c agent.Call) (agent.Preflight, error) {
 			preview, err := cp.WebSearch.Check(c.Args)
 			if err != nil {
@@ -213,9 +201,35 @@ func (cp *ControlPlane) webSearchTool() agent.Tool {
 
 // BeforeRun wakes the computer and checks the daily budget.
 func (cp *ControlPlane) BeforeRun(ctx context.Context, s agent.Session, runID string) error {
-	if s.RunnerID != "" {
-		if cp.Sandboxes != nil {
-			cp.Sandboxes.Touch(s.RunnerID)
+	caller := s.Principal()
+	machineID := sandboxprovider.UserMachineID(caller)
+	restore := cp.Sandboxes != nil && s.RunnerID != machineID
+	if cp.Sandboxes == nil && s.RunnerID != machineID {
+		current, ok := cp.Runners.RunnerInfo(ctx, s.RunnerID)
+		restore = (!ok || !current.IsCloud()) && cp.checkCloudRunner(ctx, caller, machineID) == nil && (s.RunnerID == "" || ok || strings.Contains(s.RunnerID, "::workspace::"))
+	}
+	if restore {
+		// Recover pre-C2 employees under the loop lease, before processing
+		// any pending approval or claiming a user message.
+		id, err := cp.resolveDefaultBotRunner(ctx, caller, "")
+		if err != nil {
+			return err
+		}
+		st := cp.ensureBotStore()
+		if st == nil {
+			return errors.New("bot store unavailable")
+		}
+		if err := st.RestoreCloudBinding(ctx, caller, s.SessionID, s.RunnerID, id); err != nil {
+			return err
+		}
+	} else {
+		if err := cp.checkCloudRunner(ctx, caller, s.RunnerID); err != nil {
+			if cp.Sandboxes == nil || s.RunnerID != machineID {
+				return fmt.Errorf("等待云电脑恢复连接: %w", err)
+			}
+			if _, err := cp.resolveDefaultBotRunner(ctx, caller, machineID); err != nil {
+				return err
+			}
 		}
 		if err := cp.EnsureRunnerAwake(ctx, s.SessionID, runID, s.RunnerID); err != nil {
 			return err
@@ -239,19 +253,6 @@ func (cp *ControlPlane) EnsureRunnerAwake(ctx context.Context, sessionID, runID,
 		cp.emitEvent(ctx, sessionID, runID, api.EventMachineWoken, api.MachineWoken{RunnerID: runnerID})
 	}
 	return nil
-}
-
-func (cp *ControlPlane) RecordUsage(ctx context.Context, s agent.Session, model string, u llm.Usage) {
-	if st := cp.ensureBotStore(); st != nil {
-		st.RecordSessionCallUsage(ctx, bot.RecordUsageCallInput{
-			SessionID:       s.SessionID,
-			Model:           model,
-			InputTokens:     u.InputTokens,
-			CacheReadTokens: u.CacheReadTokens,
-			OutputTokens:    u.OutputTokens,
-			Now:             time.Now(),
-		})
-	}
 }
 
 // ResolveBot finds a colleague of the same user by id, name or role.
@@ -322,16 +323,8 @@ func (cp *ControlPlane) RunEnded(ctx context.Context, s agent.Session, lastSeq u
 		_ = st.MarkTurnFinished(ctx, s.SessionID, lastSeq, !spoke)
 	}
 	if spoke {
-		cp.schedulePrivateAutoTidy(s.SessionID)
+		cp.schedulePrivateAutoTidy(ctx, s.SessionID)
 	}
-}
-
-// PollTask checks a remote background task (a VCoder Cloud task).
-func (cp *ControlPlane) PollTask(ctx context.Context, s agent.Session, t agent.Task) (bool, bool, string, error) {
-	if t.Kind != taskKindVCoder {
-		return true, true, "未知的后台任务类型：" + t.Kind, nil
-	}
-	return cp.pollVCoderTask(ctx, s, t.RemoteID)
 }
 
 // emitEvent appends a client event to a session's stream.

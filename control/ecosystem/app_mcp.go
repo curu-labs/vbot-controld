@@ -20,6 +20,7 @@ import (
 
 	"github.com/curu-labs/vbot-controld/control/connectors/ssrf"
 	"github.com/curu-labs/vbot-controld/control/llm"
+	"github.com/curu-labs/vbot-controld/control/storage/migrations"
 	"github.com/curu-labs/vbot-controld/control/vault"
 	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
@@ -198,7 +199,7 @@ func NewAppStore(db *sql.DB, postgres bool, v *vault.Vault, allowPrivate bool) (
 		httpClient:   ssrf.NewSafeHTTPClient(45*time.Second, allowPrivate),
 		sessions:     make(map[string]*streamableMcpSession),
 	}
-	if err := s.migrate(); err != nil {
+	if err := migrations.Apply(db, postgres); err != nil {
 		return nil, err
 	}
 	return s, nil
@@ -221,45 +222,6 @@ func (s *AppStore) rebind(query string) string {
 		}
 	}
 	return b.String()
-}
-
-func (s *AppStore) migrate() error {
-	stmts := []string{
-		`CREATE TABLE IF NOT EXISTS app_connections (
-			connection_id TEXT PRIMARY KEY,
-			org_id TEXT NOT NULL,
-			user_id TEXT NOT NULL,
-			name TEXT NOT NULL,
-			slug TEXT NOT NULL,
-			kind TEXT NOT NULL,
-			endpoint_url TEXT NOT NULL,
-			auth_header TEXT NOT NULL DEFAULT 'Authorization',
-			auth_prefix TEXT NOT NULL DEFAULT 'Bearer ',
-			headers_json TEXT NOT NULL DEFAULT '{}',
-			secret_cipher TEXT NOT NULL DEFAULT '',
-			secret_mask TEXT NOT NULL DEFAULT '',
-			status TEXT NOT NULL DEFAULT 'ok',
-			created_at_ms BIGINT NOT NULL,
-			updated_at_ms BIGINT NOT NULL
-		)`,
-		`CREATE INDEX IF NOT EXISTS idx_app_conns_owner ON app_connections(org_id, user_id)`,
-		`CREATE TABLE IF NOT EXISTS bot_app_grants (
-			bot_id TEXT NOT NULL,
-			connection_id TEXT NOT NULL,
-			org_id TEXT NOT NULL,
-			user_id TEXT NOT NULL,
-			enabled INTEGER NOT NULL DEFAULT 1,
-			tool_perms_json TEXT NOT NULL DEFAULT '{}',
-			updated_at_ms BIGINT NOT NULL,
-			PRIMARY KEY (bot_id, connection_id)
-		)`,
-	}
-	for _, stmt := range stmts {
-		if _, err := s.db.Exec(stmt); err != nil {
-			return fmt.Errorf("migrate app_connections: %w", err)
-		}
-	}
-	return s.initCatalogAndUserLLMSchema()
 }
 
 func normalizeSlug(raw, fallback string) string {
@@ -671,9 +633,40 @@ func (s *AppStore) DeleteConnection(ctx context.Context, caller tenant.Principal
 	if _, err := s.GetConnection(ctx, caller, connID); err != nil {
 		return err
 	}
-	_, _ = s.db.ExecContext(ctx, s.rebind(`DELETE FROM bot_app_grants WHERE connection_id = ? AND org_id = ? AND user_id = ?`), connID, caller.OrgID, caller.UserID)
-	_, err := s.db.ExecContext(ctx, s.rebind(`DELETE FROM app_connections WHERE connection_id = ? AND org_id = ? AND user_id = ?`), connID, caller.OrgID, caller.UserID)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, stmt := range []string{
+		`DELETE FROM bot_app_grants WHERE connection_id = ? AND org_id = ? AND user_id = ?`,
+		`DELETE FROM app_connections WHERE connection_id = ? AND org_id = ? AND user_id = ?`,
+	} {
+		if _, err = tx.ExecContext(ctx, s.rebind(stmt), connID, caller.OrgID, caller.UserID); err != nil {
+			return err
+		}
+	}
+	if err := s.clearConnectionScopes(ctx, tx, caller, connID, ""); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
 	s.invalidateSession(connID)
+	return nil
+}
+
+// Remove standing approvals with the grant. Reconnecting an app must not
+// silently restore approvals granted before access was revoked.
+func (s *AppStore) clearConnectionScopes(ctx context.Context, tx *sql.Tx, p tenant.Principal, connID, botID string) error {
+	prefix := connID + ":"
+	q := `DELETE FROM bot_authorizations WHERE org_id=? AND user_id=? AND action_kind='mcp_call' AND substr(scope,1,length(?))=?`
+	args := []any{p.OrgID, p.UserID, prefix, prefix}
+	if botID != "" {
+		q += " AND bot_id=?"
+		args = append(args, botID)
+	}
+	_, err := tx.ExecContext(ctx, s.rebind(q), args...)
 	return err
 }
 
@@ -694,14 +687,35 @@ func (s *AppStore) SaveBotGrant(ctx context.Context, caller tenant.Principal, gr
 		enabledInt = 1
 	}
 	nowMs := time.Now().UnixMilli()
-	_, err := s.db.ExecContext(
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	_, err = tx.ExecContext(
 		ctx,
 		s.rebind(`INSERT INTO bot_app_grants (bot_id, connection_id, org_id, user_id, enabled, tool_perms_json, updated_at_ms)
 			VALUES (?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT (bot_id, connection_id) DO UPDATE SET enabled = EXCLUDED.enabled, tool_perms_json = EXCLUDED.tool_perms_json, updated_at_ms = EXCLUDED.updated_at_ms`),
 		grant.BotID, grant.ConnectionID, caller.OrgID, caller.UserID, enabledInt, string(permsJSON), nowMs,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if !grant.Enabled {
+		if err = s.clearConnectionScopes(ctx, tx, caller, grant.ConnectionID, grant.BotID); err != nil {
+			return err
+		}
+	} else {
+		for tool, mode := range cleanPerms {
+			if mode == PermModeDeny {
+				if _, err = tx.ExecContext(ctx, s.rebind(`DELETE FROM bot_authorizations WHERE org_id=? AND user_id=? AND bot_id=? AND action_kind='mcp_call' AND scope=?`), caller.OrgID, caller.UserID, grant.BotID, grant.ConnectionID+":"+tool); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *AppStore) ListBotGrants(ctx context.Context, caller tenant.Principal, botID string) ([]BotConnectionGrant, error) {

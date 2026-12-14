@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/curu-labs/vbot-controld/control/api"
-	"github.com/curu-labs/vbot-controld/control/llm"
 )
 
 // Config tunes the runtime; zero values take the defaults.
@@ -40,7 +39,10 @@ type Config struct {
 	ActionTTL time.Duration
 	// MaxFailures in a row stop automatic retries of a session.
 	MaxFailures int
-	Catalog     *llm.ModelCatalog
+
+	// MaxTurnsPerUser counts all active employee leases across replicas.
+	MaxTurnsPerUser int
+
 	// Owner identifies this process in loop leases.
 	Owner string
 }
@@ -82,6 +84,9 @@ func (c Config) withDefaults() Config {
 	if c.MaxFailures <= 0 {
 		c.MaxFailures = 8
 	}
+	if c.MaxTurnsPerUser <= 0 {
+		c.MaxTurnsPerUser = 5
+	}
 	if c.Owner == "" {
 		c.Owner = newID("pod_")
 	}
@@ -97,7 +102,6 @@ type Runtime struct {
 
 	mu      sync.Mutex
 	running map[string]context.CancelFunc // session → cancel of the local loop
-	tasks   map[string]context.CancelFunc // task handle → cancel of a local background call
 }
 
 func New(store *Store, host Host, runners RunnerClient, cfg Config) *Runtime {
@@ -107,7 +111,6 @@ func New(store *Store, host Host, runners RunnerClient, cfg Config) *Runtime {
 		runners: runners,
 		cfg:     cfg.withDefaults(),
 		running: map[string]context.CancelFunc{},
-		tasks:   map[string]context.CancelFunc{},
 	}
 }
 
@@ -143,6 +146,21 @@ func (r *Runtime) Deliver(ctx context.Context, it InboxItem) (InboxItem, error) 
 	return it, nil
 }
 
+// CloudOnline only resumes work that failed before its inputs could be
+// claimed. Persist the wake first so another pod can take over after a crash.
+func (r *Runtime) CloudOnline(orgID, userID, runnerID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ids, err := r.store.ResumeWaiting(ctx, orgID, userID, runnerID)
+	if err != nil {
+		log.Printf("agent: resume waiting sessions: %v", err)
+		return
+	}
+	for _, id := range ids {
+		r.Wake(id)
+	}
+}
+
 // Wake starts the session's loop on this process unless one runs somewhere.
 func (r *Runtime) Wake(sessionID string) {
 	go r.tryRun(sessionID)
@@ -159,7 +177,10 @@ func (r *Runtime) tryRun(sessionID string) {
 		r.running[sessionID] = cancel
 		r.mu.Unlock()
 
-		ok, err := r.store.TryAcquire(ctx, sessionID, r.cfg.Owner, r.cfg.LeaseMs)
+		ok, err := r.store.TryAcquireLimited(ctx, sessionID, r.cfg.Owner, r.cfg.LeaseMs, r.cfg.MaxTurnsPerUser)
+		if err != nil && ctx.Err() == nil {
+			log.Printf("agent: acquire %s: %v", sessionID, err)
+		}
 		if err == nil && ok {
 			r.run(ctx, cancel, sessionID)
 			_ = r.store.Release(context.Background(), sessionID, r.cfg.Owner)
@@ -209,57 +230,67 @@ func (r *Runtime) Tick(ctx context.Context, now time.Time) {
 }
 
 func (r *Runtime) pollTasks(ctx context.Context, now time.Time) {
-	tasks, err := r.store.RunningTasks(ctx, 200)
+	tasks, err := r.store.dueTasks(ctx, now.UnixMilli())
 	if err != nil {
 		return
 	}
-	for _, t := range tasks {
-		if t.Kind == api.TaskRunnerTool {
-			r.mu.Lock()
-			_, local := r.tasks[t.Handle]
-			r.mu.Unlock()
-			grace := t.TimeoutMs + 5*60_000
-			if !local && now.UnixMilli()-t.StartedAtMs > grace {
-				r.finishTask(ctx, t, taskUnknown, "后台任务的执行进程已丢失，结果未知；如有需要请检查电脑上的状态后重试。")
-			}
-			continue
+	for _, candidate := range tasks {
+		if ctx.Err() != nil {
+			return
 		}
-		sess, err := r.store.GetSession(ctx, t.SessionID)
-		if err != nil {
-			_, _ = r.store.FinishTask(ctx, t.Handle, taskUnknown, "session gone")
-			continue
+		if t, ok := r.store.claimTask(ctx, candidate, max(now.UnixMilli(), nowMs()), scheduledPoll); ok {
+			r.pollOne(ctx, t, now)
 		}
-		pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		done, failed, summary, err := r.host.PollTask(pctx, sess, t)
-		cancel()
-		switch {
-		case err != nil:
-			if t.TimeoutMs > 0 && now.UnixMilli()-t.StartedAtMs > t.TimeoutMs {
-				r.finishTask(ctx, t, taskUnknown, "多次查询失败，任务状态未知："+err.Error())
-			}
-		case done && failed:
-			r.finishTask(ctx, t, taskFailed, summary)
-		case done:
-			r.finishTask(ctx, t, taskDone, summary)
+	}
+}
+
+func (r *Runtime) pollOne(ctx context.Context, t Task, now time.Time) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if t.Kind == api.TaskRunnerTool && t.runnerID == "" {
+		if now.UnixMilli()-t.StartedAtMs > t.TimeoutMs+300000 {
+			r.finishTask(ctx, t, taskUnknown, "后台任务的执行进程已丢失，结果未知；如有需要请检查电脑上的状态后重试。")
+		}
+		return
+	}
+	sess, err := r.store.GetSession(ctx, t.SessionID)
+	if err != nil {
+		return
+	}
+	if t.Kind == api.TaskRunnerTool {
+		r.pollShell(ctx, sess, t, now)
+		return
+	}
+	snap, err := r.host.PollTask(ctx, sess, t)
+	if err != nil {
+		if t.TimeoutMs > 0 && now.UnixMilli()-t.StartedAtMs > t.TimeoutMs {
+			r.finishTaskTainted(ctx, t, taskUnknown, "查询失败，任务状态未知。请在编程任务列表中核实。", true)
+		} else {
+			// A completed read failure need not reserve the entire crash recovery lease.
+			_ = r.store.saveProgress(ctx, t, nowMs())
+		}
+		return
+	}
+	switch snap.Status {
+	case "completed":
+		r.finishTaskTainted(ctx, t, taskDone, snap.Summary, true)
+	case "failed":
+		r.finishTaskTainted(ctx, t, taskFailed, snap.Summary, true)
+	case "cancelled":
+		r.finishTaskTainted(ctx, t, taskCancelled, snap.Summary, true)
+	default:
+		t.Result = snap.Summary
+		if snap.GateID == "" {
+			_ = r.store.saveProgress(ctx, t, nowMs())
+		} else if added, err := r.store.reportGate(ctx, t, snap.GateID); err == nil && added {
+			r.Wake(t.SessionID)
 		}
 	}
 }
 
 // finishTask records a final state and tells the employee.
 func (r *Runtime) finishTask(ctx context.Context, t Task, status, result string) {
-	ok, err := r.store.FinishTask(ctx, t.Handle, status, result)
-	if err != nil || !ok {
-		return
-	}
-	label := taskLabel(status)
-	r.emit(t.SessionID, "", api.EventTaskFinished, api.TaskFinished{Handle: t.Handle, Kind: t.Kind, Title: t.Title, Status: status})
-	_, _ = r.Deliver(ctx, InboxItem{
-		SessionID: t.SessionID,
-		Kind:      KindTaskDone,
-		Sender:    senderSystem,
-		Text:      fmt.Sprintf("后台任务 %s（%s）%s。\n%s", t.Handle, t.Title, label, result),
-		DedupeKey: "task:" + t.Handle,
-	})
+	r.finishTaskTainted(ctx, t, status, result, false)
 }
 
 // TrackRemoteTask records a job running elsewhere (e.g. a VCoder task); Tick
@@ -272,21 +303,20 @@ func (r *Runtime) TrackRemoteTask(ctx context.Context, sessionID, kind, remoteID
 	return t, err
 }
 
-// CompleteRemoteTask reports a remote job's end pushed by a webhook.
-func (r *Runtime) CompleteRemoteTask(ctx context.Context, kind, remoteID string, failed bool, summary string) {
-	tasks, err := r.store.RunningTasks(ctx, 500)
+// RefreshRemoteTask treats a signed callback only as a prompt to poll. A
+// concurrent claim or a callback before tracking starts is covered by Tick.
+func (r *Runtime) RefreshRemoteTask(ctx context.Context, kind, remoteID, orgID, userID string) error {
+	tasks, err := r.store.queryTasks(ctx, `SELECT `+taskCols+` FROM agent_tasks WHERE status=? AND kind=? AND remote_id=? AND session_id IN (SELECT session_id FROM agent_sessions WHERE org_id=? AND user_id=?)`, taskRunning, kind, remoteID, orgID, userID)
 	if err != nil {
-		return
+		return err
 	}
-	for _, t := range tasks {
-		if t.Kind == kind && t.RemoteID == remoteID {
-			status := taskDone
-			if failed {
-				status = taskFailed
-			}
-			r.finishTask(ctx, t, status, summary)
+	for _, candidate := range tasks {
+		now := time.Now()
+		if t, ok := r.store.claimTask(ctx, candidate, now.UnixMilli(), immediatePoll); ok {
+			r.pollOne(ctx, t, now)
 		}
 	}
+	return nil
 }
 
 func (r *Runtime) expireActions(ctx context.Context, now time.Time) {
@@ -327,6 +357,7 @@ func (r *Runtime) emitResolved(ctx context.Context, a Action, decision string, a
 
 // Decision answers a pending action.
 type Decision struct {
+	Remember RememberApproval
 	Allow    bool
 	Feedback string
 	// Args replaces the frozen arguments (an approval edited by the user).
@@ -349,7 +380,7 @@ func (r *Runtime) RespondAction(ctx context.Context, actionID string, d Decision
 	approve := d.Allow && a.Kind != ActionQuestion
 	switch {
 	case approve:
-		err = r.store.ApproveAction(ctx, a.ActionID, d.Args, d.Feedback)
+		err = r.store.approve(ctx, a.ActionID, d.Args, d.Feedback, d.Remember)
 		a.Status = statusApproved
 	case a.Kind == ActionQuestion:
 		err = r.store.DecideAction(ctx, a.ActionID, statusAnswered)
@@ -386,9 +417,7 @@ func (r *Runtime) RespondAction(ctx context.Context, actionID string, d Decision
 	default:
 		// The employee's loop runs it: under the session lease, with the
 		// computer awake, on whichever pod picks the session up.
-		if err = r.store.RequestResume(ctx, a.SessionID); err == nil {
-			r.Wake(a.SessionID)
-		}
+		r.Wake(a.SessionID)
 	}
 	return a, err
 }
@@ -416,21 +445,6 @@ func (r *Runtime) emit(sessionID, runID, kind string, payload any) {
 	if _, err := r.store.AppendEvent(context.Background(), sessionID, runID, kind, payload); err != nil {
 		log.Printf("agent: event %s for %s: %v", kind, sessionID, err)
 	}
-}
-
-func (r *Runtime) contextWindow(model string) int {
-	if m, ok := r.cfg.Catalog.Lookup(model); ok && m.ContextWindow > 0 {
-		return m.ContextWindow
-	}
-	return r.cfg.DefaultContextWindow
-}
-
-// maxOutput is the model's output budget from the catalogue (0: the provider default).
-func (r *Runtime) maxOutput(model string) int {
-	if m, ok := r.cfg.Catalog.Lookup(model); ok {
-		return m.MaxOutputTokens
-	}
-	return 0
 }
 
 // activity sends the one-line progress for clients (transient).

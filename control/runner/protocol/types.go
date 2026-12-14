@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 )
@@ -75,6 +76,11 @@ type RunnerRegisterParams struct {
 	// Sandboxed: the workspace is an isolated sandbox rather than the user's
 	// own machine. Nil means unreported.
 	Sandboxed *bool `json:"sandboxed,omitempty"`
+}
+
+// WorkspaceKey binds desktop grants to one root without storing its path.
+func (p RunnerRegisterParams) WorkspaceKey() string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(p.WorkspaceRoot)))
 }
 
 // IsSandboxed defaults an unreported flag by mode: cloud VMs are sandboxes.

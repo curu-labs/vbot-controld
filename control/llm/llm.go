@@ -74,7 +74,17 @@ type Usage struct {
 	OutputTokens    int `json:"output_tokens"`
 }
 
+type Purpose string
+
+const (
+	PurposeMain    Purpose = "main"
+	PurposeCompact Purpose = "compact"
+	PurposeMemory  Purpose = "memory"
+)
+
 type StreamRequest struct {
+	// Purpose is local routing and accounting metadata, never a gateway parameter.
+	Purpose      Purpose
 	Model        string
 	SystemPrompt string
 	Messages     []Message

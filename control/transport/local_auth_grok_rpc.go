@@ -302,8 +302,8 @@ func (cp *ControlPlane) handleLocalAuthAndGrokRPC(ctx context.Context, caller te
 			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "ecosystem store unavailable"}, true
 		}
 		var p struct {
-			Link     string `json:"link"`
-			Model    string `json:"model"`
+			Link string `json:"link"`
+
 			RunnerID string `json:"runner_id"`
 		}
 		if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.Link) == "" {
@@ -317,7 +317,7 @@ func (cp *ControlPlane) handleLocalAuthAndGrokRPC(ctx context.Context, caller te
 		if perr != nil {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: perr.Error()}, true
 		}
-		created, ierr := cp.importBotPackage(ctx, caller, parsedPkg, p.Model, p.RunnerID, false)
+		created, ierr := cp.importBotPackage(ctx, caller, parsedPkg, p.RunnerID, false)
 		if ierr != nil {
 			return nil, mapDomainError(ierr), true
 		}

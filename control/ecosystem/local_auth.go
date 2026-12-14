@@ -91,44 +91,6 @@ func VerifyLocalPassword(storedHash, password string) bool {
 	return subtle.ConstantTimeCompare(got, want) == 1
 }
 
-func (s *AppStore) initLocalAuthAndCursorSchema() error {
-	stmts := []string{
-		`CREATE TABLE IF NOT EXISTS local_accounts (
-			org_id TEXT NOT NULL,
-			username_lower TEXT NOT NULL,
-			username TEXT NOT NULL,
-			pass_hash TEXT NOT NULL,
-			created_at_ms BIGINT NOT NULL,
-			updated_at_ms BIGINT NOT NULL,
-			PRIMARY KEY (org_id, username_lower)
-		)`,
-		`CREATE TABLE IF NOT EXISTS cursor_sessions (
-			org_id TEXT NOT NULL,
-			user_id TEXT NOT NULL,
-			access_cipher TEXT NOT NULL,
-			refresh_cipher TEXT NOT NULL DEFAULT '',
-			updated_at_ms BIGINT NOT NULL,
-			PRIMARY KEY (org_id, user_id)
-		)`,
-		`CREATE TABLE IF NOT EXISTS cursor_pending_logins (
-			org_id TEXT NOT NULL,
-			user_id TEXT NOT NULL,
-			login_uuid TEXT NOT NULL,
-			verifier_cipher TEXT NOT NULL,
-			login_url TEXT NOT NULL,
-			started_at_ms BIGINT NOT NULL,
-			last_error TEXT NOT NULL DEFAULT '',
-			PRIMARY KEY (org_id, user_id)
-		)`,
-	}
-	for _, stmt := range stmts {
-		if _, err := s.db.Exec(stmt); err != nil {
-			return fmt.Errorf("migrate local_accounts/cursor: %w", err)
-		}
-	}
-	return nil
-}
-
 // CreateLocalAccount creates a local username/password user in `orgID` and syncs `user_admin_controls`.
 func (s *AppStore) CreateLocalAccount(ctx context.Context, orgID, username, password string, isAdmin bool) (LocalAccount, error) {
 	org := strings.TrimSpace(orgID)

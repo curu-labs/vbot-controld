@@ -65,7 +65,11 @@ func (cp *ControlPlane) ensureForgeClient() *gitforge.Client {
 	return cp.Forge
 }
 
-func (cp *ControlPlane) resolveRunnerExecutor() gitforge.RunnerToolExecutor {
+type RunnerToolExecutor interface {
+	ExecuteTool(ctx context.Context, runnerID string, params protocol.ToolExecuteParams, onStream func(protocol.ToolStreamParams)) (protocol.ToolExecuteResult, error)
+}
+
+func (cp *ControlPlane) resolveRunnerExecutor() RunnerToolExecutor {
 	if cp.RunnerExec != nil {
 		return cp.RunnerExec
 	}
@@ -273,59 +277,6 @@ func (cp *ControlPlane) PrepareBotCloudTool(
 		}
 		return true, policy.VerdictAsk, fmt.Sprintf("向 %s#%d 发布代码评审结论（%s）", p.Repo, p.PRNumber, event), preview, nil
 
-	case office.ToolSWEProposePR:
-		var p struct {
-			ConnectionID  string `json:"connection_id"`
-			Repo          string `json:"repo"`
-			BaseBranch    string `json:"base_branch"`
-			BranchName    string `json:"branch_name"`
-			CommitMessage string `json:"commit_message"`
-			Title         string `json:"title"`
-			Body          string `json:"body"`
-		}
-		if jerr := json.Unmarshal(rawArgs, &p); jerr != nil {
-			return true, "", "", nil, fmt.Errorf("invalid swe_propose_pr arguments: %w", jerr)
-		}
-		if _, _, rerr := gitforge.ValidateRepoSlug(p.Repo); rerr != nil {
-			return true, "", "", nil, rerr
-		}
-		if strings.TrimSpace(p.Title) == "" {
-			return true, "", "", nil, errors.New("PR title is required")
-		}
-		normBranch, berr := gitforge.NormalizeSWEBranch(p.BranchName, prof.BotID)
-		if berr != nil {
-			return true, "", "", nil, berr
-		}
-		conn, ferr := apps.LookupGrantedForgeConnection(ctx, caller, prof.BotID, p.ConnectionID)
-		if ferr != nil {
-			return true, "", "", nil, ferr
-		}
-		summary, cerr := gitforge.CollectWorkspaceChanges(ctx, cp.resolveRunnerExecutor(), runnerID, sessionID, false)
-		if cerr != nil {
-			return true, "", "", nil, cerr
-		}
-		baseBranch := strings.TrimSpace(p.BaseBranch)
-		if baseBranch == "" {
-			baseBranch = "main"
-		}
-		preview := map[string]any{
-			"kind":            "swe_propose_pr",
-			"connection_name": conn.Name,
-			"forge_kind":      conn.Kind,
-			"repo":            p.Repo,
-			"base_branch":     baseBranch,
-			"branch_name":     normBranch,
-			"title":           p.Title,
-			"changed_files":   summary.ChangedFiles,
-			"deleted_files":   summary.DeletedFiles,
-			"sensitive_files": summary.SensitiveFiles,
-			"diff_preview":    summary.DiffPreview,
-		}
-		askReason := fmt.Sprintf("确认改动 Diff 后由控制面盲注凭据推送分支 %s 并向 %s 发起 PR", normBranch, p.Repo)
-		if len(summary.SensitiveFiles) > 0 {
-			askReason = fmt.Sprintf("⚠️ 检测到敏感路径变更 (%s)；请仔细核对后决定是否推送 %s 并创建 PR", strings.Join(summary.SensitiveFiles, ", "), normBranch)
-		}
-		return true, policy.VerdictAsk, askReason, preview, nil
 	}
 
 	if strings.HasPrefix(toolName, "mcp__") {
@@ -340,7 +291,7 @@ func (cp *ControlPlane) PrepareBotCloudTool(
 				"description":   rt.Description,
 				"write":         rt.Write,
 			}
-			if rt.Mode == ecosystem.PermModeAllow {
+			if rt.Mode == ecosystem.PermModeAllow || cp.botAuthorized(ctx, caller, prof.BotID, mcpScope(rt)) {
 				return true, policy.VerdictAllow, "", preview, nil
 			}
 			return true, policy.VerdictAsk, fmt.Sprintf("调用外部应用 [%s] 写操作工具 %s", rt.ServerName, rt.RemoteTool), preview, nil
@@ -550,57 +501,6 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 		}
 		return fmt.Sprintf("Published PR review to %s#%d: %s", p.Repo, p.PRNumber, reviewURL), false, false, nil
 
-	case office.ToolSWEProposePR:
-		var p struct {
-			ConnectionID  string `json:"connection_id"`
-			Repo          string `json:"repo"`
-			BaseBranch    string `json:"base_branch"`
-			BranchName    string `json:"branch_name"`
-			CommitMessage string `json:"commit_message"`
-			Title         string `json:"title"`
-			Body          string `json:"body"`
-		}
-		if err := json.Unmarshal(rawArgs, &p); err != nil {
-			return "", true, false, err
-		}
-		normBranch, err := gitforge.NormalizeSWEBranch(p.BranchName, prof.BotID)
-		if err != nil {
-			return "", true, false, err
-		}
-		summary, err := gitforge.CollectWorkspaceChanges(ctx, cp.resolveRunnerExecutor(), runnerID, sessionID, true)
-		if err != nil {
-			return "", true, false, err
-		}
-		var pubRes gitforge.PublishPRResult
-		err = apps.WithGrantedForgeSecret(ctx, caller, prof.BotID, p.ConnectionID, func(conn ecosystem.AppConnection, secret string) error {
-			var perr error
-			pubRes, perr = forge.PublishBranchAndCreatePR(ctx, conn, secret, gitforge.PublishPRInput{
-				Repo:          p.Repo,
-				BaseBranch:    p.BaseBranch,
-				BranchName:    normBranch,
-				CommitMessage: p.CommitMessage,
-				Title:         p.Title,
-				Body:          p.Body,
-				Files:         summary.Mutations,
-			})
-			return perr
-		})
-		if err != nil {
-			return "", true, false, err
-		}
-		if bots := cp.ensureBotStore(); bots != nil && pubRes.HTMLURL != "" {
-			_, _ = bots.UpsertDeliverable(ctx, caller, bot.UpsertDeliverableInput{
-				BotID:     prof.BotID,
-				SessionID: sessionID,
-				Kind:      "pr",
-				Name:      fmt.Sprintf("%s#%d %s", p.Repo, pubRes.PRNumber, p.Title),
-				TargetRef: pubRes.HTMLURL,
-				Note:      fmt.Sprintf("分支 %s (%s)", pubRes.BranchName, pubRes.CommitSHA),
-			})
-		}
-		resJSON, _ := json.MarshalIndent(pubRes, "", "  ")
-		return fmt.Sprintf("Successfully pushed branch %s (commit %s) and opened PR #%d: %s\n%s",
-			pubRes.BranchName, pubRes.CommitSHA, pubRes.PRNumber, pubRes.HTMLURL, string(resJSON)), false, false, nil
 	}
 
 	if strings.HasPrefix(toolName, "mcp__") {
@@ -622,51 +522,6 @@ type BotGrantView struct {
 	Connection ecosystem.AppConnection `json:"connection"`
 	Enabled    bool                    `json:"enabled"`
 	ToolPerms  map[string]string       `json:"tool_perms,omitempty"`
-}
-
-// persistMcpToolAllow makes an approved MCP call permanent: it sets that tool's
-// permission to allow on the grant of the bot named in the gate itself, so other
-// bots keep asking. Only a pending mcp_call gate qualifies. A tainted turn is
-// allowed: every MCP call taints the turn, so refusing here would make the
-// button unusable after the first lookup; the card shows the taint warning.
-func (cp *ControlPlane) persistMcpToolAllow(ctx context.Context, caller tenant.Principal, approvalID string) error {
-	apps := cp.ensureAppStore()
-	if apps == nil {
-		return errors.New("ecosystem store unavailable")
-	}
-	gate, err := cp.Agent.Store().GetAction(ctx, approvalID)
-	if err != nil {
-		return err
-	}
-	if _, err := cp.authorizedSession(ctx, caller, gate.SessionID); err != nil {
-		return err
-	}
-	var pv struct {
-		Kind         string `json:"kind"`
-		ConnectionID string `json:"connection_id"`
-		BotID        string `json:"bot_id"`
-		ToolName     string `json:"tool_name"`
-	}
-	if json.Unmarshal(gate.Preview, &pv) != nil || pv.Kind != "mcp_call" || pv.ConnectionID == "" || pv.BotID == "" || pv.ToolName == "" {
-		return errors.New("always-allow applies only to external app tool calls")
-	}
-	grants, err := apps.ListBotGrants(ctx, caller, pv.BotID)
-	if err != nil {
-		return err
-	}
-	for _, g := range grants {
-		if g.ConnectionID != pv.ConnectionID {
-			continue
-		}
-		perms := make(map[string]string, len(g.ToolPerms)+1)
-		for k, v := range g.ToolPerms {
-			perms[k] = v
-		}
-		perms[pv.ToolName] = ecosystem.PermModeAllow
-		g.ToolPerms = perms
-		return apps.SaveBotGrant(ctx, caller, g)
-	}
-	return errors.New("this app is not granted to the teammate")
 }
 
 func (cp *ControlPlane) handleEcosystemRPC(ctx context.Context, caller tenant.Principal, method string, params json.RawMessage) (any, *protocol.RpcError, bool) {

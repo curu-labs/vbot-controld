@@ -3,85 +3,33 @@ package transport
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 
 	"github.com/curu-labs/vbot-controld/control/agent"
+	"github.com/curu-labs/vbot-controld/control/agent/office"
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/connectors/ssrf"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	"github.com/curu-labs/vbot-controld/control/llm"
+	"github.com/curu-labs/vbot-controld/control/policy"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/control/vault"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
 
-type zeroSecretRunnerMock struct {
-	mu       sync.Mutex
-	calls    []string
-	rawInput []string
-}
-
-func (m *zeroSecretRunnerMock) WorkspaceSnapshot(_ context.Context, _ string, _ protocol.WorkspaceSnapshotParams) (protocol.WorkspaceSnapshotResult, error) {
-	return protocol.WorkspaceSnapshotResult{WorkspaceRoot: "/workspace"}, nil
-}
-
-func (m *zeroSecretRunnerMock) ExecuteTool(_ context.Context, _ string, p protocol.ToolExecuteParams, _ func(protocol.ToolStreamParams)) (protocol.ToolExecuteResult, error) {
-	m.mu.Lock()
-	m.calls = append(m.calls, p.ToolName)
-	m.rawInput = append(m.rawInput, string(p.Arguments))
-	m.mu.Unlock()
-
-	var args map[string]any
-	_ = json.Unmarshal(p.Arguments, &args)
-
-	switch p.ToolName {
-	case "Bash":
-		cmd, _ := args["command"].(string)
-		if strings.HasPrefix(cmd, "git status") {
-			return protocol.ToolExecuteResult{
-				ExecutionID: p.ExecutionID,
-				Status:      protocol.ToolStatusOk,
-				Output:      " M src/auth.go\n?? .github/workflows/ci.yml\n",
-			}, nil
-		}
-		if strings.HasPrefix(cmd, "git diff") {
-			return protocol.ToolExecuteResult{
-				ExecutionID: p.ExecutionID,
-				Status:      protocol.ToolStatusOk,
-				Output:      "diff --git a/src/auth.go b/src/auth.go\n+func Verify() bool { return true }\n",
-			}, nil
-		}
-	case "fs.read_raw":
-		fp, _ := args["file_path"].(string)
-		content := "package auth\nfunc Verify() bool { return true }\n"
-		if strings.Contains(fp, "ci.yml") {
-			content = "name: CI\non: [push]\n"
-		}
-		return protocol.ToolExecuteResult{
-			ExecutionID: p.ExecutionID,
-			Status:      protocol.ToolStatusOk,
-			Output:      base64.StdEncoding.EncodeToString([]byte(content)),
-		}, nil
-	}
-	return protocol.ToolExecuteResult{ExecutionID: p.ExecutionID, Status: protocol.ToolStatusOk}, nil
-}
-
-func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndZeroSecretSWEPR(t *testing.T) {
+func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndSWEReview(t *testing.T) {
 	const secretPAT = "ghp_TopSecretNeverInSandbox9876"
 
-	// 1. Mock GitHub REST API v3 server verifying Bearer PAT & recording created branch + PR
-	var createdRef atomic.Value
-	var createdPRTitle atomic.Value
+	// 1. Office employees may read the PR but cannot publish branches.
+	var closed atomic.Value
 	var receivedAuthHeader atomic.Value
 
 	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -105,35 +53,10 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndZeroSecretSWEPR(t *testin
 			_ = json.NewEncoder(w).Encode([]map[string]any{
 				{"filename": "auth.go", "status": "modified", "additions": 5, "deletions": 1, "patch": "@@ -1 +1,5 @@\n+mu.Lock()"},
 			})
-		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/vbot/branches/main":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"commit": map[string]any{
-					"sha": "base_commit_111",
-					"commit": map[string]any{
-						"tree": map[string]any{"sha": "base_tree_222"},
-					},
-				},
-			})
-		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/vbot/git/blobs":
-			_ = json.NewEncoder(w).Encode(map[string]any{"sha": "blob_sha_333"})
-		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/vbot/git/trees":
-			_ = json.NewEncoder(w).Encode(map[string]any{"sha": "tree_sha_444"})
-		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/vbot/git/commits":
-			_ = json.NewEncoder(w).Encode(map[string]any{"sha": "new_commit_555"})
-		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/vbot/git/refs":
-			var body map[string]any
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			createdRef.Store(body["ref"])
-			_ = json.NewEncoder(w).Encode(map[string]any{"ref": body["ref"]})
-		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/vbot/pulls":
-			var body map[string]any
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			createdPRTitle.Store(body["title"])
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"number":   42,
-				"html_url": "https://github.example/acme/vbot/pull/42",
-			})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/vbot/pulls/7/comments":
+			w.Write([]byte("[]"))
 		default:
+			t.Errorf("unexpected GitForge request %s %s", r.Method, r.URL.Path)
 			http.NotFound(w, r)
 		}
 	}))
@@ -182,12 +105,23 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndZeroSecretSWEPR(t *testin
 			})
 			_, _ = fmt.Fprintf(w, "event: message\ndata: %s\n\n", string(resp))
 		case "tools/call":
+			var data struct {
+				Name      string
+				Arguments map[string]any
+			}
+			_ = json.Unmarshal(req.Params, &data)
+			result := "TICKET-101: Open"
+			if data.Name == "close_ticket" {
+				closed.Store(data.Arguments)
+				result = "TICKET-101: Closed"
+			}
+
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      req.ID,
 				"result": map[string]any{
-					"content": []map[string]any{{"type": "text", "text": "TICKET-101: Open"}},
+					"content": []map[string]any{{"type": "text", "text": result}},
 				},
 			})
 		}
@@ -202,8 +136,7 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndZeroSecretSWEPR(t *testin
 		t.Fatalf("expected SSRF protection to block loopback when allowPrivate=false")
 	}
 
-	// 4. Spin up the control plane with a SWE employee, the vault and a mock computer.
-	runnerMock := &zeroSecretRunnerMock{}
+	// 4. Test an approved MCP update following an untrusted PR read.
 	var approvedResult atomic.Value
 	prov := llm.NewScriptedProvider(
 		// Read-only MCP tool + pr_fetch run at once.
@@ -211,18 +144,13 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndZeroSecretSWEPR(t *testin
 			llm.ToolCall{ID: "c_mcp_ro", Name: "mcp__tracker__list_tickets", Arguments: json.RawMessage(`{}`)},
 			llm.ToolCall{ID: "c_pr_ro", Name: "pr_fetch", Arguments: json.RawMessage(`{"repo":"acme/vbot","pr_number":7}`)},
 		),
-		// swe_propose_pr always asks: a pending approval with frozen args.
-		toolCallStep(llm.ToolCall{
-			ID:        "c_swe_pr",
-			Name:      "swe_propose_pr",
-			Arguments: json.RawMessage(`{"repo":"acme/vbot","branch_name":"auth-fix","title":"Draft title","body":"Initial PR body"}`),
-		}),
-		sendStep("已提交 PR 审批，等你确认 Diff。"),
-		sleepStep(),
+		toolCallStep(llm.ToolCall{ID: "legacy", Name: "swe_propose_pr", Arguments: json.RawMessage(`{"repo":"acme/vbot","title":"obsolete"}`)}),
+		toolCallStep(llm.ToolCall{ID: "close", Name: "mcp__tracker__close_ticket", Arguments: json.RawMessage(`{"id":"TICKET-101"}`)}),
+		sendStep("请确认关闭工单。"), sleepStep(),
 		// Woken by the approval result.
 		func(req llm.StreamRequest) (llm.StreamResult, error) {
 			approvedResult.Store(m3LastUserText(req))
-			return sendStep("PR #42 已创建。")(req)
+			return sendStep("工单已关闭。")(req)
 		},
 		sleepStep(),
 	)
@@ -232,7 +160,6 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndZeroSecretSWEPR(t *testin
 	cp := newTestCP(t, prov, hub, nil, authn)
 	cp.SetVault(vault.New("unit-test-master-secret-2026"))
 	cp.AllowPrivateEndpoints = true // allow local httptest servers
-	cp.RunnerExec = runnerMock
 	cp.HubDir = resolveTestHubDir(t)
 
 	httpSrv := httptest.NewServer(cp.Handler())
@@ -307,11 +234,6 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndZeroSecretSWEPR(t *testin
 	if sweBot.Role != "swe" {
 		t.Fatalf("expected swe-engineer template, got %+v", sweBot)
 	}
-	// No sandbox pool in this unit test: bind the session to the mock computer directly.
-	if err := cp.Agent.Store().SetRunner(context.Background(), sweBot.SessionID, "vm-swe-1"); err != nil {
-		t.Fatal(err)
-	}
-
 	rpcCall("bot.grants.save", map[string]any{
 		"bot_id":        sweBot.BotID,
 		"connection_id": ghConn.ConnectionID,
@@ -323,10 +245,46 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndZeroSecretSWEPR(t *testin
 		"enabled":       true,
 	})
 
-	// 7. User message -> runs `mcp__tracker__list_tickets` + `pr_fetch`, then `swe_propose_pr` becomes a pending approval.
+	// Admission scopes come only from granted MCP routes. Read-only tools
+	// keep their own policy and never need a standing approval.
+	var auth struct {
+		Items  []authorization  `json:"authorizations"`
+		Scopes []availableScope `json:"available_scopes"`
+	}
+	id := map[string]string{"bot_id": sweBot.BotID}
+	if err := json.Unmarshal(rpcCall("bot.authorizations.list", id), &auth); err != nil || len(auth.Scopes) != 1 || len(auth.Items) != 0 {
+		t.Fatalf("scopes %+v: %v", auth, err)
+	}
+	scope := auth.Scopes[0].authorization
+	if scope.Scope != mcpConn.ConnectionID+":close_ticket" {
+		t.Fatal(scope)
+	}
+	user := tenant.Principal{OrgID: "acme", UserID: "swe-tester"}
+	check := func(want policy.Verdict) {
+		t.Helper()
+		ok, got, _, _, err := cp.PrepareBotCloudTool(t.Context(), user, sweBot.SessionID, sweBot.RunnerID, office.BotRuntimeProfile{BotID: sweBot.BotID}, "mcp__tracker__close_ticket", json.RawMessage(`{}`))
+		if !ok || err != nil || got != want {
+			t.Fatalf("close_ticket: %s, want %s, err %v", got, want, err)
+		}
+	}
+	check(policy.VerdictAsk)
+	rpcCall("bot.authorizations.save", map[string]any{"bot_id": sweBot.BotID, "authorizations": []authorization{scope}})
+	if err := json.Unmarshal(rpcCall("bot.authorizations.list", id), &auth); err != nil || len(auth.Items) != 1 || auth.Items[0] != scope {
+		t.Fatalf("saved %+v: %v", auth, err)
+	}
+	check(policy.VerdictAllow)
+	rpcCall("bot.authorizations.save", map[string]any{"bot_id": sweBot.BotID, "authorizations": []authorization{}})
+	check(policy.VerdictAsk)
+
+	rpcCall("bot.authorizations.save", map[string]any{"bot_id": sweBot.BotID, "authorizations": []authorization{scope}})
+	for _, enabled := range []bool{false, true} {
+		rpcCall("bot.grants.save", map[string]any{"bot_id": sweBot.BotID, "connection_id": mcpConn.ConnectionID, "enabled": enabled})
+	}
+	check(policy.VerdictAsk)
+	// 7. A hallucinated legacy PR call cannot create an approval.
 	rpcCall("turn.submit", map[string]any{
 		"session_id": sweBot.SessionID,
-		"prompt":     "Check PR #7 and open fix PR",
+		"prompt":     "Check PR #7 and close ticket",
 	})
 	waitFor(t, "first run to sleep", func() bool { return len(sentToUser(t, cp, sweBot.SessionID)) == 1 })
 	waitSessionIdle(t, cp, sweBot.SessionID)
@@ -340,8 +298,8 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndZeroSecretSWEPR(t *testin
 		_ = json.Unmarshal(res, &wrap)
 		inbox = wrap.Items
 	}
-	if len(inbox) != 1 || inbox[0].ToolName != "swe_propose_pr" {
-		t.Fatalf("expected swe_propose_pr in Pending Inbox, got %+v", inbox)
+	if len(inbox) != 1 || inbox[0].ToolName != "mcp__tracker__close_ticket" {
+		t.Fatalf("expected only ticket closure in Pending Inbox, got %+v", inbox)
 	}
 	if inbox[0].Kind != api.ActionApproval || inbox[0].ActionID == "" || inbox[0].BotID != sweBot.BotID || inbox[0].SessionID != sweBot.SessionID {
 		t.Fatalf("expected an approval action of the SWE bot, got %+v", inbox[0])
@@ -349,32 +307,19 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndZeroSecretSWEPR(t *testin
 	if sess, _ := cp.Agent.Store().GetSession(context.Background(), sweBot.SessionID); sess.Status != agent.SessionWaiting {
 		t.Fatalf("expected session awaiting_action while the approval is pending, got %q", sess.Status)
 	}
-	if createdPRTitle.Load() != nil {
-		t.Fatalf("swe_propose_pr must not run before approval")
+	if closed.Load() != nil {
+		t.Fatal("premature ticket closure")
 	}
 	// The MCP read-only tool and pr_fetch ran without asking.
 	if len(prov.Reqs) < 2 || !strings.Contains(m3ToolResults(prov.Reqs[1]), "TICKET-101: Open") || !strings.Contains(m3ToolResults(prov.Reqs[1]), "Fix token refresh race") {
 		t.Fatalf("expected MCP list_tickets and pr_fetch results in the next model call")
 	}
-	// The sensitive-path warning is kept on the stored action's preview (the
-	// wire preview only carries the C2 ActionPreview fields).
-	stored, err := cp.Agent.Store().GetAction(context.Background(), inbox[0].ActionID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(stored.Preview), ".github/workflows/ci.yml") {
-		t.Fatalf("expected sensitive workflow path warning in the action preview, got %s", string(stored.Preview))
-	}
-
-	// 8. Approve with patch (`allow_with_patch` modifying branch_name & PR title)
+	// 8. Approve with corrected ticket details.
 	approved := rpcCall("approval.respond", map[string]any{
 		"action_id": inbox[0].ActionID,
 		"decision":  "allow_with_patch",
 		"modified_arguments": map[string]any{
-			"repo":        "acme/vbot",
-			"branch_name": "verified-auth-fix",
-			"title":       "fix(auth): resolve token refresh race",
-			"body":        "Reviewed & approved in VBot Pending Inbox",
+			"id": "TICKET-101", "reason": "approved",
 		},
 	})
 	var respond api.ActionRespondResult
@@ -382,13 +327,9 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndZeroSecretSWEPR(t *testin
 		t.Fatalf("approval.respond = %s (%v)", approved, err)
 	}
 
-	waitFor(t, "approved PR to be created", func() bool { return createdPRTitle.Load() != nil })
-
-	if gotRef, _ := createdRef.Load().(string); gotRef != "refs/heads/swe/verified-auth-fix" {
-		t.Fatalf("expected branch refs/heads/swe/verified-auth-fix, got %q", gotRef)
-	}
-	if gotTitle, _ := createdPRTitle.Load().(string); gotTitle != "fix(auth): resolve token refresh race" {
-		t.Fatalf("expected patched PR title, got %q", gotTitle)
+	waitFor(t, "ticket closure", func() bool { return closed.Load() != nil })
+	if closed.Load().(map[string]any)["reason"] != "approved" {
+		t.Fatal("lost patched ticket input")
 	}
 	if gotAuth, _ := receivedAuthHeader.Load().(string); gotAuth != "Bearer "+secretPAT {
 		t.Fatalf("expected GitHub server to receive decrypted PAT from ControlPlane, got %q", gotAuth)
@@ -397,19 +338,23 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndZeroSecretSWEPR(t *testin
 	// The outcome reaches the employee as an action_result and it reports back.
 	waitFor(t, "report after approval", func() bool { return len(sentToUser(t, cp, sweBot.SessionID)) == 2 })
 	waitSessionIdle(t, cp, sweBot.SessionID)
-	if got, _ := approvedResult.Load().(string); !strings.Contains(got, "系统已执行") || !strings.Contains(got, "pull/42") {
-		t.Fatalf("expected approval result with PR URL in the employee's inbox, got %q", got)
+	if got, _ := approvedResult.Load().(string); !strings.Contains(got, "系统已执行") || !strings.Contains(got, "TICKET-101: Closed") {
+		t.Fatalf("expected approval result with closed ticket in the employee's inbox, got %q", got)
 	}
 	if acts, _ := cp.Agent.Store().PendingActions(context.Background(), sweBot.SessionID); len(acts) != 0 {
 		t.Fatalf("expected no pending actions after approval, got %+v", acts)
 	}
 
-	// 9. CRITICAL SECURITY INVARIANT: Verify ZERO bytes of `secretPAT` ever entered Runner arguments!
-	runnerMock.mu.Lock()
-	allRunnerInputs := strings.Join(runnerMock.rawInput, "\n")
-	runnerMock.mu.Unlock()
-	if strings.Contains(allRunnerInputs, secretPAT) {
-		t.Fatalf("SECURITY VIOLATION: GitHub PAT leaked into Runner tool arguments!")
+	for _, req := range prov.Reqs {
+		raw, _ := json.Marshal(req)
+		if bytes.Contains(raw, []byte(secretPAT)) {
+			t.Fatal("forge token leaked into model request")
+		}
+		for _, spec := range req.Tools {
+			if spec.Name == "swe_propose_pr" {
+				t.Fatal("office PR publisher still available")
+			}
+		}
 	}
 }
 

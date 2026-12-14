@@ -25,11 +25,12 @@ import (
 	"github.com/curu-labs/vbot-controld/control/storage/cluster"
 	sessionsqlite "github.com/curu-labs/vbot-controld/control/storage/sqlite"
 	"github.com/curu-labs/vbot-controld/control/transport"
+	sandboxprovider "github.com/curu-labs/vbot-controld/sandbox-provider"
 	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/gorilla/websocket"
 )
 
-// chanListener feeds both OS pipe connections (from child `vcoder-runner`) and `net.Pipe()`
+// chanListener feeds both OS pipe connections (from child `vbot-runner`) and `net.Pipe()`
 // client connections into standard `http.Server` + `gorilla/websocket` without requiring TCP ports.
 type chanListener struct {
 	conns  chan net.Conn
@@ -95,21 +96,27 @@ func bridgeSubprocessStdio(r io.ReadCloser, w io.WriteCloser) net.Conn {
 	return srvConn
 }
 
-// requireRunnerBin returns the path of a `vcoder-runner` binary supplied via
-// VCODER_RUNNER_BIN. The runner is built from github.com/curu-labs/agent-core.
+// requireRunnerBin returns the path of a `vbot-runner` binary supplied via
+// VBOT_RUNNER_BIN (falling back to legacy VCODER_RUNNER_BIN). The runner is
+// built from github.com/curu-labs/agent-core (slated to rename to vbot-runner).
 // Locally the tests are skipped when the variable is unset.
 func requireRunnerBin(t *testing.T) string {
 	t.Helper()
-	bin := strings.TrimSpace(os.Getenv("VCODER_RUNNER_BIN"))
+	bin := strings.TrimSpace(os.Getenv("VBOT_RUNNER_BIN"))
+	envName := "VBOT_RUNNER_BIN"
 	if bin == "" {
-		t.Skip("VCODER_RUNNER_BIN not set; skipping real vcoder-runner E2E test")
+		bin = strings.TrimSpace(os.Getenv("VCODER_RUNNER_BIN"))
+		envName = "VCODER_RUNNER_BIN"
+	}
+	if bin == "" {
+		t.Skip("VBOT_RUNNER_BIN not set; skipping real vbot-runner E2E test")
 	}
 	st, err := os.Stat(bin)
 	if err != nil {
-		t.Fatalf("VCODER_RUNNER_BIN=%q is not accessible: %v", bin, err)
+		t.Fatalf("%s=%q is not accessible: %v", envName, bin, err)
 	}
 	if st.IsDir() {
-		t.Fatalf("VCODER_RUNNER_BIN=%q is a directory, expected an executable", bin)
+		t.Fatalf("%s=%q is a directory, expected an executable", envName, bin)
 	}
 	return bin
 }
@@ -144,7 +151,7 @@ func serveE2E(t *testing.T, h http.Handler) *chanListener {
 	return ln
 }
 
-// startRustRunner spawns the real vcoder-runner and connects it to ln over stdio.
+// startRustRunner spawns the real vbot-runner and connects it to ln over stdio.
 func startRustRunner(t *testing.T, bin string, ln *chanListener, args ...string) *syncBuffer {
 	t.Helper()
 	ctx, stop := context.WithCancel(context.Background())
@@ -160,7 +167,7 @@ func startRustRunner(t *testing.T, bin string, ln *chanListener, args ...string)
 	stderr := &syncBuffer{}
 	cmd.Stderr = stderr
 	if err := cmd.Start(); err != nil {
-		t.Fatalf("start rust vcoder-runner: %v", err)
+		t.Fatalf("start rust vbot-runner: %v", err)
 	}
 	t.Cleanup(func() {
 		stop()
@@ -221,6 +228,10 @@ func dialE2EClient(t *testing.T, ln *chanListener, bearer string) *e2eClient {
 	if err != nil {
 		t.Fatalf("dial /ws/client: %v", err)
 	}
+	return startE2EClient(t, conn)
+}
+
+func startE2EClient(t *testing.T, conn *websocket.Conn) *e2eClient {
 	c := &e2eClient{events: make(chan protocol.SessionEventParams, 4096)}
 	c.peer = protocol.NewPeer(conn, nil, func(method string, params json.RawMessage) {
 		if method != "session.event" {
@@ -352,6 +363,153 @@ func requestContains(req llm.StreamRequest, s string) bool {
 	return false
 }
 
+// A desktop is online first. The request must stay pending until the
+// user's actual cloud machine connects, including after retries run out.
+func TestEmployeeWaitsForCloudWithOnlyDesktopOnline(t *testing.T) {
+	bin := requireRunnerBin(t)
+	desk, cloud := t.TempDir(), t.TempDir()
+	store := openE2EStore(t, nil)
+	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: e2eAuthn})
+	rt := agent.New(store, nil, hub, agent.Config{MaxFailures: 1})
+	provider := llm.NewScriptedProvider(tools(call("write", "Write", `{"file_path":"report.md","content":"report"}`)), rest())
+	cp := transport.NewAuthenticatedControlPlane(rt, hub, provider, e2eAuthn)
+	ln := serveE2E(t, cp.Handler())
+	stderr := startRustRunner(t, bin, ln, "--runner-id", "desktop", "--workspace", desk, "--mode", "desktop", "--token", e2eToken(t))
+	waitRunner(t, hub, "desktop", stderr)
+	cli := dialE2EClient(t, ln, "")
+	if err := cli.try("bot.create", map[string]string{"name": "不能绑定", "runner_id": "desktop"}, nil); err == nil || !strings.Contains(err.Error(), "forbidden") {
+		t.Fatalf("desktop primary accepted: %v", err)
+	}
+	sid := cli.createEmployee(t, "报告员工", "")
+	cli.call(t, "turn.submit", map[string]string{"session_id": sid, "prompt": "写报告"}, nil)
+	cli.waitEvent(t, api.EventTurnFailed, stderr)
+	ctx := context.Background()
+	if store.Runnable(ctx, sid, time.Now().UnixMilli()) {
+		t.Fatal("offline machine caused a retry loop")
+	}
+	if _, err := os.Stat(filepath.Join(desk, "report.md")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected desktop file: %v", err)
+	}
+	machine := sandboxprovider.UserMachineID(tenant.Principal{OrgID: "org_default", UserID: "user_default"})
+	vmToken, err := e2eAuthn.SignToken(tenant.Principal{OrgID: "org_default", UserID: "user_default", RunnerID: machine, ExpUnix: time.Now().Add(time.Hour).Unix()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cloudErr := startRustRunner(t, bin, ln, "--runner-id", machine, "--workspace", cloud, "--mode", "vm", "--token", vmToken)
+	waitRunner(t, hub, machine, cloudErr)
+	// Registration resumes the original message without another user prompt.
+	cli.waitEvent(t, api.EventTurnCompleted, cloudErr)
+	if data, err := os.ReadFile(filepath.Join(cloud, "report.md")); err != nil || string(data) != "report" {
+		t.Fatalf("cloud report %q: %v", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(desk, "report.md")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected desktop file: %v", err)
+	}
+}
+
+func TestDesktopWriteApprovalE2E(t *testing.T) {
+	bin := requireRunnerBin(t)
+	for _, scenario := range []string{"deny", "approve", "changed", "revoke", "remember"} {
+		t.Run(scenario, func(t *testing.T) {
+			desk, cloud := t.TempDir(), t.TempDir()
+			store := openE2EStore(t, nil)
+			hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: e2eAuthn})
+			rt := agent.New(store, nil, hub, agent.Config{})
+			provider := llm.NewScriptedProvider(tools(call("local-report", "local__write", `{"file_path":"report.md","content":"report"}`)), rest(), rest())
+			cp := transport.NewAuthenticatedControlPlane(rt, hub, provider, e2eAuthn)
+			ln := serveE2E(t, cp.Handler())
+			token := e2eToken(t)
+			stderr := startRustRunner(t, bin, ln, "--runner-id", "desk", "--workspace", desk, "--mode", "desktop", "--token", token)
+			waitRunner(t, hub, "desk", stderr)
+			machine := sandboxprovider.UserMachineID(tenant.Principal{OrgID: "org_default", UserID: "user_default"})
+			vmToken, err := e2eAuthn.SignToken(tenant.Principal{OrgID: "org_default", UserID: "user_default", RunnerID: machine, ExpUnix: time.Now().Add(time.Hour).Unix()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			vmErr := startRustRunner(t, bin, ln, "--runner-id", machine, "--workspace", cloud, "--mode", "vm", "--token", vmToken)
+			waitRunner(t, hub, machine, vmErr)
+			cli := dialE2EClient(t, ln, token)
+			sid := cli.createEmployee(t, "报告员工", machine)
+			var list struct {
+				Devices []api.DeviceView `json:"devices"`
+			}
+			cli.call(t, "device.list", map[string]any{}, &list)
+			if len(list.Devices) != 1 || !list.Devices[0].Online || list.Devices[0].Grant != "ask" {
+				t.Fatal(list)
+			}
+			if cli.try("device.delete", map[string]string{"runner_id": "desk"}, nil) == nil {
+				t.Fatal("deleted online device")
+			}
+			cli.call(t, "turn.submit", map[string]string{"session_id": sid, "prompt": "将报告另存至本机"}, nil)
+			cli.waitEvent(t, api.EventTurnCompleted, stderr)
+			hist := cli.history(t, sid)
+			if len(hist.PendingActions) != 1 {
+				t.Fatalf("expected device approval: %+v", hist.PendingActions)
+			}
+			a := hist.PendingActions[0]
+			if a.Preview == nil || a.Preview.DeviceRunnerID != "desk" {
+				t.Fatalf("device preview: %+v", a)
+			}
+			path := filepath.Join(desk, "report.md")
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Fatal("file written before approval")
+			}
+			params := api.ApprovalRespondParams{ActionID: a.ActionID, Decision: api.DecisionAllowOnce}
+			switch scenario {
+			case "deny":
+				params.Decision = api.DecisionDeny
+			case "changed":
+				if err := os.WriteFile(path, []byte("new"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "revoke":
+				cli.call(t, "device.set_grant", api.DeviceSetGrantParams{RunnerID: "desk", Grant: api.GrantNever}, nil)
+			case "remember":
+				params.Decision = api.DecisionAllowAlways
+				params.RememberScope = api.RememberDeviceRule
+			}
+			cli.call(t, "approval.respond", params, nil)
+			cli.waitEvent(t, api.EventTurnCompleted, stderr)
+			again := dialE2EClient(t, ln, token)
+			if again.try("approval.respond", params, nil) == nil {
+				t.Fatal("duplicate approval accepted")
+			}
+			if len(again.history(t, sid).PendingActions) != 0 {
+				t.Fatal("action still pending")
+			}
+			if scenario == "remember" {
+				again.call(t, "device.list", nil, &list)
+				if len(list.Devices[0].AllowRules) != 1 {
+					t.Fatal(list)
+				}
+				again.call(t, "device.rules.delete", map[string]string{"runner_id": "desk", "rule": list.Devices[0].AllowRules[0]}, nil)
+				again.call(t, "device.list", nil, &list)
+				if len(list.Devices[0].AllowRules) != 0 {
+					t.Fatal(list)
+				}
+			}
+			data, err := os.ReadFile(path)
+			switch scenario {
+			case "approve", "remember":
+				if string(data) != "report" {
+					t.Fatalf("report %q: %v", data, err)
+				}
+			case "changed":
+				if string(data) != "new" {
+					t.Fatal("overwrote concurrent file")
+				}
+			default:
+				if !os.IsNotExist(err) {
+					t.Fatalf("unexpected write: %s", data)
+				}
+			}
+			if _, err := os.Stat(filepath.Join(cloud, "report.md")); !os.IsNotExist(err) {
+				t.Fatal("local tool wrote to cloud")
+			}
+		})
+	}
+}
+
 // An employee works on the real Rust runner: it greps and reads, edits with
 // curly-quote preservation, runs a shell command whose output streams live to
 // the client, and only then talks to the user with send.
@@ -397,7 +555,7 @@ func TestEmployeeOnRustRunnerEndToEnd(t *testing.T) {
 	ln := serveE2E(t, cp.Handler())
 
 	stderr := startRustRunner(t, runnerBin, ln,
-		"--runner-id", "rust_edge_01", "--workspace", wsDir, "--mode", "desktop", "--token", "secret_runner_tok")
+		"--runner-id", "rust_edge_01", "--workspace", wsDir, "--mode", "vm", "--token", "secret_runner_tok")
 	waitRunner(t, hub, "rust_edge_01", stderr)
 
 	cli := dialE2EClient(t, ln, "")
@@ -492,7 +650,7 @@ func TestCancelAndZeroTrustBoundaryE2E(t *testing.T) {
 	cp := transport.NewAuthenticatedControlPlane(rt, hub, scripted, e2eAuthn)
 	ln := serveE2E(t, cp.Handler())
 
-	stderr := startRustRunner(t, runnerBin, ln, "--runner-id", "rust_cancel_01", "--workspace", wsDir)
+	stderr := startRustRunner(t, runnerBin, ln, "--runner-id", "rust_cancel_01", "--workspace", wsDir, "--mode", "vm")
 	waitRunner(t, hub, "rust_cancel_01", stderr)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -619,7 +777,7 @@ func TestCrossPodEmployeeApprovalAndReadBeforeEditE2E(t *testing.T) {
 	_, srv2 := newPod("pod_2", "http://pod2.internal", pod2Ln)
 
 	stderr := startRustRunner(t, runnerBin, pod1Ln,
-		"--runner-id", "alice_mac_runner", "--workspace", wsDir, "--mode", "desktop", "--token", aliceDeviceToken)
+		"--runner-id", "alice_mac_runner", "--workspace", wsDir, "--mode", "vm", "--token", aliceDeviceToken)
 	waitRunner(t, hub1, "alice_mac_runner", stderr)
 
 	// 1. Bob on Pod-2 may not put an employee on Alice's computer.
@@ -723,7 +881,7 @@ func TestLongRunnerCallMovesToBackgroundE2E(t *testing.T) {
 	cp := transport.NewAuthenticatedControlPlane(rt, hub, scripted, e2eAuthn)
 	ln := serveE2E(t, cp.Handler())
 
-	stderr := startRustRunner(t, runnerBin, ln, "--runner-id", "rust_bg_01", "--workspace", wsDir)
+	stderr := startRustRunner(t, runnerBin, ln, "--runner-id", "rust_bg_01", "--workspace", wsDir, "--mode", "vm")
 	waitRunner(t, hub, "rust_bg_01", stderr)
 
 	cli := dialE2EClient(t, ln, "")
@@ -740,6 +898,9 @@ func TestLongRunnerCallMovesToBackgroundE2E(t *testing.T) {
 	if !sawBackgroundHandle {
 		t.Fatalf("expected the model to get a background handle instead of blocking")
 	}
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	cp.StartScheduler(ctx, 50*time.Millisecond)
 	finishedEv := cli.waitEvent(t, api.EventTaskFinished, stderr)
 	var finished api.TaskFinished
 	if err := json.Unmarshal(finishedEv.Payload, &finished); err != nil || finished.Handle != started.Handle || finished.Kind != api.TaskRunnerTool || finished.Status != "done" {

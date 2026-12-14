@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -79,11 +80,14 @@ func main() {
 	sandboxDriverName := flag.String("sandbox-driver", "", "Cloud sandbox VM driver: local | provisioner | k8s | none")
 	sandboxK8sNS := flag.String("sandbox-k8s-ns", "", "Kubernetes namespace for sandbox runner Pods")
 	sandboxRuntimeClass := flag.String("sandbox-runtime-class", "", "K8s RuntimeClassName (e.g. kata | gvisor)")
-	sandboxRunnerImage := flag.String("sandbox-runner-image", "", "Container image for Cloud VM vcoder-runner")
-	sandboxRunnerBin := flag.String("sandbox-runner-bin", "", "Local vcoder-runner binary path when -sandbox-driver=local")
+	sandboxRunnerImage := flag.String("sandbox-runner-image", "", "Container image for Cloud VM vbot-runner")
+	sandboxRunnerBin := flag.String("sandbox-runner-bin", "", "Local vbot-runner binary path when -sandbox-driver=local")
 	provisionerURL := flag.String("provisioner-url", "", "HTTP base URL of standalone provisionerd when -sandbox-driver=provisioner")
 	provisionerToken := flag.String("provisioner-token", "", "Bearer secret for standalone provisionerd")
 	sandboxWSURL := flag.String("sandbox-ws-url", "", "Control plane /ws/runner URL injected into sandbox VMs")
+	maxTurns := flag.Int("max-turns-per-user", 5, "Active employee loops per user")
+	maxUserTPM := flag.Int("max-tpm-per-user", 250000, "Model tokens per user per UTC minute")
+	maxOrgTPM := flag.Int("max-tpm-per-org", 2500000, "Model tokens per organization per UTC minute")
 	maxSandboxesPerUser := flag.Int("max-sandboxes-per-user", 3, "Maximum concurrent Cloud Sandbox VMs per user")
 	sandboxIdleTTL := flag.Duration("sandbox-idle-ttl", 30*time.Minute, "Idle TTL before Cloud Sandbox VMs are reaped")
 
@@ -146,6 +150,22 @@ func main() {
 			}
 		}
 	}
+
+	quotaLimit := func(name, key string, dst *int) {
+		if raw := strings.TrimSpace(getenv(key)); !explicit[name] && raw != "" {
+			n, err := strconv.Atoi(raw)
+			if err != nil {
+				log.Fatalf("%s must be a positive integer", key)
+			}
+			*dst = n
+		}
+		if *dst <= 0 {
+			log.Fatalf("-%s must be positive", name)
+		}
+	}
+	quotaLimit("max-turns-per-user", "VBOT_MAX_TURNS_PER_USER", maxTurns)
+	quotaLimit("max-tpm-per-user", "VBOT_MAX_TPM_PER_USER", maxUserTPM)
+	quotaLimit("max-tpm-per-org", "VBOT_MAX_TPM_PER_ORG", maxOrgTPM)
 
 	applyEnvString("pg-dsn", pgDSN, "VCODER_PG_DSN")
 	applyEnvString("db", dbPath, "VBOT_DB_PATH", "VCODER_DB_PATH")
@@ -400,11 +420,15 @@ func main() {
 	})
 
 	catalog, defaultModel := transport.LoadPlatformCatalogFromEnv(getenv)
-	rt := agent.New(store, nil, hub, agent.Config{Catalog: catalog, Owner: *podID})
+	rt := agent.New(store, nil, hub, agent.Config{Owner: *podID, MaxTurnsPerUser: *maxTurns})
 	cp := transport.NewAuthenticatedControlPlane(rt, hub, modelProvider, authn)
 	cp.WebSearch = webSearchMgr
 	cp.Catalog = catalog
 	cp.DefaultModel = defaultModel
+	cp.CompactModel = strings.TrimSpace(getenv("VBOT_COMPACT_MODEL"))
+	cp.MemoryModel = strings.TrimSpace(getenv("VBOT_MEMORY_MODEL"))
+	cp.TokenLimits.PerOrg = *maxOrgTPM
+	cp.TokenLimits.PerUser = *maxUserTPM
 	cp.OIDC = oidcProv
 	cp.DevSSO = *devSSO
 	cp.DefaultLocalOrg = strings.TrimSpace(*oidcDefaultOrg)
@@ -426,6 +450,9 @@ func main() {
 	cp.AllowPrivateEndpoints = *allowPrivateMCP
 	cp.VCoderCloudURL = strings.TrimSpace(*vcoderCloudURL)
 	cp.VCoderServiceToken = strings.TrimSpace(*vcoderServiceToken)
+	if err := cp.ConfigureVCoderWebhook(getenv("VBOT_VCODER_WEBHOOK_URL"), getenv("VBOT_VCODER_WEBHOOK_SECRET")); err != nil {
+		log.Fatal(err)
+	}
 	cp.TrustedCoderURL = strings.TrimSpace(*trustedCoderURL)
 	cp.HubDir = strings.TrimSpace(*hubDir)
 	cp.HubMCPDir = strings.TrimSpace(*hubMCPDir)

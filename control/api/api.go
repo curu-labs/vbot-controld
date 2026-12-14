@@ -365,6 +365,8 @@ type ActionPreview struct {
 	Description    string         `json:"description,omitempty"`
 	AppID          string         `json:"app_id,omitempty"`
 	DeviceRunnerID string         `json:"device_runner_id,omitempty"`
+	CanRemember    *bool          `json:"can_remember,omitempty"`
+	DeviceRevision string         `json:"device_revision,omitempty"`
 	DeviceName     string         `json:"device_name,omitempty"`
 	Questions      []QuestionSpec `json:"questions,omitempty"`
 	TargetURL      string         `json:"target_url,omitempty"`
@@ -385,15 +387,16 @@ type ReminderView struct {
 }
 
 type BackgroundTaskView struct {
-	Handle      string `json:"handle"`
-	SessionID   string `json:"session_id"`
-	Kind        string `json:"kind"`
-	Title       string `json:"title"`
-	RemoteID    string `json:"remote_id,omitempty"`
-	Status      string `json:"status"`
-	Result      string `json:"result,omitempty"`
-	StartedAtMs int64  `json:"started_at_ms"`
-	EndedAtMs   int64  `json:"ended_at_ms,omitempty"`
+	CancelRequested bool   `json:"cancel_requested,omitempty"`
+	Handle          string `json:"handle"`
+	SessionID       string `json:"session_id"`
+	Kind            string `json:"kind"`
+	Title           string `json:"title"`
+	RemoteID        string `json:"remote_id,omitempty"`
+	Status          string `json:"status"`
+	Result          string `json:"result,omitempty"`
+	StartedAtMs     int64  `json:"started_at_ms"`
+	EndedAtMs       int64  `json:"ended_at_ms,omitempty"`
 }
 
 type InflightActivity struct {

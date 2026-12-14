@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/curu-labs/vbot-controld/control/api"
+	"github.com/curu-labs/vbot-controld/control/storage/migrations"
 	"github.com/curu-labs/vbot-controld/control/vault"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
@@ -98,7 +99,7 @@ func NewFeishuBridge(db *sql.DB, postgres bool, v *vault.Vault, client *http.Cli
 		bindCodes:  make(map[string]bindTicket),
 		tokCache:   make(map[string]cachedTenantToken),
 	}
-	if err := b.migrate(); err != nil {
+	if err := migrations.Apply(db, postgres); err != nil {
 		return nil, err
 	}
 	return b, nil
@@ -121,47 +122,6 @@ func (b *FeishuBridge) rebind(query string) string {
 		}
 	}
 	return sb.String()
-}
-
-func (b *FeishuBridge) migrate() error {
-	stmts := []string{
-		`CREATE TABLE IF NOT EXISTS feishu_configs (
-			org_id TEXT NOT NULL,
-			user_id TEXT NOT NULL,
-			app_id TEXT NOT NULL,
-			app_secret_cipher TEXT NOT NULL DEFAULT '',
-			secret_mask TEXT NOT NULL DEFAULT '',
-			verification_token TEXT NOT NULL DEFAULT '',
-			api_base_url TEXT NOT NULL DEFAULT 'https://open.feishu.cn',
-			bound_open_id TEXT NOT NULL DEFAULT '',
-			away_mode INTEGER NOT NULL DEFAULT 0,
-			updated_at_ms BIGINT NOT NULL,
-			PRIMARY KEY (org_id, user_id)
-		)`,
-		`CREATE TABLE IF NOT EXISTS feishu_event_dedup (
-			event_id TEXT PRIMARY KEY,
-			created_at_ms BIGINT NOT NULL
-		)`,
-		`CREATE TABLE IF NOT EXISTS feishu_approval_cards (
-			approval_id TEXT PRIMARY KEY,
-			session_id TEXT NOT NULL,
-			org_id TEXT NOT NULL,
-			user_id TEXT NOT NULL,
-			message_id TEXT NOT NULL,
-			status TEXT NOT NULL DEFAULT 'pending',
-			card_schema TEXT NOT NULL DEFAULT '',
-			updated_at_ms BIGINT NOT NULL
-		)`,
-	}
-	for _, stmt := range stmts {
-		if _, err := b.db.Exec(stmt); err != nil {
-			return fmt.Errorf("migrate feishu tables: %w", err)
-		}
-	}
-	b.ensureAwayColumn()
-	// Added after the first release; fails harmlessly when present.
-	_, _ = b.db.Exec(`ALTER TABLE feishu_approval_cards ADD COLUMN card_schema TEXT NOT NULL DEFAULT ''`)
-	return nil
 }
 
 func (b *FeishuBridge) SaveConfig(ctx context.Context, caller tenant.Principal, in SaveFeishuConfigInput) (FeishuConfig, error) {

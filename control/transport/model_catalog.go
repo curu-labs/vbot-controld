@@ -123,12 +123,14 @@ func (cp *ControlPlane) usesOwnGateway(ctx context.Context, caller tenant.Princi
 	return err == nil && ok
 }
 
-func (cp *ControlPlane) platformModel(ctx context.Context, caller tenant.Principal, model string) (string, *protocol.RpcError) {
-	model = strings.TrimSpace(model)
-	if model == "" || cp.usesOwnGateway(ctx, caller) {
-		return model, nil
+func rejectBotModel(params json.RawMessage) *protocol.RpcError {
+	var p struct {
+		Model string `json:"model"`
 	}
-	return cp.catalogModel(model)
+	if json.Unmarshal(params, &p) != nil || strings.TrimSpace(p.Model) != "" {
+		return invalidParams("模型由控制面按用途选择。个人网关请使用 user.llm.save。")
+	}
+	return nil
 }
 
 func (cp *ControlPlane) catalogModel(model string) (string, *protocol.RpcError) {

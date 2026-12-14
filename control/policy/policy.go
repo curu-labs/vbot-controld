@@ -3,8 +3,11 @@
 package policy
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 
@@ -46,7 +49,7 @@ type Device struct {
 
 // Usable reports whether the device may be worked on at all.
 func (d *Device) Usable() bool {
-	return d != nil && d.RunnerID != "" && d.Grant != "" && d.Grant != GrantNever
+	return d != nil && d.RunnerID != "" && (d.Grant == GrantAsk || d.Grant == GrantEdit || d.Grant == GrantAll)
 }
 
 // Rules are a role's approval rules: regular expressions matched against
@@ -171,6 +174,18 @@ func Decide(c Call, r Rules) Decision {
 	return Decision{VerdictAsk, c.Name + " 会影响沙箱之外，需要你确认"}
 }
 
+// DeviceRule remembers an exact argument set, never a wildcard or the
+// command text. Exact rules are kept separate from legacy patterns.
+func DeviceRule(name string, args json.RawMessage) string {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(args, &fields) != nil {
+		return ""
+	}
+	delete(fields, "runner_id")
+	normalized, _ := json.Marshal(fields)
+	return fmt.Sprintf("exact:%s:%x", name, sha256.Sum256(normalized))
+}
+
 // onDevice applies the user's grant for their own computer. External effects
 // always ask; reads always run.
 func onDevice(c Call, category protocol.ToolCategory, effect protocol.ToolEffect, escalated, haystack string) Decision {
@@ -188,8 +203,16 @@ func onDevice(c Call, category protocol.ToolCategory, effect protocol.ToolEffect
 	case c.Tainted:
 		return Decision{VerdictAsk, reasonTainted}
 	}
-	if _, ok := matchAny(d.AllowRules, haystack); ok {
+	if slices.Contains(d.AllowRules, DeviceRule(c.Name, c.Args)) {
 		return Decision{Verdict: VerdictAllow}
+	}
+	for _, pattern := range d.AllowRules {
+		if strings.HasPrefix(pattern, "exact:") {
+			continue
+		}
+		if _, ok := matchAny([]string{pattern}, haystack); ok {
+			return Decision{Verdict: VerdictAllow}
+		}
 	}
 	switch {
 	case d.Grant == GrantAll, d.Grant == GrantEdit && category == protocol.CategoryEdit:

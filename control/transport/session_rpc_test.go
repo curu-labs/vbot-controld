@@ -330,3 +330,30 @@ func TestSessionRPC_RemovedMethods(t *testing.T) {
 		t.Fatalf("the session must survive the removed RPCs: %v", err)
 	}
 }
+
+func TestTaskVisibilityAndStopRequest(t *testing.T) {
+	h := newSessionRPCHarness(t)
+	job, err := h.st.CreateTask(t.Context(), agent.Task{SessionID: h.sid, Kind: api.TaskRunnerTool, Title: "fetch"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	params := map[string]string{"session_id": h.sid, "handle": job.Handle}
+	for _, method := range []string{"tasks.list", "tasks.cancel"} {
+		h.fails(h.bob, api.CodeForbidden, method, params)
+	}
+	var result struct {
+		Cancelled bool                   `json:"cancelled"`
+		Task      api.BackgroundTaskView `json:"task"`
+	}
+	h.ok("tasks.cancel", params, &result)
+	if result.Cancelled || !result.Task.CancelRequested {
+		t.Fatalf("unconfirmed stop %+v", result)
+	}
+	var list struct {
+		Tasks []api.BackgroundTaskView `json:"tasks"`
+	}
+	h.ok("tasks.list", params, &list)
+	if len(list.Tasks) != 1 || list.Tasks[0] != result.Task {
+		t.Fatalf("mismatched tasks %+v", list)
+	}
+}

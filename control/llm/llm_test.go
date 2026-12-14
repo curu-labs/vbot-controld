@@ -272,3 +272,22 @@ func TestToolSchemaKeepsPropertyOrder(t *testing.T) {
 		t.Fatalf("schema reordered: %s", raw)
 	}
 }
+
+func TestPartialUsageSurvivesIncompleteStream(t *testing.T) {
+	anthropic := NewAnthropic("https://test.invalid", "test")
+	anthropic.Client = server(200, nil, sse(
+		`{"type":"message_start","message":{"usage":{"input_tokens":8,"cache_read_input_tokens":2,"output_tokens":1}}}`,
+		`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"c","name":"Read"}}`,
+		`{"type":"content_block_stop","index":0}`,
+		`{"type":"message_delta","usage":{"output_tokens":3}}`,
+		`{"type":"message_delta","usage":{"output_tokens":5}}`), nil, nil)
+	openai := NewOpenAI("https://test.invalid", "test")
+	openai.Client = server(200, nil, sse(
+		`{"choices":[{"delta":{"content":"partial"}}],"usage":{"prompt_tokens":10,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":2}}}`), nil, nil)
+	for _, provider := range []Provider{anthropic, openai} {
+		res, err := provider.StreamTurn(t.Context(), req, StreamCallbacks{})
+		if !errors.Is(err, ErrIncomplete) || res.Usage != (Usage{InputTokens: 10, CacheReadTokens: 2, OutputTokens: 5}) || res.Text != "" || len(res.ToolCalls) > 0 {
+			t.Fatalf("%T incomplete response: %+v %v", provider, res, err)
+		}
+	}
+}
