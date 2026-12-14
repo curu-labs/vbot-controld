@@ -32,7 +32,8 @@ import (
 	"github.com/curu-labs/vbot-controld/control/storage/quota"
 	"github.com/curu-labs/vbot-controld/control/vault"
 	"github.com/curu-labs/vbot-controld/control/vcoder"
-	sandboxprovider "github.com/curu-labs/vbot-controld/sandbox-provider"
+	providerdb "github.com/curu-labs/vbot-controld/sandbox-provider/db"
+	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
 	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/gorilla/websocket"
 )
@@ -66,7 +67,7 @@ type ControlPlane struct {
 	MemoryModel           string
 	OIDC                  *sso.OIDCProvider
 	SSO                   sso.SSOProvider
-	Sandboxes             *sandboxprovider.Manager
+	Sandboxes             *providersvc.Manager
 	Bots                  *bot.SQLStore
 	Apps                  *ecosystem.AppStore
 	Models                *models.Store
@@ -411,11 +412,13 @@ func (cp *ControlPlane) sqlDatabase() (*sql.DB, bool, bool) {
 }
 
 func (cp *ControlPlane) bindSandboxStore() {
-	if cp.Sandboxes == nil {
+	if cp.Sandboxes == nil || cp.Sandboxes.HasMetadataStore() {
 		return
 	}
 	if db, pg, ok := cp.sqlDatabase(); ok {
-		cp.Sandboxes.AttachSQLStore(db, pg)
+		if st, err := providerdb.NewSQLMetadataStore(db, pg); err == nil {
+			cp.Sandboxes.AttachMetadataStore(st)
+		}
 	}
 }
 

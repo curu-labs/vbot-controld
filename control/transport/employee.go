@@ -16,7 +16,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/policy"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
-	sandboxprovider "github.com/curu-labs/vbot-controld/sandbox-provider"
+	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
 
@@ -211,7 +211,7 @@ func (cp *ControlPlane) webSearchTool() agent.Tool {
 // BeforeRun wakes the computer and checks the daily budget.
 func (cp *ControlPlane) BeforeRun(ctx context.Context, s agent.Session, runID string) error {
 	caller := s.Principal()
-	machineID := sandboxprovider.UserMachineID(caller)
+	machineID := providersvc.UserMachineID(caller)
 	restore := cp.Sandboxes != nil && s.RunnerID != machineID
 	if cp.Sandboxes == nil && s.RunnerID != machineID {
 		current, ok := cp.Runners.RunnerInfo(ctx, s.RunnerID)

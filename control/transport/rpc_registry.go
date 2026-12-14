@@ -7,7 +7,7 @@ import (
 	"sort"
 
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
-	sandboxprovider "github.com/curu-labs/vbot-controld/sandbox-provider"
+	providermodel "github.com/curu-labs/vbot-controld/sandbox-provider/model"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
 
@@ -277,7 +277,7 @@ func (cp *ControlPlane) rpcSandboxProvision(ctx context.Context, caller tenant.P
 	if cp.Sandboxes == nil {
 		return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "cloud sandbox pool is not enabled"}
 	}
-	var req sandboxprovider.ProvisionRequest
+	var req providermodel.ProvisionRequest
 	if len(params) > 0 {
 		_ = json.Unmarshal(params, &req)
 	}
@@ -289,12 +289,12 @@ func (cp *ControlPlane) rpcSandboxProvision(ctx context.Context, caller tenant.P
 }
 
 func (cp *ControlPlane) rpcSandboxList(_ context.Context, caller tenant.Principal, _ json.RawMessage) (any, *protocol.RpcError) {
-	var list []sandboxprovider.SandboxInstance
+	var list []providermodel.SandboxInstance
 	if cp.Sandboxes != nil {
 		list = cp.Sandboxes.ListForUser(caller)
 	}
 	if list == nil {
-		list = []sandboxprovider.SandboxInstance{}
+		list = []providermodel.SandboxInstance{}
 	}
 	return map[string]any{"sandboxes": list}, nil
 }

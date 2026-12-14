@@ -17,15 +17,11 @@ import (
 	"github.com/curu-labs/vbot-controld/tenant"
 )
 
-// resolveTestHubDir returns the external sibling `vbot-hub` directory when present (local workspace & CI),
-// or synthesizes a temporary standalone hub fixture directory in `t.TempDir()` so `vbot-controld` binaries
-// remain 100% free of embedded/compiled-in templates, skills, or MCP catalogs.
+// resolveTestHubDir synthesizes a standalone hub fixture directory in `t.TempDir()`
+// so unit tests stay 100% self-contained inside `vbot-controld` without probing sibling repositories,
+// while binaries remain free of embedded/compiled-in templates, skills, or MCP catalogs.
 func resolveTestHubDir(t *testing.T) string {
 	t.Helper()
-	sibling := filepath.Join("..", "..", "..", "vbot-hub")
-	if info, err := os.Stat(filepath.Join(sibling, "bots")); err == nil && info.IsDir() {
-		return sibling
-	}
 
 	root := filepath.Join(t.TempDir(), "hub")
 	for _, sub := range []string{"bots", "skills", "mcp"} {

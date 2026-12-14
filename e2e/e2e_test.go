@@ -25,7 +25,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/storage/cluster"
 	sessionsqlite "github.com/curu-labs/vbot-controld/control/storage/sqlite"
 	"github.com/curu-labs/vbot-controld/control/transport"
-	sandboxprovider "github.com/curu-labs/vbot-controld/sandbox-provider"
+	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
 	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/gorilla/websocket"
 )
@@ -390,7 +390,7 @@ func TestEmployeeWaitsForCloudWithOnlyDesktopOnline(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(desk, "report.md")); !os.IsNotExist(err) {
 		t.Fatalf("unexpected desktop file: %v", err)
 	}
-	machine := sandboxprovider.UserMachineID(tenant.Principal{OrgID: "org_default", UserID: "user_default"})
+	machine := providersvc.UserMachineID(tenant.Principal{OrgID: "org_default", UserID: "user_default"})
 	vmToken, err := e2eAuthn.SignToken(tenant.Principal{OrgID: "org_default", UserID: "user_default", RunnerID: machine, ExpUnix: time.Now().Add(time.Hour).Unix()})
 	if err != nil {
 		t.Fatal(err)
@@ -421,7 +421,7 @@ func TestDesktopWriteApprovalE2E(t *testing.T) {
 			token := e2eToken(t)
 			stderr := startRustRunner(t, bin, ln, "--runner-id", "desk", "--workspace", desk, "--mode", "desktop", "--token", token)
 			waitRunner(t, hub, "desk", stderr)
-			machine := sandboxprovider.UserMachineID(tenant.Principal{OrgID: "org_default", UserID: "user_default"})
+			machine := providersvc.UserMachineID(tenant.Principal{OrgID: "org_default", UserID: "user_default"})
 			vmToken, err := e2eAuthn.SignToken(tenant.Principal{OrgID: "org_default", UserID: "user_default", RunnerID: machine, ExpUnix: time.Now().Add(time.Hour).Unix()})
 			if err != nil {
 				t.Fatal(err)

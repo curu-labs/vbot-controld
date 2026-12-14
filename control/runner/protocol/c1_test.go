@@ -8,14 +8,11 @@ import (
 	"testing"
 )
 
-// CI pins the agent-core (vbot-runner) checkout. A standalone checkout can provide VBOT_C1_DIR.
+// TestOfficeRunnerContract verifies parity against an external C1 contract directory when VBOT_C1_DIR is explicitly set.
 func TestOfficeRunnerContract(t *testing.T) {
 	root := os.Getenv("VBOT_C1_DIR")
 	if root == "" {
-		root = "../../../../agent-core/specs/agent-rpc/runner"
-		if _, err := os.Stat(root); os.IsNotExist(err) {
-			t.Skip("set VBOT_C1_DIR to the agent-core (vbot-runner) C1 contract directory")
-		}
+		t.Skip("VBOT_C1_DIR not set; embedded C1 spec is verified by TestOpCatalogue and TestGoldenFrames")
 	}
 	contract, err := loadOps(os.DirFS(root), "tools")
 	if err != nil {

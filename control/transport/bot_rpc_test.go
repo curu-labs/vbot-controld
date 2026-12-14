@@ -17,10 +17,34 @@ import (
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
-	sandboxprovider "github.com/curu-labs/vbot-controld/sandbox-provider"
-	"github.com/curu-labs/vbot-controld/sandbox-provider/local"
+	providermodel "github.com/curu-labs/vbot-controld/sandbox-provider/model"
+	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
+
+type inMemorySandboxDriver struct {
+	baseDir string
+}
+
+func (d inMemorySandboxDriver) Name() string { return "test-mem" }
+
+func (d inMemorySandboxDriver) CreateSandbox(_ context.Context, spec providermodel.SandboxSpec) (string, error) {
+	if err := providermodel.ValidateGitCloneInputs(spec.RepoURL, spec.GitBranch); err != nil {
+		return "", err
+	}
+	if d.baseDir != "" {
+		return d.baseDir + "/" + spec.SandboxID, nil
+	}
+	return "/workspace", nil
+}
+
+func (d inMemorySandboxDriver) DestroySandbox(_ context.Context, _ string) error { return nil }
+
+func (d inMemorySandboxDriver) StartSandbox(ctx context.Context, spec providermodel.SandboxSpec) (string, error) {
+	return d.CreateSandbox(ctx, spec)
+}
+
+func (d inMemorySandboxDriver) StopSandbox(_ context.Context, _ string) error { return nil }
 
 type scriptedBotProvider struct {
 	fn func(req llm.StreamRequest) llm.StreamResult
@@ -73,11 +97,11 @@ func TestBotFirstRPC_AutoBootstrap_PendingInbox_AndAllowWithPatch(t *testing.T) 
 
 	hub := runner.NewHub("")
 	cp := newTestCP(t, prov, hub, fakeRun, tenant.NewAuthenticator(""))
-	cp.Sandboxes = sandboxprovider.NewManager(
-		local.NewDriver("", t.TempDir()),
+	cp.Sandboxes = providersvc.NewManager(
+		inMemorySandboxDriver{baseDir: t.TempDir()},
 		tenant.NewAuthenticator(""),
 		nil,
-		sandboxprovider.ManagerConfig{IdleTTL: 10 * time.Minute},
+		providersvc.ManagerConfig{IdleTTL: 10 * time.Minute},
 	)
 	srv := httptest.NewServer(cp.Handler())
 	defer srv.Close()

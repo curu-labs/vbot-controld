@@ -22,7 +22,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/control/storage/sqlite"
 	"github.com/curu-labs/vbot-controld/control/transport"
-	sandboxprovider "github.com/curu-labs/vbot-controld/sandbox-provider"
+	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
 	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/gorilla/websocket"
 )
@@ -44,7 +44,7 @@ func TestOfflineDelegation(t *testing.T) {
 				}
 			}
 			user := tenant.Principal{OrgID: "org_default", UserID: "user_default", ExpUnix: time.Now().Add(time.Hour).Unix()}
-			machine := sandboxprovider.UserMachineID(user)
+			machine := providersvc.UserMachineID(user)
 			desk, cloud, state := t.TempDir(), t.TempDir(), t.TempDir()
 			dbFile := filepath.Join(state, "office.db")
 			if upgrade {

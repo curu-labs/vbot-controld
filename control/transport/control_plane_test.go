@@ -18,8 +18,8 @@ import (
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/identity/sso"
 	"github.com/curu-labs/vbot-controld/control/runner"
-	sandboxprovider "github.com/curu-labs/vbot-controld/sandbox-provider"
-	"github.com/curu-labs/vbot-controld/sandbox-provider/local"
+	providermodel "github.com/curu-labs/vbot-controld/sandbox-provider/model"
+	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
 
@@ -48,8 +48,8 @@ func cpTestPodCP(t *testing.T, db *sql.DB, hub *runner.Hub, authn *tenant.Authen
 	return NewAuthenticatedControlPlane(agent.New(st, nil, hub, agent.Config{}), hub, noopProvider{}, authn)
 }
 
-func cpTestSandboxes(t *testing.T, authn *tenant.Authenticator, hub *runner.Hub) *sandboxprovider.Manager {
-	return sandboxprovider.NewManager(local.NewDriver("", t.TempDir()), authn, hub, sandboxprovider.ManagerConfig{
+func cpTestSandboxes(t *testing.T, authn *tenant.Authenticator, hub *runner.Hub) *providersvc.Manager {
+	return providersvc.NewManager(inMemorySandboxDriver{baseDir: t.TempDir()}, authn, hub, providersvc.ManagerConfig{
 		ControlPlaneWSURL:   "ws://127.0.0.1:8787/ws/runner",
 		MaxSandboxesPerUser: 2,
 		IdleTTL:             15 * time.Minute,
@@ -252,7 +252,7 @@ func TestControlPlaneSSOLoginAndDynamicSandboxVMProvisioning(t *testing.T) {
 
 	// 5. `sandbox.list` & `sandbox.release`.
 	var sbListed struct {
-		Sandboxes []sandboxprovider.SandboxInstance `json:"sandboxes"`
+		Sandboxes []providermodel.SandboxInstance `json:"sandboxes"`
 	}
 	_ = json.Unmarshal(callRPC(t, h, ssoJWT, "sandbox.list", map[string]any{}).Result, &sbListed)
 	if len(sbListed.Sandboxes) != 1 || sbListed.Sandboxes[0].SandboxID != sessMeta.RunnerID {
@@ -347,7 +347,7 @@ func TestCrossPodAndRestartSandboxOwnershipAuthorization(t *testing.T) {
 	if provResp.Error != nil {
 		t.Fatalf("podA machine.wake failed: %+v", provResp.Error)
 	}
-	var inst sandboxprovider.SandboxInstance
+	var inst providermodel.SandboxInstance
 	_ = json.Unmarshal(provResp.Result, &inst)
 
 	// 2. Alice uses her VM on Pod B (bind an employee + `sandbox.list`) via shared SQL.
@@ -356,7 +356,7 @@ func TestCrossPodAndRestartSandboxOwnershipAuthorization(t *testing.T) {
 		t.Fatalf("expected Alice allowed to bind her Cloud VM %s on peer Pod B, got %+v", inst.SandboxID, podBBot.Error)
 	}
 	var listed struct {
-		Sandboxes []sandboxprovider.SandboxInstance `json:"sandboxes"`
+		Sandboxes []providermodel.SandboxInstance `json:"sandboxes"`
 	}
 	_ = json.Unmarshal(callRPC(t, podB, aliceTok, "sandbox.list", map[string]any{}).Result, &listed)
 	if len(listed.Sandboxes) != 1 || listed.Sandboxes[0].SandboxID != inst.SandboxID {

@@ -14,4 +14,4 @@
 
 1. 修改前检查 `git status`，保留无关工作区改动；按可独立验收的粒度拆分提交。
 2. 严禁在多 Pod 控制面（`controld`）中引入单机进程锁承载跨请求业务状态；协调状态统一落入 PostgreSQL / Redis。
-3. 提交前确保 `go test -count=1 -race ./...` 全绿。真实 Runner E2E 需设置 `VBOT_RUNNER_BIN`（兼容旧名 `VCODER_RUNNER_BIN`），否则自动跳过；CI 会按 `ci.yml` 中锁定的 `agent-core`（`vbot-runner`）版本编译 Runner 并校验 C1 契约、运行真实 E2E。纯文档改动检查相对链接有效性、命令准确性及 `git diff --check`。
+3. 本仓库的编译、单元测试与镜像构建必须在本仓内部自包含闭环，禁止依赖或隐式读取外部/相邻仓库目录（`vbot-deploy` 仅负责 Helm Chart 与部署编排，不负责构建）。提交前确保 `go test -count=1 -race ./...` 全绿；可选的跨进程 Runner E2E 仅在显式设置 `VBOT_RUNNER_BIN` 时运行，未设置时自动跳过。纯文档改动检查相对链接有效性、命令准确性及 `git diff --check`。

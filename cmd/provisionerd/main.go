@@ -1,39 +1,109 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"log"
 	"net/http"
 	"os"
-	"path/filepath"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
 
+	providerhttp "github.com/curu-labs/vbot-controld/sandbox-provider/api/http"
 	"github.com/curu-labs/vbot-controld/sandbox-provider/docker"
+	"github.com/curu-labs/vbot-controld/sandbox-provider/kubernetes"
+	providermodel "github.com/curu-labs/vbot-controld/sandbox-provider/model"
 )
 
+func envOrDefault(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func envBool(key string) bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+	return v == "1" || v == "true" || v == "yes"
+}
+
 func main() {
-	addr := flag.String("addr", ":8795", "HTTP listen address for provisionerd")
-	token := flag.String("token", os.Getenv("PROVISIONER_TOKEN"), "Shared Bearer secret between controld and provisionerd")
-	machinesDir := flag.String("machines-dir", os.Getenv("HOST_MACHINES_DIR"), "Host base directory storing persistent per-user /workspace volumes")
-	defaultImage := flag.String("image", os.Getenv("VBOT_MACHINE_IMAGE"), "Default Docker image for persistent user Machines")
-	dockerBin := flag.String("docker-bin", "docker", "Container CLI binary (docker or podman)")
+	addr := flag.String("addr", envOrDefault("PROVISIONER_ADDR", ":8795"), "HTTP listen address for provisionerd")
+	token := flag.String("token", os.Getenv("PROVISIONER_TOKEN"), "Mandatory shared Bearer secret between controld and provisionerd")
+	driverKind := flag.String("driver", envOrDefault("PROVISIONER_DRIVER", "k8s"), "Sandbox compute backend channel: k8s | docker")
+	defaultImage := flag.String("image", envOrDefault("VBOT_MACHINE_IMAGE", "ghcr.io/curu-labs/vbot-runner:latest"), "Default sandbox container image")
+
+	// Channel 1: Kubernetes Pod + PVC via client-go
+	k8sKubeconfig := flag.String("kubeconfig", os.Getenv("KUBECONFIG"), "Optional kubeconfig path (defaults to in-cluster ServiceAccount)")
+	k8sAPIServer := flag.String("k8s-apiserver", os.Getenv("K8S_APISERVER_URL"), "Optional explicit kube-apiserver URL")
+	k8sNamespace := flag.String("k8s-ns", os.Getenv("SANDBOX_K8S_NS"), "Kubernetes namespace for sandbox Pods and Office PVCs")
+	k8sRuntimeClass := flag.String("k8s-runtime-class", os.Getenv("SANDBOX_RUNTIME_CLASS"), "Optional K8s RuntimeClassName (e.g. kata | gvisor)")
+	k8sStorageClass := flag.String("k8s-storage-class", os.Getenv("SANDBOX_STORAGE_CLASS"), "Optional K8s StorageClassName for persistent Office PVCs")
+	k8sPVCSize := flag.String("k8s-pvc-size", envOrDefault("SANDBOX_PVC_SIZE", "5Gi"), "Persistent Office PVC size")
+
+	// Channel 2: Remote Docker Engine TCP IP:Port pool
+	dockerHosts := flag.String("docker-hosts", envOrDefault("DOCKER_HOSTS", os.Getenv("DOCKER_HOST")), "Comma-separated remote Docker Engine IP:Port endpoints (e.g. 10.0.1.11:2376,10.0.1.12:2376)")
+	dockerHostDir := flag.String("docker-host-dir", os.Getenv("DOCKER_HOST_DIR"), "Optional remote host directory bind-mounted to /workspace (empty uses Named Volume vbot-ws-<id>)")
+	dockerCACert := flag.String("docker-ca-cert", os.Getenv("DOCKER_CA_CERT"), "Optional PEM CA certificate for Docker Engine TLS/mTLS")
+	dockerClientCert := flag.String("docker-client-cert", os.Getenv("DOCKER_CLIENT_CERT"), "Optional PEM client certificate for Docker Engine mTLS")
+	dockerClientKey := flag.String("docker-client-key", os.Getenv("DOCKER_CLIENT_KEY"), "Optional PEM client private key for Docker Engine mTLS")
+	dockerTLSSkipVerify := flag.Bool("docker-tls-skip-verify", envBool("DOCKER_TLS_SKIP_VERIFY"), "Skip TLS server verification for remote Docker endpoints (dev/testing only)")
 	flag.Parse()
 
-	if *machinesDir == "" {
-		*machinesDir = filepath.Join(os.TempDir(), "vbot-machines")
-	}
-	if *defaultImage == "" {
-		*defaultImage = "vbot-machine:latest"
+	var drv providermodel.Driver
+	switch strings.ToLower(strings.TrimSpace(*driverKind)) {
+	case "k8s", "kubernetes":
+		drv = kubernetes.NewDriver(kubernetes.Config{
+			KubeconfigPath:   *k8sKubeconfig,
+			APIServerURL:     *k8sAPIServer,
+			Namespace:        *k8sNamespace,
+			RuntimeClassName: *k8sRuntimeClass,
+			StorageClassName: *k8sStorageClass,
+			OfficePVCSize:    *k8sPVCSize,
+		})
+	case "docker":
+		drv = docker.NewDriver(docker.Config{
+			Endpoints:      docker.SplitEndpoints(*dockerHosts),
+			HostDir:        *dockerHostDir,
+			DefaultImage:   *defaultImage,
+			CACertPath:     *dockerCACert,
+			ClientCertPath: *dockerClientCert,
+			ClientKeyPath:  *dockerClientKey,
+			TLSSkipVerify:  *dockerTLSSkipVerify,
+		})
+	default:
+		log.Fatalf("[provisionerd] unsupported -driver %q: want k8s or docker", *driverKind)
 	}
 
-	srv := docker.NewServer(docker.ServerConfig{
-		Token:        *token,
-		MachinesDir:  *machinesDir,
-		DefaultImage: *defaultImage,
-		DockerBin:    *dockerBin,
+	srv, err := providerhttp.NewServer(providerhttp.ServerConfig{
+		Token:     *token,
+		Driver:    drv,
+		AccessLog: true,
 	})
+	if err != nil {
+		log.Fatalf("[provisionerd] init error: %v", err)
+	}
 
-	log.Printf("[provisionerd] listening on %s (machines_dir=%s, image=%s)", *addr, *machinesDir, *defaultImage)
-	if err := http.ListenAndServe(*addr, srv.Handler()); err != nil {
-		log.Fatalf("provisionerd exited: %v", err)
+	httpSrv := &http.Server{
+		Addr:              *addr,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 15 * time.Second,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shutCtx)
+	}()
+
+	log.Printf("[provisionerd] listening on %s (driver=%s, image=%s)", *addr, drv.Name(), *defaultImage)
+	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatalf("[provisionerd] server exited: %v", err)
 	}
 }

@@ -29,10 +29,12 @@ import (
 	sessionsqlite "github.com/curu-labs/vbot-controld/control/storage/sqlite"
 	"github.com/curu-labs/vbot-controld/control/transport"
 	"github.com/curu-labs/vbot-controld/control/vault"
-	sandboxprovider "github.com/curu-labs/vbot-controld/sandbox-provider"
+	providerclient "github.com/curu-labs/vbot-controld/sandbox-provider/api/http/client"
+	providerdb "github.com/curu-labs/vbot-controld/sandbox-provider/db"
 	"github.com/curu-labs/vbot-controld/sandbox-provider/docker"
 	"github.com/curu-labs/vbot-controld/sandbox-provider/kubernetes"
-	"github.com/curu-labs/vbot-controld/sandbox-provider/local"
+	providermodel "github.com/curu-labs/vbot-controld/sandbox-provider/model"
+	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
 
@@ -83,11 +85,11 @@ func main() {
 	adminPassword := flag.String("admin-password", "", "Bootstrap local admin password (ADMIN_PASSWORD)")
 
 	// Cloud Sandbox VM Pool flags
-	sandboxDriverName := flag.String("sandbox-driver", "", "Cloud sandbox VM driver: local | provisioner | k8s | none")
+	sandboxDriverName := flag.String("sandbox-driver", "", "Cloud sandbox VM driver: provisioner | k8s | docker | none")
 	sandboxK8sNS := flag.String("sandbox-k8s-ns", "", "Kubernetes namespace for sandbox runner Pods")
 	sandboxRuntimeClass := flag.String("sandbox-runtime-class", "", "K8s RuntimeClassName (e.g. kata | gvisor)")
 	sandboxRunnerImage := flag.String("sandbox-runner-image", "", "Container image for Cloud VM vbot-runner")
-	sandboxRunnerBin := flag.String("sandbox-runner-bin", "", "Local vbot-runner binary path when -sandbox-driver=local")
+	sandboxDockerHosts := flag.String("sandbox-docker-hosts", "", "Comma-separated remote Docker Engine IP:Port endpoints when -sandbox-driver=docker")
 	provisionerURL := flag.String("provisioner-url", "", "HTTP base URL of standalone provisionerd when -sandbox-driver=provisioner")
 	provisionerToken := flag.String("provisioner-token", "", "Bearer secret for standalone provisionerd")
 	sandboxWSURL := flag.String("sandbox-ws-url", "", "Control plane /ws/runner URL injected into sandbox VMs")
@@ -225,7 +227,7 @@ func main() {
 	applyEnvString("sandbox-k8s-ns", sandboxK8sNS, "VBOT_SANDBOX_K8S_NS", "VCODER_SANDBOX_K8S_NS")
 	applyEnvString("sandbox-runtime-class", sandboxRuntimeClass, "VBOT_SANDBOX_RUNTIME_CLASS", "VCODER_SANDBOX_RUNTIME_CLASS")
 	applyEnvString("sandbox-runner-image", sandboxRunnerImage, "VBOT_SANDBOX_IMAGE", "VCODER_SANDBOX_IMAGE")
-	applyEnvString("sandbox-runner-bin", sandboxRunnerBin, "VBOT_SANDBOX_RUNNER_BIN", "VCODER_SANDBOX_RUNNER_BIN")
+	applyEnvString("sandbox-docker-hosts", sandboxDockerHosts, "VBOT_DOCKER_HOSTS", "VCODER_DOCKER_HOSTS", "DOCKER_HOSTS")
 	applyEnvString("provisioner-url", provisionerURL, "VBOT_PROVISIONER_URL", "VCODER_PROVISIONER_URL")
 	applyEnvString("provisioner-token", provisionerToken, "VBOT_PROVISIONER_TOKEN", "VCODER_PROVISIONER_TOKEN")
 	applyEnvString("sandbox-ws-url", sandboxWSURL, "VBOT_SANDBOX_WS_URL", "VCODER_SANDBOX_WS_URL")
@@ -399,8 +401,7 @@ func main() {
 		InternalSecret: *internalSecret,
 	})
 
-	var sandboxMgr *sandboxprovider.Manager
-	var localDrv *local.Driver
+	var sandboxMgr *providersvc.Manager
 	wsTarget := *sandboxWSURL
 	if wsTarget == "" {
 		hostAddr := strings.TrimSpace(*addr)
@@ -409,31 +410,32 @@ func main() {
 		}
 		wsTarget = "ws://" + hostAddr + "/ws/runner"
 	}
-	var drv sandboxprovider.Driver
-	switch *sandboxDriverName {
+	var drv providermodel.Driver
+	switch strings.ToLower(strings.TrimSpace(*sandboxDriverName)) {
 	case "k8s", "kubernetes":
 		drv = kubernetes.NewDriver(kubernetes.Config{
 			Namespace:        *sandboxK8sNS,
 			RuntimeClassName: *sandboxRuntimeClass,
 		})
-	case "local":
-		localDrv = local.NewDriver(*sandboxRunnerBin, "")
-		drv = localDrv
+	case "docker":
+		drv = docker.NewDriver(docker.Config{
+			Endpoints:    docker.SplitEndpoints(*sandboxDockerHosts),
+			DefaultImage: *sandboxRunnerImage,
+		})
 	case "provisioner", "provisionerd":
-		drv = docker.NewClient(*provisionerURL, *provisionerToken, nil)
-	}
-	if localDrv != nil {
-		defer localDrv.Close()
+		drv = providerclient.New(*provisionerURL, *provisionerToken, nil)
 	}
 	if drv != nil {
-		sandboxMgr = sandboxprovider.NewManager(drv, authn, hub, sandboxprovider.ManagerConfig{
+		sandboxMgr = providersvc.NewManager(drv, authn, hub, providersvc.ManagerConfig{
 			ControlPlaneWSURL:   wsTarget,
 			DefaultRunnerImage:  *sandboxRunnerImage,
 			MaxSandboxesPerUser: *maxSandboxesPerUser,
 			IdleTTL:             *sandboxIdleTTL,
-			WaitForRunnerOnline: *sandboxDriverName == "k8s" || *sandboxDriverName == "provisioner" || *sandboxDriverName == "provisionerd" || *sandboxRunnerBin != "",
+			WaitForRunnerOnline: true,
 		})
-		sandboxMgr.AttachSQLStore(rawDB, isPostgres)
+		if metaSt, merr := providerdb.NewSQLMetadataStore(rawDB, isPostgres); merr == nil {
+			sandboxMgr.AttachMetadataStore(metaSt)
+		}
 		sandboxMgr.StartReaper(appCtx, time.Minute)
 	}
 

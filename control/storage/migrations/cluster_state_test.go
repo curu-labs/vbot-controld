@@ -13,7 +13,8 @@ import (
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	"github.com/curu-labs/vbot-controld/control/storage/migrations"
 	"github.com/curu-labs/vbot-controld/control/vault"
-	sandboxprovider "github.com/curu-labs/vbot-controld/sandbox-provider"
+	providerdb "github.com/curu-labs/vbot-controld/sandbox-provider/db"
+	providermodel "github.com/curu-labs/vbot-controld/sandbox-provider/model"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
 
@@ -97,7 +98,7 @@ func TestClusterStateTablesAcrossSQLiteAndPostgres(t *testing.T) {
 			}
 
 			// 3. Sandbox distributed lock contention & atomic TakeExpiredSandboxes.
-			sbStore, err := sandboxprovider.NewSQLMetadataStore(db, pg)
+			sbStore, err := providerdb.NewSQLMetadataStore(db, pg)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -135,12 +136,12 @@ func TestClusterStateTablesAcrossSQLiteAndPostgres(t *testing.T) {
 			}
 
 			// Expired ephemeral sandbox claimed atomically by exactly one pod.
-			if err := sbStore.SaveSandbox(ctx, sandboxprovider.SandboxInstance{
+			if err := sbStore.SaveSandbox(ctx, providermodel.SandboxInstance{
 				SandboxID:    "vm-ephemeral-1",
 				OrgID:        alice.OrgID,
 				OwnerUserID:  alice.UserID,
-				Driver:       "local",
-				Status:       sandboxprovider.StatusReady,
+				Driver:       "docker-remote",
+				Status:       providermodel.StatusReady,
 				Persistent:   false,
 				WorkspaceDir: "/workspace",
 				CreatedAtMs:  nowMs - 60_000,

@@ -17,7 +17,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
-	sandboxprovider "github.com/curu-labs/vbot-controld/sandbox-provider"
+	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
 	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/gorilla/websocket"
 )
@@ -128,7 +128,7 @@ func TestLegacyDesktopEmployeeRestoresCloudWithoutReplayingApproval(t *testing.T
 	if err = h.cp.BeforeRun(ctx, old, "recover"); err != nil {
 		t.Fatal(err)
 	}
-	id := sandboxprovider.UserMachineID(caller)
+	id := providersvc.UserMachineID(caller)
 	sess, err := store.GetSession(ctx, old.SessionID)
 	if err != nil || sess.RunnerID != id {
 		t.Fatalf("session: %+v, %v", sess, err)

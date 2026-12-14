@@ -13,7 +13,8 @@ import (
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
-	sandboxprovider "github.com/curu-labs/vbot-controld/sandbox-provider"
+	providermodel "github.com/curu-labs/vbot-controld/sandbox-provider/model"
+	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
 
@@ -104,7 +105,7 @@ func (cp *ControlPlane) resolveDefaultBotRunner(ctx context.Context, caller tena
 	auto := id == "" || id == "auto:machine" || id == "auto:vm"
 	if cp.Sandboxes != nil {
 		cp.bindSandboxStore()
-		if !auto && id != sandboxprovider.UserMachineID(caller) {
+		if !auto && id != providersvc.UserMachineID(caller) {
 			return "", fmt.Errorf("%w: 仅可使用用户的持久云电脑", tenant.ErrForbidden)
 		}
 		inst, err := cp.Sandboxes.EnsureUserMachine(ctx, caller)
@@ -115,7 +116,7 @@ func (cp *ControlPlane) resolveDefaultBotRunner(ctx context.Context, caller tena
 	} else if auto {
 		// A separately provisioned VM can connect later. Retain the stable
 		// target so the first message waits in the inbox while it is offline.
-		id = sandboxprovider.UserMachineID(caller)
+		id = providersvc.UserMachineID(caller)
 		if _, online := cp.Runners.RunnerInfo(ctx, id); !online {
 			return id, nil
 		}
@@ -135,7 +136,7 @@ func (cp *ControlPlane) checkCloudRunner(ctx context.Context, caller tenant.Prin
 		return fmt.Errorf("%w: 本机设备不能作为员工主电脑", tenant.ErrForbidden)
 	}
 	if cp.Sandboxes != nil {
-		if id != sandboxprovider.UserMachineID(caller) {
+		if id != providersvc.UserMachineID(caller) {
 			return fmt.Errorf("%w: 员工需绑定用户的持久云电脑", tenant.ErrForbidden)
 		}
 		return nil
@@ -594,8 +595,8 @@ func (cp *ControlPlane) handleBotRPC(ctx context.Context, caller tenant.Principa
 		return map[string]any{"items": items}, nil, true
 
 	case "machine.status":
-		machineID := sandboxprovider.UserMachineID(caller)
-		var machine *sandboxprovider.SandboxInstance
+		machineID := providersvc.UserMachineID(caller)
+		var machine *providermodel.SandboxInstance
 		if cp.Sandboxes != nil {
 			for _, inst := range cp.Sandboxes.ListForUser(caller) {
 				if inst.SandboxID == machineID || inst.Persistent {
