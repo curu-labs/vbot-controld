@@ -196,11 +196,21 @@ export interface QuestionSpec {
 }
 
 export interface ActionPreview {
-  kind?: 'mcp_call' | 'app_connect' | 'web_search' | 'device_call' | 'questions' | 'takeover';
+  kind?: 'mcp_call' | 'app_connect' | 'app_grant' | 'feishu_connect' | 'feishu_pair' | 'web_search' | 'device_call' | 'questions' | 'takeover';
   server_name?: string;
   tool_name?: string;
   description?: string;
   app_id?: string;
+  slug?: string;
+  title?: string;
+  auth_type?: string;
+  endpoint_url?: string;
+  token_hint?: string;
+  needs_user_client?: boolean;
+  bot_id?: string;
+  code?: string;
+  instruction?: string;
+  expires_in_min?: number;
   device_runner_id?: string;
   device_name?: string;
   questions?: QuestionSpec[];

@@ -29,18 +29,76 @@ func (cp *ControlPlane) autoResolvePendingToolGate(ctx context.Context, caller t
 	if err != nil {
 		return
 	}
+	apps := cp.ensureAppStore()
 	for _, a := range acts {
 		if a.ToolName != toolName {
 			continue
 		}
 		if appSlug != "" {
+			matched := false
+			if pv := a.PreviewView(); pv != nil && strings.EqualFold(strings.TrimSpace(pv.Slug), appSlug) {
+				matched = true
+			}
+			if !matched {
+				var p struct {
+					App string `json:"app"`
+				}
+				_ = json.Unmarshal(a.Arguments, &p)
+				argApp := strings.TrimSpace(p.App)
+				if strings.EqualFold(argApp, appSlug) {
+					matched = true
+				} else if apps != nil && argApp != "" {
+					if cat, cerr := apps.GetCatalogApp(ctx, argApp); cerr == nil && strings.EqualFold(cat.Slug, appSlug) {
+						matched = true
+					}
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
+		_ = cp.respondAction(ctx, a.ActionID, agent.Decision{Allow: true, Via: api.ViaSystem})
+	}
+}
+
+// autoResolvePendingGrantGate approves waiting app_grant actions for botID once
+// the user granted that connection out of band (e.g. from bot settings).
+func (cp *ControlPlane) autoResolvePendingGrantGate(ctx context.Context, caller tenant.Principal, botID string, conn ecosystem.AppConnection) {
+	if cp.Agent == nil || strings.TrimSpace(botID) == "" {
+		return
+	}
+	acts, err := cp.Agent.Store().PendingActionsForUser(ctx, caller.OrgID, caller.UserID)
+	if err != nil {
+		return
+	}
+	for _, a := range acts {
+		if a.ToolName != office.ToolAppGrant {
+			continue
+		}
+		pv := a.PreviewView()
+		actionBotID := ""
+		if pv != nil {
+			actionBotID = strings.TrimSpace(pv.BotID)
+		}
+		if actionBotID == "" {
+			if sess, serr := cp.Agent.Store().GetSession(ctx, a.SessionID); serr == nil {
+				actionBotID = strings.TrimSpace(sess.BotID)
+			}
+		}
+		if actionBotID != botID {
+			continue
+		}
+		matched := pv != nil && conn.Slug != "" && strings.EqualFold(strings.TrimSpace(pv.Slug), conn.Slug)
+		if !matched {
 			var p struct {
 				App string `json:"app"`
 			}
 			_ = json.Unmarshal(a.Arguments, &p)
-			if !strings.EqualFold(strings.TrimSpace(p.App), appSlug) {
-				continue
-			}
+			q := strings.ToLower(strings.TrimSpace(p.App))
+			matched = q != "" && (strings.ToLower(conn.Slug) == q || strings.ToLower(conn.Name) == q || conn.ConnectionID == strings.TrimSpace(p.App))
+		}
+		if !matched {
+			continue
 		}
 		_ = cp.respondAction(ctx, a.ActionID, agent.Decision{Allow: true, Via: api.ViaSystem})
 	}
@@ -96,7 +154,7 @@ func (cp *ControlPlane) prepareAppCatalogTool(
 			"endpoint_url":      cat.EndpointURL,
 			"needs_user_client": cat.AuthType == "oauth" && (cat.NeedsUserClient || cat.OAuthClientID == ""),
 		}
-		return true, policy.VerdictAsk, fmt.Sprintf("连接外部应用「%s」（在集成面板填入凭据或登录后将自动继续）", cat.Title), preview, nil
+		return true, policy.VerdictAsk, fmt.Sprintf("连接外部应用「%s」（在下方连接卡片中填入凭据或登录后将自动继续）", cat.Title), preview, nil
 
 	case office.ToolAppGrant:
 		apps := cp.ensureAppStore()
@@ -121,10 +179,18 @@ func (cp *ControlPlane) prepareAppCatalogTool(
 		if matched == nil {
 			return true, "", "", nil, fmt.Errorf("用户尚未连接应用 %q，请先调用 app_connect 引导用户连接", p.App)
 		}
+		if grants, gerr := apps.ListBotGrants(ctx, caller, prof.BotID); gerr == nil {
+			for _, g := range grants {
+				if g.ConnectionID == matched.ConnectionID && g.Enabled {
+					return true, policy.VerdictAllow, "", nil, nil
+				}
+			}
+		}
 		preview := map[string]any{
 			"kind":          "app_grant",
 			"connection_id": matched.ConnectionID,
 			"app":           matched.Slug,
+			"slug":          matched.Slug,
 			"title":         matched.Name,
 			"bot_id":        prof.BotID,
 		}
@@ -198,6 +264,13 @@ func (cp *ControlPlane) executeAppCatalogTool(
 		conns, _ := apps.ListConnections(ctx, caller)
 		for _, c := range conns {
 			if strings.EqualFold(c.Slug, cat.Slug) {
+				if grants, gerr := apps.ListBotGrants(ctx, caller, prof.BotID); gerr == nil {
+					for _, g := range grants {
+						if g.ConnectionID == c.ConnectionID && g.Enabled {
+							return true, fmt.Sprintf(`{"status":"connected","app":%q,"granted":true}。已连接并授权「%s」，下一轮起即可调用其工具。`, cat.Slug, cat.Title), false, false, nil
+						}
+					}
+				}
 				return true, fmt.Sprintf(`{"status":"connected","app":%q}。已连接「%s」，请继续调用 app_grant(app=%q) 申请授权。`, cat.Slug, cat.Title, cat.Slug), false, false, nil
 			}
 		}
@@ -339,11 +412,14 @@ func (cp *ControlPlane) handleAppCatalogRPC(ctx context.Context, caller tenant.P
 			return nil, mapDomainError(err), true
 		}
 		if strings.TrimSpace(p.BotID) != "" {
-			_ = apps.SaveBotGrant(ctx, caller, ecosystem.BotConnectionGrant{
-				BotID:        strings.TrimSpace(p.BotID),
+			botID := strings.TrimSpace(p.BotID)
+			if err := apps.SaveBotGrant(ctx, caller, ecosystem.BotConnectionGrant{
+				BotID:        botID,
 				ConnectionID: conn.ConnectionID,
 				Enabled:      true,
-			})
+			}); err == nil {
+				cp.autoResolvePendingGrantGate(ctx, caller, botID, conn)
+			}
 		}
 		return conn, nil, true
 

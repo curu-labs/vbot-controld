@@ -729,6 +729,16 @@ func (cp *ControlPlane) handleEcosystemRPC(ctx context.Context, caller tenant.Pr
 		if err := apps.SaveBotGrant(ctx, caller, in); err != nil {
 			return nil, mapDomainError(err), true
 		}
+		if in.Enabled {
+			if conns, cerr := apps.ListConnections(ctx, caller); cerr == nil {
+				for _, c := range conns {
+					if c.ConnectionID == in.ConnectionID {
+						cp.autoResolvePendingGrantGate(ctx, caller, in.BotID, c)
+						break
+					}
+				}
+			}
+		}
 		return map[string]any{"ok": true}, nil, true
 	}
 

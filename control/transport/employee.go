@@ -144,7 +144,13 @@ var readOnlyCloudTools = map[string]bool{
 }
 
 var alwaysConfirmTools = map[string]bool{
-	office.ToolPRComment: true, office.ToolRequestTakeover: true, office.ToolScheduleCreate: true,
+	office.ToolPRComment:            true,
+	office.ToolRequestTakeover:      true,
+	office.ToolScheduleCreate:       true,
+	office.ToolAppConnect:           true,
+	office.ToolAppGrant:             true,
+	office.ToolRequestFeishuConnect: true,
+	office.ToolRequestFeishuPair:    true,
 }
 
 func (cp *ControlPlane) cloudTool(spec llm.ToolSpec, prof office.BotRuntimeProfile) agent.Tool {

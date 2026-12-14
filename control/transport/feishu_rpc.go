@@ -80,10 +80,13 @@ func (cp *ControlPlane) prepareFeishuTool(
 		_ = json.Unmarshal(rawArgs, &p)
 		if !p.Replace {
 			if cfg, ferr := fb.GetConfig(ctx, caller); ferr == nil && cfg.AppID != "" && cfg.HasSecret {
-				return true, "", "", nil, fmt.Errorf("已连接飞书应用（app_id=%s），无需重复连接；如需更换请传入 replace=true", cfg.AppID)
+				if cfg.BoundOpenID != "" {
+					return true, "", "", nil, fmt.Errorf("已连接飞书应用（app_id=%s）且已完成私聊绑定，无需重复连接；如需更换请传入 replace=true", cfg.AppID)
+				}
+				return true, "", "", nil, fmt.Errorf("已连接飞书应用（app_id=%s，尚未绑定私聊），无需重复连接；请继续调用 request_feishu_pair_code 或如需更换请传入 replace=true", cfg.AppID)
 			}
 		}
-		return true, policy.VerdictAsk, "连接飞书自建应用（可在集成面板扫码一键创建或填写凭据）", map[string]any{
+		return true, policy.VerdictAsk, "连接飞书自建应用（支持扫码一键创建或填写 App ID / App Secret）", map[string]any{
 			"kind": "feishu_connect",
 		}, nil
 
@@ -190,7 +193,9 @@ func (cp *ControlPlane) handleFeishuRPC(ctx context.Context, caller tenant.Princ
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}
-		cp.autoResolvePendingToolGate(ctx, caller, office.ToolRequestFeishuConnect, "")
+		if cfg.AppID != "" && cfg.HasSecret {
+			cp.autoResolvePendingToolGate(ctx, caller, office.ToolRequestFeishuConnect, "")
+		}
 		return cfg, nil, true
 
 	case "channel.feishu.bind_code":
