@@ -16,7 +16,10 @@ import (
 	"github.com/curu-labs/vbot-controld/tenant"
 )
 
-var ErrNotConfigured = errors.New("vcoder-cloud service endpoint is not configured (set -vcoder-cloud-url / VBOT_VCODER_CLOUD_URL)")
+var (
+	ErrNotConfigured     = errors.New("vcoder-cloud service endpoint is not configured (set -vcoder-cloud-url / VBOT_VCODER_CLOUD_URL)")
+	ErrAuthNotConfigured = errors.New("vcoder-cloud client authentication is not configured (set VCODER_SERVICE_TOKEN or enable JWT authenticator)")
+)
 
 type CoderWorkspaceSummary struct {
 	ID              string `json:"id"`
@@ -166,20 +169,23 @@ func (c *Client) doServiceJSON(ctx context.Context, caller tenant.Principal, met
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if c.serviceToken != "" {
+	switch {
+	case c.serviceToken != "":
 		req.Header.Set("X-VCoder-Service-Token", c.serviceToken)
 		req.Header.Set("X-VCoder-Org-Id", caller.OrgID)
 		req.Header.Set("X-VCoder-User-Id", caller.UserID)
-	} else if c.authn != nil && c.authn.Enabled() {
-		if tok, terr := c.authn.SignToken(tenant.Principal{
+	case c.authn != nil && c.authn.Enabled():
+		tok, terr := c.authn.SignToken(tenant.Principal{
 			OrgID:   caller.OrgID,
 			UserID:  caller.UserID,
 			ExpUnix: time.Now().Add(5 * time.Minute).Unix(),
-		}); terr == nil {
-			req.Header.Set("Authorization", "Bearer "+tok)
+		})
+		if terr != nil {
+			return fmt.Errorf("sign vcoder-cloud caller token: %w", terr)
 		}
-	} else {
-		req.Header.Set("Authorization", "Bearer "+caller.OrgID+":"+caller.UserID)
+		req.Header.Set("Authorization", "Bearer "+tok)
+	default:
+		return ErrAuthNotConfigured
 	}
 
 	resp, err := c.hc.Do(req)
