@@ -18,6 +18,30 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+func TestRunnerWSRejectsBrowserOrigin(t *testing.T) {
+	hub := NewHub("")
+	srv := httptest.NewServer(http.HandlerFunc(hub.ServeWS))
+	t.Cleanup(srv.Close)
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	hdr := http.Header{}
+	hdr.Set("Origin", "https://evil.example")
+	conn, resp, err := websocket.DefaultDialer.Dial(wsURL, hdr)
+	if err == nil {
+		_ = conn.Close()
+		t.Fatal("expected /ws/runner to reject browser WebSocket upgrade carrying Origin header")
+	}
+	if resp == nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden for non-empty Origin, got resp=%+v err=%v", resp, err)
+	}
+
+	okConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("expected non-browser runner without Origin to connect, got %v", err)
+	}
+	_ = okConn.Close()
+}
+
 // fakeRunner connects to the hub over a real WebSocket; handle answers the
 // hub's calls (tool.execute…).
 type fakeRunner struct {

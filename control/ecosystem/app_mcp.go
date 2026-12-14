@@ -165,7 +165,7 @@ type AppStore struct {
 	httpClient      *http.Client
 
 	mu              sync.Mutex
-	sessions        map[string]*streamableMcpSession
+	nextMcpReqID    atomic.Int64
 	oauth           oauthRuntimeState
 	cursorEndpoints CursorEndpoints
 }
@@ -175,13 +175,11 @@ func (s *AppStore) SetTrustedCoderURL(raw string) {
 }
 
 type streamableMcpSession struct {
-	mu        sync.Mutex
-	url       string
-	nextID    atomic.Int64
-	sessionID string
-	ready     bool
-	tools     []RemoteMcpTool
-	cachedAt  time.Time
+	mu           sync.Mutex
+	connectionID string
+	url          string
+	sessionID    string
+	ready        bool
 }
 
 func NewAppStore(db *sql.DB, postgres bool, v *vault.Vault, allowPrivate bool) (*AppStore, error) {
@@ -197,7 +195,6 @@ func NewAppStore(db *sql.DB, postgres bool, v *vault.Vault, allowPrivate bool) (
 		vault:        v,
 		allowPrivate: allowPrivate,
 		httpClient:   ssrf.NewSafeHTTPClient(45*time.Second, allowPrivate),
-		sessions:     make(map[string]*streamableMcpSession),
 	}
 	if err := migrations.Apply(db, postgres); err != nil {
 		return nil, err
@@ -866,7 +863,7 @@ func EffectiveMcpToolMode(explicit string, readOnlyHint bool) string {
 	return PermModeAsk
 }
 
-// DiscoverTools queries (or returns cached) `tools/list` from a `mcp_http` connection.
+// DiscoverTools queries (or returns SQL-cached) `tools/list` from a `mcp_http` connection.
 func (s *AppStore) DiscoverTools(ctx context.Context, caller tenant.Principal, connID string, forceRefresh bool) ([]RemoteMcpTool, error) {
 	conn, secret, err := s.DecryptConnectionSecret(ctx, caller, connID)
 	if err != nil {
@@ -875,16 +872,13 @@ func (s *AppStore) DiscoverTools(ctx context.Context, caller tenant.Principal, c
 	if conn.Kind != ConnKindMCPHTTP {
 		return []RemoteMcpTool{}, nil
 	}
-	sess := s.getOrCreateSession(conn)
-	sess.mu.Lock()
-	if !forceRefresh && sess.tools != nil && time.Since(sess.cachedAt) < mcpToolCacheTTL {
-		cached := make([]RemoteMcpTool, len(sess.tools))
-		copy(cached, sess.tools)
-		sess.mu.Unlock()
-		return cached, nil
+	if !forceRefresh {
+		if _, _, cachedTools, cachedAtMs, ok := s.loadMcpSession(ctx, conn.ConnectionID, conn.EndpointURL); ok && cachedAtMs > 0 && time.Since(time.UnixMilli(cachedAtMs)) < mcpToolCacheTTL {
+			return cachedTools, nil
+		}
 	}
-	sess.mu.Unlock()
 
+	sess := s.getOrCreateSession(conn)
 	headers := buildConnectionHeaders(conn, secret)
 	tools, err := s.fetchAllTools(ctx, sess, headers, conn.Slug)
 	if err != nil {
@@ -893,10 +887,7 @@ func (s *AppStore) DiscoverTools(ctx context.Context, caller tenant.Principal, c
 		}
 		return nil, err
 	}
-	sess.mu.Lock()
-	sess.tools = tools
-	sess.cachedAt = time.Now()
-	sess.mu.Unlock()
+	s.saveMcpToolsCache(ctx, conn.ConnectionID, conn.EndpointURL, sess.currentSessionID(), tools)
 	return tools, nil
 }
 
@@ -1032,20 +1023,92 @@ func (s *AppStore) CallGrantedMcpTool(ctx context.Context, caller tenant.Princip
 }
 
 func (s *AppStore) getOrCreateSession(conn AppConnection) *streamableMcpSession {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	sess, ok := s.sessions[conn.ConnectionID]
-	if !ok || sess.url != conn.EndpointURL {
-		sess = &streamableMcpSession{url: conn.EndpointURL}
-		s.sessions[conn.ConnectionID] = sess
+	return &streamableMcpSession{
+		connectionID: conn.ConnectionID,
+		url:          conn.EndpointURL,
 	}
-	return sess
+}
+
+func (sess *streamableMcpSession) currentSessionID() string {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	return sess.sessionID
+}
+
+func (s *AppStore) loadMcpSession(ctx context.Context, connID, endpointURL string) (sessionID string, ready bool, tools []RemoteMcpTool, cachedAtMs int64, ok bool) {
+	if strings.TrimSpace(connID) == "" {
+		return "", false, nil, 0, false
+	}
+	var dbURL, dbSID, toolsRaw string
+	err := s.db.QueryRowContext(
+		ctx,
+		s.rebind(`SELECT endpoint_url, session_id, tools_json, cached_at_ms FROM mcp_sessions WHERE connection_id = ?`),
+		connID,
+	).Scan(&dbURL, &dbSID, &toolsRaw, &cachedAtMs)
+	if err != nil || dbURL != endpointURL {
+		return "", false, nil, 0, false
+	}
+	if toolsRaw != "" {
+		var parsed []RemoteMcpTool
+		if json.Unmarshal([]byte(toolsRaw), &parsed) == nil {
+			tools = parsed
+		} else {
+			cachedAtMs = 0
+		}
+	}
+	return dbSID, true, tools, cachedAtMs, true
+}
+
+func (s *AppStore) saveMcpSession(ctx context.Context, connID, endpointURL, sessionID string) {
+	if strings.TrimSpace(connID) == "" {
+		return
+	}
+	nowMs := time.Now().UnixMilli()
+	_, _ = s.db.ExecContext(
+		ctx,
+		s.rebind(`INSERT INTO mcp_sessions (connection_id, endpoint_url, session_id, tools_json, cached_at_ms, updated_at_ms)
+			VALUES (?, ?, ?, '', 0, ?)
+			ON CONFLICT (connection_id) DO UPDATE SET
+				endpoint_url = EXCLUDED.endpoint_url,
+				session_id = EXCLUDED.session_id,
+				tools_json = CASE WHEN mcp_sessions.endpoint_url = EXCLUDED.endpoint_url THEN mcp_sessions.tools_json ELSE '' END,
+				cached_at_ms = CASE WHEN mcp_sessions.endpoint_url = EXCLUDED.endpoint_url THEN mcp_sessions.cached_at_ms ELSE 0 END,
+				updated_at_ms = EXCLUDED.updated_at_ms`),
+		connID, endpointURL, sessionID, nowMs,
+	)
+}
+
+func (s *AppStore) saveMcpToolsCache(ctx context.Context, connID, endpointURL, sessionID string, tools []RemoteMcpTool) {
+	if strings.TrimSpace(connID) == "" {
+		return
+	}
+	if tools == nil {
+		tools = []RemoteMcpTool{}
+	}
+	raw, err := json.Marshal(tools)
+	if err != nil {
+		return
+	}
+	nowMs := time.Now().UnixMilli()
+	_, _ = s.db.ExecContext(
+		ctx,
+		s.rebind(`INSERT INTO mcp_sessions (connection_id, endpoint_url, session_id, tools_json, cached_at_ms, updated_at_ms)
+			VALUES (?, ?, ?, ?, ?, ?)
+			ON CONFLICT (connection_id) DO UPDATE SET
+				endpoint_url = EXCLUDED.endpoint_url,
+				session_id = CASE WHEN EXCLUDED.session_id <> '' THEN EXCLUDED.session_id ELSE mcp_sessions.session_id END,
+				tools_json = EXCLUDED.tools_json,
+				cached_at_ms = EXCLUDED.cached_at_ms,
+				updated_at_ms = EXCLUDED.updated_at_ms`),
+		connID, endpointURL, sessionID, string(raw), nowMs, nowMs,
+	)
 }
 
 func (s *AppStore) invalidateSession(connID string) {
-	s.mu.Lock()
-	delete(s.sessions, connID)
-	s.mu.Unlock()
+	if strings.TrimSpace(connID) == "" {
+		return
+	}
+	_, _ = s.db.ExecContext(context.Background(), s.rebind(`DELETE FROM mcp_sessions WHERE connection_id = ?`), connID)
 }
 
 func buildConnectionHeaders(conn AppConnection, secret string) map[string]string {
@@ -1062,16 +1125,26 @@ func buildConnectionHeaders(conn AppConnection, secret string) map[string]string
 }
 
 func (s *AppStore) ensureInitialized(ctx context.Context, sess *streamableMcpSession, headers map[string]string) error {
-	sess.mu.Lock()
-	ready := sess.ready
-	sess.mu.Unlock()
-	if ready {
-		return nil
+	if sess.connectionID != "" {
+		if sid, ready, _, _, ok := s.loadMcpSession(ctx, sess.connectionID, sess.url); ok && ready {
+			sess.mu.Lock()
+			sess.sessionID = sid
+			sess.ready = true
+			sess.mu.Unlock()
+			return nil
+		}
+	} else {
+		sess.mu.Lock()
+		ready := sess.ready
+		sess.mu.Unlock()
+		if ready {
+			return nil
+		}
 	}
 	_, err := s.postStreamableRPC(ctx, sess, headers, "initialize", map[string]any{
 		"protocolVersion": mcpProtocolVersion,
 		"capabilities":    map[string]any{},
-		"clientInfo":      map[string]any{"name": "vbot-controld", "version": "0.3.0"},
+		"clientInfo":      map[string]any{"name": "vbot-controld", "version": "0.4.0"},
 	}, false)
 	if err != nil {
 		return err
@@ -1081,7 +1154,11 @@ func (s *AppStore) ensureInitialized(ctx context.Context, sess *streamableMcpSes
 	}
 	sess.mu.Lock()
 	sess.ready = true
+	sid := sess.sessionID
 	sess.mu.Unlock()
+	if sess.connectionID != "" {
+		s.saveMcpSession(ctx, sess.connectionID, sess.url, sid)
+	}
 	return nil
 }
 
@@ -1106,7 +1183,7 @@ func (s *AppStore) postStreamableRPC(ctx context.Context, sess *streamableMcpSes
 	}
 	var reqID int64
 	if !notify {
-		reqID = sess.nextID.Add(1)
+		reqID = s.nextMcpReqID.Add(1)
 		payload["id"] = reqID
 	}
 	if params != nil {
@@ -1143,8 +1220,13 @@ func (s *AppStore) postStreamableRPC(ctx context.Context, sess *streamableMcpSes
 
 	if newSid := strings.TrimSpace(resp.Header.Get("Mcp-Session-Id")); newSid != "" {
 		sess.mu.Lock()
+		changed := sess.sessionID != newSid
 		sess.sessionID = newSid
+		ready := sess.ready
 		sess.mu.Unlock()
+		if sess.connectionID != "" && ready && changed {
+			s.saveMcpSession(ctx, sess.connectionID, sess.url, newSid)
+		}
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		return nil, errMcpUnauthorized
@@ -1154,6 +1236,9 @@ func (s *AppStore) postStreamableRPC(ctx context.Context, sess *streamableMcpSes
 		sess.sessionID = ""
 		sess.ready = false
 		sess.mu.Unlock()
+		if sess.connectionID != "" {
+			s.invalidateSession(sess.connectionID)
+		}
 		return nil, errMcpSessionExpired
 	}
 	if resp.StatusCode >= 300 {

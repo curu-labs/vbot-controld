@@ -66,6 +66,14 @@ func (m migration) poll() error {
 	return err
 }
 
+//go:embed 009_cluster_state.sql
+var clusterState string
+
+func (m migration) clusterState() error {
+	_, err := m.Exec(clusterState)
+	return err
+}
+
 type migration struct {
 	*sql.Tx
 	postgres bool
@@ -98,7 +106,7 @@ func Apply(db *sql.DB, postgres bool) error {
 		return err
 	}
 	m := migration{tx, postgres}
-	steps := []func() error{m.baseline, m.importLegacy, m.permissions, m.tasks, m.usage, m.jobs, m.tokenLimits, m.poll}
+	steps := []func() error{m.baseline, m.importLegacy, m.permissions, m.tasks, m.usage, m.jobs, m.tokenLimits, m.poll, m.clusterState}
 	if current > len(steps) {
 		return fmt.Errorf("database schema v%d is newer than supported v%d", current, len(steps))
 	}

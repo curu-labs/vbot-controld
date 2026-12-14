@@ -19,6 +19,13 @@ type MetadataStore interface {
 	ListExpiredPersistentSandboxes(ctx context.Context, nowMs int64) ([]SandboxInstance, error)
 }
 
+// DistributedLocker coordinates sandbox lifecycle transitions (create, wake, hibernate, reap)
+// across multiple Control Plane pods sharing a SQL database.
+type DistributedLocker interface {
+	TryAcquireLock(ctx context.Context, key, leaseID string, nowMs, ttlMs int64) (bool, error)
+	ReleaseLock(ctx context.Context, key, leaseID string) error
+}
+
 type SQLMetadataStore struct {
 	db       *sql.DB
 	postgres bool
@@ -73,7 +80,47 @@ func (s *SQLMetadataStore) initSchema() error {
 		return err
 	}
 	_, _ = s.db.Exec(`ALTER TABLE cloud_sandboxes ADD COLUMN persistent INTEGER NOT NULL DEFAULT 0;`)
-	_, err = s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_cloud_sandboxes_owner ON cloud_sandboxes(org_id, owner_user_id);`)
+	if _, err = s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_cloud_sandboxes_owner ON cloud_sandboxes(org_id, owner_user_id);`); err != nil {
+		return err
+	}
+	if _, err = s.db.Exec(`CREATE TABLE IF NOT EXISTS cloud_sandbox_locks (
+		lock_key TEXT PRIMARY KEY,
+		lease_id TEXT NOT NULL,
+		lease_until_ms BIGINT NOT NULL
+	);`); err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_cloud_sandbox_locks_exp ON cloud_sandbox_locks(lease_until_ms);`)
+	return err
+}
+
+func (s *SQLMetadataStore) TryAcquireLock(ctx context.Context, key, leaseID string, nowMs, ttlMs int64) (bool, error) {
+	if ttlMs <= 0 {
+		ttlMs = 60_000
+	}
+	res, err := s.db.ExecContext(
+		ctx,
+		s.rebind(`INSERT INTO cloud_sandbox_locks (lock_key, lease_id, lease_until_ms)
+			VALUES (?, ?, ?)
+			ON CONFLICT (lock_key) DO UPDATE SET
+				lease_id = EXCLUDED.lease_id,
+				lease_until_ms = EXCLUDED.lease_until_ms
+			WHERE cloud_sandbox_locks.lease_until_ms <= ?`),
+		key, leaseID, nowMs+ttlMs, nowMs,
+	)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+func (s *SQLMetadataStore) ReleaseLock(ctx context.Context, key, leaseID string) error {
+	_, err := s.db.ExecContext(
+		ctx,
+		s.rebind(`DELETE FROM cloud_sandbox_locks WHERE lock_key = ? AND lease_id = ?`),
+		key, leaseID,
+	)
 	return err
 }
 
@@ -199,40 +246,25 @@ func (s *SQLMetadataStore) DeleteSandbox(ctx context.Context, sandboxID string) 
 }
 
 func (s *SQLMetadataStore) TakeExpiredSandboxes(ctx context.Context, nowMs int64) ([]string, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	rows, err := s.db.QueryContext(
+		ctx,
+		s.rebind(`DELETE FROM cloud_sandboxes WHERE expires_at_ms <= ? AND persistent = 0 RETURNING sandbox_id`),
+		nowMs,
+	)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer rows.Close()
 
-	rows, err := tx.QueryContext(ctx, s.rebind(`SELECT sandbox_id FROM cloud_sandboxes WHERE expires_at_ms <= ? AND persistent = 0`), nowMs)
-	if err != nil {
-		return nil, err
-	}
 	var ids []string
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
-			rows.Close()
 			return nil, err
 		}
 		ids = append(ids, id)
 	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
-	}
-	rows.Close()
-
-	for _, id := range ids {
-		if _, err := tx.ExecContext(ctx, s.rebind(`DELETE FROM cloud_sandboxes WHERE sandbox_id = ?`), id); err != nil {
-			return nil, err
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return ids, nil
+	return ids, rows.Err()
 }
 
 func (s *SQLMetadataStore) ListExpiredPersistentSandboxes(ctx context.Context, nowMs int64) ([]SandboxInstance, error) {
