@@ -36,8 +36,8 @@ func (cp *ControlPlane) gateway(ctx context.Context, s agent.Session) (*modelGat
 	}
 	g := &modelGateway{provider: cp.Provider, models: map[llm.Purpose]llm.Model{}, usage: store, sessionID: s.SessionID, db: cp.DB, limits: cp.TokenLimits, owner: s.Principal()}
 	catalog, main := cp.effectiveCatalog()
-	if apps := cp.ensureAppStore(); apps != nil {
-		provider, cfg, err := apps.BuildUserLLMProvider(ctx, s.Principal())
+	if ms := cp.ensureModelStore(); ms != nil {
+		provider, cfg, err := ms.BuildUserLLMProvider(ctx, s.Principal())
 		if err != nil {
 			return nil, fmt.Errorf("read gateway configuration: %w", err)
 		}

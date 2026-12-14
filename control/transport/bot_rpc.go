@@ -350,46 +350,6 @@ func (cp *ControlPlane) handleBotRPC(ctx context.Context, caller tenant.Principa
 		_ = cp.Agent.Store().DeleteSession(ctx, sessID)
 		return map[string]any{"deleted": true, "session_id": sessID}, nil, true
 
-	case "bot.memories.list":
-		var p struct {
-			BotID string `json:"bot_id"`
-		}
-		if err := json.Unmarshal(params, &p); err != nil || p.BotID == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "missing bot_id"}, true
-		}
-		mems, err := st.ListBotMemories(ctx, caller, p.BotID)
-		if err != nil {
-			return nil, mapDomainError(err), true
-		}
-		return map[string]any{"memories": mems}, nil, true
-
-	case "bot.memories.save":
-		var p struct {
-			BotID   string `json:"bot_id"`
-			Content string `json:"content"`
-		}
-		if err := json.Unmarshal(params, &p); err != nil || p.BotID == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "invalid bot.memories.save"}, true
-		}
-		mem, err := st.SaveBotMemory(ctx, caller, p.BotID, p.Content)
-		if err != nil {
-			return nil, mapDomainError(err), true
-		}
-		return mem, nil, true
-
-	case "bot.memories.delete":
-		var p struct {
-			BotID    string `json:"bot_id"`
-			MemoryID string `json:"memory_id"`
-		}
-		if err := json.Unmarshal(params, &p); err != nil || p.BotID == "" || p.MemoryID == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "invalid bot.memories.delete"}, true
-		}
-		if err := st.DeleteBotMemory(ctx, caller, p.BotID, p.MemoryID); err != nil {
-			return nil, mapDomainError(err), true
-		}
-		return map[string]any{"deleted": true}, nil, true
-
 	case "user.facts.list":
 		facts, err := st.ListUserFacts(ctx, caller)
 		if err != nil {

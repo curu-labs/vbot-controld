@@ -11,8 +11,8 @@ import (
 
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/bot"
-	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	"github.com/curu-labs/vbot-controld/control/llm"
+	"github.com/curu-labs/vbot-controld/control/models"
 	"github.com/curu-labs/vbot-controld/control/vault"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
@@ -45,7 +45,7 @@ func TestSessionExportMarkdown_AndBotShareWithChatTranscripts(t *testing.T) {
 
 	// Configure Alice's BYOK key so we can verify chat share redacts it
 	const aliceBYOK = "my-custom-byok-secret-token-xyz987"
-	_, _ = cp.ensureAppStore().SaveUserLLMConfig(context.Background(), alicePrin, ecosystem.SaveUserLLMInput{
+	_, _ = cp.ensureModelStore().SaveUserLLMConfig(context.Background(), alicePrin, models.SaveUserLLMInput{
 		ProviderKind: "openai_compatible",
 		BaseURL:      "https://llm.internal/v1",
 		APIKey:       func() *string { s := aliceBYOK; return &s }(),

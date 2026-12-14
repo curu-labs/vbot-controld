@@ -9,6 +9,7 @@ import (
 
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
+	localauth "github.com/curu-labs/vbot-controld/control/identity/local"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
@@ -22,11 +23,11 @@ func (cp *ControlPlane) defaultLocalOrg() string {
 
 // BootstrapAdminFromEnv ensures `ADMIN_USERNAME` + `ADMIN_PASSWORD` creates or updates the initial local admin (`VBOT-9`).
 func (cp *ControlPlane) BootstrapAdminFromEnv(ctx context.Context, username, password string) (bool, error) {
-	apps := cp.ensureAppStore()
-	if apps == nil {
+	local := cp.ensureLocalAuthStore()
+	if local == nil {
 		return false, nil
 	}
-	return apps.BootstrapLocalAdmin(ctx, cp.defaultLocalOrg(), username, password)
+	return local.BootstrapLocalAdmin(ctx, cp.defaultLocalOrg(), username, password)
 }
 
 func writeHTTPErrorJSON(w http.ResponseWriter, status int, msg string) {
@@ -37,17 +38,8 @@ func writeHTTPErrorJSON(w http.ResponseWriter, status int, msg string) {
 
 // serveLocalLoginHTTP handles `POST /auth/local/login` and `POST /api/auth/login` (`VBOT-9`).
 func (cp *ControlPlane) serveLocalLoginHTTP(w http.ResponseWriter, r *http.Request) {
-	cp.setCORS(w, r)
-	if r.Method == http.MethodOptions {
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if r.Method != http.MethodPost {
-		writeHTTPErrorJSON(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	apps := cp.ensureAppStore()
-	if apps == nil {
+	local := cp.ensureLocalAuthStore()
+	if local == nil {
 		writeHTTPErrorJSON(w, http.StatusInternalServerError, "认证存储不可用")
 		return
 	}
@@ -64,10 +56,10 @@ func (cp *ControlPlane) serveLocalLoginHTTP(w http.ResponseWriter, r *http.Reque
 	if org == "" {
 		org = cp.defaultLocalOrg()
 	}
-	acc, err := apps.AuthenticateLocalAccount(r.Context(), org, req.Username, req.Password)
+	acc, err := local.AuthenticateLocalAccount(r.Context(), org, req.Username, req.Password)
 	if err != nil {
 		// Always return uniform error message to prevent username enumeration (`VBOT-9`).
-		writeHTTPErrorJSON(w, http.StatusUnauthorized, ecosystem.ErrLocalAuthFailed.Error())
+		writeHTTPErrorJSON(w, http.StatusUnauthorized, localauth.ErrLocalAuthFailed.Error())
 		return
 	}
 	prin := tenant.Principal{
@@ -91,27 +83,13 @@ func (cp *ControlPlane) serveLocalLoginHTTP(w http.ResponseWriter, r *http.Reque
 }
 
 // serveLocalPasswordHTTP handles `POST /api/auth/password` (`VBOT-9`).
-func (cp *ControlPlane) serveLocalPasswordHTTP(w http.ResponseWriter, r *http.Request) {
-	cp.setCORS(w, r)
-	if r.Method == http.MethodOptions {
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if r.Method != http.MethodPost {
-		writeHTTPErrorJSON(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	caller, err := cp.authenticateRequest(r)
-	if err != nil {
-		writeHTTPErrorJSON(w, http.StatusUnauthorized, "未登录或登录已过期")
-		return
-	}
-	apps := cp.ensureAppStore()
-	if apps == nil {
+func (cp *ControlPlane) serveLocalPasswordHTTP(w http.ResponseWriter, r *http.Request, caller tenant.Principal) {
+	local := cp.ensureLocalAuthStore()
+	if local == nil {
 		writeHTTPErrorJSON(w, http.StatusInternalServerError, "认证存储不可用")
 		return
 	}
-	if apps.IsUserDisabled(r.Context(), caller) {
+	if local.IsUserDisabled(r.Context(), caller) {
 		writeHTTPErrorJSON(w, http.StatusForbidden, "账号已被管理员禁用")
 		return
 	}
@@ -123,8 +101,8 @@ func (cp *ControlPlane) serveLocalPasswordHTTP(w http.ResponseWriter, r *http.Re
 		writeHTTPErrorJSON(w, http.StatusBadRequest, "请求格式不正确")
 		return
 	}
-	if err := apps.ChangeLocalPassword(r.Context(), caller, req.Old, req.New); err != nil {
-		if ecosystem.IsValidationError(err) {
+	if err := local.ChangeLocalPassword(r.Context(), caller, req.Old, req.New); err != nil {
+		if localauth.IsValidationError(err) {
 			writeHTTPErrorJSON(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -135,30 +113,8 @@ func (cp *ControlPlane) serveLocalPasswordHTTP(w http.ResponseWriter, r *http.Re
 }
 
 // serveAdminUsersHTTP handles `POST /api/admin/users` (`VBOT-9`).
-func (cp *ControlPlane) serveAdminUsersHTTP(w http.ResponseWriter, r *http.Request) {
-	cp.setCORS(w, r)
-	if r.Method == http.MethodOptions {
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if r.Method != http.MethodPost {
-		writeHTTPErrorJSON(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	caller, err := cp.authenticateRequest(r)
-	if err != nil {
-		writeHTTPErrorJSON(w, http.StatusUnauthorized, "未登录或登录已过期")
-		return
-	}
-	apps := cp.ensureAppStore()
-	if apps == nil {
-		writeHTTPErrorJSON(w, http.StatusInternalServerError, "认证存储不可用")
-		return
-	}
-	if apps.IsUserDisabled(r.Context(), caller) || !cp.isAdminPrincipal(r.Context(), caller) {
-		writeHTTPErrorJSON(w, http.StatusForbidden, "需要管理员权限")
-		return
-	}
+func (cp *ControlPlane) serveAdminUsersHTTP(w http.ResponseWriter, r *http.Request, caller tenant.Principal) {
+	local := cp.ensureLocalAuthStore()
 	var req struct {
 		OrgID    string `json:"org_id"`
 		Username string `json:"username"`
@@ -176,12 +132,12 @@ func (cp *ControlPlane) serveAdminUsersHTTP(w http.ResponseWriter, r *http.Reque
 	if org == "" {
 		org = cp.defaultLocalOrg()
 	}
-	created, err := apps.CreateLocalAccount(r.Context(), org, req.Username, req.Password, req.IsAdmin)
+	created, err := local.CreateLocalAccount(r.Context(), org, req.Username, req.Password, req.IsAdmin)
 	if err != nil {
 		switch {
-		case errors.Is(err, ecosystem.ErrLocalUserExists):
-			writeHTTPErrorJSON(w, http.StatusConflict, ecosystem.ErrLocalUserExists.Error())
-		case ecosystem.IsValidationError(err):
+		case errors.Is(err, localauth.ErrLocalUserExists):
+			writeHTTPErrorJSON(w, http.StatusConflict, localauth.ErrLocalUserExists.Error())
+		case localauth.IsValidationError(err):
 			writeHTTPErrorJSON(w, http.StatusBadRequest, err.Error())
 		default:
 			writeHTTPErrorJSON(w, http.StatusInternalServerError, err.Error())
@@ -210,11 +166,12 @@ func mapGrokError(err error) *protocol.RpcError {
 
 func (cp *ControlPlane) handleLocalAuthAndGrokRPC(ctx context.Context, caller tenant.Principal, method string, params json.RawMessage) (any, *protocol.RpcError, bool) {
 	apps := cp.ensureAppStore()
+	local := cp.ensureLocalAuthStore()
 
 	switch method {
 	case "auth.password.change":
-		if apps == nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "ecosystem store unavailable"}, true
+		if local == nil {
+			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "localauth store unavailable"}, true
 		}
 		var p struct {
 			Old string `json:"old"`
@@ -223,7 +180,7 @@ func (cp *ControlPlane) handleLocalAuthAndGrokRPC(ctx context.Context, caller te
 		if err := json.Unmarshal(params, &p); err != nil {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "invalid params"}, true
 		}
-		if err := apps.ChangeLocalPassword(ctx, caller, p.Old, p.New); err != nil {
+		if err := local.ChangeLocalPassword(ctx, caller, p.Old, p.New); err != nil {
 			return nil, mapDomainError(err), true
 		}
 		return map[string]any{"ok": true}, nil, true

@@ -9,6 +9,8 @@ import (
 
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
+	localauth "github.com/curu-labs/vbot-controld/control/identity/local"
+	"github.com/curu-labs/vbot-controld/control/models"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	sandboxprovider "github.com/curu-labs/vbot-controld/sandbox-provider"
 	"github.com/curu-labs/vbot-controld/tenant"
@@ -32,26 +34,26 @@ func (cp *ControlPlane) isAdminPrincipal(ctx context.Context, caller tenant.Prin
 	if caller.UserID == "admin_root" && (cp.OIDC == nil || caller.OrgID == cp.defaultLocalOrg()) {
 		return true
 	}
-	if apps := cp.ensureAppStore(); apps != nil && apps.IsUserAdmin(ctx, caller) {
+	if local := cp.ensureLocalAuthStore(); local != nil && local.IsUserAdmin(ctx, caller) {
 		return true
 	}
 	return false
 }
 
 type userLLMView struct {
-	ecosystem.UserLLMConfig
+	models.UserLLMConfig
 	Ready bool `json:"llm_ready"`
 }
 
 func (cp *ControlPlane) handleUserLLMRPC(ctx context.Context, caller tenant.Principal, method string, params json.RawMessage) (any, *protocol.RpcError, bool) {
-	apps := cp.ensureAppStore()
+	ms := cp.ensureModelStore()
 
 	switch method {
 	case "user.llm.get":
-		if apps == nil {
-			return userLLMView{UserLLMConfig: ecosystem.UserLLMConfig{OrgID: caller.OrgID, UserID: caller.UserID}, Ready: cp.llmReady(ctx, caller)}, nil, true
+		if ms == nil {
+			return userLLMView{UserLLMConfig: models.UserLLMConfig{OrgID: caller.OrgID, UserID: caller.UserID}, Ready: cp.llmReady(ctx, caller)}, nil, true
 		}
-		cfg, err := apps.GetUserLLMConfig(ctx, caller)
+		cfg, err := ms.GetUserLLMConfig(ctx, caller)
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}
@@ -61,10 +63,10 @@ func (cp *ControlPlane) handleUserLLMRPC(ctx context.Context, caller tenant.Prin
 		return cp.modelCatalog(), nil, true
 
 	case "user.llm.save":
-		if apps == nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "ecosystem store unavailable"}, true
+		if ms == nil {
+			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "model store unavailable"}, true
 		}
-		var in ecosystem.SaveUserLLMInput
+		var in models.SaveUserLLMInput
 		if err := json.Unmarshal(params, &in); err != nil {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: err.Error()}, true
 		}
@@ -85,7 +87,7 @@ func (cp *ControlPlane) handleUserLLMRPC(ctx context.Context, caller tenant.Prin
 			}
 			in.DefaultModel = model
 		}
-		cfg, err := apps.SaveUserLLMConfig(ctx, caller, in)
+		cfg, err := ms.SaveUserLLMConfig(ctx, caller, in)
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}
@@ -93,8 +95,8 @@ func (cp *ControlPlane) handleUserLLMRPC(ctx context.Context, caller tenant.Prin
 		return userLLMView{UserLLMConfig: cfg, Ready: cp.llmReady(ctx, caller)}, nil, true
 
 	case "user.llm.probe_models":
-		if apps == nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "ecosystem store unavailable"}, true
+		if ms == nil {
+			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "model store unavailable"}, true
 		}
 		var p struct {
 			ProviderKind string `json:"provider_kind"`
@@ -102,40 +104,31 @@ func (cp *ControlPlane) handleUserLLMRPC(ctx context.Context, caller tenant.Prin
 			APIKey       string `json:"api_key"`
 		}
 		_ = json.Unmarshal(params, &p)
-		models, err := apps.ProbeLLMModels(ctx, caller, p.ProviderKind, p.BaseURL, p.APIKey)
+		foundModels, err := ms.ProbeLLMModels(ctx, caller, p.ProviderKind, p.BaseURL, p.APIKey)
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}
-		return map[string]any{"models": models}, nil, true
+		return map[string]any{"models": foundModels}, nil, true
 	}
 	return nil, nil, false
-}
-
-func (cp *ControlPlane) handleAdminDomainRPC(ctx context.Context, caller tenant.Principal, method string, params json.RawMessage) (any, *protocol.RpcError, bool) {
-	if !strings.HasPrefix(method, "admin.") {
-		return nil, nil, false
-	}
-	if !cp.isAdminPrincipal(ctx, caller) {
-		return nil, &protocol.RpcError{Code: CodeForbidden, Message: "admin privilege required"}, true
-	}
-	return cp.handleAdminRPC(ctx, caller, method, params)
 }
 
 func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Principal, method string, params json.RawMessage) (any, *protocol.RpcError, bool) {
 	bots := cp.ensureBotStore()
 	apps := cp.ensureAppStore()
+	local := cp.ensureLocalAuthStore()
 
 	switch method {
 	case "admin.overview":
-		if apps == nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "ecosystem store unavailable"}, true
+		if local == nil {
+			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "localauth store unavailable"}, true
 		}
-		users, err := apps.ListTenantUsersAdmin(ctx)
+		users, err := local.ListTenantUsersAdmin(ctx)
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}
 		type adminUserWithMachine struct {
-			ecosystem.AdminUserSummary
+			localauth.AdminUserSummary
 			MachineID     string `json:"machine_id"`
 			MachineStatus string `json:"machine_status"`
 		}
@@ -191,8 +184,8 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 		return st, nil, true
 
 	case "admin.users.create":
-		if apps == nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "ecosystem store unavailable"}, true
+		if local == nil {
+			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "localauth store unavailable"}, true
 		}
 		var p struct {
 			OrgID    string `json:"org_id"`
@@ -210,9 +203,9 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 		if org == "" {
 			org = cp.defaultLocalOrg()
 		}
-		created, err := apps.CreateLocalAccount(ctx, org, p.Username, p.Password, p.IsAdmin)
+		created, err := local.CreateLocalAccount(ctx, org, p.Username, p.Password, p.IsAdmin)
 		if err != nil {
-			if errors.Is(err, ecosystem.ErrLocalUserExists) {
+			if errors.Is(err, localauth.ErrLocalUserExists) {
 				return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: err.Error()}, true
 			}
 			return nil, mapDomainError(err), true
@@ -220,8 +213,8 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 		return created, nil, true
 
 	case "admin.users.update":
-		if apps == nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "ecosystem store unavailable"}, true
+		if local == nil {
+			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "localauth store unavailable"}, true
 		}
 		var p struct {
 			OrgID    string  `json:"org_id"`
@@ -243,12 +236,12 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "不能取消当前管理员自身的管理员权限"}, true
 		}
 		if p.Password != nil && *p.Password != "" {
-			if err := apps.SetLocalPasswordAdmin(ctx, p.OrgID, p.UserID, *p.Password); err != nil {
+			if err := local.SetLocalPasswordAdmin(ctx, p.OrgID, p.UserID, *p.Password); err != nil {
 				return nil, mapDomainError(err), true
 			}
 		}
 		if p.Disabled != nil || p.IsAdmin != nil {
-			if err := apps.SetUserAdminControl(ctx, p.OrgID, p.UserID, p.Disabled, p.IsAdmin); err != nil {
+			if err := local.SetUserAdminControl(ctx, p.OrgID, p.UserID, p.Disabled, p.IsAdmin); err != nil {
 				return nil, mapDomainError(err), true
 			}
 		}
@@ -259,8 +252,8 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 		return map[string]any{"ok": true}, nil, true
 
 	case "admin.users.delete":
-		if apps == nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "ecosystem store unavailable"}, true
+		if local == nil {
+			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "localauth store unavailable"}, true
 		}
 		var p struct {
 			OrgID  string `json:"org_id"`
@@ -276,7 +269,7 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 		if target.OrgID == caller.OrgID && target.UserID == caller.UserID {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "不能删除当前管理员自身账号"}, true
 		}
-		if !apps.IsUserDisabled(ctx, target) {
+		if !local.IsUserDisabled(ctx, target) {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "请先禁用该用户账号后再执行永久删除"}, true
 		}
 		if cp.Sandboxes != nil {
@@ -296,7 +289,7 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 				}
 			}
 		}
-		if err := apps.DeleteTenantUserData(ctx, target.OrgID, target.UserID); err != nil {
+		if err := local.DeleteTenantUserData(ctx, target.OrgID, target.UserID); err != nil {
 			return nil, mapDomainError(err), true
 		}
 		return map[string]any{"deleted": true}, nil, true

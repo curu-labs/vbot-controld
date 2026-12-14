@@ -143,27 +143,8 @@ func (cp *ControlPlane) readDeliverableBytes(ctx context.Context, caller tenant.
 	return d, rawBytes, ct, nil
 }
 
-func (cp *ControlPlane) serveBotUploadHTTP(w http.ResponseWriter, r *http.Request) {
-	if strings.Contains(r.URL.Path, "/memories") {
-		cp.serveBotMemoriesHTTP(w, r)
-		return
-	}
-	cp.setCORS(w, r)
-	if r.Method == http.MethodOptions {
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if r.Method != http.MethodPut && r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	caller, err := cp.authenticateRequest(r)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnauthorized)
-		return
-	}
-	trimmed := strings.TrimPrefix(r.URL.Path, "/api/bots/")
-	botID := strings.Trim(strings.TrimSuffix(trimmed, "/upload"), "/")
+func (cp *ControlPlane) serveBotUploadHTTP(w http.ResponseWriter, r *http.Request, caller tenant.Principal) {
+	botID := strings.TrimSpace(r.PathValue("botID"))
 	fileName := r.URL.Query().Get("name")
 	rawBytes, err := io.ReadAll(io.LimitReader(r.Body, MaxWorkspaceUploadBytes+1))
 	if err != nil {
@@ -182,19 +163,8 @@ func (cp *ControlPlane) serveBotUploadHTTP(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, map[string]any{"path": relPath, "size": len(rawBytes)})
 }
 
-func (cp *ControlPlane) serveDeliverableContentHTTP(w http.ResponseWriter, r *http.Request) {
-	cp.setCORS(w, r)
-	if r.Method == http.MethodOptions {
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	caller, err := cp.authenticateRequest(r)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnauthorized)
-		return
-	}
-	trimmed := strings.TrimPrefix(r.URL.Path, "/api/deliverables/")
-	delivID := strings.Trim(strings.TrimSuffix(trimmed, "/content"), "/")
+func (cp *ControlPlane) serveDeliverableContentHTTP(w http.ResponseWriter, r *http.Request, caller tenant.Principal) {
+	delivID := strings.TrimSpace(r.PathValue("id"))
 	download := r.URL.Query().Get("download") == "1"
 
 	d, data, ct, err := cp.readDeliverableBytes(tenant.WithPrincipal(r.Context(), caller), caller, delivID, download)

@@ -23,8 +23,10 @@ import (
 	"github.com/curu-labs/vbot-controld/control/connectors/gitforge"
 	"github.com/curu-labs/vbot-controld/control/devices"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
+	localauth "github.com/curu-labs/vbot-controld/control/identity/local"
 	"github.com/curu-labs/vbot-controld/control/identity/sso"
 	"github.com/curu-labs/vbot-controld/control/llm"
+	"github.com/curu-labs/vbot-controld/control/models"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/control/storage/quota"
@@ -67,6 +69,8 @@ type ControlPlane struct {
 	Sandboxes             *sandboxprovider.Manager
 	Bots                  *bot.SQLStore
 	Apps                  *ecosystem.AppStore
+	Models                *models.Store
+	LocalAuth             *localauth.Store
 	Forge                 *gitforge.Client
 	Feishu                *channel.FeishuBridge
 	Takeovers             *devices.Coordinator
@@ -98,6 +102,8 @@ type ControlPlane struct {
 	AllowedOrigins        []string
 	WebDistDir            string
 	upgrader              websocket.Upgrader
+	rpcOnce               sync.Once
+	rpcReg                *rpcRegistry
 }
 
 // NewAuthenticatedControlPlane wires the control plane as the runtime's host.
@@ -159,25 +165,20 @@ func (cp *ControlPlane) credentialVault() *vault.Vault {
 
 func (cp *ControlPlane) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		cp.setCORS(w, r)
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
 	mux.HandleFunc("/ws/runner", cp.Runners.ServeWS)
 	mux.HandleFunc("/internal/runner-rpc", cp.Runners.ServeInternalForward)
-	mux.HandleFunc("/auth/config", cp.serveAuthConfig)
-	mux.HandleFunc("/auth/login", cp.serveAuthLogin)
-	mux.HandleFunc("/auth/oidc/login", cp.serveAuthLogin)
-	mux.HandleFunc("/api/auth/oidc/login", cp.serveAuthLogin)
-	mux.HandleFunc("/auth/local/login", cp.serveLocalLoginHTTP)
-	mux.HandleFunc("/api/auth/login", cp.serveLocalLoginHTTP)
-	mux.HandleFunc("/api/auth/password", cp.serveLocalPasswordHTTP)
-	mux.HandleFunc("/api/admin/users", cp.serveAdminUsersHTTP)
+	mux.HandleFunc("GET /auth/config", cp.serveAuthConfig)
+	mux.HandleFunc("GET /auth/login", cp.serveAuthLogin)
+	mux.HandleFunc("GET /auth/oidc/login", cp.serveAuthLogin)
+	mux.HandleFunc("GET /api/auth/oidc/login", cp.serveAuthLogin)
+	mux.HandleFunc("POST /auth/local/login", cp.serveLocalLoginHTTP)
+	mux.HandleFunc("POST /api/auth/login", cp.serveLocalLoginHTTP)
+	mux.HandleFunc("POST /api/auth/password", cp.withAuthJSON(cp.serveLocalPasswordHTTP))
+	mux.HandleFunc("POST /api/admin/users", cp.withAdminJSON(cp.serveAdminUsersHTTP))
 	callbackPaths := map[string]bool{
 		"/auth/callback":          true,
 		"/auth/oidc/callback":     true,
@@ -185,7 +186,7 @@ func (cp *ControlPlane) Handler() http.Handler {
 		"/api/auth/oidc/callback": true,
 	}
 	for p := range callbackPaths {
-		mux.HandleFunc(p, cp.serveAuthCallback)
+		mux.HandleFunc("GET "+p, cp.serveAuthCallback)
 	}
 	if cp.OIDC != nil {
 		if customCb := strings.TrimSpace(cp.OIDC.RedirectCallbackPath()); customCb != "" && !callbackPaths[customCb] {
@@ -196,28 +197,32 @@ func (cp *ControlPlane) Handler() http.Handler {
 				"/auth/token/exchange": true, "/auth/mcp/oauth/callback": true, "/ws/client": true, "/rpc": true,
 			}
 			if !reserved[customCb] && customCb != "/api/usage" && customCb != "/api/team-memories" && !strings.HasPrefix(customCb, "/api/team-memories/") && !strings.HasPrefix(customCb, "/api/memory-journal/") && !strings.HasPrefix(customCb, "/api/bots/") && !strings.HasPrefix(customCb, "/api/sessions/") && !strings.HasPrefix(customCb, "/api/deliverables/") && !strings.HasPrefix(customCb, "/webhooks/") {
-				mux.HandleFunc(customCb, cp.serveAuthCallback)
+				mux.HandleFunc("GET "+customCb, cp.serveAuthCallback)
 			}
 		}
 	}
-	mux.HandleFunc("/auth/token/exchange", cp.serveAuthTokenExchange)
-	mux.HandleFunc("/auth/mcp/oauth/callback", cp.serveMcpOAuthCallbackHTTP)
-	mux.HandleFunc("/api/usage", cp.serveUserUsageHTTP)
-	mux.HandleFunc("/api/team-memories", cp.serveTeamMemoriesHTTP)
-	mux.HandleFunc("/api/team-memories/", cp.serveTeamMemoriesHTTP)
-	mux.HandleFunc("/api/memory-journal/", cp.serveMemoryJournalHTTP)
-	mux.HandleFunc("/api/bots/", cp.serveBotUploadHTTP)
-	mux.HandleFunc("/api/sessions/", cp.serveSessionExportHTTP)
-	mux.HandleFunc("/api/deliverables/", cp.serveDeliverableContentHTTP)
-	mux.HandleFunc("/webhooks/vcoder", cp.serveVCoderWebhook)
-	mux.HandleFunc("/webhooks/feishu/events", cp.serveFeishuEvents)
-	mux.HandleFunc("/webhooks/feishu/card", cp.serveFeishuCardAction)
+	mux.HandleFunc("POST /auth/token/exchange", cp.serveAuthTokenExchange)
+	mux.HandleFunc("GET /auth/mcp/oauth/callback", cp.serveMcpOAuthCallbackHTTP)
+	mux.HandleFunc("GET /api/usage", cp.withAuth(cp.serveUserUsageHTTP))
+	mux.HandleFunc("/api/team-memories", cp.withAuthJSON(cp.serveTeamMemoriesHTTP))
+	mux.HandleFunc("/api/team-memories/{rest...}", cp.withAuthJSON(cp.serveTeamMemoriesHTTP))
+	mux.HandleFunc("POST /api/memory-journal/{id}/undo", cp.withAuthJSON(cp.serveMemoryJournalHTTP))
+	mux.HandleFunc("PUT /api/bots/{botID}/upload", cp.withAuth(cp.serveBotUploadHTTP))
+	mux.HandleFunc("POST /api/bots/{botID}/upload", cp.withAuth(cp.serveBotUploadHTTP))
+	mux.HandleFunc("/api/bots/{botID}/memories", cp.withAuthJSON(cp.serveBotMemoriesHTTP))
+	mux.HandleFunc("/api/bots/{botID}/memories/{rest...}", cp.withAuthJSON(cp.serveBotMemoriesHTTP))
+	mux.HandleFunc("GET /api/sessions/{id}/export.md", cp.withAuth(cp.serveSessionExportHTTP))
+	mux.HandleFunc("GET /api/sessions/{id}/export", cp.withAuth(cp.serveSessionExportHTTP))
+	mux.HandleFunc("GET /api/deliverables/{id}/content", cp.withAuth(cp.serveDeliverableContentHTTP))
+	mux.HandleFunc("POST /webhooks/vcoder", cp.serveVCoderWebhook)
+	mux.HandleFunc("POST /webhooks/feishu/events", cp.serveFeishuEvents)
+	mux.HandleFunc("POST /webhooks/feishu/card", cp.serveFeishuCardAction)
 	mux.HandleFunc("/ws/client", cp.serveClientWS)
-	mux.HandleFunc("/rpc", cp.serveHTTPRPC)
+	mux.HandleFunc("POST /rpc", cp.serveHTTPRPC)
 	if strings.TrimSpace(cp.WebDistDir) != "" {
 		mux.Handle("/", cp.serveWebBotSPA(cp.WebDistDir))
 	}
-	return mux
+	return withRecover(cp.withCORS(mux))
 }
 
 // DefaultAllowedOrigins are the browser origins of the Tauri desktop app,
@@ -398,11 +403,6 @@ func inferRequestOrigin(r *http.Request) string {
 }
 
 func (cp *ControlPlane) serveAuthConfig(w http.ResponseWriter, r *http.Request) {
-	cp.setCORS(w, r)
-	if r.Method == http.MethodOptions {
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
 	provider := cp.activeSSO()
 	oidcOn := provider != nil
 	provName := "Enterprise SSO"
@@ -510,15 +510,6 @@ func (cp *ControlPlane) serveAuthCallback(w http.ResponseWriter, r *http.Request
 }
 
 func (cp *ControlPlane) serveAuthTokenExchange(w http.ResponseWriter, r *http.Request) {
-	cp.setCORS(w, r)
-	if r.Method == http.MethodOptions {
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
 	provider := cp.activeSSO()
 	if provider == nil {
 		http.Error(w, "OIDC is not enabled", http.StatusNotFound)
@@ -693,15 +684,6 @@ func (cp *ControlPlane) serveClientWS(w http.ResponseWriter, r *http.Request) {
 }
 
 func (cp *ControlPlane) serveHTTPRPC(w http.ResponseWriter, r *http.Request) {
-	cp.setCORS(w, r)
-	if r.Method == http.MethodOptions {
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
 	caller, err := cp.authenticateRequest(r)
 	if err != nil {
 		writeJSON(w, protocol.RawFrame{
@@ -742,150 +724,14 @@ func (cp *ControlPlane) serveHTTPRPC(w http.ResponseWriter, r *http.Request) {
 func (cp *ControlPlane) dispatchClientMethod(ctx context.Context, caller tenant.Principal, method string, params json.RawMessage) (any, *protocol.RpcError) {
 	cp.bindSandboxStore()
 	cp.ensureHubSyncedOnce(ctx)
-	if apps := cp.ensureAppStore(); apps != nil && method != "auth.whoami" && apps.IsUserDisabled(ctx, caller) {
+	if local := cp.ensureLocalAuthStore(); local != nil && method != "auth.whoami" && local.IsUserDisabled(ctx, caller) {
 		return nil, &protocol.RpcError{Code: CodeForbidden, Message: "账号已被管理员禁用"}
 	}
-	for _, handler := range []func(context.Context, tenant.Principal, string, json.RawMessage) (any, *protocol.RpcError, bool){
-		cp.handleMemoryGovRPC,
-		cp.handleDeviceRPC,
-		cp.handleAuthorizationsRPC,
-		cp.handleBotRPC,
-		cp.handleEcosystemRPC,
-		cp.handleTakeoverRPC,
-		cp.handleFeishuRPC,
-		cp.handleSkillsRPC,
-		cp.handleAppCatalogRPC,
-		cp.handleMarketShareRPC,
-		cp.handleExportChatRPC,
-		cp.handleUserUsageRPC,
-		cp.handleLocalAuthAndGrokRPC,
-		cp.handleWorkspaceFilesRPC,
-		cp.handleUserLLMRPC,
-		cp.handleAdminDomainRPC,
-		cp.handleVCoderCloudRPC,
-	} {
-		if res, rpcErr, handled := handler(ctx, caller, method, params); handled {
-			return res, rpcErr
-		}
-	}
-	switch method {
-	case "auth.whoami":
-		hasLocalPass := false
-		if apps := cp.ensureAppStore(); apps != nil {
-			hasLocalPass = apps.HasLocalPassword(ctx, caller)
-		}
-		return map[string]any{
-			"org_id":             caller.OrgID,
-			"user_id":            caller.UserID,
-			"email":              caller.Email,
-			"name":               caller.DisplayName,
-			"is_admin":           cp.isAdminPrincipal(ctx, caller),
-			"has_local_password": hasLocalPass,
-			"auth_enabled":       cp.Authn != nil && cp.Authn.Enabled(),
-			"sandbox_pool_ready": cp.Sandboxes != nil,
-		}, nil
-
-	case "sandbox.provision":
-		if cp.Sandboxes == nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "cloud sandbox pool is not enabled"}
-		}
-		var req sandboxprovider.ProvisionRequest
-		if len(params) > 0 {
-			_ = json.Unmarshal(params, &req)
-		}
-		inst, err := cp.Sandboxes.Provision(ctx, caller, req)
-		if err != nil {
-			return nil, mapDomainError(err)
-		}
-		return inst, nil
-
-	case "sandbox.list":
-		var list []sandboxprovider.SandboxInstance
-		if cp.Sandboxes != nil {
-			list = cp.Sandboxes.ListForUser(caller)
-		}
-		if list == nil {
-			list = []sandboxprovider.SandboxInstance{}
-		}
-		return map[string]any{"sandboxes": list}, nil
-
-	case "sandbox.release":
-		if cp.Sandboxes == nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "cloud sandbox pool is not enabled"}
-		}
-		var p struct {
-			SandboxID string `json:"sandbox_id"`
-		}
-		if err := json.Unmarshal(params, &p); err != nil || p.SandboxID == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "missing sandbox_id"}
-		}
-		if err := cp.Sandboxes.Release(ctx, caller, p.SandboxID); err != nil {
-			return nil, mapDomainError(err)
-		}
-		return map[string]any{"released": true}, nil
-
-	case "session.get", "session.list", "session.history", "session.notes", "session.stream", "tasks.list",
-		"turn.submit", "turn.cancel", "queue.remove", "queue.clear", "queue.update", "tasks.cancel",
-		"approval.respond", "question.respond":
-		return cp.handleSessionRPC(ctx, caller, method, params)
-
-	case "runner.list":
-		runners := cp.Runners.ListRunners(ctx, caller)
-		return map[string]any{"runners": runners}, nil
-
-	case "workspace.files":
-		var p struct {
-			RunnerID string `json:"runner_id"`
-			MaxFiles int    `json:"max_files,omitempty"`
-		}
-		if err := json.Unmarshal(params, &p); err != nil || p.RunnerID == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "missing runner_id"}
-		}
-		if err := cp.authorizeRunner(ctx, caller, p.RunnerID); err != nil {
-			return nil, mapDomainError(err)
-		}
-		maxFiles := p.MaxFiles
-		if maxFiles <= 0 || maxFiles > 1000 {
-			maxFiles = 300
-		}
-		snap, err := cp.Runners.WorkspaceSnapshot(ctx, p.RunnerID, protocol.WorkspaceSnapshotParams{
-			MaxFiles:      maxFiles,
-			IncludeGit:    true,
-			IncludeSkills: true,
-		})
-		if err != nil {
-			return nil, mapDomainError(err)
-		}
-		return snap, nil
-
-	case "workspace.read_file":
-		var p struct {
-			RunnerID string `json:"runner_id"`
-			Path     string `json:"path"`
-		}
-		if err := json.Unmarshal(params, &p); err != nil || p.RunnerID == "" || p.Path == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "missing runner_id or path"}
-		}
-		if err := cp.authorizeRunner(ctx, caller, p.RunnerID); err != nil {
-			return nil, mapDomainError(err)
-		}
-		rawArgs, _ := json.Marshal(map[string]any{"file_path": p.Path})
-		res, err := cp.Runners.ExecuteTool(ctx, p.RunnerID, protocol.ToolExecuteParams{
-			ToolName:  "fs.read",
-			Arguments: rawArgs,
-			TimeoutMs: 15_000,
-		}, nil)
-		if err != nil {
-			return nil, mapDomainError(err)
-		}
-		if res.Status != protocol.ToolStatusOk {
-			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: res.Output}
-		}
-		return map[string]any{"path": p.Path, "content": res.Output}, nil
-
-	default:
+	h, ok := cp.rpcRegistry().lookup(method)
+	if !ok {
 		return nil, &protocol.RpcError{Code: protocol.CodeMethodNotFound, Message: method}
 	}
+	return h(ctx, caller, params)
 }
 
 func mapDomainError(err error) *protocol.RpcError {
@@ -900,7 +746,7 @@ func mapDomainError(err error) *protocol.RpcError {
 		return &protocol.RpcError{Code: CodeNotFound, Message: err.Error()}
 	case errors.Is(err, agent.ErrActionDecided), errors.Is(err, devices.ErrChanged):
 		return &protocol.RpcError{Code: CodeConflict, Message: err.Error()}
-	case ecosystem.IsValidationError(err):
+	case ecosystem.IsValidationError(err), localauth.IsValidationError(err):
 		return &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: err.Error()}
 	default:
 		return &protocol.RpcError{Code: protocol.CodeInternalError, Message: err.Error()}
