@@ -155,7 +155,8 @@ func (cp *ControlPlane) buildRPCRegistry() *rpcRegistry {
 	// Feishu private channel bridge
 	reg.registerSet([]string{
 		"channel.feishu.status", "channel.feishu.configure", "channel.feishu.bind_code",
-		"channel.feishu.set_away", "channel.feishu.scan.start", "channel.feishu.scan.status",
+		"channel.feishu.set_away", "channel.feishu.push_policy",
+		"channel.feishu.scan.start", "channel.feishu.scan.status",
 	}, cp.handleFeishuRPC)
 
 	// Skills management

@@ -139,7 +139,8 @@ func (cp *ControlPlane) memoryTool(spec llm.ToolSpec, prof office.BotRuntimeProf
 }
 
 var readOnlyCloudTools = map[string]bool{
-	office.ToolRepoList: true, office.ToolPRList: true, office.ToolPRFetch: true,
+	office.ToolScheduleList: true,
+	office.ToolRepoList:     true, office.ToolPRList: true, office.ToolPRFetch: true,
 	office.ToolSkillList: true, office.ToolSkillLoad: true, office.ToolCoderWorkspacesList: true, office.ToolVCoderTaskStatus: true,
 }
 
@@ -147,6 +148,8 @@ var alwaysConfirmTools = map[string]bool{
 	office.ToolPRComment:            true,
 	office.ToolRequestTakeover:      true,
 	office.ToolScheduleCreate:       true,
+	office.ToolScheduleUpdate:       true,
+	office.ToolScheduleDelete:       true,
 	office.ToolAppConnect:           true,
 	office.ToolAppGrant:             true,
 	office.ToolRequestFeishuConnect: true,
@@ -286,13 +289,14 @@ func (cp *ControlPlane) ResolveBot(ctx context.Context, s agent.Session, name st
 	return "", "", "", fmt.Errorf("花名册里没有 %q", ref)
 }
 
-// SentToUser pushes the message to Feishu while the user is away from the desk.
+// SentToUser pushes the message to Feishu while the user is away from the desk
+// (unless the user disabled proactive Feishu push notifications).
 func (cp *ControlPlane) SentToUser(ctx context.Context, s agent.Session, botName, text string) {
 	fb := cp.ensureFeishuBridge()
 	if fb == nil {
 		return
 	}
-	if cfg, err := fb.GetConfig(ctx, s.Principal()); err == nil && cfg.Away && cfg.BoundOpenID != "" {
+	if cfg, err := fb.GetConfig(ctx, s.Principal()); err == nil && cfg.PushEnabled && cfg.Away && cfg.BoundOpenID != "" {
 		_ = fb.SendPrivateText(ctx, s.Principal(), botName, text)
 	}
 }
@@ -303,24 +307,121 @@ func (cp *ControlPlane) ActionResolved(ctx context.Context, a agent.Action, deci
 	cp.syncFeishuApprovalResolved(ctx, a.ActionID, via, decision)
 }
 
-// ActionCreated pushes approval and question cards to Feishu. A takeover can
-// only be completed from the desktop (takeover.release), so Feishu gets a
-// notice instead of a card.
-func (cp *ControlPlane) ActionCreated(ctx context.Context, s agent.Session, botName string, a agent.Action) {
+func shouldSkipFeishuActionPush(a agent.Action) bool {
+	switch a.ToolName {
+	case office.ToolRequestFeishuConnect, office.ToolRequestFeishuPair, office.ToolAppConnect:
+		return true
+	}
+	return false
+}
+
+func (cp *ControlPlane) isUserActiveOnFeishu(ctx context.Context, caller tenant.Principal) bool {
+	if cp.Agent == nil {
+		return false
+	}
+	latest := cp.Agent.Store().LatestInboundUserMessageText(ctx, caller.OrgID, caller.UserID)
+	return strings.HasPrefix(strings.TrimSpace(latest), "【来自用户飞书私聊】")
+}
+
+func (cp *ControlPlane) pushActionToFeishu(ctx context.Context, caller tenant.Principal, sessionID, botName string, a agent.Action) bool {
 	fb := cp.ensureFeishuBridge()
-	if fb == nil {
-		return
+	if fb == nil || shouldSkipFeishuActionPush(a) {
+		return false
+	}
+	if !fb.ClaimActionPush(ctx, caller, sessionID, a.ActionID) {
+		return false
 	}
 	switch a.Kind {
 	case agent.ActionQuestion:
-		_, _ = fb.PushQuestionCard(ctx, s.Principal(), s.SessionID, a.ActionID, botName, agent.QuestionsOf(a))
-	case agent.ActionTakeover:
-		if cfg, err := fb.GetConfig(ctx, s.Principal()); err == nil && cfg.BoundOpenID != "" {
-			_ = fb.SendPrivateText(ctx, s.Principal(), botName, "需要你在桌面端接管云电脑："+a.Reason+"\n完成后在远程桌面窗口点「交还控制」，我会继续。")
+		msgID, err := fb.PushQuestionCard(ctx, caller, sessionID, a.ActionID, botName, agent.QuestionsOf(a))
+		if err != nil || msgID == "" {
+			fb.ReleaseActionPush(ctx, a.ActionID)
+			return false
 		}
+		return true
+	case agent.ActionTakeover:
+		if err := fb.SendPrivateText(ctx, caller, botName, "需要你在桌面端接管云电脑："+a.Reason+"\n完成后在远程桌面窗口点「交还控制」，我会继续。"); err != nil {
+			fb.ReleaseActionPush(ctx, a.ActionID)
+			return false
+		}
+		fb.MarkActionNotified(ctx, a.ActionID, "notified_takeover")
+		return true
 	default:
-		_, _ = fb.PushApprovalCard(ctx, s.Principal(), s.SessionID, a.ActionID, botName, a.ToolName, a.Reason)
+		msgID, err := fb.PushApprovalCard(ctx, caller, sessionID, a.ActionID, botName, a.ToolName, a.Reason)
+		if err != nil || msgID == "" {
+			fb.ReleaseActionPush(ctx, a.ActionID)
+			return false
+		}
+		return true
 	}
+}
+
+// ActionCreated pushes pending actions to Feishu immediately only when Feishu
+// push is enabled AND (user is in away mode, delay is 0, or the user's latest
+// message came from Feishu DM). Otherwise, while the user is in the App, the
+// scheduler pushes only if the action remains unanswered past `push_delay_sec`.
+func (cp *ControlPlane) ActionCreated(ctx context.Context, s agent.Session, botName string, a agent.Action) {
+	fb := cp.ensureFeishuBridge()
+	if fb == nil || shouldSkipFeishuActionPush(a) {
+		return
+	}
+	caller := s.Principal()
+	cfg, err := fb.GetConfig(ctx, caller)
+	if err != nil || !cfg.PushEnabled || cfg.BoundOpenID == "" || !cfg.HasSecret {
+		return
+	}
+	if cfg.Away || cfg.PushDelaySec <= 0 || cp.isUserActiveOnFeishu(ctx, caller) {
+		cp.pushActionToFeishu(ctx, caller, s.SessionID, botName, a)
+	}
+}
+
+// dispatchDelayedFeishuPushes forwards still-pending approvals, questions, and
+// takeovers to Feishu once they have waited unanswered past the user's
+// configured `push_delay_sec`.
+func (cp *ControlPlane) dispatchDelayedFeishuPushes(ctx context.Context, now time.Time) int {
+	fb := cp.ensureFeishuBridge()
+	if fb == nil || cp.Agent == nil {
+		return 0
+	}
+	configs, err := fb.ListPushEnabledConfigs(ctx)
+	if err != nil || len(configs) == 0 {
+		return 0
+	}
+	bots := cp.ensureBotStore()
+	nowMs := now.UnixMilli()
+	pushed := 0
+	for _, cfg := range configs {
+		caller := tenant.Principal{OrgID: cfg.OrgID, UserID: cfg.UserID}
+		acts, aerr := cp.Agent.Store().PendingActionsForUser(ctx, cfg.OrgID, cfg.UserID)
+		if aerr != nil || len(acts) == 0 {
+			continue
+		}
+		delayMs := int64(cfg.PushDelaySec) * 1000
+		if cfg.Away || delayMs < 0 {
+			delayMs = 0
+		}
+		for _, a := range acts {
+			if shouldSkipFeishuActionPush(a) {
+				continue
+			}
+			if nowMs-a.CreatedAtMs < delayMs {
+				continue
+			}
+			if _, exists := fb.GetCardRecord(ctx, a.ActionID); exists {
+				continue
+			}
+			botName := "VBot"
+			if bots != nil {
+				if b, ok, berr := bots.GetBotBySession(ctx, a.SessionID); berr == nil && ok && strings.TrimSpace(b.Name) != "" {
+					botName = b.Name
+				}
+			}
+			if cp.pushActionToFeishu(ctx, caller, a.SessionID, botName, a) {
+				pushed++
+			}
+		}
+	}
+	return pushed
 }
 
 // RunEnded updates the unread marker and schedules memory tidying.

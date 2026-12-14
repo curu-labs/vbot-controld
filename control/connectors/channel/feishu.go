@@ -23,7 +23,11 @@ import (
 	"github.com/curu-labs/vbot-controld/tenant"
 )
 
-const defaultFeishuAPIBase = "https://open.feishu.cn"
+const (
+	defaultFeishuAPIBase      = "https://open.feishu.cn"
+	DefaultFeishuPushDelaySec = 180
+	MaxFeishuPushDelaySec     = 86400
+)
 
 // FeishuConfig stores an organization/user's Feishu self-built app credentials (encrypted at rest).
 type FeishuConfig struct {
@@ -36,6 +40,8 @@ type FeishuConfig struct {
 	APIBaseURL        string `json:"api_base_url"`
 	BoundOpenID       string `json:"bound_open_id,omitempty"`
 	Away              bool   `json:"away"`
+	PushEnabled       bool   `json:"push_enabled"`
+	PushDelaySec      int    `json:"push_delay_sec"`
 	UpdatedAtMs       int64  `json:"updated_at_ms"`
 	appSecretCipher   string
 }
@@ -160,20 +166,30 @@ func (b *FeishuBridge) SaveConfig(ctx context.Context, caller tenant.Principal, 
 
 func (b *FeishuBridge) GetConfig(ctx context.Context, caller tenant.Principal) (FeishuConfig, error) {
 	var cfg FeishuConfig
-	var awayInt int
+	var awayInt, pushEnabledInt int
 	err := b.db.QueryRowContext(
 		ctx,
-		b.rebind(`SELECT org_id, user_id, app_id, app_secret_cipher, secret_mask, verification_token, api_base_url, bound_open_id, away_mode, updated_at_ms FROM feishu_configs WHERE org_id = ? AND user_id = ?`),
+		b.rebind(`SELECT org_id, user_id, app_id, app_secret_cipher, secret_mask, verification_token, api_base_url, bound_open_id, away_mode, push_enabled, push_delay_sec, updated_at_ms FROM feishu_configs WHERE org_id = ? AND user_id = ?`),
 		caller.OrgID, caller.UserID,
-	).Scan(&cfg.OrgID, &cfg.UserID, &cfg.AppID, &cfg.appSecretCipher, &cfg.SecretMask, &cfg.VerificationToken, &cfg.APIBaseURL, &cfg.BoundOpenID, &awayInt, &cfg.UpdatedAtMs)
+	).Scan(&cfg.OrgID, &cfg.UserID, &cfg.AppID, &cfg.appSecretCipher, &cfg.SecretMask, &cfg.VerificationToken, &cfg.APIBaseURL, &cfg.BoundOpenID, &awayInt, &pushEnabledInt, &cfg.PushDelaySec, &cfg.UpdatedAtMs)
 	if errors.Is(err, sql.ErrNoRows) {
-		return FeishuConfig{OrgID: caller.OrgID, UserID: caller.UserID, APIBaseURL: defaultFeishuAPIBase}, nil
+		return FeishuConfig{
+			OrgID:        caller.OrgID,
+			UserID:       caller.UserID,
+			APIBaseURL:   defaultFeishuAPIBase,
+			PushEnabled:  true,
+			PushDelaySec: DefaultFeishuPushDelaySec,
+		}, nil
 	}
 	if err != nil {
 		return FeishuConfig{}, err
 	}
 	cfg.HasSecret = cfg.appSecretCipher != ""
 	cfg.Away = awayInt != 0
+	cfg.PushEnabled = pushEnabledInt != 0
+	if cfg.PushDelaySec < 0 {
+		cfg.PushDelaySec = 0
+	}
 	return cfg, nil
 }
 
@@ -433,7 +449,7 @@ func (b *FeishuBridge) PushApprovalCard(ctx context.Context, caller tenant.Princ
 			ctx,
 			b.rebind(`INSERT INTO feishu_approval_cards (approval_id, session_id, org_id, user_id, message_id, status, updated_at_ms)
 				VALUES (?, ?, ?, ?, ?, 'pending', ?)
-				ON CONFLICT (approval_id) DO UPDATE SET message_id=EXCLUDED.message_id, updated_at_ms=EXCLUDED.updated_at_ms`),
+				ON CONFLICT (approval_id) DO UPDATE SET message_id=EXCLUDED.message_id, status='pending', updated_at_ms=EXCLUDED.updated_at_ms`),
 			approvalID, sessionID, caller.OrgID, caller.UserID, res.Data.MessageID, time.Now().UnixMilli(),
 		)
 	}
@@ -733,7 +749,7 @@ func (b *FeishuBridge) saveCard(ctx context.Context, caller tenant.Principal, ac
 		ctx,
 		b.rebind(`INSERT INTO feishu_approval_cards (approval_id, session_id, org_id, user_id, message_id, status, card_schema, updated_at_ms)
 			VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
-			ON CONFLICT (approval_id) DO UPDATE SET message_id=EXCLUDED.message_id, card_schema=EXCLUDED.card_schema, updated_at_ms=EXCLUDED.updated_at_ms`),
+			ON CONFLICT (approval_id) DO UPDATE SET message_id=EXCLUDED.message_id, status='pending', card_schema=EXCLUDED.card_schema, updated_at_ms=EXCLUDED.updated_at_ms`),
 		actionID, sessionID, caller.OrgID, caller.UserID, messageID, schema, time.Now().UnixMilli(),
 	)
 }

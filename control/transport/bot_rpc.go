@@ -2,6 +2,8 @@ package transport
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -77,16 +79,18 @@ func (cp *ControlPlane) TickScheduler(ctx context.Context, now time.Time) int {
 	fired := 0
 	if st := cp.ensureBotStore(); st != nil {
 		fired = st.DispatchDue(ctx, now, func(tctx context.Context, sessionID, _, name, prompt string) error {
+			sum := sha256.Sum256([]byte(name + "\x00" + prompt))
 			_, err := cp.Agent.Deliver(tctx, agent.InboxItem{
 				SessionID: sessionID,
 				Kind:      agent.KindReminder,
-				Text:      fmt.Sprintf("例行任务「%s」到点了：\n%s\n（没有需要汇报的变化就不必 send。）", name, prompt),
-				DedupeKey: fmt.Sprintf("routine:%s:%d", sessionID, now.Unix()/60),
+				Text:      fmt.Sprintf("定时任务「%s」到点了：\n%s\n（若任务要求仅在有变化时汇报，无变化则不必 send；否则请按指令执行并回复。）", name, prompt),
+				DedupeKey: fmt.Sprintf("routine:%s:%s:%d", sessionID, hex.EncodeToString(sum[:6]), now.Unix()/60),
 			})
 			return err
 		})
 	}
 	cp.Agent.Tick(ctx, now)
+	cp.dispatchDelayedFeishuPushes(ctx, now)
 	cp.reapIdleTakeovers(ctx, now)
 	return fired
 }

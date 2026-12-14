@@ -29,7 +29,10 @@ const (
 	ToolMemoryList      = "memory_list"
 	ToolMemoryRecall    = "memory_recall"
 	ToolDeliverFile     = "deliver_file"
+	ToolScheduleList    = "schedule_list"
 	ToolScheduleCreate  = "schedule_create"
+	ToolScheduleUpdate  = "schedule_update"
+	ToolScheduleDelete  = "schedule_delete"
 	ToolNotifyFeishu    = "notify_feishu"
 	ToolRequestTakeover = "request_takeover"
 
@@ -81,7 +84,10 @@ var intrinsicColleagueTools = map[string]bool{
 	ToolMemoryList:       true,
 	ToolMemoryRecall:     true,
 	ToolDeliverFile:      true,
+	ToolScheduleList:     true,
 	ToolScheduleCreate:   true,
+	ToolScheduleUpdate:   true,
+	ToolScheduleDelete:   true,
 	ToolNotifyFeishu:     true,
 	ToolRequestTakeover:  true,
 	ToolSkillList:        true,
@@ -166,9 +172,24 @@ func BotIntrinsicToolSpecs() []llm.ToolSpec {
 			InputSchema: json.RawMessage(`{"type":"object","required":["path"],"properties":{"path":{"type":"string","description":"/workspace 下的文件路径"},"note":{"type":"string","description":"简短说明该交付物的内容与用途"}}}`),
 		},
 		{
+			Name:        ToolScheduleList,
+			Description: "查询当前 Bot 的全部定时任务（例行工作）以及待触发的一次性提醒列表（返回 schedule_id / reminder_id、名称、调度周期、启用状态、下次执行时间与工作指令）。在修改或删除前应先调用此工具确认 ID。",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{}}`),
+		},
+		{
 			Name:        ToolScheduleCreate,
-			Description: "在用户明确要求建立周期性例行任务时，生成定时调度草案并提交审批卡片（用户确认后生效，每个 Bot 最多 5 个例行任务）。",
-			InputSchema: json.RawMessage(`{"type":"object","required":["name","cron_expr","prompt"],"properties":{"name":{"type":"string","description":"例行任务名称"},"cron_expr":{"type":"string","description":"5段 Cron 表达式（最小间隔 >= 3 分钟），如 0 9 * * 1-5"},"prompt":{"type":"string","description":"每次触发时执行的完整指令与静默/汇报规则"}}}`),
+			Description: "在用户明确要求创建定时任务或例行工作时，生成定时任务草案卡片请用户确认（确认后生效并展示在「例行工作」列表，每个 Bot 最多 5 个）。支持三种模式三选一：周期 Cron（cron_expr）、固定间隔（interval_minutes >= 3）、一次性定时（once_at 或 after_minutes）。用户明确说「创建定时任务」时应优先使用此工具，而不是只用 remind_me。",
+			InputSchema: json.RawMessage(`{"type":"object","required":["name","prompt"],"properties":{"name":{"type":"string","description":"定时任务名称"},"cron_expr":{"type":"string","description":"周期任务：5段 Cron 表达式（最小间隔 >= 3 分钟），如 0 9 * * 1-5"},"interval_minutes":{"type":"integer","minimum":3,"description":"固定间隔任务：每隔多少分钟执行一次（>= 3）"},"once_at":{"type":"string","description":"一次性定时任务：本地时间 YYYY-MM-DD HH:MM 或 RFC3339"},"after_minutes":{"type":"integer","minimum":1,"description":"一次性定时任务：多少分钟后执行（>= 1，如 5 分钟后填 5）"},"once_at_ms":{"type":"integer","description":"一次性定时任务：目标执行的 Unix 毫秒时间戳"},"prompt":{"type":"string","description":"到点触发时执行的完整指令与汇报/静默规则"}}}`),
+		},
+		{
+			Name:        ToolScheduleUpdate,
+			Description: "按用户要求修改、暂停或恢复已有的定时任务（先用 schedule_list 获取 schedule_id）。未提供的字段保持原值，弹出定时任务修改卡片请用户确认后生效。",
+			InputSchema: json.RawMessage(`{"type":"object","required":["schedule_id"],"properties":{"schedule_id":{"type":"string","description":"要修改的定时任务 ID，如 sched_xxx"},"name":{"type":"string","description":"可选：新的任务名称"},"cron_expr":{"type":"string","description":"可选：改为周期 Cron 表达式（5段，最小间隔 >= 3 分钟）"},"interval_minutes":{"type":"integer","minimum":3,"description":"可选：改为固定间隔分钟数（>= 3）"},"once_at":{"type":"string","description":"可选：改为一次性定时（本地时间 YYYY-MM-DD HH:MM 或 RFC3339）"},"after_minutes":{"type":"integer","minimum":1,"description":"可选：改为多少分钟后执行一次（>= 1）"},"once_at_ms":{"type":"integer","description":"可选：改为一次性定时（Unix 毫秒时间戳）"},"prompt":{"type":"string","description":"可选：新的工作指令"},"enabled":{"type":"boolean","description":"可选：true 启用 / false 暂停"}}}`),
+		},
+		{
+			Name:        ToolScheduleDelete,
+			Description: "按用户要求删除已有的定时任务（传入 schedule_id）或取消待触发的一次性提醒（传入 reminder_id）。先用 schedule_list 确认 ID，弹出确认卡片后生效。",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"schedule_id":{"type":"string","description":"要删除的定时任务 ID，如 sched_xxx"},"reminder_id":{"type":"string","description":"要取消的待触发一次性提醒 ID，如 in_xxx"}}}`),
 		},
 		{
 			Name:        ToolNotifyFeishu,
@@ -392,7 +413,7 @@ func IsForgeCloudTool(toolName string) bool {
 
 func IsBotCloudDispatchedTool(toolName string) bool {
 	switch toolName {
-	case ToolDeliverFile, ToolScheduleCreate, ToolNotifyFeishu, ToolRequestTakeover,
+	case ToolDeliverFile, ToolScheduleList, ToolScheduleCreate, ToolScheduleUpdate, ToolScheduleDelete, ToolNotifyFeishu, ToolRequestTakeover,
 		ToolSkillList, ToolSkillLoad, ToolSkillSave, ToolSkillDelete,
 		ToolBotExport, ToolBotUpdateProfile, ToolCreateBot,
 		ToolAppConnect, ToolAppGrant, ToolAppRevoke,

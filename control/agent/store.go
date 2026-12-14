@@ -490,3 +490,17 @@ func (s *Store) ListMessages(ctx context.Context, sessionID, peer, query string,
 	}
 	return out, rows.Err()
 }
+
+// LatestInboundUserMessageText returns the most recent inbound user message text across a user's sessions.
+func (s *Store) LatestInboundUserMessageText(ctx context.Context, orgID, userID string) string {
+	var text string
+	_ = s.db.QueryRowContext(
+		ctx,
+		s.rebind(`SELECT m.text FROM agent_messages m
+			JOIN agent_sessions s ON s.session_id = m.session_id
+			WHERE s.org_id = ? AND s.user_id = ? AND m.direction = 'in' AND m.peer = 'user'
+			ORDER BY m.created_at_ms DESC LIMIT 1`),
+		orgID, userID,
+	).Scan(&text)
+	return text
+}

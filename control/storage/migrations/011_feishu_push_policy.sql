@@ -1,0 +1,3 @@
+ALTER TABLE feishu_configs ADD COLUMN push_enabled INTEGER NOT NULL DEFAULT 1;
+
+ALTER TABLE feishu_configs ADD COLUMN push_delay_sec INTEGER NOT NULL DEFAULT 180;

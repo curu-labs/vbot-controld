@@ -41,6 +41,7 @@ func (cp *ControlPlane) prepareSkillsTool(
 		}
 		preview := map[string]any{
 			"kind":        "skill_save",
+			"title":       name,
 			"name":        name,
 			"description": desc,
 			"markdown":    bot.RenderSkillMarkdown(name, desc, body),
@@ -55,8 +56,9 @@ func (cp *ControlPlane) prepareSkillsTool(
 			return true, "", "", nil, errors.New("skill_delete requires name")
 		}
 		preview := map[string]any{
-			"kind": "skill_delete",
-			"name": strings.TrimSpace(p.Name),
+			"kind":  "skill_delete",
+			"title": strings.TrimSpace(p.Name),
+			"name":  strings.TrimSpace(p.Name),
 		}
 		return true, policy.VerdictAsk, fmt.Sprintf("删除自建云端技能「%s」", strings.TrimSpace(p.Name)), preview, nil
 	}

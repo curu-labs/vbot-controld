@@ -103,6 +103,126 @@ func (b *FeishuBridge) ClearAwayIfActive(ctx context.Context, caller tenant.Prin
 	return true
 }
 
+// SavePushPolicy updates a user's Feishu push toggle (`push_enabled`) and timeout delay (`push_delay_sec`).
+func (b *FeishuBridge) SavePushPolicy(ctx context.Context, caller tenant.Principal, enabled *bool, delaySec *int) (FeishuConfig, error) {
+	cur, err := b.GetConfig(ctx, caller)
+	if err != nil {
+		return FeishuConfig{}, err
+	}
+	nextEnabled := cur.PushEnabled
+	if enabled != nil {
+		nextEnabled = *enabled
+	}
+	nextDelay := cur.PushDelaySec
+	if delaySec != nil {
+		if *delaySec < 0 || *delaySec > MaxFeishuPushDelaySec {
+			return FeishuConfig{}, fmt.Errorf("push_delay_sec must be between 0 and %d", MaxFeishuPushDelaySec)
+		}
+		nextDelay = *delaySec
+	}
+	enabledInt := 0
+	if nextEnabled {
+		enabledInt = 1
+	}
+	nowMs := time.Now().UnixMilli()
+	res, err := b.db.ExecContext(
+		ctx,
+		b.rebind(`UPDATE feishu_configs SET push_enabled = ?, push_delay_sec = ?, updated_at_ms = ? WHERE org_id = ? AND user_id = ?`),
+		enabledInt, nextDelay, nowMs, caller.OrgID, caller.UserID,
+	)
+	if err != nil {
+		return FeishuConfig{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		_, err = b.db.ExecContext(
+			ctx,
+			b.rebind(`INSERT INTO feishu_configs (org_id, user_id, app_id, push_enabled, push_delay_sec, updated_at_ms) VALUES (?, ?, '', ?, ?, ?)`),
+			caller.OrgID, caller.UserID, enabledInt, nextDelay, nowMs,
+		)
+		if err != nil {
+			return FeishuConfig{}, err
+		}
+	}
+	return b.GetConfig(ctx, caller)
+}
+
+// ListPushEnabledConfigs returns all bound, secret-configured Feishu accounts with push enabled.
+func (b *FeishuBridge) ListPushEnabledConfigs(ctx context.Context) ([]FeishuConfig, error) {
+	rows, err := b.db.QueryContext(
+		ctx,
+		`SELECT org_id, user_id, app_id, app_secret_cipher, secret_mask, verification_token, api_base_url, bound_open_id, away_mode, push_enabled, push_delay_sec, updated_at_ms
+		 FROM feishu_configs
+		 WHERE push_enabled = 1 AND bound_open_id <> '' AND app_secret_cipher <> ''`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []FeishuConfig
+	for rows.Next() {
+		var cfg FeishuConfig
+		var awayInt, pushEnabledInt int
+		if err := rows.Scan(
+			&cfg.OrgID, &cfg.UserID, &cfg.AppID, &cfg.appSecretCipher, &cfg.SecretMask,
+			&cfg.VerificationToken, &cfg.APIBaseURL, &cfg.BoundOpenID,
+			&awayInt, &pushEnabledInt, &cfg.PushDelaySec, &cfg.UpdatedAtMs,
+		); err != nil {
+			return nil, err
+		}
+		cfg.HasSecret = cfg.appSecretCipher != ""
+		cfg.Away = awayInt != 0
+		cfg.PushEnabled = pushEnabledInt != 0
+		if cfg.PushDelaySec < 0 {
+			cfg.PushDelaySec = 0
+		}
+		out = append(out, cfg)
+	}
+	return out, rows.Err()
+}
+
+// ClaimActionPush atomically reserves an action ID so only one pod or tick ever pushes it to Feishu.
+func (b *FeishuBridge) ClaimActionPush(ctx context.Context, caller tenant.Principal, sessionID, actionID string) bool {
+	if b == nil || strings.TrimSpace(actionID) == "" {
+		return false
+	}
+	res, err := b.db.ExecContext(
+		ctx,
+		b.rebind(`INSERT INTO feishu_approval_cards (approval_id, session_id, org_id, user_id, message_id, status, updated_at_ms)
+			VALUES (?, ?, ?, ?, '', 'claiming', ?)
+			ON CONFLICT (approval_id) DO NOTHING`),
+		strings.TrimSpace(actionID), sessionID, caller.OrgID, caller.UserID, time.Now().UnixMilli(),
+	)
+	if err != nil {
+		return false
+	}
+	n, _ := res.RowsAffected()
+	return n > 0
+}
+
+// MarkActionNotified updates a claimed Feishu notification record (e.g. for takeover text notices).
+func (b *FeishuBridge) MarkActionNotified(ctx context.Context, actionID, status string) {
+	if b == nil || strings.TrimSpace(actionID) == "" {
+		return
+	}
+	_, _ = b.db.ExecContext(
+		ctx,
+		b.rebind(`UPDATE feishu_approval_cards SET status = ?, updated_at_ms = ? WHERE approval_id = ?`),
+		status, time.Now().UnixMilli(), strings.TrimSpace(actionID),
+	)
+}
+
+// ReleaseActionPush releases an unfinished claim if the outbound Feishu call failed so a future tick can retry.
+func (b *FeishuBridge) ReleaseActionPush(ctx context.Context, actionID string) {
+	if b == nil || strings.TrimSpace(actionID) == "" {
+		return
+	}
+	_, _ = b.db.ExecContext(
+		ctx,
+		b.rebind(`DELETE FROM feishu_approval_cards WHERE approval_id = ? AND status = 'claiming'`),
+		strings.TrimSpace(actionID),
+	)
+}
+
 func (b *FeishuBridge) StartQRScan(ctx context.Context, caller tenant.Principal) (FeishuQRScanStatus, error) {
 	b.scan.mu.Lock()
 	regURL := b.scan.registrationURL

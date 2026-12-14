@@ -30,7 +30,7 @@ func builtinSpecs() []llm.ToolSpec {
 	return []llm.ToolSpec{
 		{Name: ToolSend, Description: "对某人说话：发消息给用户（recipient=\"user\"）或同事（recipient=同事名字）。这是唯一能让别人看到你说话的方式；发给用户的正文会边写边显示。",
 			InputSchema: schema(`{"type":"object","properties":{"recipient":{"type":"string","description":"\"user\" 或同事的名字"},"text":{"type":"string"}},"required":["recipient","text"],"additionalProperties":false}`)},
-		{Name: ToolRemindMe, Description: "给自己定一个提醒：到时间后提醒内容会作为一条消息进入你的收件箱。用于跟进承诺、超时检查和例行事务。at 与 after_minutes 二选一。",
+		{Name: ToolRemindMe, Description: "给自己定一个内部一次性提醒：到时间后提醒内容会作为一条消息进入你的收件箱。用于跟进承诺、超时检查和临时跟进；如果用户明确要求创建可管理的定时任务或例行工作，请优先使用 schedule_create。at 与 after_minutes 二选一。",
 			InputSchema: schema(`{"type":"object","properties":{"at":{"type":"string","description":"本地时间 YYYY-MM-DD HH:MM 或 RFC3339"},"after_minutes":{"type":"integer","minimum":1},"note":{"type":"string","description":"到时要提醒自己的事"},"promise_to":{"type":"string","description":"这是对谁的承诺（如 \"user\"），用于守信跟进"}},"required":["note"],"additionalProperties":false}`)},
 		{Name: ToolHistory, Description: "查看与某人（\"user\" 或同事名字）的往来消息，或按关键词搜索更早的消息。",
 			InputSchema: schema(`{"type":"object","properties":{"with":{"type":"string"},"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100}},"additionalProperties":false}`)},

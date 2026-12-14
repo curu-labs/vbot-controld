@@ -226,6 +226,24 @@ func (cp *ControlPlane) handleFeishuRPC(ctx context.Context, caller tenant.Princ
 		cfg, _ := fb.GetConfig(ctx, caller)
 		return cfg, nil, true
 
+	case "channel.feishu.push_policy":
+		fb := cp.ensureFeishuBridge()
+		if fb == nil {
+			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "feishu bridge unavailable"}, true
+		}
+		var p struct {
+			PushEnabled  *bool `json:"push_enabled"`
+			PushDelaySec *int  `json:"push_delay_sec"`
+		}
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: err.Error()}, true
+		}
+		cfg, err := fb.SavePushPolicy(ctx, caller, p.PushEnabled, p.PushDelaySec)
+		if err != nil {
+			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: err.Error()}, true
+		}
+		return cfg, nil, true
+
 	case "channel.feishu.scan.start":
 		fb := cp.ensureFeishuBridge()
 		if fb == nil {

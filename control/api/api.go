@@ -359,7 +359,7 @@ type QuestionSpec struct {
 }
 
 type ActionPreview struct {
-	Kind            string         `json:"kind,omitempty"` // mcp_call | app_connect | app_grant | feishu_connect | feishu_pair | web_search | device_call | questions | takeover
+	Kind            string         `json:"kind,omitempty"` // mcp_call | app_connect | app_grant | feishu_connect | feishu_pair | schedule_create | schedule_update | schedule_delete | skill_save | skill_delete | web_search | device_call | questions | takeover
 	ServerName      string         `json:"server_name,omitempty"`
 	ToolName        string         `json:"tool_name,omitempty"`
 	Description     string         `json:"description,omitempty"`
