@@ -32,7 +32,7 @@ import (
 func TestOfflineDelegation(t *testing.T) {
 	app := os.Getenv("VBOT_DESKTOP_BIN")
 	if app == "" {
-		t.Skip("set VBOT_DESKTOP_BIN to the built vcoder-desktop")
+		t.Skip("set VBOT_DESKTOP_BIN to the built vbot-desktop")
 	}
 	bin := requireRunnerBin(t)
 	for _, upgrade := range []bool{false, true} {

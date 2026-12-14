@@ -28,7 +28,7 @@ type Config struct {
 	HTTPClient       *http.Client
 }
 
-// Driver provisions isolated K8s Sandbox Pods (`vcoder-runner --mode vm`) via CoreV1 REST API
+// Driver provisions isolated K8s Sandbox Pods (`vbot-runner --mode vm`) via CoreV1 REST API
 // without pulling in heavy `k8s.io/client-go` dependency trees.
 type Driver struct {
 	cfg Config
@@ -93,7 +93,7 @@ func (d *Driver) Name() string {
 	return "kubernetes"
 }
 
-// BuildPodManifest constructs a hardened, tenant-labeled K8s Pod object for `vcoder-runner --mode vm`.
+// BuildPodManifest constructs a hardened, tenant-labeled K8s Pod object for `vbot-runner --mode vm`.
 func (d *Driver) BuildPodManifest(spec sandboxprovider.SandboxSpec) map[string]any {
 	podName := "vcoder-" + spec.SandboxID
 	nonRoot := true
@@ -162,7 +162,7 @@ func (d *Driver) BuildPodManifest(spec sandboxprovider.SandboxSpec) map[string]a
 		"volumes": []map[string]any{workspaceVolume},
 		"containers": []map[string]any{
 			{
-				"name":            "vcoder-runner",
+				"name":            "vbot-runner",
 				"image":           spec.Image,
 				"imagePullPolicy": "IfNotPresent",
 				"args":            args,

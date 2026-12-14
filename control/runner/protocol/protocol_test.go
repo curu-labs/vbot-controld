@@ -140,15 +140,22 @@ func TestGoldenFrames(t *testing.T) {
 		return f
 	}
 
-	var reg RunnerRegisterParams
-	if f := frame("runner_register_request", &reg); !f.IsRequest() || f.Method != "runner.register" ||
-		reg.Mode != RunnerModeDesktopLocal || reg.ProtocolVersion != ProtocolVersion || reg.Sandboxed == nil || *reg.Sandboxed || reg.IsSandboxed() {
-		t.Fatalf("register: %+v %+v", f, reg)
+	var vmReg RunnerRegisterParams
+	if f := frame("runner_register_cloud_vm_request", &vmReg); !f.IsRequest() || f.Method != "runner.register" ||
+		vmReg.Mode != RunnerModeCloudVM || vmReg.ProtocolVersion != ProtocolVersion || vmReg.Sandboxed == nil || !*vmReg.Sandboxed || !vmReg.IsSandboxed() {
+		t.Fatalf("cloud_vm register: %+v %+v", f, vmReg)
 	}
-	for _, c := range reg.Capabilities {
-		known := c == "workspace.snapshot" || c == "pty" || slices.ContainsFunc(Ops().All(), func(o Op) bool { return o.Capability == c })
-		if !known {
-			t.Errorf("golden capability %q is not in the catalogue", c)
+	var reg RunnerRegisterParams
+	if f := frame("runner_register_desktop_local_request", &reg); !f.IsRequest() || f.Method != "runner.register" ||
+		reg.Mode != RunnerModeDesktopLocal || reg.ProtocolVersion != ProtocolVersion || reg.Sandboxed == nil || *reg.Sandboxed || reg.IsSandboxed() {
+		t.Fatalf("desktop_local register: %+v %+v", f, reg)
+	}
+	for _, caps := range [][]string{vmReg.Capabilities, reg.Capabilities} {
+		for _, c := range caps {
+			known := c == "workspace.snapshot" || c == "pty" || slices.ContainsFunc(Ops().All(), func(o Op) bool { return o.Capability == c })
+			if !known {
+				t.Errorf("golden capability %q is not in the catalogue", c)
+			}
 		}
 	}
 	var legacy RunnerRegisterParams
@@ -183,17 +190,19 @@ func TestGoldenFrames(t *testing.T) {
 	if exec.ToolName != "fs.edit" || exec.IdempotencyKey == "" {
 		t.Fatalf("tool.execute: %+v", exec)
 	}
-	var evt SessionEventParams
-	if f := frame("session_event_notification", &evt); !f.IsNotification() || evt.Kind != "approval_requested" || evt.Seq != 7 {
-		t.Fatalf("session.event: %+v", evt)
+	var bgExec ToolExecuteParams
+	frame("tool_execute_background_bash_request", &bgExec)
+	if bgExec.ToolName != "bash.exec" || bgExec.IdempotencyKey == "" {
+		t.Fatalf("tool.execute background: %+v", bgExec)
 	}
-	var act SessionEventParams
-	frame("activity_event_notification", &act)
-	dec := json.NewDecoder(strings.NewReader(string(act.Payload)))
-	dec.DisallowUnknownFields()
-	var payload ActivityPayload
-	if err := dec.Decode(&payload); err != nil || act.Kind != EventActivity || payload != (ActivityPayload{TurnID: "turn_01", Step: "Running npm test", Phase: ActivityWorking}) {
-		t.Fatalf("activity: %+v %v", payload, err)
+	var cancel ToolCancelParams
+	frame("tool_cancel_request", &cancel)
+	if cancel.ExecutionID != "exec_42" {
+		t.Fatalf("tool.cancel: %+v", cancel)
+	}
+	var stream ToolStreamParams
+	if f := frame("tool_stream_notification", &stream); !f.IsNotification() || stream.Stream != "stdout" || stream.Seq != 1 {
+		t.Fatalf("tool.stream: %+v %+v", f, stream)
 	}
 }
 

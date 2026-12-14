@@ -11,7 +11,7 @@ import (
 	sandboxprovider "github.com/curu-labs/vbot-controld/sandbox-provider"
 )
 
-// Driver spawns isolated `vcoder-runner --mode vm` child processes in per-sandbox
+// Driver spawns isolated `vbot-runner --mode vm` child processes in per-sandbox
 // workspace directories — enabling full single-node dev/testing of Cloud VM auto-provisioning
 // without requiring a Kubernetes cluster.
 type Driver struct {
@@ -112,7 +112,7 @@ func (d *Driver) spawnRunner(spec sandboxprovider.SandboxSpec, wsDir string, rem
 		if removeDirOnErr {
 			_ = os.RemoveAll(wsDir)
 		}
-		return "", fmt.Errorf("spawn vcoder-runner: %w", err)
+		return "", fmt.Errorf("spawn vbot-runner: %w", err)
 	}
 
 	d.mu.Lock()
@@ -138,7 +138,7 @@ func (d *Driver) StopProcess(sandboxID string) {
 	d.mu.Unlock()
 }
 
-// Close terminates all child `vcoder-runner` processes spawned by this driver while preserving `/workspace` directories.
+// Close terminates all child `vbot-runner` processes spawned by this driver while preserving `/workspace` directories.
 func (d *Driver) Close() {
 	if d == nil {
 		return

@@ -76,7 +76,7 @@ func (h *Hub) sendTool(ctx context.Context, c *conn, p protocol.ToolExecuteParam
 			return protocol.ToolExecuteResult{ExecutionID: p.ExecutionID, Status: protocol.ToolStatusDenied, Output: "unsupported office operation: " + p.ToolName}, nil
 		}
 		return protocol.ToolExecuteResult{ExecutionID: p.ExecutionID, Status: protocol.ToolStatusError, Output: fmt.Sprintf(
-			"runner %s does not support %s (missing capability %q, runner protocol %s); upgrade vcoder-runner to agent-core %s",
+			"runner %s does not support %s (missing capability %q, runner protocol %s); upgrade vbot-runner to %s",
 			c.reg.RunnerID, op.Name, op.Capability, c.info.ProtocolVersion, protocol.CoreVersion)}, nil
 	}
 	p.ToolName = ops.WireName(p.ToolName, c.info.ProtocolVersion)

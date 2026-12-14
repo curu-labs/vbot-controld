@@ -1,16 +1,17 @@
 {
+  "contract": "vbot-runner-rpc-c1",
   "version": "1.1.0",
-  "runner_register_request": {
+  "runner_register_cloud_vm_request": {
     "jsonrpc": "2.0",
-    "id": "req_reg_01",
+    "id": "req_reg_vm_01",
     "method": "runner.register",
     "params": {
-      "runner_id": "runner_mac_local_01",
-      "mode": "desktop_local",
-      "hostname": "dev-macbook",
-      "os": "macos",
-      "arch": "aarch64",
-      "workspace_root": "/Users/dev/project",
+      "runner_id": "vm-org_default-user_01",
+      "mode": "cloud_vm",
+      "hostname": "vbot-office-vm-01",
+      "os": "linux",
+      "arch": "x86_64",
+      "workspace_root": "/workspace",
       "capabilities": [
         "fs.read",
         "fs.write",
@@ -22,20 +23,38 @@
         "workspace.snapshot",
         "pty"
       ],
-      "auth_token": "tok_test_secret",
+      "auth_token": "tok_vm_device_jwt",
       "protocol_version": "1.1",
-      "runner_version": "0.3.2",
-      "sandboxed": false
+      "runner_version": "0.4.0",
+      "sandboxed": true
     }
   },
-  "runner_register_response": {
+  "runner_register_desktop_local_request": {
     "jsonrpc": "2.0",
-    "id": "req_reg_01",
-    "result": {
-      "lease_id": "lease_99a1",
-      "heartbeat_interval_ms": 10000,
-      "server_version": "0.3.2",
-      "protocol_version": "1.1"
+    "id": "req_reg_desk_01",
+    "method": "runner.register",
+    "params": {
+      "runner_id": "desktop:user_01:macbook",
+      "mode": "desktop_local",
+      "hostname": "kwean-mbp",
+      "os": "macos",
+      "arch": "aarch64",
+      "workspace_root": "/Users/kwean",
+      "capabilities": [
+        "fs.read",
+        "fs.write",
+        "fs.edit",
+        "search.glob",
+        "search.grep",
+        "bash.exec",
+        "bash.background",
+        "workspace.snapshot",
+        "pty"
+      ],
+      "auth_token": "tok_desktop_device_jwt",
+      "protocol_version": "1.1",
+      "runner_version": "0.4.0",
+      "sandboxed": false
     }
   },
   "runner_register_request_legacy_1_0": {
@@ -43,12 +62,12 @@
     "id": "reg_init",
     "method": "runner.register",
     "params": {
-      "runner_id": "coder:alice:dev-main",
+      "runner_id": "vm:alice:office-01",
       "mode": "cloud_vm",
-      "hostname": "dev-main",
+      "hostname": "office-01",
       "os": "linux",
       "arch": "x86_64",
-      "workspace_root": "/home/coder",
+      "workspace_root": "/workspace",
       "capabilities": [
         "fs.read",
         "fs.write",
@@ -62,13 +81,23 @@
       "auth_token": "tok_test_secret"
     }
   },
+  "runner_register_response": {
+    "jsonrpc": "2.0",
+    "id": "req_reg_vm_01",
+    "result": {
+      "lease_id": "lease_99a1",
+      "heartbeat_interval_ms": 10000,
+      "server_version": "0.4.0",
+      "protocol_version": "1.1"
+    }
+  },
   "runner_register_response_legacy_1_0": {
     "jsonrpc": "2.0",
     "id": "reg_init",
     "result": {
       "lease_id": "lease_77b2",
       "heartbeat_interval_ms": 5000,
-      "server_version": "0.3.2"
+      "server_version": "0.4.0"
     }
   },
   "runner_register_rejected": {
@@ -76,14 +105,14 @@
     "id": "req_reg_02",
     "error": {
       "code": -32010,
-      "message": "vcoder-runner speaks agent-rpc 2.0 but controld only supports protocol 1.x; upgrade the control plane or use the vcoder-runner of agent-core 0.3.2",
+      "message": "vbot-runner speaks agent-rpc 2.0 but controld only supports protocol 1.x; upgrade the control plane or use vbot-runner 0.4.0",
       "data": {
         "runner_protocol_version": "2.0",
         "server_protocol_version": "1.1",
         "supported_majors": [
           1
         ],
-        "server_version": "0.3.2",
+        "server_version": "0.4.0",
         "upgrade": "server"
       }
     }
@@ -94,22 +123,23 @@
     "method": "tool.execute",
     "params": {
       "execution_id": "exec_42",
-      "idempotency_key": "sess_01:turn_01:call_edit_01",
-      "session_id": "sess_01",
-      "turn_id": "turn_01",
+      "idempotency_key": "sess_chief_01:run_01:call_edit_01",
+      "session_id": "sess_chief_01",
+      "turn_id": "run_01",
       "tool_name": "fs.edit",
       "arguments": {
-        "file_path": "src/main.rs",
-        "old_string": "println!(\"hello\");",
-        "new_string": "println!(\"hello vcoder\");",
+        "file_path": "bots/bot_chief_01/weekly-summary.md",
+        "old_string": "状态：草稿",
+        "new_string": "状态：已定稿",
         "replace_all": false
       },
       "timeout_ms": 30000,
       "sandbox_policy": {
         "enforce_os_sandbox": false,
-        "allow_network": false,
+        "allow_network": true,
         "writable_roots": [
-          "/Users/dev/project"
+          "/workspace/bots/bot_chief_01",
+          "/workspace/shared"
         ]
       }
     }
@@ -120,10 +150,52 @@
     "result": {
       "execution_id": "exec_42",
       "status": "ok",
-      "output": "Updated src/main.rs",
-      "unified_diff": "--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1 +1 @@\n-println!(\"hello\");\n+println!(\"hello vcoder\");\n",
+      "output": "Updated bots/bot_chief_01/weekly-summary.md (1 replacement)",
+      "unified_diff": "--- a/bots/bot_chief_01/weekly-summary.md\n+++ b/bots/bot_chief_01/weekly-summary.md\n@@ -1 +1 @@\n-状态：草稿\n+状态：已定稿\n",
       "exit_code": 0,
       "cached": false
+    }
+  },
+  "tool_execute_background_bash_request": {
+    "jsonrpc": "2.0",
+    "id": "req_exec_bg_01",
+    "method": "tool.execute",
+    "params": {
+      "execution_id": "exec_bg_01",
+      "idempotency_key": "sess_chief_01:run_03:call_bash_09",
+      "session_id": "sess_chief_01",
+      "turn_id": "run_03",
+      "tool_name": "bash.exec",
+      "arguments": {
+        "command": "python3 scripts/aggregate_weekly.py",
+        "cwd": "bots/bot_chief_01",
+        "run_in_background": true
+      },
+      "timeout_ms": 1800000,
+      "sandbox_policy": {
+        "enforce_os_sandbox": false,
+        "allow_network": true,
+        "writable_roots": [
+          "/workspace/bots/bot_chief_01",
+          "/workspace/shared"
+        ]
+      }
+    }
+  },
+  "tool_cancel_request": {
+    "jsonrpc": "2.0",
+    "id": "req_cancel_01",
+    "method": "tool.cancel",
+    "params": {
+      "execution_id": "exec_42",
+      "reason": "user_cancelled"
+    }
+  },
+  "tool_cancel_response": {
+    "jsonrpc": "2.0",
+    "id": "req_cancel_01",
+    "result": {
+      "cancelled": true
     }
   },
   "tool_stream_notification": {
@@ -131,47 +203,11 @@
     "method": "tool.stream",
     "params": {
       "execution_id": "exec_99",
-      "idempotency_key": "sess_01:turn_01:call_bash_01",
+      "idempotency_key": "sess_chief_01:run_01:call_bash_01",
       "stream": "stdout",
       "seq": 1,
-      "chunk": "running 12 tests...\n",
+      "chunk": "processed 120 rows...\n",
       "eof": false
-    }
-  },
-  "session_event_notification": {
-    "jsonrpc": "2.0",
-    "method": "session.event",
-    "params": {
-      "session_id": "sess_01",
-      "turn_id": "turn_01",
-      "seq": 7,
-      "timestamp_ms": 1763383200000,
-      "kind": "approval_requested",
-      "payload": {
-        "approval_id": "appr_01",
-        "tool_call_id": "call_bash_01",
-        "tool_name": "bash.exec",
-        "reason": "Command modifies git history",
-        "arguments": {
-          "command": "git reset --hard HEAD~1"
-        }
-      }
-    }
-  },
-  "activity_event_notification": {
-    "jsonrpc": "2.0",
-    "method": "session.event",
-    "params": {
-      "session_id": "sess_01",
-      "turn_id": "turn_01",
-      "seq": 12,
-      "timestamp_ms": 1763383205000,
-      "kind": "activity",
-      "payload": {
-        "turn_id": "turn_01",
-        "step": "Running npm test",
-        "phase": "working"
-      }
     }
   }
 }

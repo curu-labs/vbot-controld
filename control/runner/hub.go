@@ -1,4 +1,4 @@
-// Package runner connects controld to vcoder-runner computers: desktops and
+// Package runner connects controld to vbot-runner computers: desktops and
 // cloud sandboxes dial in over WebSocket and controld calls their operations.
 // With several pods, a shared directory says which pod holds each runner and
 // calls are forwarded there.

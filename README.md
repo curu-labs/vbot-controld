@@ -7,7 +7,7 @@
 
 `vbot-controld` 承载常驻 AI 同事的会话循环（Agent Loop）、SSO 登录与租户鉴权、双层记忆、统一待办收件箱（Pending Hub）、周期与事件自唤醒调度、跨同事防环委派、AES-256-GCM 凭据金库、飞书渠道以及外部 MCP 连接；桌面客户端统一由独立仓库 **[`vbot-app`](https://github.com/curu-labs/vbot-app)** 提供，仓库级软件工程任务可委托 **[`vcoder-cloud`](https://github.com/curu-labs/vcoder-cloud)**（依托 K8s Coder）执行。
 
-数字员工运行时（`control/agent`：一个员工 = 一个单线程循环 + 收件箱 + 笔记 + 一台电脑，见 [设计](docs/design/digital-employee.md)）在本仓实现；`vcoder-runner` 执行器来自 **[`agent-core`](https://github.com/curu-labs/agent-core)**。
+数字员工运行时（`control/agent`：一个员工 = 一个单线程循环 + 收件箱 + 笔记 + 一台电脑，见 [设计](docs/design/digital-employee.md)）在本仓实现；`vbot-runner` 执行器与 C1 协议规范来自纯 Rust 底层仓 **[`agent-core`](https://github.com/curu-labs/agent-core)**（后续更名为 `vbot-runner`）。
 
 ## 目录结构
 
@@ -28,7 +28,7 @@
 
 ## 本地构建与启动
 
-需要 **Go ≥ 1.26.2**（见 [`go.mod`](go.mod)）。若本机使用本地进程执行器模式，还需准备一个 `vcoder-runner` 二进制：从 [`agent-core` Releases](https://github.com/curu-labs/agent-core/releases) 下载与 CI（`.github/workflows/ci.yml`）中锁定版本一致的预编译文件，或在 agent-core 仓库内用 `cargo build -p vcoder-runner` 编译。
+需要 **Go ≥ 1.26.2**（见 [`go.mod`](go.mod)）。若本机使用本地进程执行器模式，还需准备一个 `vbot-runner` 二进制：从 [`agent-core` Releases](https://github.com/curu-labs/agent-core/releases) 下载与 CI（`.github/workflows/ci.yml`）中锁定版本一致的预编译文件，或在 `agent-core` 仓库内用 `cargo build --manifest-path crates/Cargo.toml -p vbot-runner` 编译。
 
 ```bash
 # -tags devsso enables the dev login (-dev-sso); release builds refuse it.
@@ -50,13 +50,13 @@ mkdir -p data
 go test -count=1 -race ./...
 
 # （可选）连同真实 Rust Runner 的端到端测试；未设置时 e2e 用例自动跳过（CI 始终运行）
-VCODER_RUNNER_BIN=/absolute/path/to/vcoder-runner go test -count=1 -race ./e2e/...
+VBOT_RUNNER_BIN=/absolute/path/to/vbot-runner go test -count=1 -race ./e2e/...
 ```
 
 ## 关联仓库
 
 - **[`vbot-app`](https://github.com/curu-labs/vbot-app)**：Tauri 2 原生桌面工作台客户端与内嵌本地执行器
-- **[`agent-core`](https://github.com/curu-labs/agent-core)**：Rust `vcoder-runner` 执行器与 `agent-rpc` 协议规范
+- **[`agent-core`](https://github.com/curu-labs/agent-core)**（后续更名为 `vbot-runner`）：纯 Rust `vbot-*` 执行器与 C1（`specs/agent-rpc/runner`）协议规范唯一权威源
 - **[`vcoder-cloud`](https://github.com/curu-labs/vcoder-cloud)**：K8s Coder 云端编程控制面
 - **[`vbot-hub`](https://github.com/curu-labs/vbot-hub)**：声明式岗位包（`bots/`）、技能（`skills/`）与 MCP 应用目录（`mcp/*.json`）
 - **[`vbot-deploy`](https://github.com/curu-labs/vbot-deploy)**：Docker 镜像、Helm / K8s 部署清单与 Coder Terraform 模块

@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   go-control-plane:
-    name: Go Control Plane (-race, real runner e2e)
+    name: Go Control Plane (-race, real vbot-runner e2e)
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -33,35 +33,28 @@ jobs:
           repository: curu-labs/vbot-hub
           path: vbot-hub
 
-      - name: Check out the C1 office runner contract
+      # The pure-Rust vbot-runner executor and Contract C1 (specs/agent-rpc/runner)
+      # live together in curu-labs/agent-core (slated for rename to vbot-runner),
+      # keeping dependencies strictly one-way (no cycle with vbot-app).
+      - name: Checkout agent-core (vbot-runner + C1 contract)
         uses: actions/checkout@v4
         with:
-          repository: curu-labs/vbot-app
-          ref: 95f4ad985e390c06d7d94ebac9c5e5e3c9819e1e
-          path: vbot-app
-          sparse-checkout: specs/agent-rpc/runner
+          repository: curu-labs/agent-core
+          ref: v0.4.0
+          path: agent-core
 
       - uses: actions/setup-go@v5
         with:
           go-version-file: vbot-controld/go.mod
           cache-dependency-path: vbot-controld/go.sum
 
-      # vcoder-runner (the Rust executor) still lives in agent-core; controld no longer
-      # links agent-core, so the runner release used by the e2e tests is pinned here.
-      - name: Checkout agent-core (vcoder-runner)
-        uses: actions/checkout@v4
-        with:
-          repository: curu-labs/agent-core
-          ref: v0.3.2
-          path: agent-core
-
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: agent-core/crates
 
-      - name: Build vcoder-runner
-        run: cargo build --locked --manifest-path agent-core/crates/Cargo.toml -p vcoder-runner
+      - name: Build vbot-runner
+        run: cargo build --locked --manifest-path agent-core/crates/Cargo.toml -p vbot-runner
 
       - name: gofmt
         working-directory: vbot-controld
@@ -75,5 +68,6 @@ jobs:
         working-directory: vbot-controld
         env:
           VBOT_TEST_POSTGRES_URL: postgres://postgres:vbot_ci@127.0.0.1:5432/postgres?sslmode=disable
-          VBOT_C1_DIR: ${{ github.workspace }}/vbot-app/specs/agent-rpc/runner
-        run: VCODER_RUNNER_BIN="$GITHUB_WORKSPACE/agent-core/crates/target/debug/vcoder-runner" go test -count=1 -race ./...
+          VBOT_C1_DIR: ${{ github.workspace }}/agent-core/specs/agent-rpc/runner
+          VBOT_RUNNER_BIN: ${{ github.workspace }}/agent-core/crates/target/debug/vbot-runner
+        run: go test -count=1 -race ./...

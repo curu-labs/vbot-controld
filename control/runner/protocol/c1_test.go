@@ -8,13 +8,13 @@ import (
 	"testing"
 )
 
-// CI pins the App checkout. A standalone checkout can provide VBOT_C1_DIR.
+// CI pins the agent-core (vbot-runner) checkout. A standalone checkout can provide VBOT_C1_DIR.
 func TestOfficeRunnerContract(t *testing.T) {
 	root := os.Getenv("VBOT_C1_DIR")
 	if root == "" {
-		root = "../../../../vbot-app/specs/agent-rpc/runner"
+		root = "../../../../agent-core/specs/agent-rpc/runner"
 		if _, err := os.Stat(root); os.IsNotExist(err) {
-			t.Skip("set VBOT_C1_DIR to the App runner contract")
+			t.Skip("set VBOT_C1_DIR to the agent-core (vbot-runner) C1 contract directory")
 		}
 	}
 	contract, err := loadOps(os.DirFS(root), "tools")
@@ -52,6 +52,21 @@ func TestOfficeRunnerContract(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	embeddedRaw, err := os.ReadFile(filepath.Join("spec", "golden_vectors.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var embeddedGolden, upstreamGolden any
+	if err := json.Unmarshal(embeddedRaw, &embeddedGolden); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &upstreamGolden); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(embeddedGolden, upstreamGolden) {
+		t.Errorf("C1 golden_vectors.json differs from the embedded specification")
+	}
+
 	var frames map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &frames); err != nil {
 		t.Fatal(err)
@@ -62,7 +77,9 @@ func TestOfficeRunnerContract(t *testing.T) {
 	}{
 		{"runner_register_cloud_vm_request", "runner.register", &RunnerRegisterParams{}},
 		{"runner_register_desktop_local_request", "runner.register", &RunnerRegisterParams{}},
+		{"runner_register_request_legacy_1_0", "runner.register", &RunnerRegisterParams{}},
 		{"runner_register_response", "", &RunnerRegisterResult{}},
+		{"runner_register_response_legacy_1_0", "", &RunnerRegisterResult{}},
 		{"tool_execute_request", "tool.execute", &ToolExecuteParams{}},
 		{"tool_execute_background_bash_request", "tool.execute", &ToolExecuteParams{}},
 		{"tool_execute_response", "", &ToolExecuteResult{}},

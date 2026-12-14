@@ -30,7 +30,7 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-// chanListener feeds both OS pipe connections (from child `vcoder-runner`) and `net.Pipe()`
+// chanListener feeds both OS pipe connections (from child `vbot-runner`) and `net.Pipe()`
 // client connections into standard `http.Server` + `gorilla/websocket` without requiring TCP ports.
 type chanListener struct {
 	conns  chan net.Conn
@@ -96,21 +96,27 @@ func bridgeSubprocessStdio(r io.ReadCloser, w io.WriteCloser) net.Conn {
 	return srvConn
 }
 
-// requireRunnerBin returns the path of a `vcoder-runner` binary supplied via
-// VCODER_RUNNER_BIN. The runner is built from github.com/curu-labs/agent-core.
+// requireRunnerBin returns the path of a `vbot-runner` binary supplied via
+// VBOT_RUNNER_BIN (falling back to legacy VCODER_RUNNER_BIN). The runner is
+// built from github.com/curu-labs/agent-core (slated to rename to vbot-runner).
 // Locally the tests are skipped when the variable is unset.
 func requireRunnerBin(t *testing.T) string {
 	t.Helper()
-	bin := strings.TrimSpace(os.Getenv("VCODER_RUNNER_BIN"))
+	bin := strings.TrimSpace(os.Getenv("VBOT_RUNNER_BIN"))
+	envName := "VBOT_RUNNER_BIN"
 	if bin == "" {
-		t.Skip("VCODER_RUNNER_BIN not set; skipping real vcoder-runner E2E test")
+		bin = strings.TrimSpace(os.Getenv("VCODER_RUNNER_BIN"))
+		envName = "VCODER_RUNNER_BIN"
+	}
+	if bin == "" {
+		t.Skip("VBOT_RUNNER_BIN not set; skipping real vbot-runner E2E test")
 	}
 	st, err := os.Stat(bin)
 	if err != nil {
-		t.Fatalf("VCODER_RUNNER_BIN=%q is not accessible: %v", bin, err)
+		t.Fatalf("%s=%q is not accessible: %v", envName, bin, err)
 	}
 	if st.IsDir() {
-		t.Fatalf("VCODER_RUNNER_BIN=%q is a directory, expected an executable", bin)
+		t.Fatalf("%s=%q is a directory, expected an executable", envName, bin)
 	}
 	return bin
 }
@@ -145,7 +151,7 @@ func serveE2E(t *testing.T, h http.Handler) *chanListener {
 	return ln
 }
 
-// startRustRunner spawns the real vcoder-runner and connects it to ln over stdio.
+// startRustRunner spawns the real vbot-runner and connects it to ln over stdio.
 func startRustRunner(t *testing.T, bin string, ln *chanListener, args ...string) *syncBuffer {
 	t.Helper()
 	ctx, stop := context.WithCancel(context.Background())
@@ -161,7 +167,7 @@ func startRustRunner(t *testing.T, bin string, ln *chanListener, args ...string)
 	stderr := &syncBuffer{}
 	cmd.Stderr = stderr
 	if err := cmd.Start(); err != nil {
-		t.Fatalf("start rust vcoder-runner: %v", err)
+		t.Fatalf("start rust vbot-runner: %v", err)
 	}
 	t.Cleanup(func() {
 		stop()

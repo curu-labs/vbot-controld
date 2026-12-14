@@ -7,9 +7,10 @@ import (
 	"strings"
 )
 
-// CoreVersion is reported to runners as server_version: the agent-core release
-// whose vcoder-runner this controld is tested against (pinned in CI).
-const CoreVersion = "0.3.2"
+// CoreVersion is reported to runners as server_version: the vbot-runner release
+// (curu-labs/agent-core, slated to rename to vbot-runner) this controld is tested
+// against (pinned in CI).
+const CoreVersion = "0.4.0"
 
 // ProtocolVersion is the agent-rpc version controld speaks. A minor bump only
 // adds optional fields or new capabilities; a major bump breaks compatibility.
@@ -74,10 +75,10 @@ func CheckRunnerProtocol(runnerVersion string) *RpcError {
 		return nil
 	}
 	rej := ProtocolRejection{RunnerProtocolVersion: v, ServerProtocolVersion: ProtocolVersion, SupportedMajors: []int{supportedMajor}, ServerVersion: CoreVersion, Upgrade: "server"}
-	msg := fmt.Sprintf("vcoder-runner speaks agent-rpc %s but controld only supports protocol %d.x; upgrade the control plane or use the vcoder-runner of agent-core %s", v, supportedMajor, CoreVersion)
+	msg := fmt.Sprintf("vbot-runner speaks agent-rpc %s but controld only supports protocol %d.x; upgrade the control plane or use vbot-runner %s", v, supportedMajor, CoreVersion)
 	if major < supportedMajor {
 		rej.Upgrade = "runner"
-		msg = fmt.Sprintf("vcoder-runner speaks agent-rpc %s but controld requires protocol %d.x; upgrade vcoder-runner to the agent-core %s release", v, supportedMajor, CoreVersion)
+		msg = fmt.Sprintf("vbot-runner speaks agent-rpc %s but controld requires protocol %d.x; upgrade vbot-runner to %s", v, supportedMajor, CoreVersion)
 	}
 	data, _ := json.Marshal(rej)
 	return &RpcError{Code: CodeProtocolUnsupported, Message: msg, Data: data}

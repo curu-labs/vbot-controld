@@ -130,7 +130,10 @@ func TestReplicaCapacity(t *testing.T) {
 	if users <= 0 {
 		t.Skip("set VBOT_LOAD_USERS to run the isolated capacity test")
 	}
-	dsn, addr, bin := os.Getenv("VBOT_TEST_POSTGRES_URL"), os.Getenv("VBOT_TEST_REDIS_ADDR"), os.Getenv("VCODER_RUNNER_BIN")
+	dsn, addr, bin := os.Getenv("VBOT_TEST_POSTGRES_URL"), os.Getenv("VBOT_TEST_REDIS_ADDR"), os.Getenv("VBOT_RUNNER_BIN")
+	if bin == "" {
+		bin = os.Getenv("VCODER_RUNNER_BIN")
+	}
 	if dsn == "" || addr == "" || bin == "" || users < 3 {
 		t.Fatal("requires test PostgreSQL, disposable Redis, Runner and at least 3 users")
 	}
