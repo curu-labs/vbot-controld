@@ -27,8 +27,17 @@ type HubSyncStatus struct {
 	TemplatesUpdated int    `json:"templates_updated"`
 	SkillsUpdated    int    `json:"skills_updated"`
 	AppsUpdated      int    `json:"apps_updated"`
+	TemplatesRemoved int    `json:"templates_removed,omitempty"`
+	SkillsRemoved    int    `json:"skills_removed,omitempty"`
+	AppsRemoved      int    `json:"apps_removed,omitempty"`
 	Digest           string `json:"digest,omitempty"`
 	LastError        string `json:"last_error,omitempty"`
+}
+
+type hubRemovedManifest struct {
+	Bots   []string `json:"bots"`
+	Skills []string `json:"skills"`
+	MCP    []string `json:"mcp"`
 }
 
 func (cp *ControlPlane) resolveHubDirs() (botsDir, skillsDir, mcpDir string, configured bool) {
@@ -46,8 +55,22 @@ func (cp *ControlPlane) resolveHubDirs() (botsDir, skillsDir, mcpDir string, con
 	return
 }
 
-func computeHubDigest(botsDir, skillsDir, mcpDir string) string {
+func computeHubDigest(hubRoot, botsDir, skillsDir, mcpDir string) string {
 	h := sha256.New()
+	hashFile := func(label, filePath string) {
+		h.Write([]byte(label + ":"))
+		if filePath == "" {
+			h.Write([]byte("none\n"))
+			return
+		}
+		raw, err := os.ReadFile(filePath)
+		if err != nil {
+			h.Write([]byte("missing\n"))
+			return
+		}
+		sum := sha256.Sum256(raw)
+		h.Write([]byte(hex.EncodeToString(sum[:]) + "\n"))
+	}
 	hashDir := func(label, dir, ext string) {
 		h.Write([]byte(label + ":"))
 		if dir == "" {
@@ -83,7 +106,63 @@ func computeHubDigest(botsDir, skillsDir, mcpDir string) string {
 	if mcpDir != "" {
 		hashDir("mcp-icons", filepath.Join(mcpDir, "icons"), ".svg")
 	}
+	if hubRoot != "" {
+		hashFile("catalog", filepath.Join(hubRoot, "catalog.json"))
+		hashFile("removed", filepath.Join(hubRoot, "removed.json"))
+	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+func loadHubTombstones(hubRoot string) (hubRemovedManifest, error) {
+	hubRoot = strings.TrimSpace(hubRoot)
+	if hubRoot == "" {
+		return hubRemovedManifest{}, nil
+	}
+	if raw, err := os.ReadFile(filepath.Join(hubRoot, "catalog.json")); err == nil {
+		var cat struct {
+			Removed *hubRemovedManifest `json:"removed"`
+		}
+		if jerr := json.Unmarshal(raw, &cat); jerr != nil {
+			return hubRemovedManifest{}, jerr
+		}
+		if cat.Removed != nil {
+			return *cat.Removed, nil
+		}
+	} else if !os.IsNotExist(err) {
+		return hubRemovedManifest{}, err
+	}
+
+	if raw, err := os.ReadFile(filepath.Join(hubRoot, "removed.json")); err == nil {
+		var rem hubRemovedManifest
+		if jerr := json.Unmarshal(raw, &rem); jerr != nil {
+			return hubRemovedManifest{}, jerr
+		}
+		return rem, nil
+	} else if !os.IsNotExist(err) {
+		return hubRemovedManifest{}, err
+	}
+	return hubRemovedManifest{}, nil
+}
+
+func filterInactiveTombstones(slugs []string, dir, ext string) []string {
+	if len(slugs) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(slugs))
+	for _, raw := range slugs {
+		slug := strings.TrimSpace(raw)
+		if slug == "" {
+			continue
+		}
+		if dir != "" {
+			if _, err := os.Stat(filepath.Join(dir, slug+ext)); err == nil {
+				// Still present on disk as an active file; never tombstone active entries.
+				continue
+			}
+		}
+		out = append(out, slug)
+	}
+	return out
 }
 
 // GetHubSyncStatus returns the latest snapshot of external Hub hot-reload state.
@@ -130,7 +209,8 @@ func (cp *ControlPlane) SyncHub(ctx context.Context, force bool) (HubSyncStatus,
 		return HubSyncStatus{}, errors.New("missing job database")
 	}
 	q := cp.jobQueue()
-	digest := computeHubDigest(botsDir, skillsDir, mcpDir)
+	hubRoot := strings.TrimSpace(cp.HubDir)
+	digest := computeHubDigest(hubRoot, botsDir, skillsDir, mcpDir)
 	now := time.Now()
 	if err := q.Schedule(ctx, jobs.Hub, "catalog", digest, now, force); err != nil {
 		return HubSyncStatus{}, err
@@ -145,6 +225,7 @@ func (cp *ControlPlane) SyncHub(ctx context.Context, force bool) (HubSyncStatus,
 			return st, errors.New("catalog sync already in progress")
 		}
 		st.TemplatesUpdated, st.SkillsUpdated, st.AppsUpdated = 0, 0, 0
+		st.TemplatesRemoved, st.SkillsRemoved, st.AppsRemoved = 0, 0, 0
 		return st, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, jobs.Timeout)
@@ -153,6 +234,7 @@ func (cp *ControlPlane) SyncHub(ctx context.Context, force bool) (HubSyncStatus,
 	apps := cp.ensureAppStore()
 	var errs []string
 	var nTpl, nSk, nApps int
+	var rmTpl, rmSk, rmApps int
 	if bots != nil && botsDir != "" {
 		n, err := bots.SyncTemplatesFromDir(ctx, botsDir)
 		nTpl = n
@@ -174,6 +256,38 @@ func (cp *ControlPlane) SyncHub(ctx context.Context, force bool) (HubSyncStatus,
 			errs = append(errs, "mcp: "+err.Error())
 		}
 	}
+	if hubRoot != "" {
+		tombstones, terr := loadHubTombstones(hubRoot)
+		if terr != nil {
+			errs = append(errs, "removed: "+terr.Error())
+		} else {
+			if bots != nil {
+				if slugs := filterInactiveTombstones(tombstones.Bots, botsDir, ".json"); len(slugs) > 0 {
+					n, rerr := bots.RemoveHubTemplates(ctx, slugs)
+					rmTpl = n
+					if rerr != nil {
+						errs = append(errs, "bots-remove: "+rerr.Error())
+					}
+				}
+				if names := filterInactiveTombstones(tombstones.Skills, skillsDir, ".md"); len(names) > 0 {
+					n, rerr := bots.RemoveHubPublicSkills(ctx, names)
+					rmSk = n
+					if rerr != nil {
+						errs = append(errs, "skills-remove: "+rerr.Error())
+					}
+				}
+			}
+			if apps != nil {
+				if slugs := filterInactiveTombstones(tombstones.MCP, mcpDir, ".json"); len(slugs) > 0 {
+					n, rerr := apps.RemoveHubCatalogApps(ctx, slugs)
+					rmApps = n
+					if rerr != nil {
+						errs = append(errs, "mcp-remove: "+rerr.Error())
+					}
+				}
+			}
+		}
+	}
 
 	var firstErr error
 	errText := strings.Join(errs, "; ")
@@ -182,7 +296,7 @@ func (cp *ControlPlane) SyncHub(ctx context.Context, force bool) (HubSyncStatus,
 	}
 	st := HubSyncStatus{
 		Configured:       true,
-		HubDir:           strings.TrimSpace(cp.HubDir),
+		HubDir:           hubRoot,
 		BotsDir:          botsDir,
 		SkillsDir:        skillsDir,
 		MCPDir:           mcpDir,
@@ -190,6 +304,9 @@ func (cp *ControlPlane) SyncHub(ctx context.Context, force bool) (HubSyncStatus,
 		TemplatesUpdated: nTpl,
 		SkillsUpdated:    nSk,
 		AppsUpdated:      nApps,
+		TemplatesRemoved: rmTpl,
+		SkillsRemoved:    rmSk,
+		AppsRemoved:      rmApps,
 		Digest:           digest,
 		LastError:        errText,
 	}
@@ -231,9 +348,10 @@ func (cp *ControlPlane) StartHubSync(ctx context.Context, interval time.Duration
 				res, serr := cp.SyncHub(ctx, false)
 				if serr != nil {
 					log.Printf("[controld] hub hot-reload warning: %s", res.LastError)
-				} else if res.TemplatesUpdated > 0 || res.SkillsUpdated > 0 || res.AppsUpdated > 0 {
-					log.Printf("[controld] hub hot-reloaded changes: templates=%d skills=%d mcp=%d",
-						res.TemplatesUpdated, res.SkillsUpdated, res.AppsUpdated)
+				} else if res.TemplatesUpdated > 0 || res.SkillsUpdated > 0 || res.AppsUpdated > 0 ||
+					res.TemplatesRemoved > 0 || res.SkillsRemoved > 0 || res.AppsRemoved > 0 {
+					log.Printf("[controld] hub hot-reloaded changes: templates=%d(-%d) skills=%d(-%d) mcp=%d(-%d)",
+						res.TemplatesUpdated, res.TemplatesRemoved, res.SkillsUpdated, res.SkillsRemoved, res.AppsUpdated, res.AppsRemoved)
 				}
 			}
 		}

@@ -232,6 +232,46 @@ func (s *AppStore) SyncCatalogFromDir(dir string) (int, error) {
 	return synced, nil
 }
 
+// RemoveHubCatalogApps deletes tombstoned `vbot-hub` MCP/app catalog entries whose source is `hub:*` or `seed:*`,
+// preserving admin-customized entries (`source = 'admin'`), and invalidates live MCP sessions for removed slugs.
+func (s *AppStore) RemoveHubCatalogApps(ctx context.Context, slugs []string) (int, error) {
+	removed := 0
+	for _, rawSlug := range slugs {
+		slug := strings.TrimSpace(rawSlug)
+		if slug == "" {
+			continue
+		}
+		var src string
+		err := s.db.QueryRowContext(
+			ctx,
+			s.rebind(`SELECT source FROM app_catalog WHERE slug = ?`),
+			slug,
+		).Scan(&src)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return removed, err
+		}
+		if !isHubCatalogSource(src) {
+			continue
+		}
+		res, derr := s.db.ExecContext(
+			ctx,
+			s.rebind(`DELETE FROM app_catalog WHERE slug = ? AND source = ?`),
+			slug, src,
+		)
+		if derr != nil {
+			return removed, derr
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			s.invalidateCatalogConnections(ctx, slug, "", "", "")
+			removed++
+		}
+	}
+	return removed, nil
+}
+
 func (s *AppStore) upsertHubCatalogApp(ctx context.Context, in SaveCatalogAppInput, nowMs int64) (bool, error) {
 	hdrs, _ := json.Marshal(in.Headers)
 	if len(hdrs) == 0 || string(hdrs) == "null" {

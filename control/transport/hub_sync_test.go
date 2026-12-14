@@ -279,3 +279,146 @@ func TestHubSync_LiveHotReloadAndAdminOverrideProtection(t *testing.T) {
 		t.Fatalf("expected admin intranet Jira URL to resist hub overwrite, got %q", urlsBySlug["jira"])
 	}
 }
+
+func TestHubSync_TombstonesRemoveHubEntriesAndPreserveAdminOverrides(t *testing.T) {
+	tmpHub := filepath.Join(t.TempDir(), "vbot-hub")
+	for _, sub := range []string{"bots", "skills", "mcp"} {
+		if err := os.MkdirAll(filepath.Join(tmpHub, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	_ = os.WriteFile(filepath.Join(tmpHub, "bots", "chief-assistant.json"), []byte(`{
+		"format": "vcoderbot.grok/1",
+		"name": "首席助理",
+		"avatar": "👑",
+		"role": "chief",
+		"default_primary": true,
+		"description": "保留岗位",
+		"instructions": "chief prompt",
+		"skills": [],
+		"routines": [],
+		"plugins": [],
+		"memories": []
+	}`), 0o644)
+	_ = os.WriteFile(filepath.Join(tmpHub, "bots", "retired-bot.json"), []byte(`{
+		"format": "vcoderbot.grok/1",
+		"name": "待下架岗位",
+		"avatar": "🧪",
+		"role": "retired",
+		"description": "将被墓碑清理",
+		"instructions": "retired prompt",
+		"skills": [],
+		"routines": [],
+		"plugins": [],
+		"memories": []
+	}`), 0o644)
+
+	_ = os.WriteFile(filepath.Join(tmpHub, "skills", "keep-skill.md"), []byte(
+		"---\nname: keep-skill\ndescription: 保留技能\n---\n\nKeep steps.\n",
+	), 0o644)
+	_ = os.WriteFile(filepath.Join(tmpHub, "skills", "retired-skill.md"), []byte(
+		"---\nname: retired-skill\ndescription: 待下架技能\n---\n\nRetired steps.\n",
+	), 0o644)
+
+	_ = os.WriteFile(filepath.Join(tmpHub, "mcp", "retired-mcp.json"), []byte(`{
+		"app_id": "builtin-retired-mcp",
+		"slug": "retired-mcp",
+		"title": "Retired MCP",
+		"description": "Will be removed via tombstone",
+		"kind": "mcp_http",
+		"auth_type": "token",
+		"endpoint_url": "https://retired.example.com/mcp"
+	}`), 0o644)
+	_ = os.WriteFile(filepath.Join(tmpHub, "mcp", "admin-kept-mcp.json"), []byte(`{
+		"app_id": "builtin-admin-kept",
+		"slug": "admin-kept-mcp",
+		"title": "Admin Kept MCP",
+		"description": "Will be overridden by admin",
+		"kind": "mcp_http",
+		"auth_type": "token",
+		"endpoint_url": "https://placeholder.example.com/mcp"
+	}`), 0o644)
+
+	authn := tenant.NewAuthenticator(strings.Repeat("t", 32))
+	exp := time.Now().Add(time.Hour).Unix()
+	adminTok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "admin_root", ExpUnix: exp})
+	aliceTok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp})
+
+	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
+	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
+	cp.AllowPrivateEndpoints = true
+	cp.SetVault(vault.New(strings.Repeat("v", 32)))
+	cp.HubDir = tmpHub
+
+	ctx := context.Background()
+	if _, err := cp.SyncHub(ctx, false); err != nil {
+		t.Fatalf("initial SyncHub: %v", err)
+	}
+	handler := cp.Handler()
+
+	// Admin overrides `admin-kept-mcp` (`source = 'admin'`), so hub tombstones must preserve it.
+	saveAdmin := callRPC(t, handler, adminTok, "admin.mcp.catalog.save", map[string]any{
+		"slug":         "admin-kept-mcp",
+		"title":        "内网保留 MCP",
+		"kind":         "mcp_http",
+		"auth_type":    "token",
+		"endpoint_url": "http://10.99.0.10:8080/mcp",
+	})
+	if saveAdmin.Error != nil {
+		t.Fatalf("admin.mcp.catalog.save failed: %+v", saveAdmin.Error)
+	}
+
+	// Remove retired files from disk and publish catalog.json with tombstones.
+	_ = os.Remove(filepath.Join(tmpHub, "bots", "retired-bot.json"))
+	_ = os.Remove(filepath.Join(tmpHub, "skills", "retired-skill.md"))
+	_ = os.Remove(filepath.Join(tmpHub, "mcp", "retired-mcp.json"))
+	_ = os.Remove(filepath.Join(tmpHub, "mcp", "admin-kept-mcp.json"))
+	_ = os.WriteFile(filepath.Join(tmpHub, "catalog.json"), []byte(`{
+		"version": 1,
+		"bots": [],
+		"skills": [],
+		"mcp": [],
+		"removed": {
+			"bots": ["retired-bot", "chief-assistant"],
+			"skills": ["retired-skill"],
+			"mcp": ["retired-mcp", "admin-kept-mcp"]
+		}
+	}`), 0o644)
+
+	st, err := cp.SyncHub(ctx, false)
+	if err != nil {
+		t.Fatalf("tombstone SyncHub: %v", err)
+	}
+	if st.TemplatesRemoved != 1 || st.SkillsRemoved != 1 || st.AppsRemoved != 1 {
+		t.Fatalf("expected 1 template, 1 skill, 1 app removed, got %+v", st)
+	}
+
+	// `chief-assistant` is still active on disk -> survives even if listed in removed; `retired-bot` is gone.
+	tplResp := callRPC(t, handler, aliceTok, "bot.templates", map[string]any{})
+	var tplOut struct {
+		Templates []bot.BotTemplate `json:"templates"`
+	}
+	_ = json.Unmarshal(tplResp.Result, &tplOut)
+	if len(tplOut.Templates) != 1 || tplOut.Templates[0].TemplateID != "chief-assistant" {
+		t.Fatalf("expected only chief-assistant template remaining, got %+v", tplOut.Templates)
+	}
+
+	skResp := callRPC(t, handler, aliceTok, "skills.list", map[string]any{})
+	var skOut struct {
+		Skills []bot.Skill `json:"skills"`
+	}
+	_ = json.Unmarshal(skResp.Result, &skOut)
+	if len(skOut.Skills) != 1 || skOut.Skills[0].Name != "keep-skill" {
+		t.Fatalf("expected only keep-skill remaining, got %+v", skOut.Skills)
+	}
+
+	catResp := callRPC(t, handler, aliceTok, "apps.catalog.list", map[string]any{})
+	var catOut struct {
+		Apps []ecosystem.CatalogApp `json:"apps"`
+	}
+	_ = json.Unmarshal(catResp.Result, &catOut)
+	if len(catOut.Apps) != 1 || catOut.Apps[0].Slug != "admin-kept-mcp" || catOut.Apps[0].EndpointURL != "http://10.99.0.10:8080/mcp" {
+		t.Fatalf("expected admin-overridden MCP to survive tombstone and retired-mcp to be deleted, got %+v", catOut.Apps)
+	}
+}

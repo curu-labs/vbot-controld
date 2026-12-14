@@ -212,6 +212,45 @@ func (s *SQLStore) SyncPublicSkillsFromDir(ctx context.Context, dir string) (int
 	return synced, nil
 }
 
+// RemoveHubPublicSkills deletes tombstoned `vbot-hub` public skills whose source is `hub:*` or `seed:*`,
+// preserving any public skill edited or created online by admins (`source = 'admin'`).
+func (s *SQLStore) RemoveHubPublicSkills(ctx context.Context, names []string) (int, error) {
+	removed := 0
+	for _, rawName := range names {
+		name := strings.TrimSpace(rawName)
+		if name == "" {
+			continue
+		}
+		var skillID, src string
+		err := s.db.QueryRowContext(
+			ctx,
+			s.rebind(`SELECT skill_id, source FROM bot_skills WHERE scope = 'public' AND name = ?`),
+			name,
+		).Scan(&skillID, &src)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return removed, err
+		}
+		if !isHubOrSeedSource(src) {
+			continue
+		}
+		res, derr := s.db.ExecContext(
+			ctx,
+			s.rebind(`DELETE FROM bot_skills WHERE skill_id = ? AND source = ?`),
+			skillID, src,
+		)
+		if derr != nil {
+			return removed, derr
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			removed++
+		}
+	}
+	return removed, nil
+}
+
 func (s *SQLStore) ListVisibleSkills(ctx context.Context, caller tenant.Principal, botID string, includeBody bool) ([]Skill, error) {
 	used := map[string]bool{}
 	if strings.TrimSpace(botID) != "" {
