@@ -14,7 +14,9 @@ import (
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/connectors/gitforge"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
+	localauth "github.com/curu-labs/vbot-controld/control/identity/local"
 	"github.com/curu-labs/vbot-controld/control/llm"
+	"github.com/curu-labs/vbot-controld/control/models"
 	"github.com/curu-labs/vbot-controld/control/policy"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/tenant"
@@ -50,6 +52,60 @@ func (cp *ControlPlane) ensureAppStore() *ecosystem.AppStore {
 	}
 	if cp.Forge == nil {
 		cp.Forge = gitforge.NewClient(cp.AllowPrivateEndpoints)
+	}
+	cp.appsMu.Unlock()
+	return s
+}
+
+func (cp *ControlPlane) ensureModelStore() *models.Store {
+	cp.appsMu.Lock()
+	if cp.Models != nil {
+		s := cp.Models
+		cp.appsMu.Unlock()
+		return s
+	}
+	cp.appsMu.Unlock()
+
+	db, pg, ok := cp.sqlDatabase()
+	if !ok {
+		return nil
+	}
+	s, err := models.NewStore(db, pg, cp.credentialVault(), cp.AllowPrivateEndpoints)
+	if err != nil {
+		return nil
+	}
+	cp.appsMu.Lock()
+	if cp.Models == nil {
+		cp.Models = s
+	} else {
+		s = cp.Models
+	}
+	cp.appsMu.Unlock()
+	return s
+}
+
+func (cp *ControlPlane) ensureLocalAuthStore() *localauth.Store {
+	cp.appsMu.Lock()
+	if cp.LocalAuth != nil {
+		s := cp.LocalAuth
+		cp.appsMu.Unlock()
+		return s
+	}
+	cp.appsMu.Unlock()
+
+	db, pg, ok := cp.sqlDatabase()
+	if !ok {
+		return nil
+	}
+	s, err := localauth.NewStore(db, pg)
+	if err != nil {
+		return nil
+	}
+	cp.appsMu.Lock()
+	if cp.LocalAuth == nil {
+		cp.LocalAuth = s
+	} else {
+		s = cp.LocalAuth
 	}
 	cp.appsMu.Unlock()
 	return s

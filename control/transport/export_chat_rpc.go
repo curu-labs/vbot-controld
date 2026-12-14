@@ -66,30 +66,12 @@ func (cp *ControlPlane) BuildSessionMarkdownExport(ctx context.Context, caller t
 }
 
 // serveSessionExportHTTP serves `GET /api/sessions/{id}/export.md` as a downloadable `.md` attachment.
-func (cp *ControlPlane) serveSessionExportHTTP(w http.ResponseWriter, r *http.Request) {
-	cp.setCORS(w, r)
-	if r.Method == http.MethodOptions {
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	caller, err := cp.authenticateRequest(r)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnauthorized)
-		return
-	}
-
-	// Expected path: `/api/sessions/{id}/export.md` (or `/api/sessions/{id}/export`)
-	rest := strings.TrimPrefix(r.URL.Path, "/api/sessions/")
-	parts := strings.Split(strings.Trim(rest, "/"), "/")
-	if len(parts) != 2 || (parts[1] != "export.md" && parts[1] != "export") {
+func (cp *ControlPlane) serveSessionExportHTTP(w http.ResponseWriter, r *http.Request, caller tenant.Principal) {
+	sid, _ := url.PathUnescape(strings.TrimSpace(r.PathValue("id")))
+	if sid == "" {
 		http.NotFound(w, r)
 		return
 	}
-	sid, _ := url.PathUnescape(parts[0])
 	filename, md, err := cp.BuildSessionMarkdownExport(r.Context(), caller, sid, time.Now())
 	if err != nil {
 		if errors.Is(err, ErrSessionExportNotFound) {
@@ -125,8 +107,8 @@ func (cp *ControlPlane) collectRedactedBotChats(ctx context.Context, caller tena
 	}
 
 	var userAPIKey string
-	if apps := cp.ensureAppStore(); apps != nil {
-		if _, plainKey, hasKey, kerr := apps.ResolveUserLLMSecret(ctx, caller); kerr == nil && hasKey {
+	if ms := cp.ensureModelStore(); ms != nil {
+		if _, plainKey, hasKey, kerr := ms.ResolveUserLLMSecret(ctx, caller); kerr == nil && hasKey {
 			userAPIKey = strings.TrimSpace(plainKey)
 		}
 	}

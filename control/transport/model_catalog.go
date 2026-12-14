@@ -115,11 +115,11 @@ func (cp *ControlPlane) modelCatalog() ModelCatalogResult {
 }
 
 func (cp *ControlPlane) usesOwnGateway(ctx context.Context, caller tenant.Principal) bool {
-	apps := cp.ensureAppStore()
-	if apps == nil {
+	ms := cp.ensureModelStore()
+	if ms == nil {
 		return false
 	}
-	_, _, ok, err := apps.ResolveUserLLMSecret(ctx, caller)
+	_, _, ok, err := ms.ResolveUserLLMSecret(ctx, caller)
 	return err == nil && ok
 }
 

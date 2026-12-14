@@ -188,9 +188,9 @@ func (cp *ControlPlane) buildDispatchRequestWithVaultSecrets(
 	in.CoderURL = coderURL
 	in.CoderToken = coderTok
 
-	if apps := cp.ensureAppStore(); apps != nil {
-		// Delegate optional per-user BYOK model config and granted Git Forge token securely over internal service link
-		if cfg, apiKey, found, lerr := apps.ResolveUserLLMSecret(ctx, caller); lerr == nil && found && cfg.Enabled && apiKey != "" {
+	if ms := cp.ensureModelStore(); ms != nil {
+		// Delegate optional per-user BYOK model config securely over internal service link
+		if cfg, apiKey, found, lerr := ms.ResolveUserLLMSecret(ctx, caller); lerr == nil && found && cfg.Enabled && apiKey != "" {
 			in.LLMProvider = cfg.ProviderKind
 			in.LLMBaseURL = cfg.BaseURL
 			in.LLMAPIKey = apiKey
@@ -198,6 +198,8 @@ func (cp *ControlPlane) buildDispatchRequestWithVaultSecrets(
 				in.Model = cfg.DefaultModel
 			}
 		}
+	}
+	if apps := cp.ensureAppStore(); apps != nil {
 		_ = apps.WithGrantedForgeSecret(ctx, caller, botID, "", func(fConn ecosystem.AppConnection, fSec string) error {
 			if fSec != "" {
 				in.ForgeKind = fConn.Kind

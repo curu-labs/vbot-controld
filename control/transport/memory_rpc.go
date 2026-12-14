@@ -997,68 +997,27 @@ func (cp *ControlPlane) serveScopedMemoriesHTTP(w http.ResponseWriter, r *http.R
 	}
 }
 
-func (cp *ControlPlane) serveBotMemoriesHTTP(w http.ResponseWriter, r *http.Request) {
-	cp.setCORS(w, r)
-	if r.Method == http.MethodOptions {
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	caller, err := cp.authenticateRequest(r)
-	if err != nil {
-		writeHTTPErrorJSON(w, http.StatusUnauthorized, err.Error())
-		return
-	}
-	trimmed := strings.TrimPrefix(r.URL.Path, "/api/bots/")
-	parts := strings.SplitN(trimmed, "/memories", 2)
-	if len(parts) != 2 || strings.Trim(parts[0], "/") == "" {
+func (cp *ControlPlane) serveBotMemoriesHTTP(w http.ResponseWriter, r *http.Request, caller tenant.Principal) {
+	botID := strings.TrimSpace(r.PathValue("botID"))
+	if botID == "" {
 		writeHTTPErrorJSON(w, http.StatusNotFound, "invalid bot memories path")
 		return
 	}
-	cp.serveScopedMemoriesHTTP(w, r, caller, bot.MemoryScopeBot, strings.Trim(parts[0], "/"), parts[1])
+	cp.serveScopedMemoriesHTTP(w, r, caller, bot.MemoryScopeBot, botID, r.PathValue("rest"))
 }
 
-func (cp *ControlPlane) serveTeamMemoriesHTTP(w http.ResponseWriter, r *http.Request) {
-	cp.setCORS(w, r)
-	if r.Method == http.MethodOptions {
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	caller, err := cp.authenticateRequest(r)
-	if err != nil {
-		writeHTTPErrorJSON(w, http.StatusUnauthorized, err.Error())
-		return
-	}
-	sub := strings.TrimPrefix(r.URL.Path, "/api/team-memories")
-	cp.serveScopedMemoriesHTTP(w, r, caller, bot.MemoryScopeTeam, "", sub)
+func (cp *ControlPlane) serveTeamMemoriesHTTP(w http.ResponseWriter, r *http.Request, caller tenant.Principal) {
+	cp.serveScopedMemoriesHTTP(w, r, caller, bot.MemoryScopeTeam, "", r.PathValue("rest"))
 }
 
-func (cp *ControlPlane) serveMemoryJournalHTTP(w http.ResponseWriter, r *http.Request) {
-	cp.setCORS(w, r)
-	if r.Method == http.MethodOptions {
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if r.Method != http.MethodPost {
-		writeHTTPErrorJSON(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	caller, err := cp.authenticateRequest(r)
-	if err != nil {
-		writeHTTPErrorJSON(w, http.StatusUnauthorized, err.Error())
-		return
-	}
+func (cp *ControlPlane) serveMemoryJournalHTTP(w http.ResponseWriter, r *http.Request, caller tenant.Principal) {
 	st := cp.ensureBotStore()
 	if st == nil {
 		writeHTTPErrorJSON(w, http.StatusInternalServerError, "bot store unavailable")
 		return
 	}
-	trimmed := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/memory-journal/"), "/")
-	if !strings.HasSuffix(trimmed, "/undo") {
-		writeHTTPErrorJSON(w, http.StatusNotFound, "not found")
-		return
-	}
-	jid := strings.TrimSuffix(trimmed, "/undo")
-	if strings.TrimSpace(jid) == "" {
+	jid := strings.TrimSpace(r.PathValue("id"))
+	if jid == "" {
 		writeHTTPErrorJSON(w, http.StatusBadRequest, "missing journal id")
 		return
 	}

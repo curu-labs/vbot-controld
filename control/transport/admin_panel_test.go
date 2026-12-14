@@ -10,6 +10,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
+	localauth "github.com/curu-labs/vbot-controld/control/identity/local"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/vault"
 	"github.com/curu-labs/vbot-controld/tenant"
@@ -99,7 +100,7 @@ func TestAdminPanel_UserLifecycle_Apps_Bots_AndSkills(t *testing.T) {
 	}
 	var ov struct {
 		SelfUserID string                       `json:"self_user_id"`
-		Users      []ecosystem.AdminUserSummary `json:"users"`
+		Users      []localauth.AdminUserSummary `json:"users"`
 	}
 	_ = json.Unmarshal(ovResp.Result, &ov)
 	if ov.SelfUserID != "admin_root" {

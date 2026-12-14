@@ -14,21 +14,7 @@ import (
 )
 
 // serveUserUsageHTTP serves `GET /api/usage?range=24h|7d|30d|custom&from=YYYY-MM-DD&to=YYYY-MM-DD&tz=480` (`bot-lite` `myUsage` parity, VBOT-7).
-func (cp *ControlPlane) serveUserUsageHTTP(w http.ResponseWriter, r *http.Request) {
-	cp.setCORS(w, r)
-	if r.Method == http.MethodOptions {
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	caller, err := cp.authenticateRequest(r)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnauthorized)
-		return
-	}
+func (cp *ControlPlane) serveUserUsageHTTP(w http.ResponseWriter, r *http.Request, caller tenant.Principal) {
 	bots := cp.ensureBotStore()
 	if bots == nil {
 		http.Error(w, "bot store unavailable", http.StatusServiceUnavailable)

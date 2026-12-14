@@ -13,7 +13,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/storage/jobs"
 
 	"github.com/curu-labs/vbot-controld/control/agent"
-	"github.com/curu-labs/vbot-controld/control/ecosystem"
+	localauth "github.com/curu-labs/vbot-controld/control/identity/local"
 	"github.com/curu-labs/vbot-controld/control/storage/migrations"
 	"github.com/curu-labs/vbot-controld/control/storage/postgres"
 	"github.com/curu-labs/vbot-controld/control/storage/sqlite"
@@ -80,11 +80,11 @@ func TestMigrations(t *testing.T) {
 						t.Error(err)
 					}
 				}
-				app, err := ecosystem.NewAppStore(db, pg, nil, false)
+				local, err := localauth.NewStore(db, pg)
 				if err != nil {
 					t.Fatal(err)
 				}
-				users, err := app.ListTenantUsersAdmin(t.Context())
+				users, err := local.ListTenantUsersAdmin(t.Context())
 				if err != nil || len(users) != 0 {
 					t.Fatalf("users %v: %v", users, err)
 				}
@@ -150,11 +150,11 @@ func TestMigrations(t *testing.T) {
 						t.Fatalf("unsafe action %+v", a)
 					}
 				}
-				app, err := ecosystem.NewAppStore(db, pg, nil, false)
+				local, err := localauth.NewStore(db, pg)
 				if err != nil {
 					t.Fatal(err)
 				}
-				users, err := app.ListTenantUsersAdmin(ctx)
+				users, err := local.ListTenantUsersAdmin(ctx)
 				if err != nil || len(users) != 1 || users[0].BotCount != 1 || users[0].SessionCount != 1 {
 					t.Fatalf("users %v: %v", users, err)
 				}
