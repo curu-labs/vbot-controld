@@ -206,7 +206,7 @@ func (cp *ControlPlane) buildRPCRegistry() *rpcRegistry {
 	// Platform admin operations (all guarded by requireAdminRPC)
 	for _, m := range []string{
 		"admin.overview", "admin.hub.status", "admin.hub.sync",
-		"admin.users.create", "admin.users.update", "admin.users.delete",
+		"admin.users.create", "admin.users.update", "admin.users.delete", "admin.users.revoke_sessions",
 		"admin.machines.control",
 		"admin.skills.list", "admin.skills.save", "admin.skills.toggle", "admin.skills.delete",
 		"admin.mcp.catalog.list", "admin.mcp.catalog.save", "admin.mcp.catalog.toggle", "admin.mcp.catalog.delete",
@@ -234,19 +234,42 @@ func (cp *ControlPlane) buildRPCRegistry() *rpcRegistry {
 
 func (cp *ControlPlane) rpcAuthWhoami(ctx context.Context, caller tenant.Principal, _ json.RawMessage) (any, *protocol.RpcError) {
 	hasLocalPass := false
+	email := caller.Email
+	name := caller.DisplayName
+	dept := caller.Department
+	authSource := ""
 	if local := cp.ensureLocalAuthStore(); local != nil {
 		hasLocalPass = local.HasLocalPassword(ctx, caller)
+		if rec, ok, err := local.GetUser(ctx, caller.OrgID, caller.UserID); err == nil && ok {
+			if rec.Email != "" {
+				email = rec.Email
+			}
+			if rec.DisplayName != "" {
+				name = rec.DisplayName
+			}
+			if rec.Department != "" {
+				dept = rec.Department
+			}
+			authSource = rec.AuthSource
+		}
 	}
-	return map[string]any{
+	res := map[string]any{
 		"org_id":             caller.OrgID,
 		"user_id":            caller.UserID,
-		"email":              caller.Email,
-		"name":               caller.DisplayName,
+		"email":              email,
+		"name":               name,
 		"is_admin":           cp.isAdminPrincipal(ctx, caller),
 		"has_local_password": hasLocalPass,
 		"auth_enabled":       cp.Authn != nil && cp.Authn.Enabled(),
 		"sandbox_pool_ready": cp.Sandboxes != nil,
-	}, nil
+	}
+	if dept != "" {
+		res["department"] = dept
+	}
+	if authSource != "" {
+		res["auth_source"] = authSource
+	}
+	return res, nil
 }
 
 func (cp *ControlPlane) rpcSandboxProvision(ctx context.Context, caller tenant.Principal, params json.RawMessage) (any, *protocol.RpcError) {

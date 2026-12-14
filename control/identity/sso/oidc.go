@@ -36,21 +36,47 @@ type OIDCConfig struct {
 	UserinfoEndpoint   string
 	JWKSURL            string
 	TokenAuthMethod    string // ""/"auto" | "client_secret_basic"/"basic" | "client_secret_post"/"post" | "none"
+	TokenBodyFormat    string // ""/"form" (RFC 6749 default) | "json" (enterprise JSON token endpoints)
+	FixedOrgID         string // when non-empty (enterprise single-org mode), locks Principal.OrgID and never lets IAM claims change OrgID
 	DefaultOrgID       string
-	UserClaim          string // optional priority claim for UserID (e.g. "emp_id", "uid", "email", "sub")
-	OrgClaim           string // optional priority claim for OrgID (e.g. "dept_id", "tenant_id")
+	UserClaim          string // optional priority claim for UserID (supports dotted paths e.g. "emp_id", "data.empNo")
+	OrgClaim           string // optional priority claim for OrgID (ignored when FixedOrgID is set; treated as DeptClaim fallback)
+	DeptClaim          string // optional priority claim for user Department attribute (e.g. "dept_id", "department")
 	Scopes             []string
 	AllowedOrigins     []string
 	DisablePKCE        bool
 	SkipIssuerCheck    bool
+	SkipAudienceCheck  bool // allow internal IAM id_tokens whose aud omits or differs from client_id
 	CACertPath         string
 	InsecureSkipVerify bool
-	// StateSecret seeds the HMAC key for stateless cross-pod OIDC state. Callers
-	// should pass the cluster-shared JWT secret so every pod derives the same key;
-	// when empty it falls back to ClientSecret, then to a per-process random key.
+	// StateSecret seeds the HMAC key for stateless cross-pod OIDC state fallback
+	// when no SQL database is attached. With AttachSQLStore, short DB-backed state
+	// tickets (`st_...`, 35 chars) are used automatically so enterprise IAMs with
+	// strict state length limits never reject or truncate login requests.
 	StateSecret string
 	SessionTTL  time.Duration
 	HTTPClient  *http.Client
+}
+
+// ExternalIdentity captures the verified identity returned by an external IdP
+// prior to resolving it through the authoritative `users` / `user_identities` store.
+type ExternalIdentity struct {
+	Provider        string
+	Subject         string
+	OrgID           string
+	PreferredUserID string
+	Username        string
+	Email           string
+	DisplayName     string
+	Department      string
+}
+
+// ExternalIdentityProvider is an optional extension of SSOProvider allowing
+// ControlPlane to bind external IdP subjects to permanent internal user records,
+// reject disabled accounts before minting tokens, and issue revocable sessions.
+type ExternalIdentityProvider interface {
+	AuthenticateCallback(ctx context.Context, state, code string) (id ExternalIdentity, returnOrigin string, err error)
+	AuthenticateExternalIDToken(ctx context.Context, rawIDToken string) (id ExternalIdentity, err error)
 }
 
 // SSOProvider abstracts external browser/token SSO providers mounted on ControlPlane.
@@ -134,7 +160,11 @@ func NewOIDCProvider(cfg OIDCConfig, authn *tenant.Authenticator) *OIDCProvider 
 		cfg.ProviderName = "Enterprise SSO"
 	}
 	if cfg.DefaultOrgID == "" {
-		cfg.DefaultOrgID = "org_enterprise"
+		if strings.TrimSpace(cfg.FixedOrgID) != "" {
+			cfg.DefaultOrgID = strings.TrimSpace(cfg.FixedOrgID)
+		} else {
+			cfg.DefaultOrgID = "default"
+		}
 	}
 	if len(cfg.Scopes) == 0 {
 		cfg.Scopes = []string{"openid", "profile", "email"}
@@ -377,7 +407,7 @@ func (p *OIDCProvider) BeginAuthFlowForRequest(ctx context.Context, returnOrigin
 		RedirectURI:  redirectURI,
 		ExpiresAtMs:  time.Now().Add(10 * time.Minute).UnixMilli(),
 	}
-	state, err := p.sealStateTicket(ticket)
+	state, err := p.issueAuthState(ctx, ticket)
 	if err != nil {
 		return "", "", err
 	}
@@ -403,6 +433,44 @@ func (p *OIDCProvider) BeginAuthFlowForRequest(ctx context.Context, returnOrigin
 	return u.String(), state, nil
 }
 
+func (p *OIDCProvider) issueAuthState(ctx context.Context, st pendingAuthState) (string, error) {
+	p.dbMu.RLock()
+	db := p.db
+	pg := p.dbPostgres
+	p.dbMu.RUnlock()
+
+	if db != nil {
+		randID, err := randomBase64URL(24)
+		if err != nil {
+			return "", err
+		}
+		stateID := "st_" + randID // 35 chars, strictly [A-Za-z0-9_-]
+		nowMs := time.Now().UnixMilli()
+		if pg {
+			_, _ = db.ExecContext(ctx, `DELETE FROM oidc_auth_states WHERE expires_at_ms < $1`, nowMs)
+			if _, err := db.ExecContext(
+				ctx,
+				`INSERT INTO oidc_auth_states (state_id, code_verifier, return_origin, redirect_uri, expires_at_ms, consumed_at_ms)
+				 VALUES ($1, $2, $3, $4, $5, 0)`,
+				stateID, st.CodeVerifier, st.ReturnOrigin, st.RedirectURI, st.ExpiresAtMs,
+			); err == nil {
+				return stateID, nil
+			}
+		} else {
+			_, _ = db.ExecContext(ctx, `DELETE FROM oidc_auth_states WHERE expires_at_ms < ?`, nowMs)
+			if _, err := db.ExecContext(
+				ctx,
+				`INSERT INTO oidc_auth_states (state_id, code_verifier, return_origin, redirect_uri, expires_at_ms, consumed_at_ms)
+				 VALUES (?, ?, ?, ?, ?, 0)`,
+				stateID, st.CodeVerifier, st.ReturnOrigin, st.RedirectURI, st.ExpiresAtMs,
+			); err == nil {
+				return stateID, nil
+			}
+		}
+	}
+	return p.sealStateTicket(st)
+}
+
 func (p *OIDCProvider) sealStateTicket(st pendingAuthState) (string, error) {
 	raw, err := json.Marshal(st)
 	if err != nil {
@@ -424,8 +492,52 @@ func (p *OIDCProvider) sealStateTicket(st pendingAuthState) (string, error) {
 	return "v1." + base64.RawURLEncoding.EncodeToString(sealed), nil
 }
 
+func (p *OIDCProvider) consumeDBState(ctx context.Context, stateID string) (pendingAuthState, error) {
+	p.dbMu.RLock()
+	db := p.db
+	pg := p.dbPostgres
+	p.dbMu.RUnlock()
+	if db == nil {
+		return pendingAuthState{}, fmt.Errorf("%w: invalid or expired OIDC state", tenant.ErrUnauthorized)
+	}
+	nowMs := time.Now().UnixMilli()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return pendingAuthState{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var st pendingAuthState
+	var consumedAtMs int64
+	sel := `SELECT code_verifier, return_origin, redirect_uri, expires_at_ms, consumed_at_ms FROM oidc_auth_states WHERE state_id = ?`
+	upd := `UPDATE oidc_auth_states SET consumed_at_ms = ? WHERE state_id = ? AND consumed_at_ms = 0 AND expires_at_ms >= ?`
+	if pg {
+		sel = `SELECT code_verifier, return_origin, redirect_uri, expires_at_ms, consumed_at_ms FROM oidc_auth_states WHERE state_id = $1`
+		upd = `UPDATE oidc_auth_states SET consumed_at_ms = $1 WHERE state_id = $2 AND consumed_at_ms = 0 AND expires_at_ms >= $3`
+	}
+	err = tx.QueryRowContext(ctx, sel, stateID).Scan(&st.CodeVerifier, &st.ReturnOrigin, &st.RedirectURI, &st.ExpiresAtMs, &consumedAtMs)
+	if err != nil || consumedAtMs != 0 || nowMs > st.ExpiresAtMs {
+		return pendingAuthState{}, fmt.Errorf("%w: invalid or expired OIDC state", tenant.ErrUnauthorized)
+	}
+	res, err := tx.ExecContext(ctx, upd, nowMs, stateID, nowMs)
+	if err != nil {
+		return pendingAuthState{}, fmt.Errorf("%w: invalid or expired OIDC state", tenant.ErrUnauthorized)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return pendingAuthState{}, fmt.Errorf("%w: invalid or expired OIDC state", tenant.ErrUnauthorized)
+	}
+	if err := tx.Commit(); err != nil {
+		return pendingAuthState{}, err
+	}
+	st.Nonce = stateID
+	return st, nil
+}
+
 func (p *OIDCProvider) openAndConsumeStateTicket(ctx context.Context, rawState string) (pendingAuthState, error) {
 	trimmed := strings.TrimSpace(rawState)
+	if strings.HasPrefix(trimmed, "st_") {
+		return p.consumeDBState(ctx, trimmed)
+	}
 	if !strings.HasPrefix(trimmed, "v1.") {
 		return pendingAuthState{}, fmt.Errorf("%w: invalid or expired OIDC state", tenant.ErrUnauthorized)
 	}
@@ -507,24 +619,25 @@ type tokenEndpointResponse struct {
 	TokenType   string `json:"token_type"`
 }
 
-// HandleCallback exchanges the OAuth authorization code, verifies the OIDC ID token
-// (and/or queries `/userinfo` when needed), and mints a signed VBot session JWT.
-func (p *OIDCProvider) HandleCallback(ctx context.Context, state, code string) (tenant.Principal, string, string, error) {
+// AuthenticateCallback exchanges the OAuth authorization code, verifies the
+// OIDC ID token (and/or queries `/userinfo`), and returns the normalized
+// ExternalIdentity + returnOrigin without minting a session token yet.
+func (p *OIDCProvider) AuthenticateCallback(ctx context.Context, state, code string) (ExternalIdentity, string, error) {
 	if state == "" || code == "" {
-		return tenant.Principal{}, "", "", fmt.Errorf("%w: missing state or code", tenant.ErrUnauthorized)
+		return ExternalIdentity{}, "", fmt.Errorf("%w: missing state or code", tenant.ErrUnauthorized)
 	}
 
 	st, err := p.openAndConsumeStateTicket(ctx, state)
 	if err != nil {
-		return tenant.Principal{}, "", "", err
+		return ExternalIdentity{}, "", err
 	}
 
 	doc, err := p.ensureDiscovery(ctx)
 	if err != nil {
-		return tenant.Principal{}, "", "", err
+		return ExternalIdentity{}, "", err
 	}
 	if strings.TrimSpace(doc.TokenEndpoint) == "" {
-		return tenant.Principal{}, "", "", errors.New("oidc token_endpoint is empty")
+		return ExternalIdentity{}, "", errors.New("oidc token_endpoint is empty")
 	}
 
 	redirectURI := strings.TrimSpace(st.RedirectURI)
@@ -534,21 +647,21 @@ func (p *OIDCProvider) HandleCallback(ctx context.Context, state, code string) (
 
 	tokResp, err := p.exchangeCode(ctx, doc, code, redirectURI, st.CodeVerifier)
 	if err != nil {
-		return tenant.Principal{}, "", "", err
+		return ExternalIdentity{}, "", err
 	}
 
 	var claims map[string]any
 	if strings.TrimSpace(tokResp.IDToken) != "" {
 		claims, err = p.verifyIDTokenClaims(ctx, doc, tokResp.IDToken)
 		if err != nil {
-			return tenant.Principal{}, "", "", err
+			return ExternalIdentity{}, "", err
 		}
 		if p.needsUserinfoEnrichment(claims) && strings.TrimSpace(tokResp.AccessToken) != "" && strings.TrimSpace(doc.UserinfoEndpoint) != "" {
 			if uiClaims, uiErr := p.fetchUserInfo(ctx, doc.UserinfoEndpoint, tokResp.AccessToken); uiErr == nil {
 				idSub := firstStringClaim(claims, "sub")
 				uiSub := firstStringClaim(uiClaims, "sub")
 				if idSub != "" && uiSub != "" && idSub != uiSub {
-					return tenant.Principal{}, "", "", fmt.Errorf("%w: userinfo sub mismatch", tenant.ErrUnauthorized)
+					return ExternalIdentity{}, "", fmt.Errorf("%w: userinfo sub mismatch", tenant.ErrUnauthorized)
 				}
 				for k, v := range uiClaims {
 					if k == "iss" || k == "aud" || k == "exp" || k == "sub" {
@@ -563,17 +676,31 @@ func (p *OIDCProvider) HandleCallback(ctx context.Context, state, code string) (
 	} else if strings.TrimSpace(tokResp.AccessToken) != "" && strings.TrimSpace(doc.UserinfoEndpoint) != "" {
 		claims, err = p.fetchUserInfo(ctx, doc.UserinfoEndpoint, tokResp.AccessToken)
 		if err != nil {
-			return tenant.Principal{}, "", "", err
+			return ExternalIdentity{}, "", err
 		}
 	} else {
-		return tenant.Principal{}, "", "", fmt.Errorf("%w: missing id_token in OIDC response", tenant.ErrUnauthorized)
+		return ExternalIdentity{}, "", fmt.Errorf("%w: missing id_token in OIDC response", tenant.ErrUnauthorized)
 	}
 
-	prin, vcoderJWT, err := p.mintPrincipalAndToken(claims)
+	id, err := p.extractExternalIdentity(claims)
+	if err != nil {
+		return ExternalIdentity{}, "", err
+	}
+	return id, st.ReturnOrigin, nil
+}
+
+// HandleCallback exchanges the OAuth authorization code, verifies the OIDC ID token
+// (and/or queries `/userinfo` when needed), and mints a signed VBot session JWT.
+func (p *OIDCProvider) HandleCallback(ctx context.Context, state, code string) (tenant.Principal, string, string, error) {
+	id, returnOrigin, err := p.AuthenticateCallback(ctx, state, code)
 	if err != nil {
 		return tenant.Principal{}, "", "", err
 	}
-	return prin, vcoderJWT, st.ReturnOrigin, nil
+	prin, vcoderJWT, err := p.mintPrincipalFromIdentity(id)
+	if err != nil {
+		return tenant.Principal{}, "", "", err
+	}
+	return prin, vcoderJWT, returnOrigin, nil
 }
 
 func (p *OIDCProvider) exchangeCode(ctx context.Context, doc oidcDiscoveryDoc, code, redirectURI, codeVerifier string) (tokenEndpointResponse, error) {
@@ -649,32 +776,64 @@ func looksLikeClientAuthError(rawBody string) bool {
 }
 
 func (p *OIDCProvider) doTokenExchangeRequest(ctx context.Context, tokenEndpoint, code, redirectURI, codeVerifier, authStyle string) (tokenEndpointResponse, int, string, error) {
-	form := url.Values{}
-	form.Set("grant_type", "authorization_code")
-	form.Set("code", code)
-	if redirectURI != "" {
-		form.Set("redirect_uri", redirectURI)
-	}
-	if codeVerifier != "" {
-		form.Set("code_verifier", codeVerifier)
-	}
-	switch authStyle {
-	case "basic":
-		// Per RFC 6749 §2.3.1, send credentials via HTTP Basic header and do not duplicate client_secret in body.
-	case "post":
-		form.Set("client_id", p.cfg.ClientID)
-		if p.cfg.ClientSecret != "" {
-			form.Set("client_secret", p.cfg.ClientSecret)
+	var bodyReader io.Reader
+	contentType := "application/x-www-form-urlencoded"
+	if strings.EqualFold(strings.TrimSpace(p.cfg.TokenBodyFormat), "json") {
+		payload := map[string]string{
+			"grant_type": "authorization_code",
+			"code":       code,
 		}
-	default:
-		form.Set("client_id", p.cfg.ClientID)
+		if redirectURI != "" {
+			payload["redirect_uri"] = redirectURI
+		}
+		if codeVerifier != "" {
+			payload["code_verifier"] = codeVerifier
+		}
+		switch authStyle {
+		case "basic":
+		case "post":
+			payload["client_id"] = p.cfg.ClientID
+			if p.cfg.ClientSecret != "" {
+				payload["client_secret"] = p.cfg.ClientSecret
+			}
+		default:
+			payload["client_id"] = p.cfg.ClientID
+		}
+		rawJSON, err := json.Marshal(payload)
+		if err != nil {
+			return tokenEndpointResponse{}, 0, "", err
+		}
+		bodyReader = strings.NewReader(string(rawJSON))
+		contentType = "application/json"
+	} else {
+		form := url.Values{}
+		form.Set("grant_type", "authorization_code")
+		form.Set("code", code)
+		if redirectURI != "" {
+			form.Set("redirect_uri", redirectURI)
+		}
+		if codeVerifier != "" {
+			form.Set("code_verifier", codeVerifier)
+		}
+		switch authStyle {
+		case "basic":
+			// Per RFC 6749 §2.3.1, send credentials via HTTP Basic header and do not duplicate client_secret in body.
+		case "post":
+			form.Set("client_id", p.cfg.ClientID)
+			if p.cfg.ClientSecret != "" {
+				form.Set("client_secret", p.cfg.ClientSecret)
+			}
+		default:
+			form.Set("client_id", p.cfg.ClientID)
+		}
+		bodyReader = strings.NewReader(form.Encode())
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenEndpoint, strings.NewReader(form.Encode()))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenEndpoint, bodyReader)
 	if err != nil {
 		return tokenEndpointResponse{}, 0, "", err
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("Accept", "application/json")
 	if authStyle == "basic" {
 		req.SetBasicAuth(p.cfg.ClientID, p.cfg.ClientSecret)
@@ -695,17 +854,53 @@ func (p *OIDCProvider) doTokenExchangeRequest(ctx context.Context, tokenEndpoint
 		return tokenEndpointResponse{}, resp.StatusCode, rawBody, fmt.Errorf("%w: token endpoint returned %d", tenant.ErrUnauthorized, resp.StatusCode)
 	}
 
-	var tokResp tokenEndpointResponse
-	if err := json.Unmarshal(bodyBytes, &tokResp); err != nil || (tokResp.IDToken == "" && tokResp.AccessToken == "") {
-		if vals, qErr := url.ParseQuery(rawBody); qErr == nil && (vals.Get("access_token") != "" || vals.Get("id_token") != "") {
-			tokResp.AccessToken = vals.Get("access_token")
-			tokResp.IDToken = vals.Get("id_token")
-			tokResp.TokenType = vals.Get("token_type")
-		} else if err != nil {
-			return tokenEndpointResponse{}, resp.StatusCode, rawBody, fmt.Errorf("%w: malformed OIDC token response", tenant.ErrUnauthorized)
-		}
+	tokResp, parsed := parseTokenEndpointBody(bodyBytes, rawBody)
+	if !parsed {
+		return tokenEndpointResponse{}, resp.StatusCode, rawBody, fmt.Errorf("%w: malformed OIDC token response", tenant.ErrUnauthorized)
 	}
 	return tokResp, resp.StatusCode, rawBody, nil
+}
+
+// parseTokenEndpointBody parses standard RFC 6749 JSON, form-encoded responses,
+// and enterprise envelope wrappers (`{"code":0,"data":{"access_token":...}}` or camelCase).
+func parseTokenEndpointBody(bodyBytes []byte, rawBody string) (tokenEndpointResponse, bool) {
+	var tokResp tokenEndpointResponse
+	jsonErr := json.Unmarshal(bodyBytes, &tokResp)
+	if jsonErr == nil && (tokResp.IDToken != "" || tokResp.AccessToken != "") {
+		return tokResp, true
+	}
+	// Try nested enterprise JSON envelope (`data` / `result`) or camelCase keys.
+	var rawMap map[string]any
+	if err := json.Unmarshal(bodyBytes, &rawMap); err == nil && rawMap != nil {
+		extractFrom := func(m map[string]any) (tokenEndpointResponse, bool) {
+			out := tokenEndpointResponse{
+				AccessToken: firstStringClaim(m, "access_token", "accessToken", "token"),
+				IDToken:     firstStringClaim(m, "id_token", "idToken"),
+				TokenType:   firstStringClaim(m, "token_type", "tokenType"),
+			}
+			return out, out.AccessToken != "" || out.IDToken != ""
+		}
+		if out, ok := extractFrom(rawMap); ok {
+			return out, true
+		}
+		for _, wrapper := range []string{"data", "result"} {
+			if sub, ok := rawMap[wrapper].(map[string]any); ok {
+				if out, found := extractFrom(sub); found {
+					return out, true
+				}
+			}
+		}
+		if jsonErr == nil {
+			return tokResp, true
+		}
+	}
+	if vals, qErr := url.ParseQuery(rawBody); qErr == nil && (vals.Get("access_token") != "" || vals.Get("id_token") != "") {
+		tokResp.AccessToken = vals.Get("access_token")
+		tokResp.IDToken = vals.Get("id_token")
+		tokResp.TokenType = vals.Get("token_type")
+		return tokResp, true
+	}
+	return tokenEndpointResponse{}, false
 }
 
 func (p *OIDCProvider) needsUserinfoEnrichment(claims map[string]any) bool {
@@ -713,6 +908,9 @@ func (p *OIDCProvider) needsUserinfoEnrichment(claims map[string]any) bool {
 		return true
 	}
 	if p.cfg.OrgClaim != "" && firstStringClaim(claims, p.cfg.OrgClaim) == "" {
+		return true
+	}
+	if p.cfg.DeptClaim != "" && firstStringClaim(claims, p.cfg.DeptClaim) == "" {
 		return true
 	}
 	if firstStringClaim(claims, "preferred_username", "email") == "" {
@@ -745,5 +943,24 @@ func (p *OIDCProvider) fetchUserInfo(ctx context.Context, userinfoURL, accessTok
 	if err := dec.Decode(&claims); err != nil {
 		return nil, fmt.Errorf("%w: invalid userinfo response", tenant.ErrUnauthorized)
 	}
-	return claims, nil
+	return unwrapEnterpriseClaims(claims), nil
+}
+
+// unwrapEnterpriseClaims promotes fields from a common enterprise API wrapper
+// (`{"code":0,"data":{...}}` or `{"result":{...}}`) while keeping original keys
+// intact so dotted paths like `data.empNo` continue to work.
+func unwrapEnterpriseClaims(claims map[string]any) map[string]any {
+	if claims == nil {
+		return nil
+	}
+	for _, key := range []string{"data", "result", "user"} {
+		if sub, ok := claims[key].(map[string]any); ok {
+			for k, v := range sub {
+				if _, exists := claims[k]; !exists {
+					claims[k] = v
+				}
+			}
+		}
+	}
+	return claims
 }

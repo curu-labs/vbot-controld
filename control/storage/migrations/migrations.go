@@ -74,6 +74,14 @@ func (m migration) clusterState() error {
 	return err
 }
 
+//go:embed 010_enterprise_identity.sql
+var enterpriseIdentity string
+
+func (m migration) enterpriseIdentity() error {
+	_, err := m.Exec(enterpriseIdentity)
+	return err
+}
+
 type migration struct {
 	*sql.Tx
 	postgres bool
@@ -106,7 +114,7 @@ func Apply(db *sql.DB, postgres bool) error {
 		return err
 	}
 	m := migration{tx, postgres}
-	steps := []func() error{m.baseline, m.importLegacy, m.permissions, m.tasks, m.usage, m.jobs, m.tokenLimits, m.poll, m.clusterState}
+	steps := []func() error{m.baseline, m.importLegacy, m.permissions, m.tasks, m.usage, m.jobs, m.tokenLimits, m.poll, m.clusterState, m.enterpriseIdentity}
 	if current > len(steps) {
 		return fmt.Errorf("database schema v%d is newer than supported v%d", current, len(steps))
 	}
