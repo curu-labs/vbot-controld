@@ -61,6 +61,10 @@ type LocalAccount struct {
 type AdminUserSummary struct {
 	OrgID            string `json:"org_id"`
 	UserID           string `json:"user_id"`
+	DisplayName      string `json:"display_name,omitempty"`
+	Email            string `json:"email,omitempty"`
+	Department       string `json:"department,omitempty"`
+	AuthSource       string `json:"auth_source,omitempty"`
 	BotCount         int    `json:"bot_count"`
 	SessionCount     int    `json:"session_count"`
 	Disabled         bool   `json:"disabled"`
@@ -68,6 +72,7 @@ type AdminUserSummary struct {
 	HasBYOK          bool   `json:"has_byok"`
 	HasLocalPassword bool   `json:"has_local_password,omitempty"`
 	DefaultModel     string `json:"default_model,omitempty"`
+	LastLoginAtMs    int64  `json:"last_login_at_ms,omitempty"`
 	UpdatedAtMs      int64  `json:"updated_at_ms"`
 }
 
@@ -372,6 +377,13 @@ func (s *Store) SetLocalPasswordAdmin(ctx context.Context, orgID, userID, newPas
 
 func (s *Store) IsUserDisabled(ctx context.Context, caller tenant.Principal) bool {
 	var dis int
+	if err := s.db.QueryRowContext(
+		ctx,
+		s.rebind(`SELECT disabled FROM users WHERE org_id = ? AND user_id = ?`),
+		caller.OrgID, caller.UserID,
+	).Scan(&dis); err == nil {
+		return dis != 0
+	}
 	err := s.db.QueryRowContext(
 		ctx,
 		s.rebind(`SELECT disabled FROM user_admin_controls WHERE org_id = ? AND user_id = ?`),
@@ -382,6 +394,13 @@ func (s *Store) IsUserDisabled(ctx context.Context, caller tenant.Principal) boo
 
 func (s *Store) IsUserAdmin(ctx context.Context, caller tenant.Principal) bool {
 	var adm int
+	if err := s.db.QueryRowContext(
+		ctx,
+		s.rebind(`SELECT is_admin FROM users WHERE org_id = ? AND user_id = ?`),
+		caller.OrgID, caller.UserID,
+	).Scan(&adm); err == nil {
+		return adm != 0
+	}
 	err := s.db.QueryRowContext(
 		ctx,
 		s.rebind(`SELECT is_admin FROM user_admin_controls WHERE org_id = ? AND user_id = ?`),
@@ -392,11 +411,17 @@ func (s *Store) IsUserAdmin(ctx context.Context, caller tenant.Principal) bool {
 
 func (s *Store) SetUserAdminControl(ctx context.Context, orgID, userID string, disabled, isAdmin *bool) error {
 	var curDis, curAdm int
-	_ = s.db.QueryRowContext(
+	if err := s.db.QueryRowContext(
 		ctx,
-		s.rebind(`SELECT disabled, is_admin FROM user_admin_controls WHERE org_id = ? AND user_id = ?`),
+		s.rebind(`SELECT disabled, is_admin FROM users WHERE org_id = ? AND user_id = ?`),
 		orgID, userID,
-	).Scan(&curDis, &curAdm)
+	).Scan(&curDis, &curAdm); err != nil {
+		_ = s.db.QueryRowContext(
+			ctx,
+			s.rebind(`SELECT disabled, is_admin FROM user_admin_controls WHERE org_id = ? AND user_id = ?`),
+			orgID, userID,
+		).Scan(&curDis, &curAdm)
+	}
 	if disabled != nil {
 		if *disabled {
 			curDis = 1
@@ -411,7 +436,8 @@ func (s *Store) SetUserAdminControl(ctx context.Context, orgID, userID string, d
 			curAdm = 0
 		}
 	}
-	_, err := s.db.ExecContext(
+	nowMs := time.Now().UnixMilli()
+	if _, err := s.db.ExecContext(
 		ctx,
 		s.rebind(`INSERT INTO user_admin_controls (org_id, user_id, disabled, is_admin, updated_at_ms)
 			VALUES (?, ?, ?, ?, ?)
@@ -419,25 +445,51 @@ func (s *Store) SetUserAdminControl(ctx context.Context, orgID, userID string, d
 				disabled = EXCLUDED.disabled,
 				is_admin = EXCLUDED.is_admin,
 				updated_at_ms = EXCLUDED.updated_at_ms`),
-		orgID, userID, curDis, curAdm, time.Now().UnixMilli(),
-	)
-	return err
+		orgID, userID, curDis, curAdm, nowMs,
+	); err != nil {
+		return err
+	}
+	if err := s.upsertUserControlSync(ctx, orgID, userID, curDis != 0, curAdm != 0, ""); err != nil {
+		return err
+	}
+	if disabled != nil && *disabled {
+		_, _ = s.RevokeUserSessions(ctx, orgID, userID)
+	}
+	return nil
 }
 
 func (s *Store) ListTenantUsersAdmin(ctx context.Context) ([]AdminUserSummary, error) {
-	rows, err := s.db.QueryContext(
-		ctx,
-		s.rebind(`SELECT u.org_id, u.user_id,
+	return s.ListUsersForOrgAdmin(ctx, "")
+}
+
+// ListUsersForOrgAdmin lists users from the authoritative `users` directory
+// (merged with any legacy rows), strictly scoped to `orgID` when non-empty.
+func (s *Store) ListUsersForOrgAdmin(ctx context.Context, orgID string) ([]AdminUserSummary, error) {
+	orgFilter := strings.TrimSpace(orgID)
+	whereClause := ""
+	var args []any
+	if orgFilter != "" {
+		whereClause = "WHERE u.org_id = ?"
+		args = append(args, orgFilter)
+	}
+	query := `SELECT u.org_id, u.user_id,
+			COALESCE(usr.display_name, ''),
+			COALESCE(usr.email, ''),
+			COALESCE(usr.department, ''),
+			COALESCE(usr.auth_source, ''),
 			COALESCE((SELECT COUNT(*) FROM bots b WHERE b.org_id = u.org_id AND b.user_id = u.user_id), 0) AS bot_count,
 			COALESCE((SELECT COUNT(*) FROM agent_sessions se WHERE se.org_id = u.org_id AND se.user_id = u.user_id), 0) AS session_count,
-			COALESCE(ac.disabled, 0),
-			COALESCE(ac.is_admin, 0),
+			COALESCE(usr.disabled, ac.disabled, 0),
+			COALESCE(usr.is_admin, ac.is_admin, 0),
 			CASE WHEN lc.api_key_cipher IS NOT NULL AND lc.api_key_cipher <> '' AND lc.enabled <> 0 THEN 1 ELSE 0 END,
 			CASE WHEN la.pass_hash IS NOT NULL AND la.pass_hash <> '' THEN 1 ELSE 0 END,
 			COALESCE(lc.default_model, ''),
+			COALESCE(usr.last_login_at_ms, 0),
 			GREATEST_TS
 		FROM (
 			SELECT org_id, user_id, MAX(updated_at_ms) AS GREATEST_TS FROM (
+				SELECT org_id, user_id, updated_at_ms FROM users
+				UNION ALL
 				SELECT org_id, user_id, updated_at_ms FROM bots
 				UNION ALL
 				SELECT org_id, user_id, updated_at_ms FROM agent_sessions
@@ -449,11 +501,14 @@ func (s *Store) ListTenantUsersAdmin(ctx context.Context) ([]AdminUserSummary, e
 				SELECT org_id, username AS user_id, updated_at_ms FROM local_accounts
 			) combined GROUP BY org_id, user_id
 		) u
+		LEFT JOIN users usr ON usr.org_id = u.org_id AND usr.user_id = u.user_id
 		LEFT JOIN user_admin_controls ac ON ac.org_id = u.org_id AND ac.user_id = u.user_id
 		LEFT JOIN user_llm_configs lc ON lc.org_id = u.org_id AND lc.user_id = u.user_id
 		LEFT JOIN local_accounts la ON la.org_id = u.org_id AND la.username_lower = LOWER(u.user_id)
-		ORDER BY u.GREATEST_TS DESC`),
-	)
+		` + whereClause + `
+		ORDER BY u.GREATEST_TS DESC`
+
+	rows, err := s.db.QueryContext(ctx, s.rebind(query), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -464,8 +519,9 @@ func (s *Store) ListTenantUsersAdmin(ctx context.Context) ([]AdminUserSummary, e
 		var item AdminUserSummary
 		var disInt, admInt, byokInt, localPassInt int
 		if err := rows.Scan(
-			&item.OrgID, &item.UserID, &item.BotCount, &item.SessionCount,
-			&disInt, &admInt, &byokInt, &localPassInt, &item.DefaultModel, &item.UpdatedAtMs,
+			&item.OrgID, &item.UserID, &item.DisplayName, &item.Email, &item.Department, &item.AuthSource,
+			&item.BotCount, &item.SessionCount,
+			&disInt, &admInt, &byokInt, &localPassInt, &item.DefaultModel, &item.LastLoginAtMs, &item.UpdatedAtMs,
 		); err != nil {
 			return nil, err
 		}
@@ -489,6 +545,9 @@ func (s *Store) DeleteTenantUserData(ctx context.Context, orgID, userID string) 
 		`DELETE FROM app_connections WHERE org_id = ? AND user_id = ?`,
 		`DELETE FROM user_llm_configs WHERE org_id = ? AND user_id = ?`,
 		`DELETE FROM user_admin_controls WHERE org_id = ? AND user_id = ?`,
+		`DELETE FROM user_identities WHERE org_id = ? AND user_id = ?`,
+		`DELETE FROM auth_sessions WHERE org_id = ? AND user_id = ?`,
+		`DELETE FROM users WHERE org_id = ? AND user_id = ?`,
 		`DELETE FROM cursor_sessions WHERE org_id = ? AND user_id = ?`,
 		`DELETE FROM cursor_pending_logins WHERE org_id = ? AND user_id = ?`,
 		`DELETE FROM oauth_state_tickets WHERE org_id = ? AND user_id = ?`,

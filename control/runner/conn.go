@@ -234,6 +234,14 @@ func (h *Hub) authenticate(r *http.Request, reg *protocol.RunnerRegisterParams) 
 		if !deviceAllows(p.RunnerID, *reg) {
 			return fmt.Errorf("runner_id mismatch with device token")
 		}
+		h.mu.Lock()
+		guard := h.principalGuard
+		h.mu.Unlock()
+		if guard != nil && p.RunnerID == "" {
+			if err := guard(r.Context(), p); err != nil {
+				return err
+			}
+		}
 		reg.OrgID, reg.OwnerUserID = p.OrgID, p.UserID
 	case h.staticToken != "":
 		if reg.AuthToken != h.staticToken {

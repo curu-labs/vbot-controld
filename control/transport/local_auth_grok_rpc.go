@@ -15,10 +15,13 @@ import (
 )
 
 func (cp *ControlPlane) defaultLocalOrg() string {
+	if org := strings.TrimSpace(cp.SingleOrgID); org != "" {
+		return org
+	}
 	if org := strings.TrimSpace(cp.DefaultLocalOrg); org != "" {
 		return org
 	}
-	return "local"
+	return "default"
 }
 
 // BootstrapAdminFromEnv ensures `ADMIN_USERNAME` + `ADMIN_PASSWORD` creates or updates the initial local admin (`VBOT-9`).
@@ -53,7 +56,9 @@ func (cp *ControlPlane) serveLocalLoginHTTP(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	org := strings.TrimSpace(req.OrgID)
-	if org == "" {
+	if fixed := strings.TrimSpace(cp.SingleOrgID); fixed != "" {
+		org = fixed
+	} else if org == "" {
 		org = cp.defaultLocalOrg()
 	}
 	acc, err := local.AuthenticateLocalAccount(r.Context(), org, req.Username, req.Password)
@@ -62,23 +67,26 @@ func (cp *ControlPlane) serveLocalLoginHTTP(w http.ResponseWriter, r *http.Reque
 		writeHTTPErrorJSON(w, http.StatusUnauthorized, localauth.ErrLocalAuthFailed.Error())
 		return
 	}
+	_ = local.TouchLocalLogin(r.Context(), acc.OrgID, acc.Username, acc.IsAdmin)
 	prin := tenant.Principal{
 		OrgID:       acc.OrgID,
 		UserID:      acc.Username,
 		DisplayName: acc.Username,
 	}
 	isAdmin := acc.IsAdmin || cp.isAdminPrincipal(r.Context(), prin)
-	token, serr := cp.Authn.SignToken(prin)
+	token, refreshTok, expiresAt, serr := cp.mintSessionTokens(r.Context(), prin, "local", r.UserAgent())
 	if serr != nil {
 		writeHTTPErrorJSON(w, http.StatusInternalServerError, "签发登录凭证失败")
 		return
 	}
 	writeJSON(w, map[string]any{
-		"token":    token,
-		"org_id":   prin.OrgID,
-		"user_id":  prin.UserID,
-		"username": acc.Username,
-		"is_admin": isAdmin,
+		"token":         token,
+		"refresh_token": refreshTok,
+		"expires_at":    expiresAt.Unix(),
+		"org_id":        prin.OrgID,
+		"user_id":       prin.UserID,
+		"username":      acc.Username,
+		"is_admin":      isAdmin,
 	})
 }
 
@@ -126,9 +134,11 @@ func (cp *ControlPlane) serveAdminUsersHTTP(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	org := strings.TrimSpace(req.OrgID)
-	if org == "" {
-		org = caller.OrgID
+	if org != "" && org != caller.OrgID {
+		writeHTTPErrorJSON(w, http.StatusForbidden, "不允许跨组织创建账号")
+		return
 	}
+	org = caller.OrgID
 	if org == "" {
 		org = cp.defaultLocalOrg()
 	}
