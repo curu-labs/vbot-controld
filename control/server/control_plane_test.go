@@ -22,8 +22,8 @@ import (
 	"github.com/curu-labs/vbot-controld/control/office"
 	"github.com/curu-labs/vbot-controld/control/sso"
 	sessionsqlite "github.com/curu-labs/vbot-controld/control/storage/sqlite"
-	sandboxprovider "github.com/curu-labs/vbot-controld/sandbox-provider"
-	"github.com/curu-labs/vbot-controld/sandbox-provider/local"
+	providermodel "github.com/curu-labs/vbot-controld/sandbox-provider/model"
+	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
 )
 
 type noopProvider struct{}
@@ -212,8 +212,8 @@ func TestControlPlaneSSOLoginAndDynamicSandboxVMProvisioning(t *testing.T) {
 	cp := NewAuthenticatedControlPlane(store, hub, eng, authn)
 	cp.DevSSO = true
 
-	localDrv := local.NewDriver("", t.TempDir())
-	cp.Sandboxes = sandboxprovider.NewManager(localDrv, authn, hub, sandboxprovider.ManagerConfig{
+	memDrv := inMemorySandboxDriver{baseDir: t.TempDir()}
+	cp.Sandboxes = providersvc.NewManager(memDrv, authn, hub, providersvc.ManagerConfig{
 		ControlPlaneWSURL:   "ws://127.0.0.1:8787/ws/runner",
 		MaxSandboxesPerUser: 2,
 		IdleTTL:             15 * time.Minute,
@@ -284,7 +284,7 @@ func TestControlPlaneSSOLoginAndDynamicSandboxVMProvisioning(t *testing.T) {
 	// 5. Verify `sandbox.list` & `sandbox.release`
 	sbListResp := callRPC(t, h, ssoJWT, "sandbox.list", map[string]any{})
 	var sbListed struct {
-		Sandboxes []sandboxprovider.SandboxInstance `json:"sandboxes"`
+		Sandboxes []providermodel.SandboxInstance `json:"sandboxes"`
 	}
 	_ = json.Unmarshal(sbListResp.Result, &sbListed)
 	if len(sbListed.Sandboxes) != 1 || sbListed.Sandboxes[0].SandboxID != sessMeta.RunnerID {
@@ -320,11 +320,11 @@ func TestControlPlaneDeviceTokenRejectionOriginAllowlistAndVMOwnership(t *testin
 	cp := NewAuthenticatedControlPlane(store, hub, eng, authn)
 	cp.DevSSO = true
 	cp.AllowedOrigins = []string{"https://bot.example.com"}
-	cp.Sandboxes = sandboxprovider.NewManager(
-		local.NewDriver("", t.TempDir()),
+	cp.Sandboxes = providersvc.NewManager(
+		inMemorySandboxDriver{baseDir: t.TempDir()},
 		authn,
 		hub,
-		sandboxprovider.ManagerConfig{
+		providersvc.ManagerConfig{
 			ControlPlaneWSURL:   "ws://127.0.0.1:8787/ws/runner",
 			MaxSandboxesPerUser: 2,
 			IdleTTL:             15 * time.Minute,
@@ -405,11 +405,11 @@ func TestCrossPodAndRestartSandboxOwnershipAuthorization(t *testing.T) {
 		})
 		eng := office.MustNewEngine(sharedStore, hub, noopProvider{}, loop.Config{})
 		cp := NewAuthenticatedControlPlane(sharedStore, hub, eng, authn)
-		cp.Sandboxes = sandboxprovider.NewManager(
-			local.NewDriver("", t.TempDir()),
+		cp.Sandboxes = providersvc.NewManager(
+			inMemorySandboxDriver{baseDir: t.TempDir()},
 			authn,
 			hub,
-			sandboxprovider.ManagerConfig{
+			providersvc.ManagerConfig{
 				ControlPlaneWSURL:   "ws://127.0.0.1:8787/ws/runner",
 				MaxSandboxesPerUser: 2,
 				IdleTTL:             15 * time.Minute,
@@ -427,7 +427,7 @@ func TestCrossPodAndRestartSandboxOwnershipAuthorization(t *testing.T) {
 	if provResp.Error != nil {
 		t.Fatalf("podA sandbox.provision failed: %+v", provResp.Error)
 	}
-	var inst sandboxprovider.SandboxInstance
+	var inst providermodel.SandboxInstance
 	_ = json.Unmarshal(provResp.Result, &inst)
 
 	// 2. Alice accesses her VM on Pod B (`session.create` + `sandbox.list`) -> MUST SUCCEED via shared SQL!
@@ -437,7 +437,7 @@ func TestCrossPodAndRestartSandboxOwnershipAuthorization(t *testing.T) {
 	}
 	podBList := callRPC(t, podB, aliceTok, "sandbox.list", map[string]any{})
 	var listed struct {
-		Sandboxes []sandboxprovider.SandboxInstance `json:"sandboxes"`
+		Sandboxes []providermodel.SandboxInstance `json:"sandboxes"`
 	}
 	_ = json.Unmarshal(podBList.Result, &listed)
 	if len(listed.Sandboxes) != 1 || listed.Sandboxes[0].SandboxID != inst.SandboxID {

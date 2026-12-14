@@ -57,7 +57,7 @@
 | 目录 | 职责边界 | 禁止事项 |
 | :--- | :--- | :--- |
 | [`cmd/controld`](../cmd/controld/main.go) | 无状态办公协同控制面入口：装配 OIDC/JWT、Vault、SQLite/PG、Redis Streams、声明式 `vbot-hub/mcp` 同步、沙箱池驱动与飞书/Coder 桥接 | 禁止在 `ControlPlane` 上导出明文主密钥字段；禁止托管前端静态网页 |
-| [`cmd/provisionerd`](../cmd/provisionerd/main.go) | 持久 Office Machine 容器供给守护入口：解析参数并启动 `sandbox-provider/docker` HTTP 服务 | 控制面仅通过公开供给 API 调用，不直接耦合底层 `docker.sock` |
+| [`cmd/provisionerd`](../cmd/provisionerd/main.go) | K8s 部署的沙箱供给守护入口：强制校验 `PROVISIONER_TOKEN`，通过 `-driver=k8s\|docker` 装配双渠道 `sandbox-provider/api/http.Server` | 控制面通过 `sandbox-provider/api/http/client`（纯 `net/http`，零 Gin 依赖）调用，不直接耦合底层容器运行时 |
 | [`cmd/sandboxd`](../cmd/sandboxd/main.go) | 云端 Office Machine 沙箱内环境服务入口：承载沙箱容器内本地应用与远程桌面回环 API（调用 `sandbox` 包） | 本地桌面端不打包该守护，仅随云端 Machine 镜像按需启动 |
 | [`control/server`](../control/server/) | 按业务域拆分的 JSON-RPC 与 HTTP 处理器（`bot_rpc`、`delegation_rpc`、`feishu_rpc`、`takeover_browser_rpc`、`skills_rpc`、`market_share_rpc`、`app_oauth_rpc`、`workspace_files_rpc`、`llm_admin_rpc`） | 禁止跨请求单机内存锁；禁止在工具列表准备阶段解密 Vault |
 | [`control/bot`](../control/bot/)、[`delegate`](../control/delegate/)、[`office`](../control/office/)、[`channel`](../control/channel/)、[`gitforge`](../control/gitforge/)、[`takeover`](../control/takeover/)、[`storage`](../control/storage/) | Bot 与用户管理核心领域包：岗位/记忆/技能/调度/市场、防环委派、办公提示词、飞书渠道、GitForge PR 评审、桌面接管租约与 SQL/Redis 持久化 | 禁止反向依赖 `control/server` |
@@ -65,7 +65,7 @@
 | [`control/sso`](../control/sso/) | 企业 OIDC 登录（授权码 + PKCE、跨 Pod 无状态 state、外部 ID Token 校验），签发 agent-core `tenant` JWT | 禁止在 state 中存放明文令牌；跨 Pod 部署必须共享 `StateSecret`（默认取 JWT secret） |
 | [`control/vcodercloud`](../control/vcodercloud/) | K8s Coder `/api/v2` 客户端与 `vcoder-cloud` 远端 SWE 任务派发桥接 | 仅使用用户授权凭据查询/唤醒既有常驻 Workspace，禁止擅自创建或销毁用户环境 |
 | [`sandbox`](../sandbox/) | Bot 和用户沙箱环境内服务（`package sandbox`）：每 Bot 独立 Xvnc + XFCE 桌面生命周期管理、CDP 可访问性树浏览器控制与 URL 安全边界校验 | 严禁反向依赖 `control/*` 或 `sandbox-provider/*` |
-| [`sandbox-provider`](../sandbox-provider/) + [`docker`](../sandbox-provider/docker/) / [`kubernetes`](../sandbox-provider/kubernetes/) / [`local`](../sandbox-provider/local/) | 沙箱环境供应商：通用沙箱规格/驱动契约、多租户配额与休眠唤醒管理器（`package sandboxprovider`），以及宿主机 Docker 供给服务端与 HTTP 客户端（`docker`）、K8s Pod/PVC 驱动（`kubernetes`）、本地进程驱动（`local`） | 严禁反向依赖 `control/*` 或 `sandbox/*` |
+| [`sandbox-provider/model`](../sandbox-provider/model/) + [`service`](../sandbox-provider/service/) / [`api/http`](../sandbox-provider/api/http/) / [`db`](../sandbox-provider/db/) / [`kubernetes`](../sandbox-provider/kubernetes/) / [`docker`](../sandbox-provider/docker/) | 沙箱环境供应商：共享领域模型与契约（`model`）、多租户生命周期编排服务（`service`）、按 Gin 标准分层的 HTTP 接口层（`api/http/{handler,middleware,response,client}`，同级预留 `api/rpc`）、基于 GORM `AutoMigrate` + `Migrator` 双方言（PostgreSQL / SQLite）声明式字段演进存储（`db`），以及 `client-go` K8s Pod/PVC 驱动（`kubernetes`）和远端多节点 Docker TCP `IP:Port` 驱动（`docker`） | 严禁反向依赖 `control/*` 或 `sandbox/*` |
 | [`e2e/`](../e2e/e2e_test.go) | 控制面与真实 `vcoder-runner` 二进制的端到端集成测试（需 `VCODER_RUNNER_BIN`；CI 按 agent-core 版本编译 Runner 后始终运行） | 禁止依赖公网外部服务 |
 
 ---
@@ -162,7 +162,6 @@ mkdir -p data
   -addr 127.0.0.1:8787 \
   -db ./data/controld.sqlite \
   -hub-dir ../vbot-hub \
-  -sandbox-driver local \
   -dev-sso
 ```
 

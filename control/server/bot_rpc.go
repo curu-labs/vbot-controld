@@ -12,7 +12,8 @@ import (
 	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/office"
-	sandboxprovider "github.com/curu-labs/vbot-controld/sandbox-provider"
+	providermodel "github.com/curu-labs/vbot-controld/sandbox-provider/model"
+	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
 )
 
 type PendingInboxItem struct {
@@ -845,8 +846,8 @@ func (cp *ControlPlane) handleBotRPC(ctx context.Context, caller tenant.Principa
 		return map[string]any{"items": items}, nil, true
 
 	case "machine.status":
-		machineID := sandboxprovider.UserMachineID(caller)
-		var machine *sandboxprovider.SandboxInstance
+		machineID := providersvc.UserMachineID(caller)
+		var machine *providermodel.SandboxInstance
 		if cp.Sandboxes != nil {
 			for _, inst := range cp.Sandboxes.ListForUser(caller) {
 				if inst.SandboxID == machineID || inst.Persistent {

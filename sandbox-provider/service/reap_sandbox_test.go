@@ -1,4 +1,4 @@
-package sandboxprovider_test
+package service_test
 
 import (
 	"context"
@@ -9,8 +9,9 @@ import (
 	"time"
 
 	"github.com/curu-labs/agent-core/tenant"
-	sandboxprovider "github.com/curu-labs/vbot-controld/sandbox-provider"
-	"github.com/curu-labs/vbot-controld/sandbox-provider/local"
+	providerdb "github.com/curu-labs/vbot-controld/sandbox-provider/db"
+	"github.com/curu-labs/vbot-controld/sandbox-provider/model"
+	"github.com/curu-labs/vbot-controld/sandbox-provider/service"
 	_ "modernc.org/sqlite"
 )
 
@@ -22,11 +23,15 @@ func TestPersistentUserMachine_HibernateWakeAndActivityExemption(t *testing.T) {
 	defer db.Close()
 
 	baseDir := t.TempDir()
-	driver := local.NewDriver("", baseDir)
-	mgr := sandboxprovider.NewManager(driver, tenant.NewAuthenticator("secret"), nil, sandboxprovider.ManagerConfig{
+	driver := newMemWorkspaceDriver(baseDir)
+	mgr := service.NewManager(driver, tenant.NewAuthenticator("secret"), nil, service.ManagerConfig{
 		IdleTTL: 5 * time.Minute,
 	})
-	mgr.AttachSQLStore(db, false)
+	st, err := providerdb.NewSQLMetadataStore(db, false)
+	if err != nil {
+		t.Fatalf("NewSQLMetadataStore: %v", err)
+	}
+	mgr.AttachMetadataStore(st)
 
 	alice := tenant.Principal{OrgID: "org_acme", UserID: "alice"}
 
@@ -35,7 +40,7 @@ func TestPersistentUserMachine_HibernateWakeAndActivityExemption(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnsureUserMachine: %v", err)
 	}
-	if !m1.Persistent || m1.Status != sandboxprovider.StatusReady {
+	if !m1.Persistent || m1.Status != model.StatusReady {
 		t.Fatalf("expected ready persistent machine, got %+v", m1)
 	}
 
@@ -45,7 +50,13 @@ func TestPersistentUserMachine_HibernateWakeAndActivityExemption(t *testing.T) {
 		t.Fatalf("write marker: %v", err)
 	}
 
-	// 2. When ActivityGuard reports active `process_exit` wakeup, ReapExpired MUST NOT hibernate
+	// 2. When ActivityGuard or desktop `View` reports active usage, ReapExpired MUST NOT hibernate
+	releaseView := mgr.View(m1.SandboxID)
+	if reaped := mgr.ReapExpired(context.Background(), time.Now().Add(10*time.Minute)); reaped != 0 {
+		t.Fatalf("expected 0 hibernated while viewer is attached, got %d", reaped)
+	}
+	releaseView()
+
 	exempt := true
 	mgr.SetActivityGuard(func(_ context.Context, sandboxID string) bool {
 		return exempt && sandboxID == m1.SandboxID
@@ -62,7 +73,7 @@ func TestPersistentUserMachine_HibernateWakeAndActivityExemption(t *testing.T) {
 		t.Fatalf("expected 1 machine hibernated, got %d", reaped)
 	}
 	list := mgr.ListForUser(alice)
-	if len(list) != 1 || list[0].Status != sandboxprovider.StatusStopped {
+	if len(list) != 1 || list[0].Status != model.StatusStopped {
 		t.Fatalf("expected machine in stopped state, got %+v", list)
 	}
 	if raw, err := os.ReadFile(markerPath); err != nil || string(raw) != "keep-across-sleep" {
@@ -71,7 +82,7 @@ func TestPersistentUserMachine_HibernateWakeAndActivityExemption(t *testing.T) {
 
 	// 4. WakeIfStopped (or EnsureUserMachine) wakes the exact same Machine with files intact
 	woken, didWake, err := mgr.WakeIfStopped(context.Background(), m1.SandboxID)
-	if err != nil || !didWake || woken.Status != sandboxprovider.StatusReady || woken.SandboxID != m1.SandboxID {
+	if err != nil || !didWake || woken.Status != model.StatusReady || woken.SandboxID != m1.SandboxID {
 		t.Fatalf("WakeIfStopped failed: woken=%+v didWake=%v err=%v", woken, didWake, err)
 	}
 	if raw, err := os.ReadFile(markerPath); err != nil || string(raw) != "keep-across-sleep" {

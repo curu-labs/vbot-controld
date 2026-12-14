@@ -12,7 +12,7 @@ import (
 	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
-	sandboxprovider "github.com/curu-labs/vbot-controld/sandbox-provider"
+	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
 )
 
 func (cp *ControlPlane) isAdminPrincipal(ctx context.Context, caller tenant.Principal) bool {
@@ -146,7 +146,7 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 		for _, u := range users {
 			p := tenant.Principal{OrgID: u.OrgID, UserID: u.UserID}
 			u.IsAdmin = u.IsAdmin || cp.isAdminPrincipal(ctx, p)
-			mid := sandboxprovider.UserMachineID(p)
+			mid := providersvc.UserMachineID(p)
 			mStatus := "absent"
 			if cp.Sandboxes != nil {
 				for _, inst := range cp.Sandboxes.ListForUser(p) {
@@ -253,7 +253,7 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 			}
 		}
 		if p.Disabled != nil && *p.Disabled && cp.Sandboxes != nil {
-			mid := sandboxprovider.UserMachineID(tenant.Principal{OrgID: p.OrgID, UserID: p.UserID})
+			mid := providersvc.UserMachineID(tenant.Principal{OrgID: p.OrgID, UserID: p.UserID})
 			_ = cp.Sandboxes.Hibernate(ctx, mid)
 		}
 		return map[string]any{"ok": true}, nil, true
@@ -321,7 +321,7 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 			if org == "" {
 				org = caller.OrgID
 			}
-			mid = sandboxprovider.UserMachineID(tenant.Principal{OrgID: org, UserID: p.UserID})
+			mid = providersvc.UserMachineID(tenant.Principal{OrgID: org, UserID: p.UserID})
 		}
 		switch strings.ToLower(strings.TrimSpace(p.Action)) {
 		case "start":

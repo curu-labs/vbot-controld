@@ -1,0 +1,440 @@
+package kubernetes
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"os"
+	"strings"
+
+	"github.com/curu-labs/vbot-controld/sandbox-provider/model"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
+)
+
+type Config struct {
+	Clientset        kubernetes.Interface // Optional pre-built client-go Clientset (e.g. `fake.NewSimpleClientset()` in unit tests)
+	KubeconfigPath   string
+	APIServerURL     string
+	Namespace        string
+	BearerToken      string
+	CACertPath       string
+	RuntimeClassName string // e.g. "kata" or "gvisor" for hardware/kernel VM isolation
+	GitInitImage     string
+	OfficePVCSize    string // default "5Gi" for persistent lightweight Office VM `/workspace`
+	StorageClassName string
+	HTTPClient       *http.Client
+}
+
+// Driver provisions isolated K8s Sandbox Pods (`vcoder-runner --mode vm`) via `k8s.io/client-go`
+// talking to `kube-apiserver`.
+type Driver struct {
+	cfg     Config
+	client  kubernetes.Interface
+	initErr error
+}
+
+var (
+	_ model.Driver                     = (*Driver)(nil)
+	_ model.HibernatableDriver         = (*Driver)(nil)
+	_ model.StatusProvider             = (*Driver)(nil)
+	_ model.StoragePreservingDestroyer = (*Driver)(nil)
+)
+
+func NewDriver(cfg Config) *Driver {
+	if cfg.Namespace == "" {
+		if nsBytes, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/namespace"); err == nil {
+			cfg.Namespace = strings.TrimSpace(string(nsBytes))
+		}
+		if cfg.Namespace == "" {
+			cfg.Namespace = "vcoder-sandboxes"
+		}
+	}
+	if cfg.GitInitImage == "" {
+		cfg.GitInitImage = "alpine/git:2.47.2"
+	}
+	if strings.TrimSpace(cfg.OfficePVCSize) == "" {
+		cfg.OfficePVCSize = "5Gi"
+	}
+
+	cs := cfg.Clientset
+	var initErr error
+	if cs == nil {
+		cs, initErr = NewClientset(ClientOptions{
+			KubeconfigPath: cfg.KubeconfigPath,
+			APIServerURL:   cfg.APIServerURL,
+			BearerToken:    cfg.BearerToken,
+			CACertPath:     cfg.CACertPath,
+			HTTPClient:     cfg.HTTPClient,
+		})
+	}
+	return &Driver{
+		cfg:     cfg,
+		client:  cs,
+		initErr: initErr,
+	}
+}
+
+func (d *Driver) Name() string {
+	return "kubernetes"
+}
+
+func podNameFor(sandboxID string) string {
+	return "vcoder-" + sandboxID
+}
+
+func officePVCName(sandboxID string) string {
+	return "vcoder-ws-" + sandboxID
+}
+
+func parseQuantityOrDefault(raw, fallback string) resource.Quantity {
+	s := strings.TrimSpace(raw)
+	if s != "" {
+		if q, err := resource.ParseQuantity(s); err == nil {
+			return q
+		}
+	}
+	return resource.MustParse(fallback)
+}
+
+// BuildPod constructs a hardened, tenant-labeled typed `corev1.Pod` for `vcoder-runner --mode vm`.
+func (d *Driver) BuildPod(spec model.SandboxSpec) *corev1.Pod {
+	podName := podNameFor(spec.SandboxID)
+	automountSA := false
+	nonRoot := true
+	allowPrivEsc := false
+	uid := int64(1000)
+
+	img := strings.TrimSpace(spec.Image)
+	if img == "" {
+		img = "ghcr.io/curu-labs/vbot-runner:latest"
+	}
+
+	args := []string{
+		"--connect", spec.ControlPlaneWSURL,
+		"--runner-id", spec.SandboxID,
+		"--workspace", "/workspace",
+		"--mode", "vm",
+	}
+	envList := []corev1.EnvVar{
+		{Name: "VCODER_CONTROL_WS", Value: spec.ControlPlaneWSURL},
+		{Name: "VCODER_RUNNER_ID", Value: spec.SandboxID},
+	}
+	if spec.DeviceToken != "" {
+		args = append(args, "--token", "$(VCODER_RUNNER_TOKEN)")
+		envList = append(envList,
+			corev1.EnvVar{Name: "VCODER_RUNNER_TOKEN", Value: spec.DeviceToken},
+			corev1.EnvVar{Name: "VCODER_DEVICE_TOKEN", Value: spec.DeviceToken},
+		)
+	}
+
+	var initContainers []corev1.Container
+	if spec.RepoURL != "" {
+		cloneArgs := []string{"clone", "--depth", "1"}
+		if spec.GitBranch != "" {
+			cloneArgs = append(cloneArgs, "--branch", spec.GitBranch)
+		}
+		cloneArgs = append(cloneArgs, "--", spec.RepoURL, "/workspace")
+		initContainers = append(initContainers, corev1.Container{
+			Name:  "git-bootstrap",
+			Image: d.cfg.GitInitImage,
+			Args:  cloneArgs,
+			VolumeMounts: []corev1.VolumeMount{
+				{Name: "workspace", MountPath: "/workspace"},
+			},
+		})
+	}
+
+	ephemeralLimit := resource.MustParse("10Gi")
+	workspaceVolSource := corev1.VolumeSource{
+		EmptyDir: &corev1.EmptyDirVolumeSource{
+			SizeLimit: &ephemeralLimit,
+		},
+	}
+	if spec.Persistent {
+		workspaceVolSource = corev1.VolumeSource{
+			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
+				ClaimName: officePVCName(spec.SandboxID),
+			},
+		}
+	}
+
+	cpuLimit := parseQuantityOrDefault(spec.CPULimit, "2000m")
+	memLimit := parseQuantityOrDefault(spec.MemoryLimit, "4Gi")
+
+	podSpec := corev1.PodSpec{
+		AutomountServiceAccountToken: &automountSA,
+		RestartPolicy:                corev1.RestartPolicyNever,
+		SecurityContext: &corev1.PodSecurityContext{
+			RunAsNonRoot: &nonRoot,
+			RunAsUser:    &uid,
+			FSGroup:      &uid,
+			SeccompProfile: &corev1.SeccompProfile{
+				Type: corev1.SeccompProfileTypeRuntimeDefault,
+			},
+		},
+		InitContainers: initContainers,
+		Volumes: []corev1.Volume{
+			{
+				Name:         "workspace",
+				VolumeSource: workspaceVolSource,
+			},
+		},
+		Containers: []corev1.Container{
+			{
+				Name:            "vcoder-runner",
+				Image:           img,
+				ImagePullPolicy: corev1.PullIfNotPresent,
+				Args:            args,
+				Env:             envList,
+				WorkingDir:      "/workspace",
+				VolumeMounts: []corev1.VolumeMount{
+					{Name: "workspace", MountPath: "/workspace"},
+				},
+				SecurityContext: &corev1.SecurityContext{
+					RunAsNonRoot:             &nonRoot,
+					AllowPrivilegeEscalation: &allowPrivEsc,
+					Capabilities: &corev1.Capabilities{
+						Drop: []corev1.Capability{"ALL"},
+					},
+				},
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("250m"),
+						corev1.ResourceMemory: resource.MustParse("512Mi"),
+					},
+					Limits: corev1.ResourceList{
+						corev1.ResourceCPU:              cpuLimit,
+						corev1.ResourceMemory:           memLimit,
+						corev1.ResourceEphemeralStorage: ephemeralLimit,
+					},
+				},
+			},
+		},
+	}
+	if rc := strings.TrimSpace(d.cfg.RuntimeClassName); rc != "" {
+		podSpec.RuntimeClassName = &rc
+	}
+
+	persistentVal := "false"
+	if spec.Persistent {
+		persistentVal = "true"
+	}
+
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      podName,
+			Namespace: d.cfg.Namespace,
+			Labels: map[string]string{
+				"app.kubernetes.io/name":       "vcoder-sandbox-vm",
+				"app.kubernetes.io/managed-by": "provisionerd",
+				"vbot.dev/runner-id":           spec.SandboxID,
+				"vbot.dev/persistent":          persistentVal,
+				"vbot.dev/org":                 sanitizeK8sLabel(spec.OrgID),
+				"vbot.dev/owner":               sanitizeK8sLabel(spec.OwnerUserID),
+			},
+		},
+		Spec: podSpec,
+	}
+}
+
+func (d *Driver) ensureClient() (kubernetes.Interface, error) {
+	if d.client != nil {
+		return d.client, nil
+	}
+	if d.initErr != nil {
+		return nil, d.initErr
+	}
+	return nil, fmt.Errorf("kubernetes client is not initialized")
+}
+
+func (d *Driver) ensureOfficePVC(ctx context.Context, cs kubernetes.Interface, spec model.SandboxSpec) error {
+	pvcName := officePVCName(spec.SandboxID)
+	if _, err := cs.CoreV1().PersistentVolumeClaims(d.cfg.Namespace).Get(ctx, pvcName, metav1.GetOptions{}); err == nil {
+		return nil
+	} else if !apierrors.IsNotFound(err) {
+		return fmt.Errorf("get office pvc %s: %w", pvcName, err)
+	}
+
+	storageQty := parseQuantityOrDefault(d.cfg.OfficePVCSize, "5Gi")
+	pvc := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      pvcName,
+			Namespace: d.cfg.Namespace,
+			Labels: map[string]string{
+				"app.kubernetes.io/name":       "vcoder-office-pvc",
+				"app.kubernetes.io/managed-by": "provisionerd",
+				"vbot.dev/runner-id":           spec.SandboxID,
+				"vbot.dev/org":                 sanitizeK8sLabel(spec.OrgID),
+				"vbot.dev/owner":               sanitizeK8sLabel(spec.OwnerUserID),
+			},
+		},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			Resources: corev1.VolumeResourceRequirements{
+				Requests: corev1.ResourceList{
+					corev1.ResourceStorage: storageQty,
+				},
+			},
+		},
+	}
+	if sc := strings.TrimSpace(d.cfg.StorageClassName); sc != "" {
+		pvc.Spec.StorageClassName = &sc
+	}
+
+	_, err := cs.CoreV1().PersistentVolumeClaims(d.cfg.Namespace).Create(ctx, pvc, metav1.CreateOptions{})
+	if err != nil && !apierrors.IsAlreadyExists(err) {
+		return fmt.Errorf("create office pvc %s: %w", pvcName, err)
+	}
+	return nil
+}
+
+func (d *Driver) CreateSandbox(ctx context.Context, spec model.SandboxSpec) (string, error) {
+	if err := model.ValidateSandboxID(spec.SandboxID); err != nil {
+		return "", err
+	}
+	if err := model.ValidateGitCloneInputs(spec.RepoURL, spec.GitBranch); err != nil {
+		return "", err
+	}
+	cs, err := d.ensureClient()
+	if err != nil {
+		return "", err
+	}
+	if spec.Persistent {
+		if err := d.ensureOfficePVC(ctx, cs, spec); err != nil {
+			return "", err
+		}
+	}
+
+	pod := d.BuildPod(spec)
+	_, err = cs.CoreV1().Pods(d.cfg.Namespace).Create(ctx, pod, metav1.CreateOptions{})
+	if apierrors.IsAlreadyExists(err) {
+		// Replace exited/stale Pod while keeping PVC intact
+		_ = d.deletePodOnly(ctx, cs, spec.SandboxID)
+		_, err = cs.CoreV1().Pods(d.cfg.Namespace).Create(ctx, pod, metav1.CreateOptions{})
+	}
+	if err != nil {
+		return "", fmt.Errorf("k8s create pod %s: %w", pod.Name, err)
+	}
+	return "/workspace", nil
+}
+
+// StartSandbox implements `model.HibernatableDriver` by recreating the Office VM Pod mounted onto
+// the existing persistent Office PVC (`vcoder-ws-<sandboxID>`).
+func (d *Driver) StartSandbox(ctx context.Context, spec model.SandboxSpec) (string, error) {
+	spec.Persistent = true
+	return d.CreateSandbox(ctx, spec)
+}
+
+// StopSandbox implements `model.HibernatableDriver` by deleting only the compute Pod while keeping
+// the user's persistent Office PVC (`vcoder-ws-<sandboxID>`) intact on cluster storage.
+func (d *Driver) StopSandbox(ctx context.Context, sandboxID string) error {
+	cs, err := d.ensureClient()
+	if err != nil {
+		return err
+	}
+	return d.deletePodOnly(ctx, cs, sandboxID)
+}
+
+func (d *Driver) deletePodOnly(ctx context.Context, cs kubernetes.Interface, sandboxID string) error {
+	grace := int64(2)
+	err := cs.CoreV1().Pods(d.cfg.Namespace).Delete(ctx, podNameFor(sandboxID), metav1.DeleteOptions{
+		GracePeriodSeconds: &grace,
+	})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("k8s delete pod %s: %w", podNameFor(sandboxID), err)
+	}
+	return nil
+}
+
+// DestroySandbox removes both compute Pod and PVC (default ephemeral behavior).
+func (d *Driver) DestroySandbox(ctx context.Context, sandboxID string) error {
+	return d.DestroySandboxWithOptions(ctx, sandboxID, true)
+}
+
+// DestroySandboxWithOptions implements `model.StoragePreservingDestroyer`:
+// when `purgeStorage=false` (persistent user Machine), only the compute Pod is deleted and the PVC is preserved;
+// when `purgeStorage=true` (ephemeral sandbox), both Pod and PVC (if any) are deleted.
+func (d *Driver) DestroySandboxWithOptions(ctx context.Context, sandboxID string, purgeStorage bool) error {
+	cs, err := d.ensureClient()
+	if err != nil {
+		return err
+	}
+	if err := d.deletePodOnly(ctx, cs, sandboxID); err != nil {
+		return err
+	}
+	if purgeStorage {
+		pvcErr := cs.CoreV1().PersistentVolumeClaims(d.cfg.Namespace).Delete(ctx, officePVCName(sandboxID), metav1.DeleteOptions{})
+		if pvcErr != nil && !apierrors.IsNotFound(pvcErr) {
+			return fmt.Errorf("k8s delete pvc %s: %w", officePVCName(sandboxID), pvcErr)
+		}
+	}
+	return nil
+}
+
+// StatusSandbox queries `kube-apiserver` via `client-go` for live Pod & PVC state.
+func (d *Driver) StatusSandbox(ctx context.Context, sandboxID string) (model.RuntimeStatus, error) {
+	cs, err := d.ensureClient()
+	if err != nil {
+		return model.RuntimeStatus{}, err
+	}
+	pod, err := cs.CoreV1().Pods(d.cfg.Namespace).Get(ctx, podNameFor(sandboxID), metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		// If Pod is absent, check whether a persistent PVC exists -> `stopped` (hibernated) vs `absent`
+		if _, pvcErr := cs.CoreV1().PersistentVolumeClaims(d.cfg.Namespace).Get(ctx, officePVCName(sandboxID), metav1.GetOptions{}); pvcErr == nil {
+			return model.RuntimeStatus{
+				SandboxID:    sandboxID,
+				State:        model.RuntimeStateStopped,
+				WorkspaceDir: "/workspace",
+			}, nil
+		}
+		return model.RuntimeStatus{
+			SandboxID: sandboxID,
+			State:     model.RuntimeStateAbsent,
+		}, nil
+	}
+	if err != nil {
+		return model.RuntimeStatus{}, fmt.Errorf("k8s get pod %s: %w", podNameFor(sandboxID), err)
+	}
+
+	st := model.RuntimeStatus{
+		SandboxID:    sandboxID,
+		WorkspaceDir: "/workspace",
+		Node:         pod.Spec.NodeName,
+	}
+	switch pod.Status.Phase {
+	case corev1.PodRunning:
+		st.State = model.RuntimeStateRunning
+	case corev1.PodPending:
+		st.State = model.RuntimeStateStarting
+	case corev1.PodSucceeded:
+		st.State = model.RuntimeStateStopped
+	case corev1.PodFailed:
+		st.State = model.RuntimeStateError
+		st.Error = strings.TrimSpace(pod.Status.Reason + " " + pod.Status.Message)
+	default:
+		// Newly created Pod in fake/real apiserver before controller sets Phase
+		st.State = model.RuntimeStateRunning
+	}
+	return st, nil
+}
+
+func sanitizeK8sLabel(val string) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			return r
+		}
+		return '-'
+	}, val)
+	cleaned = strings.Trim(cleaned, "-_.")
+	if len(cleaned) > 63 {
+		cleaned = strings.Trim(cleaned[:63], "-_.")
+	}
+	if cleaned == "" {
+		return "default"
+	}
+	return cleaned
+}

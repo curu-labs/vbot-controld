@@ -307,7 +307,7 @@ func (s *SQLStore) CancelWakeup(ctx context.Context, caller tenant.Principal, bo
 	return err
 }
 
-// HasActiveProcessWakeupForRunner plugs into `sandboxprovider.Manager.SetActivityGuard` so a Machine
+// HasActiveProcessWakeupForRunner plugs into `sandbox-provider/service.Manager.SetActivityGuard` so a Machine
 // running a background job awaited via `wait_for(event="process_exit")` is exempted from idle sleep.
 func (s *SQLStore) HasActiveProcessWakeupForRunner(ctx context.Context, runnerID string) bool {
 	if s == nil || strings.TrimSpace(runnerID) == "" {

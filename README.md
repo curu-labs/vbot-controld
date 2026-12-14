@@ -11,18 +11,18 @@ Agent 内核（Agent Loop、模型网关、提示词、审批策略、Runner Hub
 
 ## 目录结构
 
-本仓库为开源纯 Go 项目，按三大服务领域划分顶层包（不使用 `internal/`，支持外部复用与扩展），保持高内聚、单向低耦合：
+本仓库为开源纯 Go 项目，按三大服务领域划分顶层目录（不使用 `internal/`，支持外部复用与扩展），保持高内聚、单向低耦合：
 
-- **`control/`（Bot 与用户管理）**：账号鉴权与企业 OIDC（`sso`）、Bot 生命周期/记忆/技能/调度/市场（`bot`）、办公提示词与工具解析（`office`）、跨同事防环委派（`delegate`）、飞书渠道（`channel`）、凭据金库与 MCP/BYOK 生态（`ecosystem`）、GitHub/Gitea PR 评审（`gitforge`）、人工接管租约（`takeover`）、`vcoder-cloud` 远端桥接（`vcodercloud`）、SQL/Redis 存储（`storage`）及 HTTP/JSON-RPC 控制面编排（`server`）。
-- **`sandbox/`（Bot 和用户沙箱环境）**：持久办公沙箱内的桌面与应用环境服务（`package sandbox`，含每 Bot 独立 Xvnc + XFCE 远程桌面生命周期、CDP 浏览器控制及后续沙箱内应用扩展），零控制面反向依赖。
-- **`sandbox-provider/`（沙箱环境供应商）**：沙箱池契约、多租户配额与休眠唤醒状态机（`package sandboxprovider`），以及三种解耦的计算后端实现：独立宿主机 Docker/Podman 容器供给服务与客户端（`sandbox-provider/docker`）、Kubernetes Pod + 持久 PVC 驱动（`sandbox-provider/kubernetes`）、本地子进程开发驱动（`sandbox-provider/local`）。
+- **`control/`（Bot 与用户管理）**：承载企业 OIDC 登录与租户鉴权、Bot 生命周期/记忆/技能/调度/市场、办公提示词与工具解析、跨同事防环委派、飞书渠道、凭据金库与 MCP/BYOK 生态、PR 评审、人工接管租约、远端桥接、存储及 HTTP/JSON-RPC 控制面服务。
+- **`sandbox/`（Bot 和用户沙箱环境）**：承载持久办公沙箱内的远程桌面与应用环境服务，零控制面反向依赖。
+- **`sandbox-provider/`（沙箱环境供应商）**：承载沙箱核心契约、多租户生命周期编排、对外供给接口、元数据持久化，以及 Kubernetes 与远端 Docker 双渠道计算后端。
 
 ## 二进制入口（`cmd/`）
 
 | 二进制 | 职责 | 部署位置 |
 | :--- | :--- | :--- |
 | [`cmd/controld`](cmd/controld/) | 无状态控制面服务（PostgreSQL/SQLite + Redis Streams）：账号鉴权、办公 Agent Loop、`TurnCheckpoint` 挂起恢复、岗位/记忆/技能、Pending 审批、Cron 调度、飞书与 MCP、轻办公 VM 生命周期控制 | K8s / Docker 控制层（`:8787`） |
-| [`cmd/provisionerd`](cmd/provisionerd/) | 独立持久办公机器供给进程（唯一持有宿主机容器控制权）：执行每用户办公机器的 `Create / Start / Stop / Destroy / Status` | 机器宿主机 / 供给节点（`:8795`） |
+| [`cmd/provisionerd`](cmd/provisionerd/) | 独立 K8s 部署的沙箱供给守护（基于 Gin，强制 `PROVISIONER_TOKEN` 鉴权）：对外暴露 `/api/v1/machines/:id` 统一状态机 API，后端支持 `-driver=k8s`（`client-go` Pod/PVC）与 `-driver=docker`（远端 Docker `IP:Port` 节点池）双渠道 | K8s 集群（`:8795`） |
 | [`cmd/sandboxd`](cmd/sandboxd/) | 沙箱内环境服务守护：承载沙箱容器内的本地应用与桌面管理（当前含 CDP 浏览器 `browser_*`、Xvnc 远程桌面与人工接管回环接口，可按应用子包扩展） | 持久办公 VM 容器内（`127.0.0.1:9330`） |
 
 ## 本地构建与启动

@@ -32,7 +32,9 @@ import (
 	"github.com/curu-labs/vbot-controld/control/sso"
 	"github.com/curu-labs/vbot-controld/control/takeover"
 	"github.com/curu-labs/vbot-controld/control/vcodercloud"
-	sandboxprovider "github.com/curu-labs/vbot-controld/sandbox-provider"
+	providerdb "github.com/curu-labs/vbot-controld/sandbox-provider/db"
+	providermodel "github.com/curu-labs/vbot-controld/sandbox-provider/model"
+	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
 	"github.com/gorilla/websocket"
 )
 
@@ -57,7 +59,7 @@ type ControlPlane struct {
 	DefaultModel          string
 	OIDC                  *sso.OIDCProvider
 	SSO                   sso.SSOProvider
-	Sandboxes             *sandboxprovider.Manager
+	Sandboxes             *providersvc.Manager
 	Bots                  *bot.SQLStore
 	Apps                  *ecosystem.AppStore
 	Forge                 *gitforge.Client
@@ -312,11 +314,13 @@ func (cp *ControlPlane) sqlDatabase() (*sql.DB, bool, bool) {
 }
 
 func (cp *ControlPlane) bindSandboxStore() {
-	if cp.Sandboxes == nil {
+	if cp.Sandboxes == nil || cp.Sandboxes.HasMetadataStore() {
 		return
 	}
 	if db, pg, ok := cp.sqlDatabase(); ok {
-		cp.Sandboxes.AttachSQLStore(db, pg)
+		if st, err := providerdb.NewSQLMetadataStore(db, pg); err == nil {
+			cp.Sandboxes.AttachMetadataStore(st)
+		}
 	}
 }
 
@@ -749,7 +753,7 @@ func (cp *ControlPlane) dispatchClientMethod(ctx context.Context, caller tenant.
 		if cp.Sandboxes == nil {
 			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "cloud sandbox pool is not enabled"}
 		}
-		var req sandboxprovider.ProvisionRequest
+		var req providermodel.ProvisionRequest
 		if len(params) > 0 {
 			_ = json.Unmarshal(params, &req)
 		}
@@ -760,12 +764,12 @@ func (cp *ControlPlane) dispatchClientMethod(ctx context.Context, caller tenant.
 		return inst, nil
 
 	case "sandbox.list":
-		var list []sandboxprovider.SandboxInstance
+		var list []providermodel.SandboxInstance
 		if cp.Sandboxes != nil {
 			list = cp.Sandboxes.ListForUser(caller)
 		}
 		if list == nil {
-			list = []sandboxprovider.SandboxInstance{}
+			list = []providermodel.SandboxInstance{}
 		}
 		return map[string]any{"sandboxes": list}, nil
 
@@ -793,7 +797,7 @@ func (cp *ControlPlane) dispatchClientMethod(ctx context.Context, caller tenant.
 			if cp.Sandboxes == nil {
 				return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "auto:vm requested but sandbox pool is disabled"}
 			}
-			inst, err := cp.Sandboxes.Provision(ctx, caller, sandboxprovider.ProvisionRequest{})
+			inst, err := cp.Sandboxes.Provision(ctx, caller, providermodel.ProvisionRequest{})
 			if err != nil {
 				return nil, mapDomainError(err)
 			}
