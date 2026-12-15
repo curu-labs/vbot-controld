@@ -223,7 +223,7 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndSWEReview(t *testing.T) {
 		Tools []ecosystem.RemoteMcpTool `json:"tools"`
 	}
 	_ = json.Unmarshal(rawTools, &toolsWrap)
-	if len(toolsWrap.Tools) != 2 || !toolsWrap.Tools[0].ReadOnlyHint || toolsWrap.Tools[1].Effective != "ask" {
+	if len(toolsWrap.Tools) != 2 || !toolsWrap.Tools[0].ReadOnlyHint || toolsWrap.Tools[0].Effective != "ask" || toolsWrap.Tools[1].Effective != "ask" {
 		t.Fatalf("unexpected discovered MCP tools: %+v", toolsWrap.Tools)
 	}
 
@@ -243,10 +243,11 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndSWEReview(t *testing.T) {
 		"bot_id":        sweBot.BotID,
 		"connection_id": mcpConn.ConnectionID,
 		"enabled":       true,
+		"tool_perms":    map[string]string{"list_tickets": "allow"},
 	})
 
-	// Admission scopes come only from granted MCP routes. Read-only tools
-	// keep their own policy and never need a standing approval.
+	// Admission scopes come only from granted MCP routes. Explicitly allowed tools
+	// do not need a second standing approval.
 	var auth struct {
 		Items  []authorization  `json:"authorizations"`
 		Scopes []availableScope `json:"available_scopes"`
@@ -260,14 +261,25 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndSWEReview(t *testing.T) {
 		t.Fatal(scope)
 	}
 	user := tenant.Principal{OrgID: "acme", UserID: "swe-tester"}
-	check := func(want policy.Verdict) {
+	const closeTool = "mcp__tracker__close_ticket"
+	prof := office.BotRuntimeProfile{BotID: sweBot.BotID}
+	check := func(want policy.Verdict) agent.Action {
 		t.Helper()
-		ok, got, _, _, err := cp.PrepareBotCloudTool(t.Context(), user, sweBot.SessionID, sweBot.RunnerID, office.BotRuntimeProfile{BotID: sweBot.BotID}, "mcp__tracker__close_ticket", json.RawMessage(`{}`))
+		ok, got, _, preview, err := cp.PrepareBotCloudTool(t.Context(), user, sweBot.SessionID, sweBot.RunnerID, prof, closeTool, json.RawMessage(`{}`))
 		if !ok || err != nil || got != want {
 			t.Fatalf("close_ticket: %s, want %s, err %v", got, want, err)
 		}
+		raw, _ := json.Marshal(preview)
+		return agent.Action{SessionID: sweBot.SessionID, ToolName: closeTool, Arguments: json.RawMessage(`{}`), Preview: raw}
 	}
-	check(policy.VerdictAsk)
+	before := check(policy.VerdictAsk)
+	remember, rememberErr := cp.rememberApproval(t.Context(), user, before, api.RememberBotAuthorization)
+	if rememberErr != nil || remember == nil {
+		t.Fatalf("expected current approval to be eligible for remember: %v", rememberErr)
+	}
+	if _, _, _, err := cp.ExecuteBotCloudTool(t.Context(), user, sweBot.SessionID, "run", sweBot.RunnerID, prof, closeTool, before.Arguments); err != ecosystem.ErrMCPNotGranted {
+		t.Fatalf("missing approval: %v", err)
+	}
 	rpcCall("bot.authorizations.save", map[string]any{"bot_id": sweBot.BotID, "authorizations": []authorization{scope}})
 	if err := json.Unmarshal(rpcCall("bot.authorizations.list", id), &auth); err != nil || len(auth.Items) != 1 || auth.Items[0] != scope {
 		t.Fatalf("saved %+v: %v", auth, err)
@@ -278,9 +290,26 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndSWEReview(t *testing.T) {
 
 	rpcCall("bot.authorizations.save", map[string]any{"bot_id": sweBot.BotID, "authorizations": []authorization{scope}})
 	for _, enabled := range []bool{false, true} {
-		rpcCall("bot.grants.save", map[string]any{"bot_id": sweBot.BotID, "connection_id": mcpConn.ConnectionID, "enabled": enabled})
+		rpcCall("bot.grants.save", map[string]any{"bot_id": sweBot.BotID, "connection_id": mcpConn.ConnectionID, "enabled": enabled, "tool_perms": map[string]string{"list_tickets": "allow"}})
 	}
 	check(policy.VerdictAsk)
+	// Neither a stale pending action nor an in-flight remember callback
+	// may reinstate an authorization after a revoke and re-grant.
+	if fn, rpcErr := cp.rememberApproval(t.Context(), user, before, api.RememberBotAuthorization); fn != nil || rpcErr == nil {
+		t.Fatal("accepted stale remembered approval")
+	}
+	if _, _, _, err := cp.ExecuteBotCloudTool(t.Context(), user, sweBot.SessionID, "run", sweBot.RunnerID, prof, closeTool, before.Arguments, &before); err != ecosystem.ErrMCPChanged {
+		t.Fatalf("stale approval: %v", err)
+	}
+	tx, err := cp.DB.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = remember(t.Context(), tx)
+	_ = tx.Rollback()
+	if err == nil {
+		t.Fatal("stale remember callback restored authorization")
+	}
 	// 7. A hallucinated legacy PR call cannot create an approval.
 	rpcCall("turn.submit", map[string]any{
 		"session_id": sweBot.SessionID,

@@ -7,136 +7,41 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/curu-labs/vbot-controld/control/llm"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"io"
 	"net/http"
 	"strings"
-	"time"
+
+	"github.com/curu-labs/vbot-controld/tenant"
 )
 
-func EffectiveMcpToolMode(explicit string, readOnlyHint bool) string {
+func EffectiveMcpToolMode(explicit string, _ bool) string {
 	switch explicit {
 	case PermModeAllow, PermModeAsk, PermModeDeny:
 		return explicit
 	}
-	if readOnlyHint {
-		return PermModeAllow
-	}
 	return PermModeAsk
-}
-
-// DiscoverTools queries (or returns SQL-cached) `tools/list` from a `mcp_http` connection.
-func (s *AppStore) DiscoverTools(ctx context.Context, caller tenant.Principal, connID string, forceRefresh bool) ([]RemoteMcpTool, error) {
-	conn, secret, err := s.DecryptConnectionSecret(ctx, caller, connID)
-	if err != nil {
-		return nil, err
-	}
-	if conn.Kind != ConnKindMCPHTTP {
-		return []RemoteMcpTool{}, nil
-	}
-	if !forceRefresh {
-		if _, _, cachedTools, cachedAtMs, ok := s.loadMcpSession(ctx, conn.ConnectionID, conn.EndpointURL); ok && cachedAtMs > 0 && time.Since(time.UnixMilli(cachedAtMs)) < mcpToolCacheTTL {
-			return cachedTools, nil
-		}
-	}
-
-	sess := s.getOrCreateSession(conn)
-	headers := buildConnectionHeaders(conn, secret)
-	tools, err := s.fetchAllTools(ctx, sess, headers, conn.Slug)
-	if err != nil {
-		if errors.Is(err, errMcpUnauthorized) {
-			_, _ = s.db.ExecContext(ctx, s.rebind(`UPDATE app_connections SET status='expired' WHERE connection_id=?`), connID)
-		}
-		return nil, err
-	}
-	s.saveMcpToolsCache(ctx, conn.ConnectionID, conn.EndpointURL, sess.currentSessionID(), tools)
-	return tools, nil
-}
-
-// ResolveBotMcpTools returns LLM `ToolSpec`s and `ResolvedMcpRoute`s for all `mcp_http` connections
-// granted to `botID`. Tools with `deny` mode are omitted; write tools default to `ask`.
-func (s *AppStore) ResolveBotMcpTools(ctx context.Context, caller tenant.Principal, botID string) ([]llm.ToolSpec, map[string]ResolvedMcpRoute) {
-	routes := make(map[string]ResolvedMcpRoute)
-	if s == nil || botID == "" {
-		return nil, routes
-	}
-	grants, err := s.ListBotGrants(ctx, caller, botID)
-	if err != nil || len(grants) == 0 {
-		return nil, routes
-	}
-	var specs []llm.ToolSpec
-	usedNames := make(map[string]bool)
-	for _, g := range grants {
-		if !g.Enabled {
-			continue
-		}
-		conn, err := s.GetConnection(ctx, caller, g.ConnectionID)
-		if err != nil || conn.Kind != ConnKindMCPHTTP {
-			continue
-		}
-		tools, err := s.DiscoverTools(ctx, caller, conn.ConnectionID, false)
-		if err != nil {
-			continue
-		}
-		for _, t := range tools {
-			mode := EffectiveMcpToolMode(g.ToolPerms[t.Name], t.ReadOnlyHint)
-			if mode == PermModeDeny {
-				continue
-			}
-			exposed := deduplicateToolName(ExposedMcpToolName(conn.Slug, t.Name), usedNames)
-			usedNames[exposed] = true
-			schema := t.InputSchema
-			if len(schema) == 0 || string(schema) == "null" {
-				schema = json.RawMessage(`{"type":"object","properties":{}}`)
-			}
-			specs = append(specs, llm.ToolSpec{
-				Name:        exposed,
-				Description: fmt.Sprintf("[MCP:%s] %s", conn.Name, t.Description),
-				InputSchema: schema,
-			})
-			routes[exposed] = ResolvedMcpRoute{
-				ExposedName:  exposed,
-				ConnectionID: conn.ConnectionID,
-				ServerSlug:   conn.Slug,
-				ServerName:   conn.Name,
-				RemoteTool:   t.Name,
-				Description:  t.Description,
-				Write:        !t.ReadOnlyHint,
-				Mode:         mode,
-			}
-		}
-	}
-	return specs, routes
 }
 
 // CallGrantedMcpTool invokes a remote Streamable HTTP MCP tool using the user's encrypted credential
 // strictly from the Control Plane, re-verifying grant status at execution time.
 func (s *AppStore) CallGrantedMcpTool(ctx context.Context, caller tenant.Principal, botID string, route ResolvedMcpRoute, rawArgs json.RawMessage) (string, bool, error) {
-	grants, err := s.ListBotGrants(ctx, caller, botID)
+	if route.ExposedName == "" || route.Revision == "" {
+		return "", true, ErrMCPChanged
+	}
+	rt, err := s.ResolveBotMcpTool(ctx, caller, botID, route.ExposedName)
 	if err != nil {
 		return "", true, err
 	}
-	var matched *BotConnectionGrant
-	for i := range grants {
-		if grants[i].ConnectionID == route.ConnectionID && grants[i].Enabled {
-			matched = &grants[i]
-			break
-		}
+	if rt.ConnectionID != route.ConnectionID || rt.RemoteTool != route.RemoteTool || rt.Revision != route.Revision || rt.Mode != route.Mode {
+		return "", true, ErrMCPChanged
 	}
-	if matched == nil {
-		return fmt.Sprintf("MCP connection %q is no longer granted to this Bot.", route.ServerName), true, nil
-	}
-	if EffectiveMcpToolMode(matched.ToolPerms[route.RemoteTool], !route.Write) == PermModeDeny {
-		return fmt.Sprintf("Tool %q on %q has been disabled by user policy.", route.RemoteTool, route.ServerName), true, nil
-	}
-
-	conn, secret, err := s.DecryptConnectionSecret(ctx, caller, route.ConnectionID)
+	conn, err := s.GetConnection(ctx, caller, route.ConnectionID)
 	if err != nil {
 		return "", true, err
 	}
-	sess := s.getOrCreateSession(conn)
-	headers := buildConnectionHeaders(conn, secret)
+	if conn.UpdatedAtMs != rt.ConnectionRevision {
+		return "", true, ErrMCPChanged
+	}
 
 	argsPayload := json.RawMessage(`{}`)
 	if len(bytes.TrimSpace(rawArgs)) > 0 {
@@ -146,16 +51,20 @@ func (s *AppStore) CallGrantedMcpTool(ctx context.Context, caller tenant.Princip
 		argsPayload = rawArgs
 	}
 
+	sess, headers, err := s.mcpSession(ctx, conn, botID, rt.GrantRevision)
+	if err != nil {
+		return "", true, err
+	}
+	originalSID := sess.sessionID
 	resRaw, err := s.callSessionRPC(ctx, sess, headers, "tools/call", map[string]any{
 		"name":      route.RemoteTool,
 		"arguments": argsPayload,
 	})
 	if err != nil {
-		if errors.Is(err, errMcpUnauthorized) {
-			_, _ = s.db.ExecContext(ctx, s.rebind(`UPDATE app_connections SET status='expired' WHERE connection_id=?`), conn.ConnectionID)
-			return fmt.Sprintf("MCP connection %q credential is unauthorized or expired; please update it in Connections settings.", conn.Name), true, nil
-		}
-		return "", true, err
+		return "", true, s.mcpFailure(ctx, conn, err)
+	}
+	if sid := sess.sessionID; sid != originalSID {
+		_, _ = s.db.ExecContext(ctx, s.rebind(`UPDATE mcp_sessions SET session_id=? WHERE connection_id=? AND session_id=? AND EXISTS(SELECT 1 FROM app_connections WHERE connection_id=? AND updated_at_ms=?)`), sid, conn.ConnectionID, originalSID, conn.ConnectionID, conn.UpdatedAtMs)
 	}
 
 	var parsed struct {
@@ -168,7 +77,7 @@ func (s *AppStore) CallGrantedMcpTool(ctx context.Context, caller tenant.Princip
 		} `json:"content"`
 	}
 	if err := json.Unmarshal(resRaw, &parsed); err != nil {
-		return string(resRaw), false, nil
+		return "", true, s.mcpFailure(ctx, conn, err)
 	}
 	var out []string
 	for _, c := range parsed.Content {
@@ -185,95 +94,6 @@ func (s *AppStore) CallGrantedMcpTool(ctx context.Context, caller tenant.Princip
 	return strings.Join(out, "\n"), parsed.IsError, nil
 }
 
-func (s *AppStore) getOrCreateSession(conn AppConnection) *streamableMcpSession {
-	return &streamableMcpSession{
-		connectionID: conn.ConnectionID,
-		url:          conn.EndpointURL,
-	}
-}
-
-func (sess *streamableMcpSession) currentSessionID() string {
-	sess.mu.Lock()
-	defer sess.mu.Unlock()
-	return sess.sessionID
-}
-
-func (s *AppStore) loadMcpSession(ctx context.Context, connID, endpointURL string) (sessionID string, ready bool, tools []RemoteMcpTool, cachedAtMs int64, ok bool) {
-	if strings.TrimSpace(connID) == "" {
-		return "", false, nil, 0, false
-	}
-	var dbURL, dbSID, toolsRaw string
-	err := s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT endpoint_url, session_id, tools_json, cached_at_ms FROM mcp_sessions WHERE connection_id = ?`),
-		connID,
-	).Scan(&dbURL, &dbSID, &toolsRaw, &cachedAtMs)
-	if err != nil || dbURL != endpointURL {
-		return "", false, nil, 0, false
-	}
-	if toolsRaw != "" {
-		var parsed []RemoteMcpTool
-		if json.Unmarshal([]byte(toolsRaw), &parsed) == nil {
-			tools = parsed
-		} else {
-			cachedAtMs = 0
-		}
-	}
-	return dbSID, true, tools, cachedAtMs, true
-}
-
-func (s *AppStore) saveMcpSession(ctx context.Context, connID, endpointURL, sessionID string) {
-	if strings.TrimSpace(connID) == "" {
-		return
-	}
-	nowMs := time.Now().UnixMilli()
-	_, _ = s.db.ExecContext(
-		ctx,
-		s.rebind(`INSERT INTO mcp_sessions (connection_id, endpoint_url, session_id, tools_json, cached_at_ms, updated_at_ms)
-			VALUES (?, ?, ?, '', 0, ?)
-			ON CONFLICT (connection_id) DO UPDATE SET
-				endpoint_url = EXCLUDED.endpoint_url,
-				session_id = EXCLUDED.session_id,
-				tools_json = CASE WHEN mcp_sessions.endpoint_url = EXCLUDED.endpoint_url THEN mcp_sessions.tools_json ELSE '' END,
-				cached_at_ms = CASE WHEN mcp_sessions.endpoint_url = EXCLUDED.endpoint_url THEN mcp_sessions.cached_at_ms ELSE 0 END,
-				updated_at_ms = EXCLUDED.updated_at_ms`),
-		connID, endpointURL, sessionID, nowMs,
-	)
-}
-
-func (s *AppStore) saveMcpToolsCache(ctx context.Context, connID, endpointURL, sessionID string, tools []RemoteMcpTool) {
-	if strings.TrimSpace(connID) == "" {
-		return
-	}
-	if tools == nil {
-		tools = []RemoteMcpTool{}
-	}
-	raw, err := json.Marshal(tools)
-	if err != nil {
-		return
-	}
-	nowMs := time.Now().UnixMilli()
-	_, _ = s.db.ExecContext(
-		ctx,
-		s.rebind(`INSERT INTO mcp_sessions (connection_id, endpoint_url, session_id, tools_json, cached_at_ms, updated_at_ms)
-			VALUES (?, ?, ?, ?, ?, ?)
-			ON CONFLICT (connection_id) DO UPDATE SET
-				endpoint_url = EXCLUDED.endpoint_url,
-				session_id = CASE WHEN EXCLUDED.session_id <> '' THEN EXCLUDED.session_id ELSE mcp_sessions.session_id END,
-				tools_json = EXCLUDED.tools_json,
-				cached_at_ms = EXCLUDED.cached_at_ms,
-				updated_at_ms = EXCLUDED.updated_at_ms`),
-		connID, endpointURL, sessionID, string(raw), nowMs, nowMs,
-	)
-}
-
-func (s *AppStore) invalidateSession(connID string) {
-	if strings.TrimSpace(connID) == "" {
-		return
-	}
-	_, _ = s.db.ExecContext(context.Background(), s.rebind(`DELETE FROM mcp_sessions WHERE connection_id = ?`), connID)
-}
-
 func buildConnectionHeaders(conn AppConnection, secret string) map[string]string {
 	out := make(map[string]string, len(conn.Headers)+1)
 	for k, v := range conn.Headers {
@@ -288,21 +108,8 @@ func buildConnectionHeaders(conn AppConnection, secret string) map[string]string
 }
 
 func (s *AppStore) ensureInitialized(ctx context.Context, sess *streamableMcpSession, headers map[string]string) error {
-	if sess.connectionID != "" {
-		if sid, ready, _, _, ok := s.loadMcpSession(ctx, sess.connectionID, sess.url); ok && ready {
-			sess.mu.Lock()
-			sess.sessionID = sid
-			sess.ready = true
-			sess.mu.Unlock()
-			return nil
-		}
-	} else {
-		sess.mu.Lock()
-		ready := sess.ready
-		sess.mu.Unlock()
-		if ready {
-			return nil
-		}
+	if sess.ready {
+		return nil
 	}
 	_, err := s.postStreamableRPC(ctx, sess, headers, "initialize", map[string]any{
 		"protocolVersion": mcpProtocolVersion,
@@ -315,13 +122,7 @@ func (s *AppStore) ensureInitialized(ctx context.Context, sess *streamableMcpSes
 	if _, err := s.postStreamableRPC(ctx, sess, headers, "notifications/initialized", nil, true); err != nil {
 		return err
 	}
-	sess.mu.Lock()
 	sess.ready = true
-	sid := sess.sessionID
-	sess.mu.Unlock()
-	if sess.connectionID != "" {
-		s.saveMcpSession(ctx, sess.connectionID, sess.url, sid)
-	}
 	return nil
 }
 
@@ -330,7 +131,8 @@ func (s *AppStore) callSessionRPC(ctx context.Context, sess *streamableMcpSessio
 		return nil, err
 	}
 	res, err := s.postStreamableRPC(ctx, sess, headers, method, params, false)
-	if errors.Is(err, errMcpSessionExpired) {
+	// Reinitialize only for discovery. A lost session must never replay tools/call.
+	if method == "tools/list" && errors.Is(err, errMcpSessionExpired) {
 		if err := s.ensureInitialized(ctx, sess, headers); err != nil {
 			return nil, err
 		}
@@ -368,45 +170,30 @@ func (s *AppStore) postStreamableRPC(ctx context.Context, sess *streamableMcpSes
 		}
 	}
 
-	sess.mu.Lock()
 	activeSid := sess.sessionID
-	sess.mu.Unlock()
 	if activeSid != "" {
 		req.Header.Set("Mcp-Session-Id", activeSid)
 	}
 
-	resp, err := s.httpClient.Do(req)
+	resp, err := s.doBoundRequest(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 
 	if newSid := strings.TrimSpace(resp.Header.Get("Mcp-Session-Id")); newSid != "" {
-		sess.mu.Lock()
-		changed := sess.sessionID != newSid
 		sess.sessionID = newSid
-		ready := sess.ready
-		sess.mu.Unlock()
-		if sess.connectionID != "" && ready && changed {
-			s.saveMcpSession(ctx, sess.connectionID, sess.url, newSid)
-		}
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return nil, errMcpUnauthorized
+		return nil, ErrMCPCredentials
 	}
 	if resp.StatusCode == http.StatusNotFound && activeSid != "" {
-		sess.mu.Lock()
 		sess.sessionID = ""
 		sess.ready = false
-		sess.mu.Unlock()
-		if sess.connectionID != "" {
-			s.invalidateSession(sess.connectionID)
-		}
 		return nil, errMcpSessionExpired
 	}
 	if resp.StatusCode >= 300 {
-		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return nil, fmt.Errorf("mcp HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
+		return nil, fmt.Errorf("mcp HTTP %d", resp.StatusCode)
 	}
 	if notify {
 		return nil, nil
@@ -434,8 +221,14 @@ func (s *AppStore) postStreamableRPC(ctx context.Context, sess *streamableMcpSes
 			return nil, err
 		}
 	}
+	if envelope.ID == nil || *envelope.ID != reqID {
+		return nil, errors.New("unexpected MCP response id")
+	}
 	if envelope.Error != nil {
-		return nil, fmt.Errorf("mcp error (%d): %s", envelope.Error.Code, envelope.Error.Message)
+		return nil, fmt.Errorf("mcp error (%d)", envelope.Error.Code)
+	}
+	if len(envelope.Result) == 0 || string(envelope.Result) == "null" {
+		return nil, errors.New("missing MCP result")
 	}
 	return envelope.Result, nil
 }
@@ -483,7 +276,27 @@ func extractSSEResponse(r io.Reader, targetID int64) ([]byte, error) {
 }
 
 func (s *AppStore) fetchAllTools(ctx context.Context, sess *streamableMcpSession, headers map[string]string, slug string) ([]RemoteMcpTool, error) {
-	var all []RemoteMcpTool
+	all := []RemoteMcpTool{}
+	// A catalog entry can select individual tools. Apply that restriction
+	// locally as well, even if the server ignores the selection header.
+	selected := make(map[string]bool)
+	for k, value := range headers {
+		if !strings.EqualFold(k, "X-MCP-Tools") {
+			continue
+		}
+		if len(selected) > 0 {
+			return nil, errors.New("ambiguous MCP tool selection")
+		}
+		for _, name := range strings.Split(value, ",") {
+			name = strings.TrimSpace(name)
+			if name == "" {
+				return nil, errors.New("empty MCP tool selection")
+			}
+			selected[name] = false
+		}
+	}
+	seen := map[string]bool{}
+	totalBytes := 0
 	cursor := ""
 	for pageIdx := 0; pageIdx < 15; pageIdx++ {
 		var params any
@@ -493,6 +306,10 @@ func (s *AppStore) fetchAllTools(ctx context.Context, sess *streamableMcpSession
 		resRaw, err := s.callSessionRPC(ctx, sess, headers, "tools/list", params)
 		if err != nil {
 			return nil, err
+		}
+		totalBytes += len(resRaw)
+		if totalBytes > maxMcpBodyBytes {
+			return nil, errors.New("MCP tool listing is too large")
 		}
 		var page struct {
 			NextCursor string `json:"nextCursor"`
@@ -508,10 +325,24 @@ func (s *AppStore) fetchAllTools(ctx context.Context, sess *streamableMcpSession
 		if err := json.Unmarshal(resRaw, &page); err != nil {
 			return nil, err
 		}
+		if page.Tools == nil {
+			return nil, errors.New("MCP tools/list response missing tools")
+		}
 		for _, t := range page.Tools {
+			if len(selected) > 0 {
+				if _, ok := selected[t.Name]; !ok {
+					continue
+				}
+				selected[t.Name] = true
+			}
+			exposed := ExposedMcpToolName(slug, t.Name)
+			if strings.TrimSpace(t.Name) == "" || seen[exposed] {
+				return nil, errors.New("invalid or ambiguous MCP tool name")
+			}
+			seen[exposed] = true
 			all = append(all, RemoteMcpTool{
 				Name:         t.Name,
-				ExposedName:  ExposedMcpToolName(slug, t.Name),
+				ExposedName:  exposed,
 				Description:  t.Description,
 				InputSchema:  t.InputSchema,
 				ReadOnlyHint: t.Annotations.ReadOnlyHint,
@@ -519,26 +350,14 @@ func (s *AppStore) fetchAllTools(ctx context.Context, sess *streamableMcpSession
 			})
 		}
 		if page.NextCursor == "" {
-			break
+			for _, found := range selected {
+				if !found {
+					return nil, errors.New("selected operation unavailable on this MCP server")
+				}
+			}
+			return all, nil
 		}
 		cursor = page.NextCursor
 	}
-	return all, nil
-}
-
-func deduplicateToolName(base string, used map[string]bool) string {
-	if !used[base] {
-		return base
-	}
-	for i := 2; ; i++ {
-		suf := fmt.Sprintf("_%d", i)
-		prefix := base
-		if len(prefix)+len(suf) > 64 {
-			prefix = prefix[:64-len(suf)]
-		}
-		cand := prefix + suf
-		if !used[cand] {
-			return cand
-		}
-	}
+	return nil, errors.New("MCP tool discovery exceeded page limit")
 }

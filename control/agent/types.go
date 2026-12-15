@@ -188,6 +188,9 @@ type Employee struct {
 	Instructions string
 	// Tools are the host's service tools (memory, deliverables, skills, apps…).
 	Tools []Tool
+	// Source is an optional one-shot reader for a validated component.
+	Source  *ComponentSource
+	Managed ManagedAccess
 	// RunnerTools are the catalogue operations allowed on the primary computer,
 	// by model name (Read, Bash…).
 	RunnerTools []llm.ToolSpec
@@ -205,6 +208,9 @@ type Call struct {
 	ID      string
 	Name    string
 	Args    json.RawMessage
+	// Approved is set only by the runtime when rechecking a stored action.
+	// It is never decoded from model or client arguments.
+	Approved *Action
 	// MessageID is the id a streamed send to the user was shown under; the
 	// final message must reuse it.
 	MessageID string
@@ -226,6 +232,9 @@ type Preflight struct {
 type Result struct {
 	Output  string
 	IsError bool
+	// Failure is optional metadata from the adapter, never inferred from
+	// model-visible output. An unclassified error stays unknown.
+	Failure FailureKind
 	// Taint marks the output as untrusted: later external actions in this run ask.
 	Taint bool
 }
@@ -257,8 +266,11 @@ func (e *DeniedError) Error() string { return e.Reason }
 type Host interface {
 	// Employee resolves the employee behind a session for the next step.
 	Employee(ctx context.Context, s Session) (Employee, error)
-	// BeforeRun runs when the loop wakes: budget checks, waking the computer.
+	// BeforeRun checks the budget and repairs legacy bindings without booting a VM.
 	BeforeRun(ctx context.Context, s Session, runID string) error
+	// PrepareComputer authorizes the primary computer. Optional output storage
+	// may use an online computer but must not wake one.
+	PrepareComputer(ctx context.Context, s Session, runID string, wake bool) error
 	// ResolveBot resolves a colleague named by the model to its bot id, name and session.
 	ResolveBot(ctx context.Context, s Session, name string) (botID, botName, sessionID string, err error)
 	// SentToUser runs after the employee sent the user a message (channel push).

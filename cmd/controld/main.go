@@ -23,6 +23,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/connectors/ssrf"
 	"github.com/curu-labs/vbot-controld/control/identity/sso"
 	"github.com/curu-labs/vbot-controld/control/llm"
+	"github.com/curu-labs/vbot-controld/control/managedmcp/stdio"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/storage/cluster"
 	sessionpg "github.com/curu-labs/vbot-controld/control/storage/postgres"
@@ -38,6 +39,13 @@ import (
 )
 
 func main() {
+	// The child never loads .env, opens a database or starts the control plane.
+	if len(os.Args) == 2 && os.Args[1] == stdio.WorkerArg {
+		if stdio.Worker() != nil {
+			os.Exit(1)
+		}
+		return
+	}
 	envFile := flag.String("env-file", "", "Optional .env file path (defaults to ./.env or ../.env when present)")
 	addr := flag.String("addr", ":8787", "HTTP/WebSocket listen address")
 	pgDSN := flag.String("pg-dsn", "", "PostgreSQL DSN for multi-pod production clusters")
@@ -96,6 +104,11 @@ func main() {
 	provisionerToken := flag.String("provisioner-token", "", "Bearer secret for standalone provisionerd")
 	sandboxWSURL := flag.String("sandbox-ws-url", "", "Control plane /ws/runner URL injected into sandbox VMs")
 	maxTurns := flag.Int("max-turns-per-user", 5, "Active employee loops per user")
+	disableMCPSearch := flag.Bool("disable-mcp-search", false, "Disable public MCP and OpenAPI discovery")
+	disableMCPBuild := flag.Bool("disable-mcp-build", false, "Disable authoring managed MCP programs")
+	disableMCPDeploy := flag.Bool("disable-mcp-deploy", false, "Disable deploying managed MCP versions")
+	disableMCPRun := flag.Bool("disable-mcp-run", false, "Disable mounting and invoking managed MCP versions")
+	disableComponents := flag.Bool("disable-components", false, "Disable employee-created data components")
 	maxUserTPM := flag.Int("max-tpm-per-user", 250000, "Model tokens per user per UTC minute")
 	maxOrgTPM := flag.Int("max-tpm-per-org", 2500000, "Model tokens per organization per UTC minute")
 	maxSandboxesPerUser := flag.Int("max-sandboxes-per-user", 3, "Maximum concurrent Cloud Sandbox VMs per user")
@@ -251,6 +264,11 @@ func main() {
 	applyEnvString("hub-mcp-dir", hubMCPDir, "VBOT_HUB_MCP_DIR")
 	applyEnvDuration("hub-sync-interval", hubSyncInterval, "VBOT_HUB_SYNC_INTERVAL")
 	applyEnvBool("allow-private-mcp", allowPrivateMCP, "VBOT_ALLOW_PRIVATE_MCP", "VCODER_ALLOW_PRIVATE_MCP")
+	applyEnvBool("disable-mcp-search", disableMCPSearch, "VBOT_DISABLE_MCP_SEARCH")
+	applyEnvBool("disable-mcp-build", disableMCPBuild, "VBOT_DISABLE_MCP_BUILD")
+	applyEnvBool("disable-mcp-deploy", disableMCPDeploy, "VBOT_DISABLE_MCP_DEPLOY")
+	applyEnvBool("disable-mcp-run", disableMCPRun, "VBOT_DISABLE_MCP_RUN")
+	applyEnvBool("disable-components", disableComponents, "VBOT_DISABLE_COMPONENTS")
 
 	modelProxy, err := ssrf.ParseModelProxy(getenv("VBOT_LLM_FAKE_IP_PROXY"), getenv("VBOT_LLM_FAKE_IP_HOSTS"))
 	if err != nil {
@@ -467,7 +485,10 @@ func main() {
 	})
 
 	catalog, defaultModel := transport.LoadPlatformCatalogFromEnv(getenv)
-	rt := agent.New(store, nil, hub, agent.Config{Owner: *podID, MaxTurnsPerUser: *maxTurns})
+	rt := agent.New(store, nil, hub, agent.Config{Owner: *podID, MaxTurnsPerUser: *maxTurns, DisableComponents: *disableComponents,
+		DisableMCPSearch: *disableMCPSearch, DisableMCPBuild: *disableMCPBuild,
+		DisableMCPDeploy: *disableMCPDeploy, DisableMCPRun: *disableMCPRun,
+	})
 	cp := transport.NewAuthenticatedControlPlane(rt, hub, modelProvider, authn)
 	cp.ModelProxy = modelProxy
 	cp.WebSearch = webSearchMgr

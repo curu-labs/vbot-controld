@@ -363,15 +363,26 @@ func requestContains(req llm.StreamRequest, s string) bool {
 	return false
 }
 
-// A desktop is online first. The request must stay pending until the
-// user's actual cloud machine connects, including after retries run out.
+// A desktop is online first. Complete the text part immediately, then
+// reconsider only the unexecuted write when the cloud machine connects.
 func TestEmployeeWaitsForCloudWithOnlyDesktopOnline(t *testing.T) {
 	bin := requireRunnerBin(t)
 	desk, cloud := t.TempDir(), t.TempDir()
 	store := openE2EStore(t, nil)
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: e2eAuthn})
 	rt := agent.New(store, nil, hub, agent.Config{MaxFailures: 1})
-	provider := llm.NewScriptedProvider(tools(call("write", "Write", `{"file_path":"report.md","content":"report"}`)), rest())
+	const partial = "周五交付。报告尚未写入，云电脑上线后再核对。"
+	provider := llm.NewScriptedProvider(
+		tools(call("offline-write", "Write", `{"file_path":"report.md","content":"report"}`)),
+		tools(sendToUser("partial", partial)), rest(),
+		func(req llm.StreamRequest) (llm.StreamResult, error) {
+			if !requestContains(req, "云电脑已重新连接") || !requestContains(req, "周五交付") {
+				t.Error("reconnect lost the user request or the review notice")
+			}
+			return llm.StreamResult{ToolCalls: []llm.ToolCall{call("resumed-write", "Write", `{"file_path":"report.md","content":"report"}`)}}, nil
+		},
+		tools(sendToUser("finished", "已保存报告。")), rest(),
+	)
 	cp := transport.NewAuthenticatedControlPlane(rt, hub, provider, e2eAuthn)
 	ln := serveE2E(t, cp.Handler())
 	stderr := startRustRunner(t, bin, ln, "--runner-id", "desktop", "--workspace", desk, "--mode", "desktop", "--token", e2eToken(t))
@@ -381,8 +392,11 @@ func TestEmployeeWaitsForCloudWithOnlyDesktopOnline(t *testing.T) {
 		t.Fatalf("desktop primary accepted: %v", err)
 	}
 	sid := cli.createEmployee(t, "报告员工", "")
-	cli.call(t, "turn.submit", map[string]string{"session_id": sid, "prompt": "写报告"}, nil)
-	cli.waitEvent(t, api.EventTurnFailed, stderr)
+	cli.call(t, "turn.submit", map[string]string{"session_id": sid, "prompt": "把会议纪要“周五交付”总结给我，再把报告存到云电脑。"}, nil)
+	cli.waitEvent(t, api.EventTurnCompleted, stderr)
+	if got := chat(t, cli.history(t, sid)); len(got) != 2 || got[1] != "out: "+partial {
+		t.Fatalf("expected a partial answer before cloud registration: %q", got)
+	}
 	ctx := context.Background()
 	if store.Runnable(ctx, sid, time.Now().UnixMilli()) {
 		t.Fatal("offline machine caused a retry loop")
@@ -399,6 +413,9 @@ func TestEmployeeWaitsForCloudWithOnlyDesktopOnline(t *testing.T) {
 	waitRunner(t, hub, machine, cloudErr)
 	// Registration resumes the original message without another user prompt.
 	cli.waitEvent(t, api.EventTurnCompleted, cloudErr)
+	if got := chat(t, cli.history(t, sid)); len(got) != 3 || got[2] != "out: 已保存报告。" {
+		t.Fatalf("unexpected messages after reconnect: %q", got)
+	}
 	if data, err := os.ReadFile(filepath.Join(cloud, "report.md")); err != nil || string(data) != "report" {
 		t.Fatalf("cloud report %q: %v", data, err)
 	}

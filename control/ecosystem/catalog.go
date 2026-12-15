@@ -43,8 +43,6 @@ type CatalogApp struct {
 	ConnectionCount    int               `json:"connection_count,omitempty"`
 	UpdatedAtMs        int64             `json:"updated_at_ms"`
 	Connected          *AppConnection    `json:"connected,omitempty"`
-
-	oauthClientSecretCipher string
 }
 
 type SaveCatalogAppInput struct {
@@ -239,7 +237,9 @@ func (s *AppStore) RemoveHubCatalogApps(ctx context.Context, slugs []string) (in
 			return removed, derr
 		}
 		if n, _ := res.RowsAffected(); n > 0 {
-			s.invalidateCatalogConnections(ctx, slug, "", "", "")
+			if _, err := s.db.ExecContext(ctx, s.rebind(`UPDATE mcp_sessions SET cached_at_ms=0,session_id='' WHERE connection_id IN (SELECT connection_id FROM app_connections WHERE slug=?)`), slug); err != nil {
+				return removed, err
+			}
 			removed++
 		}
 	}
@@ -363,47 +363,9 @@ func (s *AppStore) upsertHubCatalogApp(ctx context.Context, in SaveCatalogAppInp
 	if uerr != nil {
 		return false, uerr
 	}
-	if oldURL != in.EndpointURL || oldHdrs != hdrStr || oldTokHdr != tokHdr || oldPrefix != prefix {
-		s.invalidateCatalogConnections(ctx, in.Slug, oldURL, in.EndpointURL, hdrStr)
-	}
+	// Templates are defaults for new connections only. A catalog update
+	// must never redirect an account's existing credentials or grants.
 	return true, nil
-}
-
-// invalidateCatalogConnections clears cached MCP `tools/list` sessions for `slug` (matching `bot-lite` `InvalidateServer`)
-// and propagates catalog URL/header updates to existing connections that did not use a custom URL override.
-func (s *AppStore) invalidateCatalogConnections(ctx context.Context, slug, oldURL, newURL, newHeadersJSON string) {
-	rows, err := s.db.QueryContext(
-		ctx,
-		s.rebind(`SELECT connection_id, endpoint_url FROM app_connections WHERE LOWER(slug) = LOWER(?)`),
-		slug,
-	)
-	if err != nil {
-		return
-	}
-	type connRef struct {
-		id  string
-		url string
-	}
-	var refs []connRef
-	for rows.Next() {
-		var r connRef
-		if rows.Scan(&r.id, &r.url) == nil {
-			refs = append(refs, r)
-		}
-	}
-	rows.Close()
-
-	nowMs := time.Now().UnixMilli()
-	for _, r := range refs {
-		if oldURL != "" && newURL != "" && r.url == oldURL {
-			_, _ = s.db.ExecContext(
-				ctx,
-				s.rebind(`UPDATE app_connections SET endpoint_url = ?, headers_json = ?, updated_at_ms = ? WHERE connection_id = ?`),
-				newURL, newHeadersJSON, nowMs, r.id,
-			)
-		}
-		s.invalidateSession(r.id)
-	}
 }
 
 func (s *AppStore) SetOnAppConnected(fn func(ctx context.Context, caller tenant.Principal, slug, connectionID string)) {
@@ -431,7 +393,7 @@ func (s *AppStore) ListCatalog(ctx context.Context, includeDisabled bool) ([]Cat
 	q := `SELECT app_id, slug, title, icon, description, kind, auth_type, endpoint_url,
 		token_header, token_prefix, headers_json, token_hint,
 		oauth_authorize_url, oauth_token_url, oauth_token_body, oauth_scopes,
-		oauth_client_id, oauth_client_secret_cipher, source, enabled, updated_at_ms
+		oauth_client_id, CASE WHEN oauth_client_secret_cipher='' THEN 0 ELSE 1 END, source, enabled, updated_at_ms
 		FROM app_catalog`
 	if !includeDisabled {
 		q += ` WHERE enabled = 1`
@@ -481,7 +443,7 @@ func (s *AppStore) GetCatalogApp(ctx context.Context, idOrSlug string) (CatalogA
 		s.rebind(`SELECT app_id, slug, title, icon, description, kind, auth_type, endpoint_url,
 			token_header, token_prefix, headers_json, token_hint,
 			oauth_authorize_url, oauth_token_url, oauth_token_body, oauth_scopes,
-			oauth_client_id, oauth_client_secret_cipher, source, enabled, updated_at_ms
+			oauth_client_id, CASE WHEN oauth_client_secret_cipher='' THEN 0 ELSE 1 END, source, enabled, updated_at_ms
 			FROM app_catalog WHERE LOWER(app_id) = ? OR LOWER(slug) = ? OR LOWER(title) = ? LIMIT 1`),
 		clean, clean, clean,
 	)
@@ -495,18 +457,18 @@ func (s *AppStore) GetCatalogApp(ctx context.Context, idOrSlug string) (CatalogA
 func scanCatalogRow(r interface{ Scan(...any) error }) (CatalogApp, error) {
 	var a CatalogApp
 	var hdrRaw string
-	var enInt int
+	var enInt, hasClientSecret int
 	err := r.Scan(
 		&a.AppID, &a.Slug, &a.Title, &a.Icon, &a.Description, &a.Kind, &a.AuthType, &a.EndpointURL,
 		&a.TokenHeader, &a.TokenPrefix, &hdrRaw, &a.TokenHint,
 		&a.OAuthAuthorizeURL, &a.OAuthTokenURL, &a.OAuthTokenBody, &a.OAuthScopes,
-		&a.OAuthClientID, &a.oauthClientSecretCipher, &a.Source, &enInt, &a.UpdatedAtMs,
+		&a.OAuthClientID, &hasClientSecret, &a.Source, &enInt, &a.UpdatedAtMs,
 	)
 	if err != nil {
 		return CatalogApp{}, err
 	}
 	a.Enabled = enInt != 0
-	a.HasClientSecret = a.oauthClientSecretCipher != ""
+	a.HasClientSecret = hasClientSecret != 0
 	a.NeedsUserClient = a.AuthType == "oauth" && a.OAuthClientID == ""
 	a.SupportsDeviceFlow = a.Slug == "github"
 	_ = json.Unmarshal([]byte(hdrRaw), &a.Headers)
@@ -609,7 +571,17 @@ func (s *AppStore) SaveCatalogAppAdmin(ctx context.Context, in SaveCatalogAppInp
 	if len(hdrJSON) == 0 || string(hdrJSON) == "null" {
 		hdrJSON = []byte("{}")
 	}
-	secretCipher := cur.oauthClientSecretCipher
+	var secretCipher string
+	if in.OAuthClientSecret == nil && cur.HasClientSecret {
+		if endpoint != cur.EndpointURL || strings.TrimSpace(in.OAuthTokenURL) != cur.OAuthTokenURL || strings.TrimSpace(in.OAuthAuthorizeURL) != cur.OAuthAuthorizeURL || strings.TrimSpace(in.OAuthClientID) != cur.OAuthClientID || kind != cur.Kind {
+			return CatalogApp{}, ValidationError{Msg: "OAuth 地址或客户端已变化，请重新填写应用凭据"}
+		}
+		var err error
+		secretCipher, err = s.catalogCipher(ctx, cur)
+		if err != nil {
+			return CatalogApp{}, err
+		}
+	}
 	if in.OAuthClientSecret != nil {
 		rawSec := strings.TrimSpace(*in.OAuthClientSecret)
 		if rawSec == "" {
@@ -666,15 +638,6 @@ func (s *AppStore) SaveCatalogAppAdmin(ctx context.Context, in SaveCatalogAppInp
 	)
 	if err != nil {
 		return CatalogApp{}, err
-	}
-	if cur.AppID != "" {
-		curHdrJSON, _ := json.Marshal(cur.Headers)
-		if len(curHdrJSON) == 0 || string(curHdrJSON) == "null" {
-			curHdrJSON = []byte("{}")
-		}
-		if cur.EndpointURL != endpoint || string(curHdrJSON) != string(hdrJSON) || cur.TokenHeader != tokHdr || cur.TokenPrefix != tokPrefix {
-			s.invalidateCatalogConnections(ctx, slug, cur.EndpointURL, endpoint, string(hdrJSON))
-		}
 	}
 	return s.GetCatalogApp(ctx, slug)
 }
@@ -733,39 +696,37 @@ func (s *AppStore) ConnectCatalogApp(ctx context.Context, caller tenant.Principa
 	if endpoint == "" {
 		return AppConnection{}, ValidationError{Msg: "请填写服务地址"}
 	}
-	prefix := cat.TokenPrefix
-	if _, perr := s.ProbeConnection(ctx, SaveConnectionInput{
-		Name:        cat.Title,
-		Slug:        cat.Slug,
-		Kind:        cat.Kind,
-		EndpointURL: endpoint,
-		AuthHeader:  cat.TokenHeader,
-		AuthPrefix:  &prefix,
-		Secret:      &sec,
-		Headers:     cat.Headers,
-	}, ""); perr != nil {
-		return AppConnection{}, perr
-	}
-	return s.saveCatalogConnection(ctx, caller, cat, sec, endpoint)
+	return s.connectCatalog(ctx, caller, cat, sec, endpoint, true)
 }
 
 func (s *AppStore) saveCatalogConnection(ctx context.Context, caller tenant.Principal, cat CatalogApp, token, endpointOverride string) (AppConnection, error) {
+	return s.connectCatalog(ctx, caller, cat, token, endpointOverride, false)
+}
+
+func (s *AppStore) connectCatalog(ctx context.Context, caller tenant.Principal, cat CatalogApp, token, endpointOverride string, verify bool) (AppConnection, error) {
 	endpoint := strings.TrimSpace(endpointOverride)
 	if endpoint == "" {
 		endpoint = cat.EndpointURL
 	}
+	if len(cat.Headers) > 0 && strings.TrimRight(endpoint, "/") != strings.TrimRight(cat.EndpointURL, "/") {
+		return AppConnection{}, ValidationError{Msg: "自定义服务地址不能沿用目录预设请求头，请新建连接"}
+	}
 	var existingID string
-	if conns, cerr := s.ListConnections(ctx, caller); cerr == nil {
-		for _, c := range conns {
-			if strings.EqualFold(c.Slug, cat.Slug) {
-				existingID = c.ConnectionID
-				break
+	conns, err := s.ListConnections(ctx, caller)
+	if err != nil {
+		return AppConnection{}, err
+	}
+	for _, c := range conns {
+		if strings.EqualFold(c.Slug, cat.Slug) {
+			if existingID != "" || (cat.AuthType == "none" && c.HasSecret) {
+				return AppConnection{}, ValidationError{Msg: "已有同名连接，请单独配置目标连接"}
 			}
+			existingID = c.ConnectionID
 		}
 	}
 	prefix := cat.TokenPrefix
 	sec := strings.TrimSpace(token)
-	conn, err := s.SaveConnection(ctx, caller, SaveConnectionInput{
+	in := SaveConnectionInput{
 		ConnectionID: existingID,
 		Name:         cat.Title,
 		Slug:         cat.Slug,
@@ -775,7 +736,13 @@ func (s *AppStore) saveCatalogConnection(ctx context.Context, caller tenant.Prin
 		AuthPrefix:   &prefix,
 		Secret:       &sec,
 		Headers:      cat.Headers,
-	})
+	}
+	var conn AppConnection
+	if verify {
+		conn, _, err = s.SaveAndVerifyConnection(ctx, caller, in)
+	} else {
+		conn, err = s.SaveConnection(ctx, caller, in)
+	}
 	if err != nil {
 		return AppConnection{}, err
 	}
@@ -786,29 +753,20 @@ func (s *AppStore) saveCatalogConnection(ctx context.Context, caller tenant.Prin
 // BuildBotAppsPromptSection summarizes granted, grantable, and connectable external apps
 // so the Bot knows when to call `app_connect`, `app_grant`, or `app_revoke` (`0002-mcp` §6.1).
 func (s *AppStore) BuildBotAppsPromptSection(ctx context.Context, caller tenant.Principal, botID string) string {
-	cat, err := s.ListCatalogForUser(ctx, caller)
+	entries, err := s.BotAppDirectory(ctx, caller, botID)
 	if err != nil {
 		return ""
 	}
-	conns, _ := s.ListConnections(ctx, caller)
-	grants, _ := s.ListBotGrants(ctx, caller, botID)
-	grantByConn := make(map[string]bool, len(grants))
-	for _, g := range grants {
-		grantByConn[g.ConnectionID] = g.Enabled
-	}
-	var grantedNames []string
-	var grantableNames []string
-	for _, conn := range conns {
-		if grantByConn[conn.ConnectionID] {
-			grantedNames = append(grantedNames, fmt.Sprintf("%s (%s)", conn.Name, conn.Slug))
-		} else {
-			grantableNames = append(grantableNames, fmt.Sprintf("%s (%s)", conn.Name, conn.Slug))
-		}
-	}
-	var connectableNames []string
-	for _, c := range cat {
-		if c.Connected == nil {
-			connectableNames = append(connectableNames, fmt.Sprintf("%s (%s)", c.Title, c.Slug))
+	var grantedNames, grantableNames, connectableNames []string
+	for _, entry := range entries {
+		label := fmt.Sprintf("%q (%s)", entry.Name, entry.Slug)
+		switch {
+		case entry.ConnectionID == "":
+			connectableNames = append(connectableNames, label)
+		case !entry.Granted:
+			grantableNames = append(grantableNames, label+" ["+entry.ConnectionID+"]")
+		default:
+			grantedNames = append(grantedNames, fmt.Sprintf("%s [connection_id=%s, status=%s]", label, entry.ConnectionID, entry.Status))
 		}
 	}
 	if len(grantedNames) == 0 && len(grantableNames) == 0 && len(connectableNames) == 0 {
@@ -818,6 +776,7 @@ func (s *AppStore) BuildBotAppsPromptSection(ctx context.Context, caller tenant.
 	sb.WriteString("\n## 外部应用与授权状态\n")
 	if len(grantedNames) > 0 {
 		sb.WriteString("- 已授权给你使用的外部应用：" + strings.Join(grantedNames, "、") + "\n")
+		sb.WriteString("授权不代表在线。MCP 的 ready 表示有近期工具缓存，unknown/stale 需按需刷新，error 表示服务不可用，expired 表示凭据被服务拒绝。具体操作仍受逐项权限限制。\n")
 	}
 	if len(grantableNames) > 0 {
 		sb.WriteString("- 用户已连接、可调用 `app_grant(app)` 申请授权的应用：" + strings.Join(grantableNames, "、") + "\n")

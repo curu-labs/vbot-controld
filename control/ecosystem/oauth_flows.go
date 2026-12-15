@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -17,6 +18,19 @@ import (
 	"time"
 )
 
+func (s *AppStore) catalogCipher(ctx context.Context, cat CatalogApp) (string, error) {
+	var cipher string
+	err := s.db.QueryRowContext(ctx, s.rebind(`SELECT oauth_client_secret_cipher FROM app_catalog WHERE app_id=? AND oauth_token_url=? AND oauth_authorize_url=? AND oauth_client_id=? AND endpoint_url=? AND updated_at_ms=?`), cat.AppID, cat.OAuthTokenURL, cat.OAuthAuthorizeURL, cat.OAuthClientID, cat.EndpointURL, cat.UpdatedAtMs).Scan(&cipher)
+	return cipher, err
+}
+
+// A state ticket must not carry an old client secret to a destination that
+// changed while the user was signing in. The database stores the full state.
+func oauthTarget(cat CatalogApp) string {
+	raw, _ := json.Marshal([]string{cat.AppID, cat.Slug, cat.Kind, cat.EndpointURL, cat.OAuthAuthorizeURL, cat.OAuthTokenURL, cat.OAuthClientID})
+	return fmt.Sprintf("%x", sha256.Sum256(raw))
+}
+
 // --- OAuth Authorization Code Flow (`apps.oauth.start` + `/auth/mcp/oauth/callback`) ---
 
 func (s *AppStore) BeginOAuthFlow(ctx context.Context, caller tenant.Principal, slug, userClientID, userClientSecret, redirectURI, returnOrigin string) (string, error) {
@@ -24,15 +38,22 @@ func (s *AppStore) BeginOAuthFlow(ctx context.Context, caller tenant.Principal, 
 	if err != nil {
 		return "", err
 	}
-	if cat.AuthType != "oauth" || cat.OAuthAuthorizeURL == "" || cat.OAuthTokenURL == "" {
+	if !cat.Enabled || cat.AuthType != "oauth" || cat.OAuthAuthorizeURL == "" || cat.OAuthTokenURL == "" {
 		return "", fmt.Errorf("应用「%s」未配置 OAuth 登录授权", cat.Title)
 	}
 	clientID := strings.TrimSpace(userClientID)
 	clientSecret := strings.TrimSpace(userClientSecret)
 	if clientID == "" {
 		clientID = cat.OAuthClientID
-		if cat.oauthClientSecretCipher != "" {
-			clientSecret, _ = s.vault.Decrypt(cat.oauthClientSecretCipher)
+		if cat.HasClientSecret {
+			cipher, err := s.catalogCipher(ctx, cat)
+			if err != nil {
+				return "", err
+			}
+			clientSecret, err = s.vault.Decrypt(cipher)
+			if err != nil {
+				return "", err
+			}
 		}
 	}
 	if clientID == "" || clientSecret == "" {
@@ -40,7 +61,7 @@ func (s *AppStore) BeginOAuthFlow(ctx context.Context, caller tenant.Principal, 
 	}
 	var stateBytes [16]byte
 	_, _ = rand.Read(stateBytes[:])
-	state := hex.EncodeToString(stateBytes[:])
+	state := hex.EncodeToString(stateBytes[:]) + "." + oauthTarget(cat)
 
 	secretCipher, err := s.vault.Encrypt(clientSecret)
 	if err != nil {
@@ -111,6 +132,9 @@ func (s *AppStore) CompleteOAuthCallback(ctx context.Context, state, code string
 		return AppConnection{}, returnOrigin, err
 	}
 
+	if !app.Enabled || app.AuthType != "oauth" || !strings.HasSuffix(cleanState, "."+oauthTarget(app)) {
+		return AppConnection{}, returnOrigin, errors.New("OAuth 服务已变化，请重新登录")
+	}
 	var req *http.Request
 	if app.OAuthTokenBody == "json" {
 		payload, _ := json.Marshal(map[string]string{
@@ -142,7 +166,7 @@ func (s *AppStore) CompleteOAuthCallback(ctx context.Context, state, code string
 	}
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := s.httpClient.Do(req)
+	resp, err := s.doBoundRequest(req)
 	if err != nil {
 		return AppConnection{}, returnOrigin, err
 	}
@@ -209,7 +233,7 @@ func (s *AppStore) StartGitHubDeviceFlow(ctx context.Context, caller tenant.Prin
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := s.httpClient.Do(req)
+	resp, err := s.doBoundRequest(req)
 	if err != nil {
 		return DeviceFlowStatus{}, err
 	}
@@ -281,7 +305,7 @@ func (s *AppStore) StartGitHubDeviceFlow(ctx context.Context, caller tenant.Prin
 	s.oauth.deviceCancels[key] = localFlowCancel{runID: runID, cancel: cancel}
 	s.oauth.mu.Unlock()
 
-	go s.pollGitHubDeviceToken(pollCtx, caller, ghBase, clientID, dc.DeviceCode, time.Duration(dc.Interval)*time.Second, runID, cancel)
+	go s.pollGitHubDeviceToken(pollCtx, caller, ghBase, clientID, dc.DeviceCode, time.Duration(dc.Interval)*time.Second, runID, oauthTarget(cat), cancel)
 	return status, nil
 }
 
@@ -306,7 +330,7 @@ func (s *AppStore) updateDeviceFlowStatus(ctx context.Context, caller tenant.Pri
 	)
 }
 
-func (s *AppStore) pollGitHubDeviceToken(ctx context.Context, caller tenant.Principal, ghBase, clientID, deviceCode string, interval time.Duration, runID string, cancel context.CancelFunc) {
+func (s *AppStore) pollGitHubDeviceToken(ctx context.Context, caller tenant.Principal, ghBase, clientID, deviceCode string, interval time.Duration, runID, target string, cancel context.CancelFunc) {
 	defer func() {
 		cancel()
 		key := deviceUserKey(caller, "github")
@@ -346,7 +370,7 @@ func (s *AppStore) pollGitHubDeviceToken(ctx context.Context, caller tenant.Prin
 			}
 			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 			req.Header.Set("Accept", "application/json")
-			resp, err := s.httpClient.Do(req)
+			resp, err := s.doBoundRequest(req)
 			if err != nil {
 				continue
 			}
@@ -368,6 +392,8 @@ func (s *AppStore) pollGitHubDeviceToken(ctx context.Context, caller tenant.Prin
 				var cerr error
 				if gerr != nil {
 					cerr = gerr
+				} else if !catGH.Enabled || oauthTarget(catGH) != target {
+					cerr = errors.New("OAuth 服务已变化，请重新登录")
 				} else {
 					conn, cerr = s.saveCatalogConnection(bg, caller, catGH, tr.AccessToken, "")
 				}

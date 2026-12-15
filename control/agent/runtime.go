@@ -14,6 +14,10 @@ import (
 
 // Config tunes the runtime; zero values take the defaults.
 type Config struct {
+	// DisableComponents stops new declarations and mounting existing versions.
+	DisableComponents bool
+	// Independently stop managed MCP discovery, authoring, deployment or use.
+	DisableMCPSearch, DisableMCPBuild, DisableMCPDeploy, DisableMCPRun bool
 	// LeaseMs is how long a loop lease lives without renewal.
 	LeaseMs int64
 	// ForegroundWait is how long a tool call may block the loop before it moves
@@ -146,11 +150,12 @@ func (r *Runtime) Deliver(ctx context.Context, it InboxItem) (InboxItem, error) 
 	return it, nil
 }
 
-// CloudOnline only resumes work that failed before its inputs could be
-// claimed. Persist the wake first so another pod can take over after a crash.
+// CloudOnline releases both unclaimed work and a deferred review of the
+// interrupted part of an otherwise successful run.
 func (r *Runtime) CloudOnline(orgID, userID, runnerID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	r.resumeComputer(ctx, orgID, userID, runnerID)
 	ids, err := r.store.ResumeWaiting(ctx, orgID, userID, runnerID)
 	if err != nil {
 		log.Printf("agent: resume waiting sessions: %v", err)
@@ -248,6 +253,7 @@ func (r *Runtime) Tick(ctx context.Context, now time.Time) {
 	}
 	r.pollTasks(ctx, now)
 	r.expireActions(ctx, now)
+	_, _ = r.store.exec(ctx, `DELETE FROM agent_mcp_versions WHERE expires_at_ms>0 AND expires_at_ms<=?`, now.UnixMilli())
 }
 
 func (r *Runtime) pollTasks(ctx context.Context, now time.Time) {
@@ -399,6 +405,9 @@ func (r *Runtime) RespondAction(ctx context.Context, actionID string, d Decision
 		return a, err
 	}
 	approve := d.Allow && a.Kind != ActionQuestion
+	if approve && managedAction(a.ToolName) && (len(d.Args) > 0 || d.Remember != nil || (d.Decision != "" && d.Decision != api.DecisionAllowOnce)) {
+		return a, fmt.Errorf("MCP 仅接受原始参数的一次确认，请重新提交")
+	}
 	switch {
 	case approve:
 		err = r.store.approve(ctx, a.ActionID, d.Args, d.Feedback, d.Remember)
@@ -434,7 +443,7 @@ func (r *Runtime) RespondAction(ctx context.Context, actionID string, d Decision
 		if strings.TrimSpace(d.Feedback) != "" {
 			text += "\n用户说明：" + d.Feedback
 		}
-		_, err = r.Deliver(ctx, InboxItem{SessionID: a.SessionID, Kind: KindActionResult, Sender: SenderUser, SenderName: defaultUserDisplay, Text: text})
+		_, err = r.Deliver(ctx, InboxItem{SessionID: a.SessionID, Kind: KindActionResult, Sender: SenderUser, SenderName: defaultUserDisplay, Text: text, Data: resultData(a)})
 	default:
 		// The employee's loop runs it: under the session lease, with the
 		// computer awake, on whichever pod picks the session up.

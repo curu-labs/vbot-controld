@@ -272,7 +272,7 @@ func TestMultiReplica_StreamableMCPSessionAndInvalidationAcrossPods(t *testing.T
 		t.Fatal(err)
 	}
 
-	// 1. Pod A discovers tools -> performs 1 initialize + 1 tools/list and stores session+tools in SQL.
+	// 1. Pod A warmed the cold cache on grant. Previewing it makes no extra requests.
 	toolsA, err := podA.DiscoverTools(ctx, alice, conn.ConnectionID, false)
 	if err != nil || len(toolsA) != 1 {
 		t.Fatalf("podA.DiscoverTools: tools=%+v err=%v", toolsA, err)
@@ -291,13 +291,11 @@ func TestMultiReplica_StreamableMCPSessionAndInvalidationAcrossPods(t *testing.T
 	}
 
 	// 3. Pod B invokes tools/call -> reuses Pod A's persisted Mcp-Session-Id without re-initializing!
-	out, isErr, err := podB.CallGrantedMcpTool(ctx, alice, "bot_1", ResolvedMcpRoute{
-		ConnectionID: conn.ConnectionID,
-		ServerSlug:   "docs",
-		ServerName:   "Docs MCP",
-		RemoteTool:   "search_docs",
-		Write:        false,
-	}, json.RawMessage(`{}`))
+	rt, err := podB.ResolveBotMcpTool(ctx, alice, "bot_1", "mcp__docs__search_docs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, isErr, err := podB.CallGrantedMcpTool(ctx, alice, "bot_1", rt, json.RawMessage(`{}`))
 	if err != nil || isErr || out != "ok-from-mcp" {
 		t.Fatalf("podB.CallGrantedMcpTool: out=%q isErr=%v err=%v", out, isErr, err)
 	}
@@ -317,7 +315,10 @@ func TestMultiReplica_StreamableMCPSessionAndInvalidationAcrossPods(t *testing.T
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := podB.DiscoverTools(ctx, alice, conn.ConnectionID, false); err != nil {
+	if _, err := podB.DiscoverTools(ctx, alice, conn.ConnectionID, false); err != ErrMCPRefreshRequired {
+		t.Fatalf("passive lookup after credential change: %v", err)
+	}
+	if _, err := podB.DiscoverTools(ctx, alice, conn.ConnectionID, true); err != nil {
 		t.Fatal(err)
 	}
 	if initCount.Load() != 2 || listCount.Load() != 2 {

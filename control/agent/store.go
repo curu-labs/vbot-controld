@@ -134,7 +134,7 @@ func (s *Store) SetRunner(ctx context.Context, sessionID, runnerID string) error
 
 // DeleteSession removes a session and everything it owns.
 func (s *Store) DeleteSession(ctx context.Context, sessionID string) error {
-	for _, t := range []string{"agent_entries", "agent_messages", "agent_events", "agent_inbox", "agent_tasks", "agent_actions", "agent_sessions"} {
+	for _, t := range []string{"agent_entries", "agent_messages", "agent_events", "agent_inbox", "agent_tasks", "agent_actions", "agent_components", "agent_mcp_routes", "agent_mcp_versions", "agent_sessions"} {
 		if _, err := s.exec(ctx, `DELETE FROM `+t+` WHERE session_id = ?`, sessionID); err != nil {
 			return err
 		}
@@ -278,7 +278,11 @@ func (s *Store) RequestResume(ctx context.Context, sessionID string) error {
 // ResetBackoff gives the session a fresh attempt (new human input): it clears
 // the failure count and makes a pending resume due now.
 func (s *Store) ResetBackoff(ctx context.Context, sessionID string) error {
-	_, err := s.exec(ctx, `UPDATE agent_sessions SET fail_count = 0, resume_at_ms = CASE WHEN resume_at_ms > 0 THEN CAST(? AS BIGINT) ELSE 0 END WHERE session_id = ?`, nowMs(), sessionID)
+	return s.resetBackoff(ctx, s.db, sessionID)
+}
+
+func (s *Store) resetBackoff(ctx context.Context, q dbtx, sessionID string) error {
+	_, err := q.ExecContext(ctx, s.rebind(`UPDATE agent_sessions SET fail_count = 0, resume_at_ms = CASE WHEN resume_at_ms > 0 THEN CAST(? AS BIGINT) ELSE 0 END WHERE session_id = ?`), nowMs(), sessionID)
 	return err
 }
 
@@ -286,8 +290,9 @@ func (s *Store) ResetBackoff(ctx context.Context, sessionID string) error {
 // than the employee's last message to the user.
 func (s *Store) ReplyOwed(ctx context.Context, sessionID string) bool {
 	var in, out int64
-	_ = s.db.QueryRowContext(ctx, s.rebind(`SELECT COALESCE(MAX(consumed_at_ms), 0) FROM agent_inbox WHERE session_id = ? AND kind = ? AND sender = ? AND status = ?`),
-		sessionID, KindMessage, SenderUser, statusConsumed).Scan(&in)
+	_ = s.db.QueryRowContext(ctx, s.rebind(`SELECT COALESCE(MAX(consumed_at_ms), 0) FROM agent_inbox
+		WHERE session_id = ? AND (kind = ? OR (kind = ? AND data_json = ?)) AND sender = ? AND status = ?`),
+		sessionID, KindMessage, KindActionResult, reportResult, SenderUser, statusConsumed).Scan(&in)
 	_ = s.db.QueryRowContext(ctx, s.rebind(`SELECT COALESCE(MAX(created_at_ms), 0) FROM agent_messages WHERE session_id = ? AND direction = 'out' AND peer = ?`),
 		sessionID, recipientUser).Scan(&out)
 	return in > out
@@ -436,13 +441,17 @@ func (s *Store) ListEntriesBefore(ctx context.Context, sessionID string, beforeS
 // ── Chat messages ───────────────────────────────────────────────────────────
 
 func (s *Store) AppendMessage(ctx context.Context, m ChatMessage) (ChatMessage, error) {
+	return s.appendMessage(ctx, s.db, m)
+}
+
+func (s *Store) appendMessage(ctx context.Context, q dbtx, m ChatMessage) (ChatMessage, error) {
 	if m.ID == "" {
 		m.ID = newID("msg_")
 	}
 	if m.CreatedAtMs == 0 {
 		m.CreatedAtMs = nowMs()
 	}
-	_, err := s.exec(ctx, `INSERT INTO agent_messages (id, session_id, direction, peer, peer_name, text, attachments_json, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+	_, err := q.ExecContext(ctx, s.rebind(`INSERT INTO agent_messages (id, session_id, direction, peer, peer_name, text, attachments_json, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`),
 		m.ID, m.SessionID, m.Direction, m.Peer, m.PeerName, m.Text, string(m.Attachments), m.CreatedAtMs)
 	return m, err
 }

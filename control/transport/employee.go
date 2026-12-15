@@ -83,6 +83,8 @@ func (cp *ControlPlane) Employee(ctx context.Context, s agent.Session) (agent.Em
 		rules.ProtectedPushReason = "禁止向保护分支推送或强制推送，请通过 vcoder_task_dispatch 委托研发任务。"
 	}
 	emp := agent.Employee{
+		Managed: agent.ManagedAccess{Search: office.IsToolPermittedForBot("mcp_search", prof),
+			HTTP: office.IsToolPermittedForBot("mcp_http_get", prof), Remote: office.IsToolPermittedForBot("mcp_remote_call", prof)},
 		BotID:        b.BotID,
 		Name:         b.Name,
 		Role:         b.Role,
@@ -91,6 +93,9 @@ func (cp *ControlPlane) Employee(ctx context.Context, s agent.Session) (agent.Em
 		Tools:        tools,
 		RunnerTools:  runnerTools,
 		Rules:        rules,
+	}
+	if apps := cp.ensureAppStore(); apps != nil && office.IsToolPermittedForBot("component_read", prof) {
+		emp.Source = cp.issueSource(ctx, apps, caller, b.BotID)
 	}
 	gateway, err := cp.gateway(ctx, s)
 	if err != nil {
@@ -118,6 +123,9 @@ func (cp *ControlPlane) serviceTools(ctx context.Context, caller tenant.Principa
 		default:
 			out = append(out, cp.cloudTool(spec, prof))
 		}
+	}
+	if apps := cp.ensureAppStore(); apps != nil {
+		out = append(out, appDiscoverTool(apps, prof))
 	}
 	if cp.WebSearch != nil && cp.WebSearch.Enabled() && office.IsToolPermittedForBot(websearch.ToolName, prof) {
 		out = append(out, cp.webSearchTool())
@@ -160,9 +168,15 @@ func (cp *ControlPlane) cloudTool(spec llm.ToolSpec, prof office.BotRuntimeProfi
 	return agent.Tool{
 		Spec: spec,
 		Prepare: func(ctx context.Context, c agent.Call) (agent.Preflight, error) {
+			if pf, ok, err := cp.recheckConnectionCard(ctx, c); ok {
+				return pf, err
+			}
 			handled, verdict, reason, preview, err := cp.PrepareBotCloudTool(ctx, c.Session.Principal(), c.Session.SessionID, c.Session.RunnerID, prof, c.Name, c.Args)
 			if handled && err != nil {
-				return agent.Preflight{}, err
+				return agent.Preflight{}, classifyAppError(err, false)
+			}
+			if !sameApprovalTarget(c.Approved, preview) {
+				return agent.Preflight{}, &agent.DeniedError{Reason: "审批期间应用连接或操作对象已变化，请按新目标重新确认。"}
 			}
 			if !handled {
 				verdict, reason, preview = policy.VerdictAsk, "tool execution requires confirmation: "+c.Name, nil
@@ -171,7 +185,7 @@ func (cp *ControlPlane) cloudTool(spec llm.ToolSpec, prof office.BotRuntimeProfi
 			case verdict == policy.VerdictDeny:
 				return agent.Preflight{}, &agent.DeniedError{Reason: reason}
 			case verdict == policy.VerdictAsk:
-				pf := agent.Preflight{Effect: protocol.EffectExternal, Reason: reason, Preview: preview, AlwaysConfirm: alwaysConfirmTools[c.Name]}
+				pf := agent.Preflight{Effect: protocol.EffectExternal, Reason: reason, Preview: preview, AlwaysConfirm: alwaysConfirmTools[c.Name] || strings.HasPrefix(c.Name, "mcp__")}
 				if c.Name == office.ToolRequestTakeover {
 					pf.Kind = agent.ActionTakeover
 				}
@@ -185,8 +199,13 @@ func (cp *ControlPlane) cloudTool(spec llm.ToolSpec, prof office.BotRuntimeProfi
 			if c.Name == office.ToolRequestTakeover {
 				return agent.Result{Output: office.TakeoverHandedBack}, nil
 			}
-			out, isErr, taint, err := cp.ExecuteBotCloudTool(ctx, c.Session.Principal(), c.Session.SessionID, c.RunID, c.Session.RunnerID, prof, c.Name, c.Args)
-			return agent.Result{Output: out, IsError: isErr, Taint: taint}, err
+			if office.IsBrowserTool(c.Name) || c.Name == office.ToolDeliverFile {
+				if err := cp.PrepareComputer(ctx, c.Session, c.RunID, true); err != nil {
+					return agent.Result{Failure: agent.FailureUnavailable}, errors.New("云电脑暂不可用，未执行该操作")
+				}
+			}
+			out, isErr, taint, err := cp.ExecuteBotCloudTool(ctx, c.Session.Principal(), c.Session.SessionID, c.RunID, c.Session.RunnerID, prof, c.Name, c.Args, c.Approved)
+			return agent.Result{Output: out, IsError: isErr, Taint: taint}, classifyAppError(err, true)
 		},
 	}
 }
@@ -208,8 +227,16 @@ func (cp *ControlPlane) webSearchTool() agent.Tool {
 	}
 }
 
-// BeforeRun wakes the computer and checks the daily budget.
-func (cp *ControlPlane) BeforeRun(ctx context.Context, s agent.Session, runID string) error {
+// BeforeRun runs under the loop lease. Repair the binding and invalidate old
+// approvals before claiming work, even if the machine has not been provisioned.
+func (cp *ControlPlane) BeforeRun(ctx context.Context, s agent.Session, _ string) error {
+	st := cp.ensureBotStore()
+	if st == nil {
+		return errors.New("bot store unavailable")
+	}
+	if err := st.CheckSessionDailyBudget(ctx, s.SessionID, time.Now()); err != nil {
+		return err
+	}
 	caller := s.Principal()
 	machineID := sandboxprovider.UserMachineID(caller)
 	restore := cp.Sandboxes != nil && s.RunnerID != machineID
@@ -218,36 +245,41 @@ func (cp *ControlPlane) BeforeRun(ctx context.Context, s agent.Session, runID st
 		restore = (!ok || !current.IsCloud()) && cp.checkCloudRunner(ctx, caller, machineID) == nil && (s.RunnerID == "" || ok || strings.Contains(s.RunnerID, "::workspace::"))
 	}
 	if restore {
-		// Recover pre-C2 employees under the loop lease, before processing
-		// any pending approval or claiming a user message.
-		id, err := cp.resolveDefaultBotRunner(ctx, caller, "")
-		if err != nil {
-			return err
-		}
-		st := cp.ensureBotStore()
-		if st == nil {
-			return errors.New("bot store unavailable")
-		}
-		if err := st.RestoreCloudBinding(ctx, caller, s.SessionID, s.RunnerID, id); err != nil {
-			return err
-		}
-	} else {
-		if err := cp.checkCloudRunner(ctx, caller, s.RunnerID); err != nil {
-			if cp.Sandboxes == nil || s.RunnerID != machineID {
-				return fmt.Errorf("等待云电脑恢复连接: %w", err)
-			}
-			if _, err := cp.resolveDefaultBotRunner(ctx, caller, machineID); err != nil {
-				return err
-			}
-		}
-		if err := cp.EnsureRunnerAwake(ctx, s.SessionID, runID, s.RunnerID); err != nil {
-			return err
-		}
-	}
-	if st := cp.ensureBotStore(); st != nil {
-		return st.CheckSessionDailyBudget(ctx, s.SessionID, time.Now())
+		return st.RestoreCloudBinding(ctx, caller, s.SessionID, s.RunnerID, machineID)
 	}
 	return nil
+}
+
+// PrepareComputer runs only for work on the employee's primary computer.
+// Never substitute a desktop or change an approved operation's target.
+func (cp *ControlPlane) PrepareComputer(ctx context.Context, s agent.Session, runID string, wake bool) error {
+	caller := s.Principal()
+	if s.RunnerID == "" {
+		return errors.New("未绑定云电脑")
+	}
+	if !wake {
+		if _, online := cp.Runners.RunnerInfo(ctx, s.RunnerID); !online {
+			return errors.New("云电脑离线")
+		}
+		return cp.checkCloudRunner(ctx, caller, s.RunnerID)
+	}
+	if err := cp.checkCloudRunner(ctx, caller, s.RunnerID); err != nil {
+		if cp.Sandboxes == nil || s.RunnerID != sandboxprovider.UserMachineID(caller) {
+			return err
+		}
+		// Recover a missing persistent VM, but never replace a connected
+		// runner that failed the owner or mode check.
+		if _, online := cp.Runners.RunnerInfo(ctx, s.RunnerID); online {
+			return err
+		}
+		if _, err := cp.resolveDefaultBotRunner(ctx, caller, s.RunnerID); err != nil {
+			return err
+		}
+	}
+	if err := cp.EnsureRunnerAwake(ctx, s.SessionID, runID, s.RunnerID); err != nil {
+		return err
+	}
+	return cp.checkCloudRunner(ctx, caller, s.RunnerID)
 }
 
 func (cp *ControlPlane) EnsureRunnerAwake(ctx context.Context, sessionID, runID, runnerID string) error {

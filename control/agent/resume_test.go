@@ -3,11 +3,16 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/curu-labs/vbot-controld/control/api"
+	"github.com/curu-labs/vbot-controld/control/connectors/ssrf"
 	"github.com/curu-labs/vbot-controld/control/llm"
 )
 
@@ -103,6 +108,65 @@ func TestFailedRunResumesFromStream(t *testing.T) {
 	}
 	if len(h.host.sent) != 1 || h.host.sent[0] != "查好了" {
 		t.Fatalf("sent %v", h.host.sent)
+	}
+}
+
+func TestRateLimitFailureDetails(t *testing.T) {
+	p := llm.NewAnthropic("https://example.com", "test")
+	p.Client = &http.Client{Transport: pipelineHTTP(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     http.Header{"Retry-After": {"3"}},
+			Body:       io.NopCloser(strings.NewReader("secret")),
+		}, nil
+	})}
+	_, err := p.StreamTurn(context.Background(), llm.StreamRequest{Model: "test"}, llm.StreamCallbacks{})
+	err = fmt.Errorf("gateway: %w", err)
+	if code, msg := failureDetails(err); code != "RATE_LIMITED" || msg == "" || strings.Contains(msg, "secret") {
+		t.Fatalf("rate-limit failure details: %q %q", code, msg)
+	}
+	if retry, after := llm.Retryable(err); !retry || after != 3*time.Second {
+		t.Fatalf("rate limit: retry=%v after=%v", retry, after)
+	}
+	if code, _ := failureDetails(errors.New("HTTP 429 " + ssrf.ErrSSRFBlocked.Error())); code != "" {
+		t.Fatalf("untyped text should not set code %q", code)
+	}
+}
+
+func TestNetworkBlockStopsRetriesUntilNewInput(t *testing.T) {
+	blocked := func(llm.StreamRequest) (llm.StreamResult, error) {
+		err := &url.Error{
+			Op: "Post", URL: "https://example.com/v1/messages?key=secret",
+			Err: fmt.Errorf("%w: resolved to restricted IP 198.18.0.53", ssrf.ErrSSRFBlocked),
+		}
+		return llm.StreamResult{}, fmt.Errorf("gateway: %w", err)
+	}
+	h := newHarness(t, Config{MaxFailures: 2}, failStep("temporary failure"), blocked,
+		toolStep(call(ToolSend, `{"recipient":"user","text":"已恢复"}`)))
+	h.say("查一下库存")
+	h.waitRuns(1)
+	h.resumeNow()
+	h.waitRuns(2)
+
+	var failed api.TurnFailed
+	h.event(api.EventTurnFailed, &failed)
+	if failed.Code != "NETWORK_BLOCKED" || failed.RetryAfterMs != 0 || failed.Error != llm.NetworkBlockedMessage {
+		t.Fatalf("turn_failed %+v", failed)
+	}
+	if n := len(h.host.provider.(*llm.ScriptedProvider).Reqs); n != 2 {
+		t.Fatalf("blocked call was retried: %d requests", n)
+	}
+	if at, fails := h.resumeState(); at != 0 || fails != 0 {
+		t.Fatalf("stale retry after block: resume_at %d, failures %d", at, fails)
+	}
+	if h.rt.store.Runnable(context.Background(), h.sess.SessionID, nowMs()+time.Hour.Milliseconds()) {
+		t.Fatal("blocked session should not run on a timer")
+	}
+
+	h.say("已修复，请继续")
+	h.waitRuns(3)
+	if h.inboxEntries("查一下库存") != 1 || len(h.host.sent) != 1 || h.host.sent[0] != "已恢复" {
+		t.Fatalf("new message did not resume cleanly: %v", h.host.sent)
 	}
 }
 

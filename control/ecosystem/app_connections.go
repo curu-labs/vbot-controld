@@ -12,6 +12,7 @@ import (
 	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -40,7 +41,11 @@ const (
 
 var (
 	ErrConnectionNotFound = errors.New("app connection not found")
-	errMcpUnauthorized    = errors.New("mcp endpoint returned 401 unauthorized")
+	ErrMCPNotGranted      = errors.New("MCP 连接或操作尚未授权给当前 Bot")
+	ErrMCPCredentials     = errors.New("MCP 服务拒绝了连接凭据（401/403），请核对令牌或服务权限")
+	ErrMCPUnavailable     = errors.New("MCP 服务暂时不可用，请检查服务连接或刷新工具目录")
+	ErrMCPRefreshRequired = errors.New("MCP 工具目录尚未获取或已过期，请刷新已授权连接")
+	ErrMCPChanged         = errors.New("MCP 连接、工具定义或授权已变化，请重新确认")
 	errMcpSessionExpired  = errors.New("mcp session expired")
 
 	reservedHeaders = map[string]bool{
@@ -87,6 +92,11 @@ type ProbeResult struct {
 	Tools   int    `json:"tools"`
 	Writes  int    `json:"writes"`
 	Message string `json:"message,omitempty"`
+
+	// A verified save can publish the exact listing it checked without another request.
+	tools     []RemoteMcpTool
+	sessionID string
+	revision  int64
 }
 
 // AppConnection represents a tenant user's encrypted credential & endpoint binding
@@ -107,7 +117,6 @@ type AppConnection struct {
 	Status       string            `json:"status"` // ok | expired | error
 	CreatedAtMs  int64             `json:"created_at_ms"`
 	UpdatedAtMs  int64             `json:"updated_at_ms"`
-	secretCipher string
 }
 
 type SaveConnectionInput struct {
@@ -123,11 +132,13 @@ type SaveConnectionInput struct {
 }
 
 type BotConnectionGrant struct {
-	BotID        string            `json:"bot_id"`
-	ConnectionID string            `json:"connection_id"`
-	Enabled      bool              `json:"enabled"`
-	ToolPerms    map[string]string `json:"tool_perms,omitempty"` // toolName -> allow | ask | deny
-	UpdatedAtMs  int64             `json:"updated_at_ms"`
+	BotID                      string            `json:"bot_id"`
+	ConnectionID               string            `json:"connection_id"`
+	Enabled                    bool              `json:"enabled"`
+	ToolPerms                  map[string]string `json:"tool_perms,omitempty"` // toolName -> allow | ask | deny
+	UpdatedAtMs                int64             `json:"updated_at_ms"`
+	ExpectedConnectionRevision int64             `json:"-"`
+	ExpectedGrantRevision      *int64            `json:"-"`
 }
 
 type RemoteMcpTool struct {
@@ -141,14 +152,17 @@ type RemoteMcpTool struct {
 
 // ResolvedMcpRoute maps an exposed LLM tool (`mcp__<slug>__<tool>`) back to the user's encrypted connection.
 type ResolvedMcpRoute struct {
-	ExposedName  string
-	ConnectionID string
-	ServerSlug   string
-	ServerName   string
-	RemoteTool   string
-	Description  string // the remote tool's own description, shown on the approval card
-	Write        bool
-	Mode         string // allow | ask
+	ExposedName        string
+	ConnectionID       string
+	ServerSlug         string
+	ServerName         string
+	RemoteTool         string
+	Description        string // the remote tool's own description, shown on the approval card
+	Write              bool
+	Mode               string // allow | ask
+	Revision           string // binds pending approval to the connection, grant and operation
+	ConnectionRevision int64
+	GrantRevision      int64
 }
 
 // AppStore manages multi-user encrypted connections, per-Bot grants, and Streamable HTTP MCP sessions.
@@ -170,12 +184,11 @@ func (s *AppStore) SetTrustedCoderURL(raw string) {
 	s.trustedCoderURL = strings.TrimRight(strings.TrimSpace(raw), "/")
 }
 
+// Request-scoped. Shared state is published only after an authorized refresh.
 type streamableMcpSession struct {
-	mu           sync.Mutex
-	connectionID string
-	url          string
-	sessionID    string
-	ready        bool
+	url       string
+	sessionID string
+	ready     bool
 }
 
 func NewAppStore(db *sql.DB, postgres bool, v *vault.Vault, allowPrivate bool) (*AppStore, error) {
@@ -242,6 +255,19 @@ func ExposedMcpToolName(slug, tool string) string {
 }
 
 func (s *AppStore) SaveConnection(ctx context.Context, caller tenant.Principal, in SaveConnectionInput) (AppConnection, error) {
+	return s.saveConnection(ctx, caller, in, nil)
+}
+
+// A connection ID is the target of standing approvals. It cannot be repointed,
+// even when the caller also supplies a fresh credential.
+func validateDestination(cur AppConnection, kind, endpoint string) error {
+	if cur.Kind != strings.ToLower(strings.TrimSpace(kind)) || cur.EndpointURL != strings.TrimRight(strings.TrimSpace(endpoint), "/") {
+		return ValidationError{Msg: "连接类型或服务地址已变化，请新建连接并单独授权"}
+	}
+	return nil
+}
+
+func (s *AppStore) saveConnection(ctx context.Context, caller tenant.Principal, in SaveConnectionInput, probe *ProbeResult) (AppConnection, error) {
 	kind := strings.ToLower(strings.TrimSpace(in.Kind))
 	switch kind {
 	case ConnKindMCPHTTP, ConnKindGitHub, ConnKindGitea, ConnKindCoder:
@@ -314,16 +340,23 @@ func (s *AppStore) SaveConnection(ctx context.Context, caller tenant.Principal, 
 		if gerr != nil {
 			return AppConnection{}, gerr
 		}
+		if err := validateDestination(cur, kind, validURL); err != nil {
+			return AppConnection{}, err
+		}
+		if probe != nil && probe.revision != cur.UpdatedAtMs {
+			return AppConnection{}, ErrMCPChanged
+		}
 		existing = &cur
+		nowMs = max(nowMs, cur.UpdatedAtMs+1)
 	}
 
 	connID := in.ConnectionID
 	createdAt := nowMs
-	secretCipher := ""
+	var secretCipher any = ""
 	secretMask := ""
 	if existing != nil {
 		createdAt = existing.CreatedAtMs
-		secretCipher = existing.secretCipher
+		secretCipher = nil
 		secretMask = existing.SecretMask
 	} else {
 		connID = "conn_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
@@ -356,40 +389,73 @@ func (s *AppStore) SaveConnection(ctx context.Context, caller tenant.Principal, 
 		AuthHeader:   authHeader,
 		AuthPrefix:   authPrefix,
 		Headers:      cleanHeaders,
-		HasSecret:    secretCipher != "",
+		HasSecret:    secretMask != "",
 		SecretMask:   secretMask,
 		Status:       "ok",
 		CreatedAtMs:  createdAt,
 		UpdatedAtMs:  nowMs,
-		secretCipher: secretCipher,
 	}
 
-	if existing != nil {
-		_, err = s.db.ExecContext(
-			ctx,
-			s.rebind(`UPDATE app_connections SET name=?, slug=?, kind=?, endpoint_url=?, auth_header=?, auth_prefix=?, headers_json=?, secret_cipher=?, secret_mask=?, status='ok', updated_at_ms=? WHERE connection_id=? AND org_id=? AND user_id=?`),
-			conn.Name, conn.Slug, conn.Kind, conn.EndpointURL, conn.AuthHeader, conn.AuthPrefix,
-			string(headersBytes), conn.secretCipher, conn.SecretMask, conn.UpdatedAtMs,
-			conn.ConnectionID, caller.OrgID, caller.UserID,
-		)
-	} else {
-		_, err = s.db.ExecContext(
-			ctx,
-			s.rebind(`INSERT INTO app_connections (connection_id, org_id, user_id, name, slug, kind, endpoint_url, auth_header, auth_prefix, headers_json, secret_cipher, secret_mask, status, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
-			conn.ConnectionID, conn.OrgID, conn.UserID, conn.Name, conn.Slug, conn.Kind, conn.EndpointURL,
-			conn.AuthHeader, conn.AuthPrefix, string(headersBytes), conn.secretCipher, conn.SecretMask,
-			conn.Status, conn.CreatedAtMs, conn.UpdatedAtMs,
-		)
-	}
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return AppConnection{}, err
 	}
-	s.invalidateSession(conn.ConnectionID)
+	defer tx.Rollback()
+	if existing != nil {
+		headersChanged := !strings.EqualFold(existing.AuthHeader, authHeader) || existing.AuthPrefix != authPrefix || !maps.Equal(existing.Headers, cleanHeaders)
+		if headersChanged && existing.HasSecret && in.Secret == nil {
+			return AppConnection{}, ValidationError{Msg: "请求头配置已变化，请重新填写凭据"}
+		}
+		res, err := tx.ExecContext(
+			ctx,
+			s.rebind(`UPDATE app_connections SET name=?, slug=?, auth_header=?, auth_prefix=?, headers_json=?, secret_cipher=COALESCE(?,secret_cipher), secret_mask=?, status='ok', updated_at_ms=? WHERE connection_id=? AND org_id=? AND user_id=? AND updated_at_ms=?`),
+			conn.Name, conn.Slug, conn.AuthHeader, conn.AuthPrefix, string(headersBytes), secretCipher, conn.SecretMask, conn.UpdatedAtMs,
+			conn.ConnectionID, caller.OrgID, caller.UserID, existing.UpdatedAtMs,
+		)
+		if err != nil {
+			return AppConnection{}, err
+		}
+		if n, err := res.RowsAffected(); err != nil || n != 1 {
+			return AppConnection{}, ErrMCPChanged
+		}
+		if headersChanged || in.Secret != nil && (existing.HasSecret || conn.HasSecret) {
+			// A different credential may select a different account. Keep denials,
+			// but require a new authorization for the replacement account.
+			if err := s.restrictGrants(ctx, tx, conn, nil); err != nil {
+				return AppConnection{}, err
+			}
+		}
+	} else {
+		_, err = tx.ExecContext(
+			ctx,
+			s.rebind(`INSERT INTO app_connections (connection_id, org_id, user_id, name, slug, kind, endpoint_url, auth_header, auth_prefix, headers_json, secret_cipher, secret_mask, status, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+			conn.ConnectionID, conn.OrgID, conn.UserID, conn.Name, conn.Slug, conn.Kind, conn.EndpointURL,
+			conn.AuthHeader, conn.AuthPrefix, string(headersBytes), secretCipher, conn.SecretMask,
+			conn.Status, conn.CreatedAtMs, conn.UpdatedAtMs,
+		)
+		if err != nil {
+			return AppConnection{}, err
+		}
+	}
+	if conn.Kind == ConnKindMCPHTTP {
+		if probe != nil {
+			err = s.publishMCPTools(ctx, tx, conn, probe.sessionID, probe.tools)
+		} else {
+			// Keep the old definitions for comparison, never reuse an old session.
+			_, err = tx.ExecContext(ctx, s.rebind(`UPDATE mcp_sessions SET session_id='', cached_at_ms=0 WHERE connection_id=?`), conn.ConnectionID)
+		}
+		if err != nil {
+			return AppConnection{}, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return AppConnection{}, err
+	}
 	return conn, nil
 }
 
-// ProbeConnection validates connection fields and executes a live handshake against the remote MCP / Forge / Coder endpoint.
-func (s *AppStore) ProbeConnection(ctx context.Context, in SaveConnectionInput, existingSecret string) (ProbeResult, error) {
+// probeConnection validates connection fields and executes a live handshake against the remote MCP / Forge / Coder endpoint.
+func (s *AppStore) probeConnection(ctx context.Context, in SaveConnectionInput, existingSecret string) (ProbeResult, error) {
 	kind := strings.ToLower(strings.TrimSpace(in.Kind))
 	switch kind {
 	case ConnKindMCPHTTP, ConnKindGitHub, ConnKindGitea, ConnKindCoder:
@@ -472,13 +538,13 @@ func (s *AppStore) ProbeConnection(ctx context.Context, in SaveConnectionInput, 
 		sess := &streamableMcpSession{url: validURL}
 		tools, terr := s.fetchAllTools(probeCtx, sess, headers, tempConn.Slug)
 		if terr != nil {
-			if errors.Is(terr, errMcpUnauthorized) {
+			if errors.Is(terr, ErrMCPCredentials) {
 				if secret == "" {
 					return ProbeResult{}, ValidationError{Msg: "该 MCP 服务需要认证凭据（对方返回 401/403），请填写访问令牌"}
 				}
 				return ProbeResult{}, ValidationError{Msg: "访问令牌无效或无权限（对方返回 401/403）"}
 			}
-			return ProbeResult{}, ValidationError{Msg: "MCP 服务连通性校验失败：" + terr.Error()}
+			return ProbeResult{}, ValidationError{Msg: "MCP 服务连通性校验失败，请核对服务地址与协议"}
 		}
 		writes := 0
 		for _, t := range tools {
@@ -487,10 +553,12 @@ func (s *AppStore) ProbeConnection(ctx context.Context, in SaveConnectionInput, 
 			}
 		}
 		return ProbeResult{
-			OK:      true,
-			Tools:   len(tools),
-			Writes:  writes,
-			Message: fmt.Sprintf("连接成功，发现 %d 个 MCP 工具", len(tools)),
+			OK:        true,
+			Tools:     len(tools),
+			tools:     tools,
+			sessionID: sess.sessionID,
+			Writes:    writes,
+			Message:   fmt.Sprintf("连接成功，发现 %d 个 MCP 工具", len(tools)),
 		}, nil
 	}
 
@@ -518,9 +586,9 @@ func (s *AppStore) ProbeConnection(ctx context.Context, in SaveConnectionInput, 
 			req.Header.Set(k, v)
 		}
 	}
-	resp, err := s.httpClient.Do(req)
+	resp, err := s.doBoundRequest(req)
 	if err != nil {
-		return ProbeResult{}, ValidationError{Msg: "服务连通性校验失败：" + err.Error()}
+		return ProbeResult{}, ValidationError{Msg: "服务连通性校验失败，请核对服务地址"}
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -534,6 +602,62 @@ func (s *AppStore) ProbeConnection(ctx context.Context, in SaveConnectionInput, 
 	return ProbeResult{OK: true, Message: "凭据与服务连通性校验通过"}, nil
 }
 
+// doBoundRequest forbids redirects, including same-host redirects to a
+// different path. net/http otherwise forwards custom token headers.
+func (s *AppStore) doBoundRequest(req *http.Request) (*http.Response, error) {
+	client := *s.httpClient
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return client.Do(req)
+}
+
+// ProbeUserConnection and SaveAndVerifyConnection share the exact same
+// destination and credential checks. Only the latter persists a listing.
+func (s *AppStore) ProbeUserConnection(ctx context.Context, caller tenant.Principal, in SaveConnectionInput) (ProbeResult, error) {
+	return s.probeEdit(ctx, caller, &in)
+}
+
+func (s *AppStore) probeEdit(ctx context.Context, caller tenant.Principal, in *SaveConnectionInput) (ProbeResult, error) {
+	if in.ConnectionID == "" {
+		return s.probeConnection(ctx, *in, "")
+	}
+	cur, err := s.GetConnection(ctx, caller, in.ConnectionID)
+	if err != nil {
+		return ProbeResult{}, err
+	}
+	if strings.TrimSpace(in.Kind) == "" {
+		in.Kind = cur.Kind
+	}
+	if strings.TrimSpace(in.EndpointURL) == "" {
+		in.EndpointURL = cur.EndpointURL
+	}
+	if err := validateDestination(cur, in.Kind, in.EndpointURL); err != nil {
+		return ProbeResult{}, err
+	}
+	if strings.TrimSpace(in.AuthHeader) == "" {
+		in.AuthHeader = cur.AuthHeader
+	}
+	if in.AuthPrefix == nil {
+		in.AuthPrefix = &cur.AuthPrefix
+	}
+	if in.Headers == nil {
+		in.Headers = cur.Headers
+	}
+	var secret string
+	if in.Secret == nil || strings.TrimSpace(*in.Secret) == "" {
+		in.Secret = nil
+		if cur.HasSecret && (!strings.EqualFold(cur.AuthHeader, strings.TrimSpace(in.AuthHeader)) || cur.AuthPrefix != *in.AuthPrefix || !maps.Equal(cur.Headers, in.Headers)) {
+			return ProbeResult{}, ValidationError{Msg: "请求头配置已变化，请重新填写凭据"}
+		}
+		secret, err = s.connectionSecret(ctx, cur)
+		if err != nil {
+			return ProbeResult{}, err
+		}
+	}
+	res, err := s.probeConnection(ctx, *in, secret)
+	res.revision = cur.UpdatedAtMs
+	return res, err
+}
+
 // SaveAndVerifyConnection validates required fields, probes the remote endpoint, and then encrypts & persists the connection.
 func (s *AppStore) SaveAndVerifyConnection(ctx context.Context, caller tenant.Principal, in SaveConnectionInput) (AppConnection, ProbeResult, error) {
 	if strings.TrimSpace(in.Name) == "" {
@@ -542,23 +666,11 @@ func (s *AppStore) SaveAndVerifyConnection(ctx context.Context, caller tenant.Pr
 	if strings.TrimSpace(in.EndpointURL) == "" {
 		return AppConnection{}, ProbeResult{}, ValidationError{Msg: "请填写连接服务地址"}
 	}
-	var existingSecret string
-	if strings.TrimSpace(in.ConnectionID) != "" {
-		_, plain, err := s.DecryptConnectionSecret(ctx, caller, in.ConnectionID)
-		if err != nil {
-			return AppConnection{}, ProbeResult{}, err
-		}
-		existingSecret = plain
-		if in.Secret != nil && strings.TrimSpace(*in.Secret) == "" {
-			// Preserve existing secret when edit form leaves token blank
-			in.Secret = nil
-		}
-	}
-	probeRes, err := s.ProbeConnection(ctx, in, existingSecret)
+	probeRes, err := s.probeEdit(ctx, caller, &in)
 	if err != nil {
 		return AppConnection{}, ProbeResult{}, err
 	}
-	conn, err := s.SaveConnection(ctx, caller, in)
+	conn, err := s.saveConnection(ctx, caller, in, &probeRes)
 	if err != nil {
 		return AppConnection{}, ProbeResult{}, err
 	}
@@ -568,7 +680,7 @@ func (s *AppStore) SaveAndVerifyConnection(ctx context.Context, caller tenant.Pr
 func (s *AppStore) GetConnection(ctx context.Context, caller tenant.Principal, connID string) (AppConnection, error) {
 	row := s.db.QueryRowContext(
 		ctx,
-		s.rebind(`SELECT connection_id, org_id, user_id, name, slug, kind, endpoint_url, auth_header, auth_prefix, headers_json, secret_cipher, secret_mask, status, created_at_ms, updated_at_ms FROM app_connections WHERE connection_id = ?`),
+		s.rebind(`SELECT connection_id, org_id, user_id, name, slug, kind, endpoint_url, auth_header, auth_prefix, headers_json, secret_mask, status, created_at_ms, updated_at_ms FROM app_connections WHERE connection_id = ?`),
 		connID,
 	)
 	c, err := scanAppConn(row)
@@ -591,20 +703,31 @@ func (s *AppStore) DecryptConnectionSecret(ctx context.Context, caller tenant.Pr
 	if err != nil {
 		return AppConnection{}, "", err
 	}
-	if c.secretCipher == "" {
-		return c, "", nil
-	}
-	plain, err := s.vault.Decrypt(c.secretCipher)
+	plain, err := s.connectionSecret(ctx, c)
 	if err != nil {
 		return AppConnection{}, "", err
 	}
 	return c, plain, nil
 }
 
+// Only an authorized outbound operation may read ciphertext. The metadata
+// snapshot must still identify the same version when the credential is read.
+func (s *AppStore) connectionSecret(ctx context.Context, c AppConnection) (string, error) {
+	var cipher string
+	err := s.db.QueryRowContext(ctx, s.rebind(`SELECT secret_cipher FROM app_connections WHERE connection_id=? AND org_id=? AND user_id=? AND updated_at_ms=?`), c.ConnectionID, c.OrgID, c.UserID, c.UpdatedAtMs).Scan(&cipher)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrMCPChanged
+	}
+	if err != nil || cipher == "" {
+		return "", err
+	}
+	return s.vault.Decrypt(cipher)
+}
+
 func (s *AppStore) ListConnections(ctx context.Context, caller tenant.Principal) ([]AppConnection, error) {
 	rows, err := s.db.QueryContext(
 		ctx,
-		s.rebind(`SELECT connection_id, org_id, user_id, name, slug, kind, endpoint_url, auth_header, auth_prefix, headers_json, secret_cipher, secret_mask, status, created_at_ms, updated_at_ms FROM app_connections WHERE org_id = ? AND user_id = ? ORDER BY created_at_ms ASC`),
+		s.rebind(`SELECT connection_id, org_id, user_id, name, slug, kind, endpoint_url, auth_header, auth_prefix, headers_json, secret_mask, status, created_at_ms, updated_at_ms FROM app_connections WHERE org_id = ? AND user_id = ? ORDER BY created_at_ms ASC`),
 		caller.OrgID, caller.UserID,
 	)
 	if err != nil {
@@ -642,11 +765,10 @@ func (s *AppStore) DeleteConnection(ctx context.Context, caller tenant.Principal
 	if err := s.clearConnectionScopes(ctx, tx, caller, connID, ""); err != nil {
 		return err
 	}
-	if err := tx.Commit(); err != nil {
+	if _, err := tx.ExecContext(ctx, s.rebind(`DELETE FROM mcp_sessions WHERE connection_id=?`), connID); err != nil {
 		return err
 	}
-	s.invalidateSession(connID)
-	return nil
+	return tx.Commit()
 }
 
 // Remove standing approvals with the grant. Reconnecting an app must not
@@ -663,52 +785,108 @@ func (s *AppStore) clearConnectionScopes(ctx context.Context, tx *sql.Tx, p tena
 	return err
 }
 
+// SaveBotGrant preserves explicit denials when a broad grant contains no tool policy.
 func (s *AppStore) SaveBotGrant(ctx context.Context, caller tenant.Principal, grant BotConnectionGrant) error {
-	if _, err := s.GetConnection(ctx, caller, grant.ConnectionID); err != nil {
+	conn, err := s.GetConnection(ctx, caller, grant.ConnectionID)
+	if err != nil {
 		return err
 	}
-	cleanPerms := make(map[string]string)
-	for k, v := range grant.ToolPerms {
-		switch v {
-		case PermModeAllow, PermModeAsk, PermModeDeny:
-			cleanPerms[k] = v
-		}
+	if grant.BotID == "" || (grant.ExpectedConnectionRevision != 0 && grant.ExpectedConnectionRevision != conn.UpdatedAtMs) {
+		return ErrMCPChanged
 	}
-	permsJSON, _ := json.Marshal(cleanPerms)
-	enabledInt := 0
-	if grant.Enabled {
-		enabledInt = 1
-	}
-	nowMs := time.Now().UnixMilli()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	_, err = tx.ExecContext(
-		ctx,
-		s.rebind(`INSERT INTO bot_app_grants (bot_id, connection_id, org_id, user_id, enabled, tool_perms_json, updated_at_ms)
-			VALUES (?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT (bot_id, connection_id) DO UPDATE SET enabled = EXCLUDED.enabled, tool_perms_json = EXCLUDED.tool_perms_json, updated_at_ms = EXCLUDED.updated_at_ms`),
-		grant.BotID, grant.ConnectionID, caller.OrgID, caller.UserID, enabledInt, string(permsJSON), nowMs,
-	)
+	// Serialize with credential edits and tools/list publication on every pod.
+	res, err := tx.ExecContext(ctx, s.rebind(`UPDATE app_connections SET status=status WHERE org_id=? AND user_id=? AND connection_id=? AND updated_at_ms=?`), caller.OrgID, caller.UserID, conn.ConnectionID, conn.UpdatedAtMs)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return ErrMCPChanged
+	}
+	var prev string
+	var stamp int64
+	err = tx.QueryRowContext(ctx, s.rebind(`SELECT tool_perms_json,updated_at_ms FROM bot_app_grants WHERE bot_id=? AND connection_id=? AND org_id=? AND user_id=?`), grant.BotID, grant.ConnectionID, caller.OrgID, caller.UserID).Scan(&prev, &stamp)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if grant.ExpectedGrantRevision != nil && *grant.ExpectedGrantRevision != stamp {
+		return ErrMCPChanged
+	}
+	previous := make(map[string]string)
+	if prev != "" {
+		if err := json.Unmarshal([]byte(prev), &previous); err != nil {
+			return err
+		}
+	}
+	tools, cacheErr := s.cachedTools(ctx, tx, conn)
+	known := make(map[string]bool, len(tools))
+	for _, t := range tools {
+		known[t.Name] = true
+	}
+	perms := make(map[string]string)
+	// A global on/off switch is not a request to discard tool-level rules.
+	for k, v := range previous {
+		if grant.ToolPerms == nil || v == PermModeDeny {
+			perms[k] = v
+		}
+	}
+	for k, v := range grant.ToolPerms {
+		switch v {
+		case PermModeAllow:
+			if grant.Enabled && conn.Kind == ConnKindMCPHTTP && !known[k] {
+				if cacheErr != nil {
+					return cacheErr
+				}
+				return ValidationError{Msg: "不能自动授权未知 MCP 操作，请先刷新工具列表"}
+			}
+		case PermModeAsk, PermModeDeny:
+		default:
+			return ValidationError{Msg: "工具权限必须为 allow、ask 或 deny"}
+		}
+		perms[k] = v
+	}
+	if !grant.Enabled {
+		for k, v := range perms {
+			if v == PermModeAllow {
+				delete(perms, k)
+			}
+		}
+	}
+	permsJSON, _ := json.Marshal(perms)
+	_, err = tx.ExecContext(ctx, s.rebind(`INSERT INTO bot_app_grants(bot_id,connection_id,org_id,user_id,enabled,tool_perms_json,updated_at_ms)
+        VALUES (?,?,?,?,?,?,?) ON CONFLICT(bot_id,connection_id) DO UPDATE SET enabled=EXCLUDED.enabled,tool_perms_json=EXCLUDED.tool_perms_json,updated_at_ms=EXCLUDED.updated_at_ms`),
+		grant.BotID, grant.ConnectionID, caller.OrgID, caller.UserID, boolInt(grant.Enabled), string(permsJSON), max(time.Now().UnixMilli(), stamp+1))
 	if err != nil {
 		return err
 	}
 	if !grant.Enabled {
-		if err = s.clearConnectionScopes(ctx, tx, caller, grant.ConnectionID, grant.BotID); err != nil {
+		if err := s.clearConnectionScopes(ctx, tx, caller, grant.ConnectionID, grant.BotID); err != nil {
 			return err
 		}
 	} else {
-		for tool, mode := range cleanPerms {
-			if mode == PermModeDeny {
-				if _, err = tx.ExecContext(ctx, s.rebind(`DELETE FROM bot_authorizations WHERE org_id=? AND user_id=? AND bot_id=? AND action_kind='mcp_call' AND scope=?`), caller.OrgID, caller.UserID, grant.BotID, grant.ConnectionID+":"+tool); err != nil {
+		for tool, mode := range perms {
+			if mode == PermModeDeny || (mode == PermModeAsk && previous[tool] != PermModeAsk) {
+				if _, err := tx.ExecContext(ctx, s.rebind(`DELETE FROM bot_authorizations WHERE org_id=? AND user_id=? AND bot_id=? AND action_kind='mcp_call' AND scope=?`), caller.OrgID, caller.UserID, grant.BotID, grant.ConnectionID+":"+tool); err != nil {
 					return err
 				}
 			}
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	// OAuth and legacy imports may have no snapshot yet. A user's actual
+	// grant may warm it once. An offline service does not revoke the grant.
+	if grant.Enabled && errors.Is(cacheErr, ErrMCPRefreshRequired) {
+		refreshCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		_, _ = s.RefreshGrantedMCP(refreshCtx, caller, grant.BotID, grant.ConnectionID)
+	}
+	return nil
 }
 
 func (s *AppStore) ListBotGrants(ctx context.Context, caller tenant.Principal, botID string) ([]BotConnectionGrant, error) {
@@ -859,13 +1037,13 @@ func scanAppConn(r appConnScanner) (AppConnection, error) {
 		&c.ConnectionID, &c.OrgID, &c.UserID,
 		&c.Name, &c.Slug, &c.Kind, &c.EndpointURL,
 		&c.AuthHeader, &c.AuthPrefix, &headersRaw,
-		&c.secretCipher, &c.SecretMask, &c.Status,
+		&c.SecretMask, &c.Status,
 		&c.CreatedAtMs, &c.UpdatedAtMs,
 	)
 	if err != nil {
 		return AppConnection{}, err
 	}
-	c.HasSecret = c.secretCipher != ""
+	c.HasSecret = c.SecretMask != ""
 	_ = json.Unmarshal([]byte(headersRaw), &c.Headers)
 	return c, nil
 }

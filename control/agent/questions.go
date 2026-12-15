@@ -100,7 +100,7 @@ func normalizeQuestions(raw json.RawMessage) ([]api.QuestionSpec, error) {
 func (r *Runtime) toolAskUserQuestion(ctx context.Context, st *runState, c Call) Result {
 	qs, err := normalizeQuestions(c.Args)
 	if err != nil {
-		return errResult("%v", err)
+		return Result{Output: err.Error(), IsError: true, Failure: FailureInvalid}
 	}
 	preview, _ := json.Marshal(api.ActionPreview{Kind: "questions", Questions: qs})
 	a, err := r.store.CreateAction(ctx, Action{SessionID: st.sess.SessionID, RunID: st.runID, Kind: ActionQuestion,

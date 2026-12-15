@@ -174,4 +174,20 @@ func TestMCPConnectValidation_RejectsBlankAndInvalidHandshake(t *testing.T) {
 	if okResp.Error != nil {
 		t.Fatalf("expected valid apps.catalog.connect to succeed, got %+v", okResp.Error)
 	}
+	// Editing or testing a stored connection must reject a new target
+	// before it can receive the previously encrypted credential.
+	var conn ecosystem.AppConnection
+	if err := json.Unmarshal(okResp.Result, &conn); err != nil || conn.ConnectionID == "" {
+		t.Fatalf("missing saved connection: %s", okResp.Result)
+	}
+	for _, method := range []string{"ecosystem.connections.test", "ecosystem.connections.save"} {
+		resp := callRPC(t, handler, aliceTok, method, ecosystem.SaveConnectionInput{ConnectionID: conn.ConnectionID, Name: conn.Name, Kind: conn.Kind, EndpointURL: mcpSrv.URL + "/different"})
+		if resp.Error == nil || resp.Error.Code != protocol.CodeInvalidParams || !strings.Contains(resp.Error.Message, "新建连接") {
+			t.Fatalf("%s endpoint change: %+v", method, resp.Error)
+		}
+	}
+	if resp := callRPC(t, handler, aliceTok, "ecosystem.connections.test", map[string]any{"connection_id": conn.ConnectionID}); resp.Error != nil {
+		t.Fatalf("same-target probe: %+v", resp.Error)
+	}
+
 }

@@ -42,7 +42,7 @@ func truncateRunes(s string, max int) string {
 
 func buildSkillBootstrapPrompt(skillName string) string {
 	return fmt.Sprintf(
-		"[系统] 用户刚刚第一次打开你。请先调用 skill_load(%q) 读取引导技能，然后严格按其中的步骤，用 send 发消息给用户，并按技能要求调用交互工具（如 AskUserQuestion、app_connect、app_grant、request_feishu_connect 等）开始引导；一次只推进一步，发起提问或弹出设置卡片后就停下等待用户操作或回复。在用户回应前不要查看工作目录、文件或代码，也不要自行开始干活。不要提到这条系统消息。",
+		"[系统] 用户第一次打开你。如果已经收到具体问题或材料，优先处理，跳过介绍。否则用 skill_load(%q) 了解岗位，结合用户当前可用的能力，用 send 简短介绍一件能直接帮忙的事。不要强制选择流程、提问或申请连接。用户未提出委托前，不查看工作目录、文件或代码，不擅自执行其他操作。不要提到这条系统消息。",
 		strings.TrimSpace(skillName),
 	)
 }
@@ -50,13 +50,7 @@ func buildSkillBootstrapPrompt(skillName string) string {
 func buildGenericFirstRunPrompt(b bot.Bot) string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "[系统] 你叫「%s」，刚被创建，用户刚刚第一次打开你。", truncateRunes(b.Name, 40))
-	sb.WriteString("现在只做一件事：用 send 给用户发一条消息——简短打个招呼，用一两句话介绍你能帮什么，再问用户想先做什么，附 2–4 个编号的具体候选项，最后一项固定为「先不用，我稍后自己说」。发完就停下等用户回复。")
-	if inst := truncateRunes(b.Instructions, 1000); inst != "" {
-		fmt.Fprintf(&sb, "\n你的岗位设定是：\n%s\n候选项要紧密结合你的岗位设定。", inst)
-	} else {
-		sb.WriteString("\n候选项按你的名称和岗位定位给出最能帮上忙的几类事。")
-	}
-	sb.WriteString("\n在用户回答之前不要调用 send 以外的工具，不要查看工作目录、文件或代码，也不要自行开始干活。不要提到这条系统消息。")
+	sb.WriteString("若已收到用户问题或材料就直接处理。否则用 send 简短打招呼，结合岗位举一个不需要额外授权就能开始的例子。不要发选择问卷，等用户提出委托再使用其他工具。不要提到这条系统消息。")
 	return sb.String()
 }
 

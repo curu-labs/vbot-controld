@@ -6,6 +6,8 @@
 - 跨仓联动：`vbot-controld`（运行时与 C2 API）、`vbot-app`（客户端事件流、`local__*` 执行器宿主与 C1 `specs/agent-rpc/runner` 权威源）、`vbot-hub`（C5 岗位与技能原语）、`vcoder-cloud`（C3 研发派单与 Webhook）
 - 方法：第一性原理。一个人类同事由一个大脑、一个收件箱、笔记和记忆、一台办公电脑、一本日历构成。下面每个机制都从这五样推导，并补齐多 Pod 无状态分布式与安全隔离约束。
 
+当前实现的故障恢复、按需唤醒、应用检索与组件机制见[数字员工试点](goal-oriented-pilot.md)。
+
 ## 0. 已定决策（与 `ARCHITECTURE.md` §0 对齐）
 
 | # | 决策 |
@@ -36,7 +38,7 @@
 ```
 
 - **短步硬约束**：每一步都必须很短，单线程 Loop 才能随时响应新消息，无需多 Loop、工作项或注意力预算。
-- **两阶段消费与持久化续跑**：收件箱消息在步初认领为 `processing`（绑定 `claimed_run_id`），**在把它们写入消息流的同一事务内标记为 `consumed`**，并置 `agent_sessions.resume_at_ms`（“流里有未处理完的输入”）。认领后未提交即崩溃的消息，在下一次取得租约时回退为 `pending` 重新投递；已写入流的输入不再回退，而由 `resume_at_ms` 驱动续跑——本轮正常结束或用户取消时清零，唤醒云电脑或模型调用失败时按数据库级指数退避推迟（`fail_count`，1 分钟起翻倍、上限 30 分钟），连续失败 8 次停止自动重试并发 `turn_failed(code=retry_exhausted)`，人类新消息会重置退避。这样消息既不会“先消费后失败”永久丢失，也不会因回退而重复进流；工具执行中途崩溃时由 `pairToolCalls` 补“执行被中断”结果，交由模型决定是否重做。退避与续跑都在库里，跨 Pod 一致，重启不丢。
+- **两阶段消费与持久化续跑**：收件箱消息在步初认领为 `processing`（绑定 `claimed_run_id`），**在把它们写入消息流的同一事务内标记为 `consumed`**，并置 `agent_sessions.resume_at_ms`（“流里有未处理完的输入”）。认领后未提交即崩溃的消息，在下一次取得租约时回退为 `pending` 重新投递；已写入流的输入不再回退，而由 `resume_at_ms` 驱动续跑——本轮正常结束或用户取消时清零，模型或基础设施调用失败时按数据库级指数退避推迟（`fail_count`，1 分钟起翻倍、上限 30 分钟），连续失败 8 次停止自动重试并发 `turn_failed(code=retry_exhausted)`，人类新消息会重置退避。这样消息既不会“先消费后失败”永久丢失，也不会因回退而重复进流；工具执行中途崩溃时由 `pairToolCalls` 补“执行被中断”结果，交由模型决定是否重做。退避与续跑都在库里，跨 Pod 一致，重启不丢。
 
 ## 2. 五条规则
 
@@ -44,7 +46,7 @@
 |---|------|----------------|
 | R1 | **说话是一个动作（支持流式增量）** | `send(recipient, text, attachments?)`，`recipient` 为 `"user"`、同事名字/ID 或入职授权范围内的外部渠道（参数名取 `recipient` 而非 `to`：它按字母序排在 `text` 之前，模型和会按键名重排参数的网关都会先写收件人，引擎才能尽早判定是否对用户流式推送；旧调用里的 `to` 仍兼容）。模型输出的裸文本是私密思考（存入 `agent_entries` 并发 `thinking_delta`/`thought`，不进聊天框）。默认即静默。<br>• **流式打字体验**：当模型生成 `send(to="user", ...)` 的参数流时，引擎实时增量解析 `text` 字段推送 `message_delta`，执行完成发出含 `attachments` 的 `message` 事件，消除长回复干等。<br>• **门禁与污点传染**：`send` 发往同事或外部对象必须经 `policy.Decide` 校验；当前运行处于 `tainted` 时，发往外部对象强制需审批，发往同事必须携带 `taint=true` 传染给接收方（禁止跨 Bot 洗白污点）。 |
 | R2 | **长动作异步化（Runner 托管 + Webhook）** | • **云电脑/本机长耗时命令**：仅声明为可后台化的工具（如 `Bash` 数据脚本、长连接器任务）超过前台等待阈值（默认 30 秒）自动转入后台并返回句柄；原子文件编辑（`Write`/`Edit`）同步完成，不半截转后台。后台命令依托 `vcoder-runner` 自身的持久化任务句柄（`bash.exec` background + `bash.task_output / bash.task_stop`）托管，支持任意 Pod 跨节点执行 `tasks(cancel)` 终止进程，且 Pod 重启后秒级探活恢复（无需空等 30 分钟超时）。有运行中后台写任务时，对同一员工工作区的冲突写操作做互斥保护。<br>• **`vcoder-cloud` 研发任务**：由 `/webhooks/vcoder`（HMAC 验签）推送状态入收件箱，带 DB 租约的低频巡检仅作兜底补偿；严格区分**中间等待态**（`awaiting_approval / awaiting_question`：发收件箱提醒员工转告用户，但任务保持 `running` 继续追踪）与**终态**（`completed / failed / cancelled`：结单并投递最终结果）。 |
-| R3 | **等待就是休眠（无检查点，三态门禁分离）** | 废除序列化 `TurnCheckpoint`，不挂起阻塞整个员工 Loop。需人工介入时登记 `agent_actions` 并立即返回，员工可继续做无关事务或休眠。三类门禁严格区分闭环：<br>1. **动作审批（`approval`）**：冻结工具参数，文件修改类动作同时记录目标前置摘要（`precondition_hash`，防 TOCTOU 状态漂移）。用户批准（或改参批准）后，系统**必须先调用 `EnsureRunnerAwake` 唤醒云电脑、获取该会话与工作区的执行互斥锁、校验前置摘要未漂移**后执行，结果（保留 `taint` 属性）作为 `action_result` 投回收件箱；若前置文件已变则拒绝裸跑并通知员工重新确认。<br>2. **结构化提问（`question`）**：保留正式内置工具 `AskUserQuestion`（单选/多选/日期选择/补充说明，桌面端与飞书提问卡双向幂等同步），发 `question_requested` 事件，用户作答后答案入收件箱。<br>3. **远程桌面接管（`takeover`）**：`request_takeover` 创建 `kind=takeover` 待办（发 `takeover_requested` 事件）并在 DB 锁定桌面接管租约；**仅允许由远程桌面 `takeover.release` 交还控制权触发完成回调**，严禁 `approval.respond` 普通审批接口直接放行。 |
+| R3 | **等待就是休眠（无检查点，三态门禁分离）** | 废除序列化 `TurnCheckpoint`，不挂起阻塞整个员工 Loop。需人工介入时登记 `agent_actions` 并立即返回，员工可继续做无关事务或休眠。三类门禁严格区分闭环：<br>1. **动作审批（`approval`）**：冻结工具参数，文件修改类动作同时记录目标前置摘要（`precondition_hash`，防 TOCTOU 状态漂移）。用户批准（或改参批准）后，系统在会话租约内复核当前权限与操作目标。对依赖电脑的动作按需准备设备、检查互斥和文件前置摘要后执行，结果（保留 `taint` 属性）作为 `action_result` 投回收件箱；若前置文件已变则拒绝裸跑并通知员工重新确认。<br>2. **结构化提问（`question`）**：保留正式内置工具 `AskUserQuestion`（单选/多选/日期选择/补充说明，桌面端与飞书提问卡双向幂等同步），发 `question_requested` 事件，用户作答后答案入收件箱。<br>3. **远程桌面接管（`takeover`）**：`request_takeover` 创建 `kind=takeover` 待办（发 `takeover_requested` 事件）并在 DB 锁定桌面接管租约；**仅允许由远程桌面 `takeover.release` 交还控制权触发完成回调**，严禁 `approval.respond` 普通审批接口直接放行。 |
 | R4 | **时间就是发给未来的消息** | `remind_me(at 或 after_minutes, note, promise_to?)` 写入带 `deliver_at_ms` 的收件箱消息（对用户的承诺可标记 `promise_to="user"` 供履约度量）。岗位例行任务（`bot_schedules`）由调度器按期投递为提醒消息，**去重键精确到调度项：`routine:<schedule_id>:<scheduled_run_ms>`**，防止同员工同分钟多任务互相覆盖。 |
 | R5 | **委派就是给同事发消息** | `send` 发到同用户目标员工的收件箱（携带连续跳数 `depth+1` 与当前 `taint` 标记），对方完成后用 `send` 回消息，无需委派状态表与互等锁链。 |
 

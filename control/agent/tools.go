@@ -28,7 +28,7 @@ func schema(s string) json.RawMessage { return json.RawMessage(s) }
 
 func builtinSpecs() []llm.ToolSpec {
 	return []llm.ToolSpec{
-		{Name: ToolSend, Description: "对某人说话：发消息给用户（recipient=\"user\"）或同事（recipient=同事名字）。这是唯一能让别人看到你说话的方式；发给用户的正文会边写边显示。",
+		{Name: ToolSend, Description: "对某人说话：发消息给用户（recipient=\"user\"）或同事（recipient=同事名字）。直接给出有用结果和必要的依据。遇阻时说明实际缺口和可行下一步。",
 			InputSchema: schema(`{"type":"object","properties":{"recipient":{"type":"string","description":"\"user\" 或同事的名字"},"text":{"type":"string"}},"required":["recipient","text"],"additionalProperties":false}`)},
 		{Name: ToolRemindMe, Description: "给自己定一个内部一次性提醒：到时间后提醒内容会作为一条消息进入你的收件箱。用于跟进承诺、超时检查和临时跟进；如果用户明确要求创建可管理的定时任务或例行工作，请优先使用 schedule_create。at 与 after_minutes 二选一。",
 			InputSchema: schema(`{"type":"object","properties":{"at":{"type":"string","description":"本地时间 YYYY-MM-DD HH:MM 或 RFC3339"},"after_minutes":{"type":"integer","minimum":1},"note":{"type":"string","description":"到时要提醒自己的事"},"promise_to":{"type":"string","description":"这是对谁的承诺（如 \"user\"），用于守信跟进"}},"required":["note"],"additionalProperties":false}`)},
@@ -54,11 +54,44 @@ func (r *Runtime) dispatch(ctx context.Context, st *runState, c Call) Result {
 	r.activity(id, st.runID, r.stepLine(c), api.PhaseWorking)
 
 	res, status := r.dispatchCall(ctx, st, c)
+	if status == string(protocol.ToolStatusDenied) {
+		res.Failure = FailureDenied
+	}
+	if res.IsError && res.Failure == "" {
+		res.Failure = FailureUnknown
+	}
+	st.recovery.observe(res, status)
 	r.emit(id, st.runID, api.EventToolFinished, api.ToolFinished{ExecutionID: execID, ToolCallID: c.ID, ToolName: c.Name, Status: status, Output: res.Output, FilePath: filePath(c.Args)})
 	return res
 }
 
 func (r *Runtime) stepLine(c Call) string {
+	switch c.Name {
+	case "app_discover":
+		return "核对可用应用与授权"
+	case mcpSearch:
+		return "检索并核对 MCP 与公开接口"
+	case mcpBuild:
+		return "在独立进程构建和测试 MCP"
+	case mcpStatus:
+		return "核对已验证的 MCP 版本"
+	case mcpDeploy:
+		return "复验并部署 MCP 组件"
+	case mcpDisable:
+		return "停用 MCP 组件"
+	case componentCreate:
+		return "验证统计规则"
+	case componentDelete:
+		return "核对要删除的组件"
+	case "component_inspect":
+		return "核对统计口径与版本"
+	}
+	if strings.HasPrefix(c.Name, managedPrefix) {
+		return "调用已验证的 MCP 组件"
+	}
+	if strings.HasPrefix(c.Name, componentPrefix) {
+		return "按已验证的规则统计数据"
+	}
 	if t, ok := protocol.Ops().Lookup(c.Name); ok {
 		return t.ActivityStep(c.Args)
 	}
@@ -98,6 +131,11 @@ func (r *Runtime) dispatchCall(ctx context.Context, st *runState, c Call) (Resul
 		return *refused, status
 	}
 	ev := policy.Decide(g.in, st.emp.Rules)
+	if ev.Verdict != policy.VerdictDeny {
+		if blocked := st.recovery.blocked(c); blocked != nil {
+			return statusOf(*blocked)
+		}
+	}
 	switch ev.Verdict {
 	case policy.VerdictDeny:
 		return errResult("已拒绝：%s", ev.Reason), string(protocol.ToolStatusDenied)
@@ -109,9 +147,29 @@ func (r *Runtime) dispatchCall(ctx context.Context, st *runState, c Call) (Resul
 			pv.CanRemember = &allowed
 			g.preview = pv
 		}
-		return r.askUser(ctx, st, c, g.kind, ev.Reason, g.preview), "pending_approval"
+		// Even after untrusted input, the user needs the exact scope of an approval.
+		if g.in.AlwaysConfirm && g.in.Reason != "" && ev.Reason != g.in.Reason {
+			ev.Reason = g.in.Reason + "。" + ev.Reason
+		}
+		res := r.askUser(ctx, st, c, g.kind, ev.Reason, g.preview)
+		if res.IsError {
+			if res.Failure == FailureUnavailable {
+				st.recordAttempt(c, g, &res)
+			}
+			return statusOf(res)
+		}
+		return res, "pending_approval"
 	}
-	return statusOf(r.runMaybeBackground(ctx, st, c))
+	res := r.runMaybeBackground(ctx, st, c)
+	if res.Failure == FailureUnavailable && g.in.Op != "" && g.in.Device == nil && r.awaitComputer(ctx, st) {
+		if st.recovery.cloudWait == nil {
+			st.recovery.cloudWait = make(map[[32]byte]bool)
+		}
+		st.recovery.cloudWait[attemptKey(c)] = true
+		res.Output += "已登记云电脑上线提醒，恢复连接时再核对未完成的部分。"
+	}
+	st.recordAttempt(c, g, &res)
+	return statusOf(res)
 }
 
 // gated is what the gate knows of a call before the policy decides.
@@ -138,6 +196,7 @@ func (r *Runtime) gateCall(ctx context.Context, st *runState, c Call) (gated, *R
 			}
 			if err != nil {
 				res := errResult("%v", err)
+				res.Failure = classifyFailure(err)
 				return gated{}, &res, string(protocol.ToolStatusError)
 			}
 			in.Device, in.Op = pf.Device, pf.Operation
@@ -154,6 +213,7 @@ func (r *Runtime) gateCall(ctx context.Context, st *runState, c Call) (gated, *R
 		}
 	} else {
 		res := errResult("没有名为 %q 的工具。", c.Name)
+		res.Failure = FailureMissing
 		return gated{}, &res, string(protocol.ToolStatusError)
 	}
 	return gated{in: in, kind: kind, preview: preview}, nil, ""
@@ -197,10 +257,17 @@ func (r *Runtime) runnerOp(st *runState, name string) (string, bool) {
 // askUser records a pending action with frozen arguments (design R3).
 func (r *Runtime) askUser(ctx context.Context, st *runState, c Call, kind, reason string, preview any) Result {
 	a := Action{SessionID: st.sess.SessionID, RunID: st.runID, Kind: kind, ToolCallID: c.ID, ToolName: c.Name, Arguments: c.Args, Reason: reason, Tainted: st.tainted}
-	if kind == ActionApproval {
+	if kind == ActionTakeover {
+		// The user needs a working screen when the card opens. By the time
+		// the action runs, they are already handing the screen back.
+		if err := r.host.PrepareComputer(ctx, st.sess, st.runID, true); err != nil {
+			return computerUnavailable()
+		}
+	}
+	if kind == ActionApproval && requiresFileSnapshot(st.emp, c.Name) {
 		a.PreconditionHash, _ = r.targetHash(ctx, st, c)
-		if t, ok := findTool(st.emp.Tools, c.Name); ok && t.Fingerprint != nil && a.PreconditionHash == "" {
-			return errResult("无法核对目标文件，未创建审批。请检查设备连接和文件权限后重试。")
+		if a.PreconditionHash == "" {
+			return Result{Output: "无法核对目标文件，未创建审批。请检查设备连接和文件权限后重试。", IsError: true, Failure: FailureUnavailable}
 		}
 	}
 	if preview != nil {
@@ -251,7 +318,11 @@ func (r *Runtime) runMaybeBackground(ctx context.Context, st *runState, c Call) 
 			return errResult("本机授权已更改或设备离线。")
 		}
 	} else if !service {
-		target.Operation, _ = r.runnerOp(st, c.Name)
+		var allowed bool
+		target.Operation, allowed = r.runnerOp(st, c.Name)
+		if !allowed {
+			return Result{Output: "工具或授权已变更，未执行该操作。", IsError: true, Failure: FailureDenied}
+		}
 	}
 	switch target.Operation {
 	case "fs.write", "fs.edit", "bash.exec":
@@ -260,6 +331,11 @@ func (r *Runtime) runMaybeBackground(ctx context.Context, st *runState, c Call) 
 		}
 		if target.Operation == "bash.exec" {
 			if b, ok := r.runners.(backgroundRunner); ok {
+				// Background shells obtain a runner lease directly. A desktop
+				// target already used its own authorization and never needs a VM.
+				if !service && r.host.PrepareComputer(ctx, sess, st.runID, true) != nil {
+					return computerUnavailable()
+				}
 				return r.runShell(ctx, st, c, b, target)
 			}
 		}
@@ -333,22 +409,55 @@ func (r *Runtime) execute(ctx context.Context, sess Session, emp Employee, runID
 		}
 		res, err := t.Run(ctx, c)
 		if err != nil {
-			return Result{Output: "执行失败：" + err.Error(), IsError: true, Taint: res.Taint}
+			res.IsError, res.Output = true, "执行失败："+err.Error()
+			if res.Failure == "" {
+				res.Failure = classifyFailure(err)
+			}
+			return res
 		}
 		return r.spill(ctx, sess, runID, c, res)
 	}
 	contract, ok := protocol.Ops().Lookup(c.Name)
-	if !ok || sess.RunnerID == "" || r.runners == nil {
+	if !ok {
 		return errResult("工具 %s 现在无法执行。", c.Name)
 	}
-	out, err := r.runOnComputer(ctx, sess, runID, c.ID, contract.Name, c.Args, timeout)
-	if err != nil {
-		return errResult("电脑执行出错：%v", err)
+	out, err := r.runOnComputer(ctx, sess, runID, c.ID, contract.Name, c.Args, timeout, true)
+	if errors.Is(err, errComputerUnavailable) {
+		return computerUnavailable()
 	}
-	return r.spill(ctx, sess, runID, c, Result{Output: out.Output, IsError: out.Status != protocol.ToolStatusOk})
+	if err != nil {
+		return Result{Output: "电脑执行出错：" + err.Error(), IsError: true, Failure: classifyFailure(err)}
+	}
+	res := Result{Output: out.Output, IsError: out.Status != protocol.ToolStatusOk}
+	switch out.Status {
+	case protocol.ToolStatusError:
+		// C1 1.1 represents these two pre-write rejections as exact messages
+		// from the filesystem executor. Never parse shell or service output.
+		if contract.Name == "fs.write" || contract.Name == "fs.edit" {
+			switch out.Output {
+			case "File has not been read yet. Read it first before writing to it.",
+				"File has been modified since read, either by the user or by a linter. Read it again before attempting to write it.":
+				res.Failure = failureNeedsRead
+			}
+		}
+	case protocol.ToolStatusDenied:
+		res.Failure = FailureDenied
+	case protocol.ToolStatusCancelled:
+		res.Failure = FailureCancelled
+	}
+	return r.spill(ctx, sess, runID, c, res)
 }
 
-func (r *Runtime) runOnComputer(ctx context.Context, sess Session, runID, callID, op string, args json.RawMessage, timeout time.Duration) (protocol.ToolExecuteResult, error) {
+var errComputerUnavailable = errors.New("云电脑暂不可用，未执行该操作。")
+
+func computerUnavailable() Result {
+	return Result{Output: errComputerUnavailable.Error(), IsError: true, Failure: FailureUnavailable}
+}
+
+func (r *Runtime) runOnComputer(ctx context.Context, sess Session, runID, callID, op string, args json.RawMessage, timeout time.Duration, wake bool) (protocol.ToolExecuteResult, error) {
+	if sess.RunnerID == "" || r.runners == nil || r.host.PrepareComputer(ctx, sess, runID, wake) != nil {
+		return protocol.ToolExecuteResult{}, errComputerUnavailable
+	}
 	execID := newID("exec_")
 	return r.runners.ExecuteTool(tenant.WithPrincipal(ctx, sess.Principal()), sess.RunnerID, protocol.ToolExecuteParams{
 		ExecutionID:    execID,
@@ -374,7 +483,7 @@ func (r *Runtime) spill(ctx context.Context, sess Session, runID string, c Call,
 	if sess.RunnerID != "" && r.runners != nil {
 		path := ".vbot/outputs/" + c.ID + ".txt"
 		args, _ := json.Marshal(map[string]string{"file_path": path, "content": res.Output})
-		if out, err := r.runOnComputer(ctx, sess, runID, c.ID+"_spill", "fs.write", args, time.Minute); err == nil && out.Status == protocol.ToolStatusOk {
+		if out, err := r.runOnComputer(ctx, sess, runID, c.ID+"_spill", "fs.write", args, time.Minute, false); err == nil && out.Status == protocol.ToolStatusOk {
 			note = fmt.Sprintf("\n\n…（输出共 %d 字节，完整内容已保存到电脑上的 %s）…\n\n", len(res.Output), path)
 		}
 	}
@@ -415,12 +524,20 @@ func (r *Runtime) toolSend(ctx context.Context, st *runState, c Call) Result {
 	}
 	id := st.sess.SessionID
 	if toUser(to) {
+		if st.recovery.pending && st.recovery.onlyError(text) {
+			if !st.nudged {
+				st.nudged = true
+				return errResult("候选消息尚未发送。%s", readReview)
+			}
+			text = readFallback
+		}
 		msg, err := r.store.AppendMessage(ctx, ChatMessage{ID: c.MessageID, SessionID: id, Direction: "out", Peer: recipientUser, Text: text})
 		if err != nil {
 			return errResult("发送失败：%v", err)
 		}
 		r.emit(id, st.runID, api.EventMessage, msg.Event(""))
 		st.spoke, st.owed = true, false
+		st.recovery.clearReview()
 		r.host.SentToUser(ctx, st.sess, st.emp.Name, text)
 		return Result{Output: "已发送给用户。"}
 	}
@@ -431,14 +548,23 @@ func (r *Runtime) toolSend(ctx context.Context, st *runState, c Call) Result {
 	if err != nil {
 		return errResult("找不到同事 %q：%v", to, err)
 	}
-	if target == id {
+	if target == id || botID == st.sess.BotID {
 		return errResult("不能给自己发消息；要提醒自己请用 remind_me。")
 	}
-	if _, err := r.Deliver(ctx, InboxItem{SessionID: target, Kind: KindMessage, Sender: BotRef(st.emp.BotID), SenderName: st.emp.Name, Text: text, Depth: st.depth + 1}); err != nil {
-		return errResult("发送失败：%v", err)
+	d, err := r.store.sendColleague(ctx, st.sess, st.runID, botID, botName, InboxItem{
+		SessionID: target, Sender: BotRef(st.emp.BotID), SenderName: st.emp.Name,
+		Text: text, Depth: st.depth + 1, Taint: st.tainted,
+	})
+	if err != nil {
+		return errResult("未能确认同事消息送达，请核实收发方和消息记录。")
 	}
-	msg, _ := r.store.AppendMessage(ctx, ChatMessage{SessionID: id, Direction: "out", Peer: BotRef(botID), PeerName: botName, Text: text})
-	r.emit(id, st.runID, api.EventMessage, msg.Event(""))
+	if d.replayed {
+		return Result{Output: fmt.Sprintf("已向 %s 转交过这条消息，本次没有重复发送。", botName)}
+	}
+	// Publish and wake only after the inbox and both chat logs commit.
+	r.emit(target, "", api.EventMessage, d.in.Event(d.inboxID))
+	r.emit(id, st.runID, api.EventMessage, d.out.Event(""))
+	r.Wake(target)
 	return Result{Output: fmt.Sprintf("已发送给 %s。对方回复会作为消息进入你的收件箱。", botName)}
 }
 

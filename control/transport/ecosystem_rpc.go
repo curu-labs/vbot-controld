@@ -44,8 +44,8 @@ func (cp *ControlPlane) ensureAppStore() *ecosystem.AppStore {
 
 	cp.appsMu.Lock()
 	if cp.Apps == nil {
-		s.SetOnAppConnected(func(ctx context.Context, caller tenant.Principal, slug, _ string) {
-			cp.autoResolvePendingToolGate(ctx, caller, office.ToolAppConnect, slug)
+		s.SetOnAppConnected(func(ctx context.Context, caller tenant.Principal, slug, connectionID string) {
+			cp.autoResolvePendingToolGate(ctx, caller, office.ToolAppConnect, slug, connectionID)
 		})
 		cp.Apps = s
 	} else {
@@ -394,22 +394,24 @@ func (cp *ControlPlane) PrepareBotCloudTool(
 	}
 
 	if strings.HasPrefix(toolName, "mcp__") {
-		_, routes := apps.ResolveBotMcpTools(ctx, caller, prof.BotID)
-		if rt, ok := routes[toolName]; ok {
-			preview := map[string]any{
-				"kind":          "mcp_call",
-				"connection_id": rt.ConnectionID,
-				"bot_id":        prof.BotID,
-				"server_name":   rt.ServerName,
-				"tool_name":     rt.RemoteTool,
-				"description":   rt.Description,
-				"write":         rt.Write,
-			}
-			if rt.Mode == ecosystem.PermModeAllow || cp.botAuthorized(ctx, caller, prof.BotID, mcpScope(rt)) {
-				return true, policy.VerdictAllow, "", preview, nil
-			}
-			return true, policy.VerdictAsk, fmt.Sprintf("调用外部应用 [%s] 写操作工具 %s", rt.ServerName, rt.RemoteTool), preview, nil
+		rt, err := apps.ResolveBotMcpTool(ctx, caller, prof.BotID, toolName)
+		if err != nil {
+			return true, policy.VerdictDeny, err.Error(), nil, err
 		}
+		preview := map[string]any{
+			"kind":          "mcp_call",
+			"revision":      rt.Revision,
+			"connection_id": rt.ConnectionID,
+			"bot_id":        prof.BotID,
+			"server_name":   rt.ServerName,
+			"tool_name":     rt.RemoteTool,
+			"description":   rt.Description,
+			"write":         rt.Write,
+		}
+		if rt.Mode == ecosystem.PermModeAllow || cp.botAuthorized(ctx, caller, prof.BotID, mcpScope(rt)) {
+			return true, policy.VerdictAllow, "", preview, nil
+		}
+		return true, policy.VerdictAsk, fmt.Sprintf("调用外部应用 [%s] 的工具 %s", rt.ServerName, rt.RemoteTool), preview, nil
 	}
 
 	return false, "", "", nil, nil
@@ -422,7 +424,14 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 	prof office.BotRuntimeProfile,
 	toolName string,
 	rawArgs json.RawMessage,
+	approved ...*agent.Action,
 ) (output string, isError bool, taint bool, err error) {
+	if toolName == office.ToolAppGrant {
+		return cp.executeAppGrant(ctx, caller, prof, rawArgs, approved...)
+	}
+	if toolName == office.ToolAppConnect {
+		return cp.executeAppConnect(ctx, caller, prof, rawArgs, approved...)
+	}
 	for _, exec := range []func(context.Context, tenant.Principal, string, string, office.BotRuntimeProfile, string, json.RawMessage) (bool, string, bool, bool, error){
 		cp.executeSkillsTool,
 		cp.executeMarketShareTool,
@@ -725,10 +734,23 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 	}
 
 	if strings.HasPrefix(toolName, "mcp__") {
-		_, routes := apps.ResolveBotMcpTools(ctx, caller, prof.BotID)
-		rt, ok := routes[toolName]
-		if !ok {
-			return "", true, false, fmt.Errorf("MCP tool %q is not granted to this Bot", toolName)
+		rt, err := apps.ResolveBotMcpTool(ctx, caller, prof.BotID, toolName)
+		if err != nil {
+			return "", true, false, err
+		}
+		if len(approved) > 0 && approved[0] != nil {
+			var frozen struct {
+				Kind         string `json:"kind"`
+				ConnectionID string `json:"connection_id"`
+				BotID        string `json:"bot_id"`
+				RemoteTool   string `json:"tool_name"`
+				Revision     string `json:"revision"`
+			}
+			if json.Unmarshal(approved[0].Preview, &frozen) != nil || frozen.Kind != "mcp_call" || frozen.ConnectionID != rt.ConnectionID || frozen.BotID != prof.BotID || frozen.RemoteTool != rt.RemoteTool || frozen.Revision != rt.Revision {
+				return "", true, false, ecosystem.ErrMCPChanged
+			}
+		} else if rt.Mode != ecosystem.PermModeAllow && !cp.botAuthorized(ctx, caller, prof.BotID, mcpScope(rt)) {
+			return "", true, false, ecosystem.ErrMCPNotGranted
 		}
 		out, isErr, err := apps.CallGrantedMcpTool(ctx, caller, prof.BotID, rt, rawArgs)
 		return out, isErr, true, err
@@ -780,29 +802,7 @@ func (cp *ControlPlane) handleEcosystemRPC(ctx context.Context, caller tenant.Pr
 		if err := json.Unmarshal(params, &in); err != nil {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: err.Error()}, true
 		}
-		var existingSecret string
-		if strings.TrimSpace(in.ConnectionID) != "" {
-			if cur, plain, derr := apps.DecryptConnectionSecret(ctx, caller, in.ConnectionID); derr == nil {
-				existingSecret = plain
-				if strings.TrimSpace(in.Kind) == "" {
-					in.Kind = cur.Kind
-				}
-				if strings.TrimSpace(in.EndpointURL) == "" {
-					in.EndpointURL = cur.EndpointURL
-				}
-				if strings.TrimSpace(in.AuthHeader) == "" {
-					in.AuthHeader = cur.AuthHeader
-				}
-				if in.AuthPrefix == nil {
-					p := cur.AuthPrefix
-					in.AuthPrefix = &p
-				}
-				if len(in.Headers) == 0 && len(cur.Headers) > 0 {
-					in.Headers = cur.Headers
-				}
-			}
-		}
-		res, err := apps.ProbeConnection(ctx, in, existingSecret)
+		res, err := apps.ProbeUserConnection(ctx, caller, in)
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}

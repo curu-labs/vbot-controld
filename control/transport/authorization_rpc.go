@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/curu-labs/vbot-controld/control/agent"
@@ -36,13 +35,20 @@ func (cp *ControlPlane) botAuthorized(ctx context.Context, p tenant.Principal, b
 	return err == nil && ok
 }
 
-func writeAuthorization(ctx context.Context, tx *sql.Tx, p tenant.Principal, botID string, a authorization) error {
-	connID, tool, ok := strings.Cut(a.Scope, ":")
-	if !ok || tool == "" || a.Kind != "mcp_call" {
+func writeAuthorization(ctx context.Context, tx *sql.Tx, p tenant.Principal, botID string, rt ecosystem.ResolvedMcpRoute) error {
+	// The definition or user policy may change between preview, approval
+	// and this transaction. Serialize with discovery and grant updates.
+	res, err := tx.ExecContext(ctx, `UPDATE app_connections SET status=status WHERE org_id=$1 AND user_id=$2 AND connection_id=$3 AND updated_at_ms=$4 AND status='ok'`,
+		p.OrgID, p.UserID, rt.ConnectionID, rt.ConnectionRevision)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
 		return tenant.ErrForbidden
 	}
 	var perms string
-	err := tx.QueryRowContext(ctx, `UPDATE bot_app_grants SET enabled=enabled WHERE org_id=$1 AND user_id=$2 AND bot_id=$3 AND connection_id=$4 AND enabled=1 RETURNING tool_perms_json`, p.OrgID, p.UserID, botID, connID).Scan(&perms)
+	err = tx.QueryRowContext(ctx, `SELECT tool_perms_json FROM bot_app_grants WHERE org_id=$1 AND user_id=$2 AND connection_id=$3 AND bot_id=$4 AND enabled=1 AND updated_at_ms=$5`,
+		p.OrgID, p.UserID, rt.ConnectionID, botID, rt.GrantRevision).Scan(&perms)
 	if err == sql.ErrNoRows {
 		return tenant.ErrForbidden
 	}
@@ -50,15 +56,16 @@ func writeAuthorization(ctx context.Context, tx *sql.Tx, p tenant.Principal, bot
 		return err
 	}
 	var current map[string]string
-	if json.Unmarshal([]byte(perms), &current) != nil || current[tool] == ecosystem.PermModeDeny {
+	if json.Unmarshal([]byte(perms), &current) != nil || current[rt.RemoteTool] == ecosystem.PermModeDeny {
 		return tenant.ErrForbidden
 	}
+	a := mcpScope(rt)
 	_, err = tx.ExecContext(ctx, `INSERT INTO bot_authorizations(org_id,user_id,bot_id,action_kind,scope,created_at_ms)
         VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`, p.OrgID, p.UserID, botID, a.Kind, a.Scope, time.Now().UnixMilli())
 	return err
 }
 
-func (cp *ControlPlane) saveAuthorizations(ctx context.Context, p tenant.Principal, id string, items []authorization) error {
+func (cp *ControlPlane) saveAuthorizations(ctx context.Context, p tenant.Principal, id string, items []ecosystem.ResolvedMcpRoute) error {
 	tx, err := cp.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -101,14 +108,14 @@ func (cp *ControlPlane) handleAuthorizationsRPC(ctx context.Context, caller tena
 		return nil, mapDomainError(tenant.ErrForbidden), true
 	}
 	_, routes := cp.ensureAppStore().ResolveBotMcpTools(ctx, caller, p.BotID)
-	allowed := map[authorization]bool{}
+	allowed := map[authorization]ecosystem.ResolvedMcpRoute{}
 	scopes := []availableScope{}
 	for _, rt := range routes {
 		if rt.Mode != ecosystem.PermModeAsk {
 			continue
 		}
 		a := mcpScope(rt)
-		allowed[a] = true
+		allowed[a] = rt
 		scopes = append(scopes, availableScope{a, rt.ServerName + " / " + rt.RemoteTool})
 	}
 	sort.Slice(scopes, func(i, j int) bool { return scopes[i].Scope < scopes[j].Scope })
@@ -116,13 +123,16 @@ func (cp *ControlPlane) handleAuthorizationsRPC(ctx context.Context, caller tena
 		if p.Items == nil {
 			return nil, invalidParams("authorizations must be an array"), true
 		}
+		var chosen []ecosystem.ResolvedMcpRoute
 		for _, a := range p.Items {
-			if !allowed[a] {
+			rt, ok := allowed[a]
+			if !ok {
 				return nil, invalidParams("unavailable authorization scope"), true
 			}
+			chosen = append(chosen, rt)
 			delete(allowed, a)
 		}
-		if err := cp.saveAuthorizations(ctx, caller, p.BotID, p.Items); err != nil {
+		if err := cp.saveAuthorizations(ctx, caller, p.BotID, chosen); err != nil {
 			return nil, mapDomainError(err), true
 		}
 		return map[string]any{"authorizations": p.Items}, nil, true
@@ -187,6 +197,7 @@ func (cp *ControlPlane) rememberApproval(ctx context.Context, p tenant.Principal
 		}
 		var frozen struct {
 			ConnectionID string `json:"connection_id"`
+			Revision     string `json:"revision"`
 			BotID        string `json:"bot_id"`
 		}
 		if json.Unmarshal(a.Preview, &frozen) != nil || frozen.BotID != b.BotID {
@@ -194,14 +205,14 @@ func (cp *ControlPlane) rememberApproval(ctx context.Context, p tenant.Principal
 		}
 		_, routes := cp.ensureAppStore().ResolveBotMcpTools(ctx, p, b.BotID)
 		rt, ok := routes[a.ToolName]
-		if !ok || rt.ConnectionID != frozen.ConnectionID || rt.RemoteTool != pv.ToolName || rt.Mode != ecosystem.PermModeAsk {
+		if !ok || rt.ConnectionID != frozen.ConnectionID || rt.Revision != frozen.Revision || rt.RemoteTool != pv.ToolName || rt.Mode != ecosystem.PermModeAsk {
 			return nil, mapDomainError(tenant.ErrForbidden)
 		}
 		if policy.Decide(policy.Call{Name: a.ToolName, Args: a.Arguments, Effect: protocol.EffectSandbox}, rules).Verdict != policy.VerdictAllow {
 			return nil, mapDomainError(tenant.ErrForbidden)
 		}
 		return func(ctx context.Context, tx *sql.Tx) error {
-			return writeAuthorization(ctx, tx, p, b.BotID, mcpScope(rt))
+			return writeAuthorization(ctx, tx, p, b.BotID, rt)
 		}, nil
 	}
 	return nil, invalidParams("this action cannot be remembered")
