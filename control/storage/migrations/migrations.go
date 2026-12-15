@@ -90,6 +90,30 @@ func (m migration) feishuPushPolicy() error {
 	return err
 }
 
+//go:embed 012_components.sql
+var components string
+
+func (m migration) components() error {
+	_, err := m.Exec(components)
+	return err
+}
+
+//go:embed 013_admin_platform.sql
+var adminPlatform string
+
+func (m migration) adminPlatform() error {
+	_, err := m.Exec(adminPlatform)
+	return err
+}
+
+//go:embed 014_managed_mcp.sql
+var managedMCP string
+
+func (m migration) managedMCP() error {
+	_, err := m.Exec(managedMCP)
+	return err
+}
+
 type migration struct {
 	*sql.Tx
 	postgres bool
@@ -122,7 +146,7 @@ func Apply(db *sql.DB, postgres bool) error {
 		return err
 	}
 	m := migration{tx, postgres}
-	steps := []func() error{m.baseline, m.importLegacy, m.permissions, m.tasks, m.usage, m.jobs, m.tokenLimits, m.poll, m.clusterState, m.enterpriseIdentity, m.feishuPushPolicy}
+	steps := []func() error{m.baseline, m.importLegacy, m.permissions, m.tasks, m.usage, m.jobs, m.tokenLimits, m.poll, m.clusterState, m.enterpriseIdentity, m.feishuPushPolicy, m.components, m.adminPlatform, m.managedMCP}
 	if current > len(steps) {
 		return fmt.Errorf("database schema v%d is newer than supported v%d", current, len(steps))
 	}
