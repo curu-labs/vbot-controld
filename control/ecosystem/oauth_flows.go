@@ -1,7 +1,6 @@
 package ecosystem
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -11,6 +10,7 @@ import (
 	"fmt"
 	"github.com/curu-labs/vbot-controld/tenant"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -111,65 +111,31 @@ func (s *AppStore) CompleteOAuthCallback(ctx context.Context, state, code string
 		return AppConnection{}, returnOrigin, err
 	}
 
-	var req *http.Request
-	if app.OAuthTokenBody == "json" {
-		payload, _ := json.Marshal(map[string]string{
-			"grant_type":    "authorization_code",
-			"client_id":     clientID,
-			"client_secret": clientSecret,
-			"code":          code,
-			"redirect_uri":  redirectURI,
-		})
-		req, err = http.NewRequestWithContext(ctx, http.MethodPost, app.OAuthTokenURL, bytes.NewReader(payload))
-		if err == nil {
-			req.Header.Set("Content-Type", "application/json")
-		}
-	} else {
-		form := url.Values{
-			"grant_type":    {"authorization_code"},
-			"client_id":     {clientID},
-			"client_secret": {clientSecret},
-			"code":          {code},
-			"redirect_uri":  {redirectURI},
-		}
-		req, err = http.NewRequestWithContext(ctx, http.MethodPost, app.OAuthTokenURL, strings.NewReader(form.Encode()))
-		if err == nil {
-			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		}
-	}
+	reply, err := s.postOAuthToken(ctx, app, map[string]string{
+		"grant_type":    "authorization_code",
+		"client_id":     clientID,
+		"client_secret": clientSecret,
+		"code":          code,
+		"redirect_uri":  redirectURI,
+	})
 	if err != nil {
 		return AppConnection{}, returnOrigin, err
 	}
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := s.httpClient.Do(req)
-	if err != nil {
-		return AppConnection{}, returnOrigin, err
-	}
-	defer resp.Body.Close()
-
-	var tokResp struct {
-		AccessToken string `json:"access_token"`
-		Data        struct {
-			AccessToken string `json:"access_token"`
-		} `json:"data"`
-		Error string `json:"error_description"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&tokResp); err != nil {
-		return AppConnection{}, returnOrigin, err
-	}
-	accessTok := strings.TrimSpace(tokResp.AccessToken)
-	if accessTok == "" {
-		accessTok = strings.TrimSpace(tokResp.Data.AccessToken)
-	}
-	if accessTok == "" {
-		if tokResp.Error != "" {
-			return AppConnection{}, returnOrigin, errors.New(tokResp.Error)
+	if reply.Set.AccessToken == "" {
+		if reply.Message != "" {
+			return AppConnection{}, returnOrigin, errors.New(reply.Message)
 		}
-		return AppConnection{}, returnOrigin, fmt.Errorf("OAuth token endpoint did not return access_token (HTTP %d)", resp.StatusCode)
+		return AppConnection{}, returnOrigin, fmt.Errorf("OAuth token endpoint did not return access_token (HTTP %d)", reply.HTTPStatus)
 	}
-	conn, err := s.saveCatalogConnection(ctx, caller, app, accessTok, "")
-	return conn, returnOrigin, err
+	conn, err := s.saveCatalogConnection(ctx, caller, app, reply.Set.AccessToken, "")
+	if err != nil {
+		return conn, returnOrigin, err
+	}
+	// 保存续期所需数据。失败不影响本次连接可用，但之后 token 过期需要重新授权，所以记录日志。
+	if serr := s.storeOAuthRefreshState(ctx, conn.ConnectionID, reply.Set, clientID, clientSecret); serr != nil {
+		log.Printf("[ecosystem] oauth %s: connected but failed to store refresh state: %v", conn.ConnectionID, serr)
+	}
+	return conn, returnOrigin, nil
 }
 
 // --- GitHub OAuth Device Code Flow (`0002-mcp` `device.go` parity) ---

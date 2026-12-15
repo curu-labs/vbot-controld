@@ -20,6 +20,7 @@ import (
 
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/agent/websearch"
+	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	"github.com/curu-labs/vbot-controld/control/identity/sso"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
@@ -80,6 +81,7 @@ func main() {
 	oidcCACert := flag.String("oidc-ca-cert", "", "Optional PEM CA certificate path for internal enterprise OIDC TLS")
 	oidcInsecureTLS := flag.Bool("oidc-insecure-skip-verify", false, "Skip TLS certificate verification for internal OIDC endpoints (dev/testing only)")
 	allowedOriginsFlag := flag.String("allowed-origins", "", "Comma-separated allowed return origins for /auth/login redirects")
+	publicURLFlag := flag.String("public-url", "", "Public base URL browsers use to reach controld (e.g. https://vbot.example.com); used to build OAuth redirect_uri")
 	devSSO := flag.Bool("dev-sso", false, "Enable local developer SSO login redirect (/auth/login)")
 	adminUsername := flag.String("admin-username", "", "Bootstrap local admin username (ADMIN_USERNAME)")
 	adminPassword := flag.String("admin-password", "", "Bootstrap local admin password (ADMIN_PASSWORD)")
@@ -214,6 +216,7 @@ func main() {
 	applyEnvString("oidc-ca-cert", oidcCACert, "VBOT_OIDC_CA_CERT", "VCODER_OIDC_CA_CERT", "OIDC_CA_CERT")
 	applyEnvBool("oidc-insecure-skip-verify", oidcInsecureTLS, "VBOT_OIDC_INSECURE_SKIP_VERIFY", "VCODER_OIDC_INSECURE_SKIP_VERIFY", "OIDC_INSECURE_SKIP_VERIFY")
 	applyEnvString("allowed-origins", allowedOriginsFlag, "VBOT_ALLOWED_ORIGINS", "VCODER_ALLOWED_ORIGINS")
+	applyEnvString("public-url", publicURLFlag, "VBOT_PUBLIC_URL")
 	applyEnvBool("dev-sso", devSSO, "VBOT_DEV_SSO", "VCODER_DEV_SSO")
 	if *devSSO {
 		if !devSSOBuilt {
@@ -464,6 +467,11 @@ func main() {
 	cp.RefreshTokenTTL = *refreshTokenTTL
 	cp.AdminUsers = adminUsers
 	cp.AllowedOrigins = allowedOrigins
+	publicURL, perr := ecosystem.NormalizePublicURL(*publicURLFlag)
+	if perr != nil {
+		log.Fatalf("[controld] invalid VBOT_PUBLIC_URL / -public-url: %v", perr)
+	}
+	cp.PublicURL = publicURL
 	cp.Sandboxes = sandboxMgr
 	cp.WebDistDir = *webDist
 	cp.SetVault(vault.New(strings.TrimSpace(*vaultMasterKey)))

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"net/http"
 	"strings"
 
@@ -363,15 +364,62 @@ func (cp *ControlPlane) serveMcpOAuthCallbackHTTP(w http.ResponseWriter, r *http
 		http.Error(w, "OAuth 授权失败: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	if strings.TrimSpace(returnOrigin) != "" {
+	// 桌面端本地服务器（回环地址）会拒绝来自第三方站点的跨站导航，跳过去只会看到 403；
+	// 这类来源直接展示成功页，网页端（非回环地址）仍按原逻辑跳回。
+	if strings.TrimSpace(returnOrigin) != "" && !ecosystem.IsLoopbackOrigin(returnOrigin) {
 		if safeOrigin, oerr := sso.SanitizeAllowedReturnOrigin(returnOrigin, cp.AllowedOrigins, len(cp.AllowedOrigins) > 0); oerr == nil && safeOrigin != "" {
 			http.Redirect(w, r, safeOrigin, http.StatusFound)
 			return
 		}
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = fmt.Fprintf(w, "<!doctype html><html><body><h3>✅ 已成功连接外部应用：%s</h3><p>可以关闭此窗口返回 VBot 工作台。</p></body></html>", conn.Name)
+	_, _ = fmt.Fprintf(w, oauthSuccessPageHTML, html.EscapeString(conn.Name))
 }
+
+// oauthSuccessPageHTML 是 OAuth 授权完成后的提示页（唯一的 %s 为已转义的应用名称）。
+// 样式全部内联，不依赖外部资源；深色模式跟随系统。
+const oauthSuccessPageHTML = `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>连接成功 - VBot</title>
+<style>
+  :root { color-scheme: light dark; --bg:#f6f7f9; --card:#fff; --fg:#1f2329; --muted:#646a73; --ok:#16a34a; --ok-bg:#dcfce7; --btn:#1f2329; --btn-fg:#fff; --line:#e5e6eb; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#141414; --card:#1f1f1f; --fg:#f2f3f5; --muted:#a0a4ab; --ok:#4ade80; --ok-bg:#14301f; --btn:#f2f3f5; --btn-fg:#141414; --line:#2f2f2f; } }
+  * { box-sizing: border-box; }
+  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:24px; background:var(--bg); color:var(--fg); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; }
+  .card { width:100%%; max-width:380px; padding:36px 28px 28px; text-align:center; background:var(--card); border:1px solid var(--line); border-radius:16px; box-shadow:0 8px 30px rgba(0,0,0,.08); }
+  .icon { width:56px; height:56px; margin:0 auto 18px; border-radius:50%%; background:var(--ok-bg); color:var(--ok); display:flex; align-items:center; justify-content:center; }
+  .icon svg { width:28px; height:28px; }
+  h1 { margin:0 0 8px; font-size:18px; font-weight:600; }
+  .app { margin:0 0 6px; font-size:15px; font-weight:500; word-break:break-all; }
+  p { margin:0; font-size:13px; line-height:1.6; color:var(--muted); }
+  button { margin-top:24px; height:38px; padding:0 22px; border:0; border-radius:999px; background:var(--btn); color:var(--btn-fg); font-size:14px; cursor:pointer; }
+  button:hover { opacity:.88; }
+  .tip { margin-top:14px; min-height:20px; font-size:12px; }
+</style>
+</head>
+<body>
+  <main class="card">
+    <div class="icon" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
+    </div>
+    <h1>连接成功</h1>
+    <p class="app">%s</p>
+    <p>授权已完成，请返回 VBot 工作台继续使用。</p>
+    <button type="button" onclick="closeWin()">关闭此页面</button>
+    <p class="tip" id="tip"></p>
+  </main>
+<script>
+  function closeWin() {
+    window.close();
+    // 浏览器不允许脚本关闭非脚本打开的标签页时，给出手动关闭的提示。
+    setTimeout(function () { document.getElementById('tip').textContent = '浏览器未允许自动关闭，请手动关闭此标签页。'; }, 300);
+  }
+</script>
+</body>
+</html>`
 
 func (cp *ControlPlane) handleAppCatalogRPC(ctx context.Context, caller tenant.Principal, method string, params json.RawMessage) (any, *protocol.RpcError, bool) {
 	apps := cp.ensureAppStore()
@@ -437,7 +485,10 @@ func (cp *ControlPlane) handleAppCatalogRPC(ctx context.Context, caller tenant.P
 		if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.Slug) == "" {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "slug is required"}, true
 		}
-		authURL, err := apps.BeginOAuthFlow(ctx, caller, p.Slug, p.ClientID, p.ClientSecret, p.RedirectURI, p.ReturnOrigin)
+		// 回调地址优先级：调用方显式传入 > 配置的对外地址 VBOT_PUBLIC_URL > 客户端连接来源。
+		// 都没有时授权链接里没有 redirect_uri，飞书等会报「重定向 URL 有误」(20029)。
+		redirectURI := ecosystem.ResolveOAuthRedirectURI(p.RedirectURI, cp.PublicURL, requestOriginFrom(ctx))
+		authURL, err := apps.BeginOAuthFlow(ctx, caller, p.Slug, p.ClientID, p.ClientSecret, redirectURI, p.ReturnOrigin)
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}

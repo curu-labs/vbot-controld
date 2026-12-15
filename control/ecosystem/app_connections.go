@@ -384,6 +384,10 @@ func (s *AppStore) SaveConnection(ctx context.Context, caller tenant.Principal, 
 	if err != nil {
 		return AppConnection{}, err
 	}
+	if existing != nil && in.Secret != nil {
+		// 密钥被手动替换：旧的自动续期数据作废，否则之后会用旧 refresh_token 把新密钥覆盖掉。
+		s.clearOAuthRefreshState(ctx, conn.ConnectionID)
+	}
 	s.invalidateSession(conn.ConnectionID)
 	return conn, nil
 }
@@ -593,6 +597,12 @@ func (s *AppStore) DecryptConnectionSecret(ctx context.Context, caller tenant.Pr
 	}
 	if c.secretCipher == "" {
 		return c, "", nil
+	}
+	// OAuth 连接的 access_token 临近过期时先自动续期，成功后重新读取最新密文。
+	if s.refreshOAuthIfNeeded(ctx, connID) {
+		if fresh, gerr := s.GetConnection(ctx, caller, connID); gerr == nil && fresh.secretCipher != "" {
+			c = fresh
+		}
 	}
 	plain, err := s.vault.Decrypt(c.secretCipher)
 	if err != nil {

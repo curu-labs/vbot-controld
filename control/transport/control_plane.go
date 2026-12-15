@@ -104,6 +104,7 @@ type ControlPlane struct {
 	RefreshTokenTTL       time.Duration
 	AdminUsers            []string
 	AllowedOrigins        []string
+	PublicURL             string // VBOT_PUBLIC_URL：浏览器可访问的对外地址，用于 OAuth redirect_uri；空则按请求来源推导
 	WebDistDir            string
 	upgrader              websocket.Upgrader
 	rpcOnce               sync.Once
@@ -482,6 +483,22 @@ func inferRequestOrigin(r *http.Request) string {
 	return proto + "://" + host
 }
 
+// requestOriginKey 在 ctx 中携带客户端连接控制面时所用的来源（scheme://host），
+// 供 RPC 处理器在调用方未显式给出回调地址时推导 OAuth redirect_uri。
+type requestOriginKey struct{}
+
+func withRequestOrigin(ctx context.Context, r *http.Request) context.Context {
+	if origin := inferRequestOrigin(r); origin != "" {
+		return context.WithValue(ctx, requestOriginKey{}, origin)
+	}
+	return ctx
+}
+
+func requestOriginFrom(ctx context.Context) string {
+	v, _ := ctx.Value(requestOriginKey{}).(string)
+	return v
+}
+
 func (cp *ControlPlane) serveAuthConfig(w http.ResponseWriter, r *http.Request) {
 	provider := cp.activeSSO()
 	oidcOn := provider != nil
@@ -855,7 +872,7 @@ func (cp *ControlPlane) serveClientWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	reqCtx := tenant.WithPrincipal(r.Context(), caller)
+	reqCtx := tenant.WithPrincipal(withRequestOrigin(r.Context(), r), caller)
 	var peer *protocol.Peer
 	activeSubs := make(map[string]func())
 	var subsMu sync.Mutex
@@ -971,7 +988,7 @@ func (cp *ControlPlane) serveHTTPRPC(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	ctx := tenant.WithPrincipal(r.Context(), caller)
+	ctx := tenant.WithPrincipal(withRequestOrigin(r.Context(), r), caller)
 	res, rpcErr := cp.dispatchClientMethod(ctx, caller, req.Method, req.Params)
 	if rpcErr != nil {
 		writeJSON(w, protocol.RawFrame{
