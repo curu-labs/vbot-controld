@@ -6,72 +6,119 @@ import (
 	"time"
 
 	"github.com/curu-labs/vbot-controld/control/api"
+	controldb "github.com/curu-labs/vbot-controld/control/db"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // finishAndNotify commits the terminal transition and the employee's input
 // together. Event subscribers may reconnect and read the committed task.
 func (s *Store) finishAndNotify(ctx context.Context, t Task, status, result string, taint bool) (bool, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	won := false
+	err := s.gdb.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		now := nowMs()
+		q := tx.Model(&controldb.AgentTaskRecord{}).
+			Where("handle = ? AND session_id = ? AND status = ?", t.Handle, t.SessionID, taskRunning)
+		if t.pollUntil != 0 {
+			q = q.Where("poll_until_ms = ?", t.pollUntil)
+		}
+		res := q.Updates(map[string]any{
+			"status":           status,
+			"result":           result,
+			"ended_at_ms":      now,
+			"foreground":       0,
+			"cancel_requested": 0,
+		})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected != 1 {
+			return nil
+		}
+		body := fmt.Sprintf("后台任务 %s（%s）%s。\n%s", t.Handle, t.Title, taskLabel(status), result)
+		inbox := controldb.AgentInboxRecord{
+			ID:          newID("in_"),
+			SessionID:   t.SessionID,
+			Kind:        KindTaskDone,
+			Sender:      senderSystem,
+			Text:        body,
+			Taint:       boolInt(taint),
+			DeliverAtMs: now,
+			DedupeKey:   "task:" + t.Handle,
+			Status:      statusPending,
+			CreatedAtMs: now,
+		}
+		if err := tx.Create(&inbox).Error; err != nil {
+			return err
+		}
+		won = true
+		return nil
+	})
 	if err != nil {
 		return false, err
 	}
-	defer tx.Rollback()
-	now := nowMs()
-	q := `UPDATE agent_tasks SET status=?,result=?,ended_at_ms=?,foreground=0,cancel_requested=0
- WHERE handle=? AND session_id=? AND status='running'`
-	args := []any{status, result, now, t.Handle, t.SessionID}
-	if t.pollUntil != 0 {
-		q += " AND poll_until_ms=?"
-		args = append(args, t.pollUntil)
-	}
-	res, err := tx.ExecContext(ctx, s.rebind(q), args...)
-	if err != nil {
-		return false, err
-	}
-	if n, err := res.RowsAffected(); err != nil || n != 1 {
-		return false, err
-	}
-	body := fmt.Sprintf("后台任务 %s（%s）%s。\n%s", t.Handle, t.Title, taskLabel(status), result)
-	_, err = tx.ExecContext(ctx, s.rebind(`INSERT INTO agent_inbox
- (id,session_id,kind,sender,text,taint,deliver_at_ms,dedupe_key,status,created_at_ms)
- VALUES(?,?,?,?,?,?,?,?,?,?)`), newID("in_"), t.SessionID, KindTaskDone, senderSystem, body, boolInt(taint), now, "task:"+t.Handle, statusPending, now)
-	if err != nil {
-		return false, err
-	}
-	return true, tx.Commit()
+	return won, nil
 }
 
 // reportGate rolls back the progress update if the corresponding notification
 // cannot be persisted. Re-observing the same gate only releases the lease.
 func (s *Store) reportGate(ctx context.Context, t Task, gateID string) (bool, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	added := false
+	err := s.gdb.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		now := nowMs()
+		res := tx.Model(&controldb.AgentTaskRecord{}).
+			Where("handle = ? AND status = ? AND poll_until_ms = ?", t.Handle, taskRunning, t.pollUntil).
+			Updates(map[string]any{
+				"result":        t.Result,
+				"poll_until_ms": now,
+			})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected != 1 {
+			return nil
+		}
+		inbox := controldb.AgentInboxRecord{
+			ID:          newID("in_"),
+			SessionID:   t.SessionID,
+			Kind:        KindSystem,
+			Sender:      senderSystem,
+			Text:        t.Result,
+			Taint:       1,
+			DeliverAtMs: now,
+			DedupeKey:   "gate:" + t.Handle + ":" + gateID,
+			Status:      statusPending,
+			CreatedAtMs: now,
+		}
+		ins := tx.Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "dedupe_key"}},
+			TargetWhere: clause.Where{Exprs: []clause.Expression{
+				clause.Expr{SQL: "dedupe_key <> ''"},
+			}},
+			DoNothing: true,
+		}).Create(&inbox)
+		if ins.Error != nil {
+			return ins.Error
+		}
+		added = ins.RowsAffected == 1
+		return nil
+	})
 	if err != nil {
 		return false, err
 	}
-	defer tx.Rollback()
-	now := nowMs()
-	res, err := tx.ExecContext(ctx, s.rebind(`UPDATE agent_tasks SET result=?,poll_until_ms=? WHERE handle=? AND status='running' AND poll_until_ms=?`), t.Result, now, t.Handle, t.pollUntil)
-	if err != nil {
-		return false, err
-	}
-	if n, err := res.RowsAffected(); err != nil || n != 1 {
-		return false, err
-	}
-	res, err = tx.ExecContext(ctx, s.rebind(`INSERT INTO agent_inbox
- (id,session_id,kind,sender,text,taint,deliver_at_ms,dedupe_key,status,created_at_ms)
- VALUES(?,?,?,?,?,1,?,?,?,?) ON CONFLICT (dedupe_key) WHERE dedupe_key <> '' DO NOTHING`), newID("in_"), t.SessionID, KindSystem, senderSystem, t.Result, now, "gate:"+t.Handle+":"+gateID, statusPending, now)
-	if err != nil {
-		return false, err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return false, err
-	}
-	return n == 1, tx.Commit()
+	return added, nil
 }
 
 func (s *Store) dueTasks(ctx context.Context, now int64) ([]Task, error) {
-	return s.queryTasks(ctx, `SELECT `+taskCols+` FROM agent_tasks WHERE status='running' AND poll_until_ms<=? AND next_poll_ms<=? ORDER BY poll_until_ms, started_at_ms LIMIT 200`, now, now)
+	var rows []controldb.AgentTaskRecord
+	if err := s.gdb.WithContext(ctx).
+		Where("status = ? AND poll_until_ms <= ? AND next_poll_ms <= ?", taskRunning, now, now).
+		Order("poll_until_ms ASC, started_at_ms ASC").
+		Limit(200).
+		Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	return toTasks(rows), nil
 }
 
 type pollTrigger int
@@ -91,17 +138,19 @@ func (s *Store) claimTask(ctx context.Context, candidate Task, now int64, trigge
 	if candidate.Kind == api.TaskVCoder {
 		next = now + (15 * time.Second).Milliseconds()
 	}
-	q := `UPDATE agent_tasks SET poll_until_ms=?,next_poll_ms=?,foreground=0 WHERE handle=? AND status='running' AND poll_until_ms<=? AND poll_until_ms=?`
-	args := []any{until, next, candidate.Handle, now, candidate.pollUntil}
+	q := s.gdb.WithContext(ctx).
+		Model(&controldb.AgentTaskRecord{}).
+		Where("handle = ? AND status = ? AND poll_until_ms <= ? AND poll_until_ms = ?",
+			candidate.Handle, taskRunning, now, candidate.pollUntil)
 	if trigger == scheduledPoll {
-		q += " AND next_poll_ms<=?"
-		args = append(args, now)
+		q = q.Where("next_poll_ms <= ?", now)
 	}
-	res, err := s.exec(ctx, q, args...)
-	if err != nil {
-		return Task{}, false
-	}
-	if n, _ := res.RowsAffected(); n != 1 {
+	res := q.Updates(map[string]any{
+		"poll_until_ms": until,
+		"next_poll_ms":  next,
+		"foreground":    0,
+	})
+	if res.Error != nil || res.RowsAffected != 1 {
 		return Task{}, false
 	}
 	t, err := s.GetTask(ctx, candidate.Handle)
@@ -109,33 +158,46 @@ func (s *Store) claimTask(ctx context.Context, candidate Task, now int64, trigge
 }
 
 func (s *Store) saveProgress(ctx context.Context, t Task, next int64) error {
-	res, err := s.exec(ctx, `UPDATE agent_tasks SET remote_id=?,runner_lease=?,output_offset=?,result=?,poll_until_ms=?,foreground=?
- WHERE handle=? AND status='running' AND poll_until_ms=?`, t.RemoteID, t.runnerLease, t.outputOffset, t.Result, next, boolInt(t.foreground), t.Handle, t.pollUntil)
-	if err != nil {
-		return err
+	res := s.gdb.WithContext(ctx).
+		Model(&controldb.AgentTaskRecord{}).
+		Where("handle = ? AND status = ? AND poll_until_ms = ?", t.Handle, taskRunning, t.pollUntil).
+		Updates(map[string]any{
+			"remote_id":     t.RemoteID,
+			"runner_lease":  t.runnerLease,
+			"output_offset": t.outputOffset,
+			"result":        t.Result,
+			"poll_until_ms": next,
+			"foreground":    boolInt(t.foreground),
+		})
+	if res.Error != nil {
+		return res.Error
 	}
-	if n, _ := res.RowsAffected(); n != 1 {
+	if res.RowsAffected != 1 {
 		return fmt.Errorf("lost task lease %s", t.Handle)
 	}
 	return nil
 }
 
 func (s *Store) discardForeground(ctx context.Context, t Task) error {
-	res, err := s.exec(ctx, `DELETE FROM agent_tasks WHERE handle=? AND foreground=1 AND poll_until_ms=?`, t.Handle, t.pollUntil)
-	if err != nil {
-		return err
+	res := s.gdb.WithContext(ctx).
+		Where("handle = ? AND foreground = 1 AND poll_until_ms = ?", t.Handle, t.pollUntil).
+		Delete(&controldb.AgentTaskRecord{})
+	if res.Error != nil {
+		return res.Error
 	}
-	if n, _ := res.RowsAffected(); n != 1 {
+	if res.RowsAffected != 1 {
 		return fmt.Errorf("lost foreground task %s", t.Handle)
 	}
 	return nil
 }
 
 func (s *Store) requestStop(ctx context.Context, t Task) bool {
-	res, err := s.exec(ctx, `UPDATE agent_tasks SET cancel_requested=1,next_poll_ms=0 WHERE handle=? AND session_id=? AND status='running'`, t.Handle, t.SessionID)
-	if err != nil {
-		return false
-	}
-	n, _ := res.RowsAffected()
-	return n == 1
+	res := s.gdb.WithContext(ctx).
+		Model(&controldb.AgentTaskRecord{}).
+		Where("handle = ? AND session_id = ? AND status = ?", t.Handle, t.SessionID, taskRunning).
+		Updates(map[string]any{
+			"cancel_requested": 1,
+			"next_poll_ms":     0,
+		})
+	return res.Error == nil && res.RowsAffected == 1
 }

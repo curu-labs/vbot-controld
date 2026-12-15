@@ -4,12 +4,14 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"strings"
 	"time"
+
+	controldb "github.com/curu-labs/vbot-controld/control/db"
+	"gorm.io/gorm"
 )
 
 const (
@@ -82,17 +84,20 @@ func (s *Store) CreateSession(ctx context.Context, orgID, userID, authMethod, us
 		ua = ua[:256]
 	}
 
-	_, _ = s.db.ExecContext(ctx, s.rebind(`DELETE FROM auth_sessions WHERE expires_at_ms < ?`), nowMs)
-	_, err = s.db.ExecContext(
-		ctx,
-		s.rebind(`INSERT INTO auth_sessions (
-			session_id, org_id, user_id, auth_method, refresh_hash, user_agent,
-			created_at_ms, last_used_at_ms, expires_at_ms, revoked_at_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`),
-		sessionID, strings.TrimSpace(orgID), strings.TrimSpace(userID), authMethod,
-		hashRefreshToken(rawRefresh), ua, nowMs, nowMs, expiresAt.UnixMilli(),
-	)
-	if err != nil {
+	_ = s.gdb.WithContext(ctx).Where("expires_at_ms < ?", nowMs).Delete(&controldb.AuthSessionRecord{}).Error
+	rec := controldb.AuthSessionRecord{
+		SessionID:    sessionID,
+		OrgID:        strings.TrimSpace(orgID),
+		UserID:       strings.TrimSpace(userID),
+		AuthMethod:   authMethod,
+		RefreshHash:  hashRefreshToken(rawRefresh),
+		UserAgent:    ua,
+		CreatedAtMs:  nowMs,
+		LastUsedAtMs: nowMs,
+		ExpiresAtMs:  expiresAt.UnixMilli(),
+		RevokedAtMs:  0,
+	}
+	if err := s.gdb.WithContext(ctx).Create(&rec).Error; err != nil {
 		return "", "", time.Time{}, err
 	}
 	return sessionID, rawRefresh, expiresAt, nil
@@ -105,23 +110,21 @@ func (s *Store) IsSessionActive(ctx context.Context, sessionID, orgID, userID st
 	if sid == "" {
 		return true, nil
 	}
-	var dbOrg, dbUser string
-	var expiresAtMs, revokedAtMs int64
-	err := s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT org_id, user_id, expires_at_ms, revoked_at_ms FROM auth_sessions WHERE session_id = ?`),
-		sid,
-	).Scan(&dbOrg, &dbUser, &expiresAtMs, &revokedAtMs)
-	if errors.Is(err, sql.ErrNoRows) {
+	var rec controldb.AuthSessionRecord
+	err := s.gdb.WithContext(ctx).
+		Select("org_id, user_id, expires_at_ms, revoked_at_ms").
+		Where("session_id = ?", sid).
+		First(&rec).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	if revokedAtMs != 0 || expiresAtMs <= time.Now().UnixMilli() {
+	if rec.RevokedAtMs != 0 || rec.ExpiresAtMs <= time.Now().UnixMilli() {
 		return false, nil
 	}
-	if dbOrg != orgID || dbUser != userID {
+	if rec.OrgID != orgID || rec.UserID != userID {
 		return false, nil
 	}
 	return true, nil
@@ -147,70 +150,77 @@ func (s *Store) RotateRefreshToken(ctx context.Context, rawRefresh string, ttl t
 	nowMs := now.UnixMilli()
 	newExpMs := now.Add(ttl).UnixMilli()
 
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return AuthSession{}, UserRecord{}, "", err
-	}
-	defer func() { _ = tx.Rollback() }()
-
 	var sess AuthSession
-	err = tx.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT session_id, org_id, user_id, auth_method, user_agent,
-				created_at_ms, last_used_at_ms, expires_at_ms, revoked_at_ms
-			FROM auth_sessions WHERE refresh_hash = ?`),
-		oldHash,
-	).Scan(
-		&sess.SessionID, &sess.OrgID, &sess.UserID, &sess.AuthMethod, &sess.UserAgent,
-		&sess.CreatedAtMs, &sess.LastUsedAtMs, &sess.ExpiresAtMs, &sess.RevokedAtMs,
-	)
-	if errors.Is(err, sql.ErrNoRows) {
-		return AuthSession{}, UserRecord{}, "", ErrInvalidRefresh
-	}
-	if err != nil {
-		return AuthSession{}, UserRecord{}, "", err
-	}
-	if sess.RevokedAtMs != 0 || sess.ExpiresAtMs <= nowMs {
-		return AuthSession{}, UserRecord{}, "", ErrSessionRevoked
-	}
+	var userRec UserRecord
+	var disabledSessionID string
 
-	userRec, found, uerr := s.getUserTx(ctx, tx, sess.OrgID, sess.UserID)
-	if uerr != nil {
-		return AuthSession{}, UserRecord{}, "", uerr
-	}
-	if found && userRec.Disabled {
-		_, _ = tx.ExecContext(ctx, s.rebind(`UPDATE auth_sessions SET revoked_at_ms = ? WHERE session_id = ?`), nowMs, sess.SessionID)
-		_ = tx.Commit()
-		return AuthSession{}, UserRecord{}, "", ErrUserDisabled
-	}
-	if !found {
-		// Check legacy user_admin_controls if user row wasn't created yet.
-		var dis int
-		_ = tx.QueryRowContext(ctx, s.rebind(`SELECT disabled FROM user_admin_controls WHERE org_id = ? AND user_id = ?`), sess.OrgID, sess.UserID).Scan(&dis)
-		if dis != 0 {
-			return AuthSession{}, UserRecord{}, "", ErrUserDisabled
+	txErr := s.gdb.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var rec controldb.AuthSessionRecord
+		err := tx.Where("refresh_hash = ?", oldHash).First(&rec).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ErrInvalidRefresh
 		}
-		userRec = UserRecord{OrgID: sess.OrgID, UserID: sess.UserID, DisplayName: sess.UserID}
-	}
+		if err != nil {
+			return err
+		}
+		if rec.RevokedAtMs != 0 || rec.ExpiresAtMs <= nowMs {
+			return ErrSessionRevoked
+		}
 
-	res, err := tx.ExecContext(
-		ctx,
-		s.rebind(`UPDATE auth_sessions
-			SET refresh_hash = ?, last_used_at_ms = ?, expires_at_ms = ?
-			WHERE session_id = ? AND refresh_hash = ? AND revoked_at_ms = 0`),
-		hashRefreshToken(nextRefresh), nowMs, newExpMs, sess.SessionID, oldHash,
-	)
-	if err != nil {
-		return AuthSession{}, UserRecord{}, "", err
+		uRec, found, uerr := getUserGORM(tx, rec.OrgID, rec.UserID)
+		if uerr != nil {
+			return uerr
+		}
+		if found && uRec.Disabled {
+			disabledSessionID = rec.SessionID
+			return ErrUserDisabled
+		}
+		if !found {
+			var ctrl controldb.UserAdminControlRecord
+			_ = tx.Select("disabled").
+				Where("org_id = ? AND user_id = ?", rec.OrgID, rec.UserID).
+				First(&ctrl).Error
+			if ctrl.Disabled != 0 {
+				disabledSessionID = rec.SessionID
+				return ErrUserDisabled
+			}
+			uRec = UserRecord{OrgID: rec.OrgID, UserID: rec.UserID, DisplayName: rec.UserID}
+		}
+
+		res := tx.Model(&controldb.AuthSessionRecord{}).
+			Where("session_id = ? AND refresh_hash = ? AND revoked_at_ms = 0", rec.SessionID, oldHash).
+			Updates(map[string]any{
+				"refresh_hash":    hashRefreshToken(nextRefresh),
+				"last_used_at_ms": nowMs,
+				"expires_at_ms":   newExpMs,
+			})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected != 1 {
+			return ErrInvalidRefresh
+		}
+
+		sess = AuthSession{
+			SessionID:    rec.SessionID,
+			OrgID:        rec.OrgID,
+			UserID:       rec.UserID,
+			AuthMethod:   rec.AuthMethod,
+			UserAgent:    rec.UserAgent,
+			CreatedAtMs:  rec.CreatedAtMs,
+			LastUsedAtMs: nowMs,
+			ExpiresAtMs:  newExpMs,
+			RevokedAtMs:  rec.RevokedAtMs,
+		}
+		userRec = uRec
+		return nil
+	})
+	if errors.Is(txErr, ErrUserDisabled) && disabledSessionID != "" {
+		_ = s.RevokeSession(ctx, disabledSessionID)
 	}
-	if n, _ := res.RowsAffected(); n != 1 {
-		return AuthSession{}, UserRecord{}, "", ErrInvalidRefresh
+	if txErr != nil {
+		return AuthSession{}, UserRecord{}, "", txErr
 	}
-	if err := tx.Commit(); err != nil {
-		return AuthSession{}, UserRecord{}, "", err
-	}
-	sess.LastUsedAtMs = nowMs
-	sess.ExpiresAtMs = newExpMs
 	return sess, userRec, nextRefresh, nil
 }
 
@@ -220,12 +230,10 @@ func (s *Store) RevokeSession(ctx context.Context, sessionID string) error {
 	if sid == "" {
 		return nil
 	}
-	_, err := s.db.ExecContext(
-		ctx,
-		s.rebind(`UPDATE auth_sessions SET revoked_at_ms = ? WHERE session_id = ? AND revoked_at_ms = 0`),
-		time.Now().UnixMilli(), sid,
-	)
-	return err
+	return s.gdb.WithContext(ctx).
+		Model(&controldb.AuthSessionRecord{}).
+		Where("session_id = ? AND revoked_at_ms = 0", sid).
+		Update("revoked_at_ms", time.Now().UnixMilli()).Error
 }
 
 // RevokeSessionByRefreshToken invalidates the session matching rawRefresh.
@@ -234,24 +242,17 @@ func (s *Store) RevokeSessionByRefreshToken(ctx context.Context, rawRefresh stri
 	if trimmed == "" {
 		return nil
 	}
-	_, err := s.db.ExecContext(
-		ctx,
-		s.rebind(`UPDATE auth_sessions SET revoked_at_ms = ? WHERE refresh_hash = ? AND revoked_at_ms = 0`),
-		time.Now().UnixMilli(), hashRefreshToken(trimmed),
-	)
-	return err
+	return s.gdb.WithContext(ctx).
+		Model(&controldb.AuthSessionRecord{}).
+		Where("refresh_hash = ? AND revoked_at_ms = 0", hashRefreshToken(trimmed)).
+		Update("revoked_at_ms", time.Now().UnixMilli()).Error
 }
 
 // RevokeUserSessions invalidates every active session owned by `(orgID, userID)`.
 func (s *Store) RevokeUserSessions(ctx context.Context, orgID, userID string) (int64, error) {
-	res, err := s.db.ExecContext(
-		ctx,
-		s.rebind(`UPDATE auth_sessions SET revoked_at_ms = ? WHERE org_id = ? AND user_id = ? AND revoked_at_ms = 0`),
-		time.Now().UnixMilli(), strings.TrimSpace(orgID), strings.TrimSpace(userID),
-	)
-	if err != nil {
-		return 0, err
-	}
-	n, _ := res.RowsAffected()
-	return n, nil
+	res := s.gdb.WithContext(ctx).
+		Model(&controldb.AuthSessionRecord{}).
+		Where("org_id = ? AND user_id = ? AND revoked_at_ms = 0", strings.TrimSpace(orgID), strings.TrimSpace(userID)).
+		Update("revoked_at_ms", time.Now().UnixMilli())
+	return res.RowsAffected, res.Error
 }

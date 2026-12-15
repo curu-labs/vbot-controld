@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -11,9 +10,9 @@ import (
 	"time"
 
 	"github.com/curu-labs/vbot-controld/control/api"
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
-	_ "modernc.org/sqlite"
 )
 
 type fakeHost struct {
@@ -85,13 +84,15 @@ type harness struct {
 
 func newHarness(t *testing.T, cfg Config, steps ...llm.ScriptedStep) *harness {
 	t.Helper()
-	db, err := sql.Open("sqlite", "file:"+t.Name()+"?mode=memory&cache=shared")
+	gdb, rawDB, _, err := controldb.Open(context.Background(), controldb.Config{
+		DSN:          "file:" + t.Name() + "?mode=memory&cache=shared",
+		MaxOpenConns: 1,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	db.SetMaxOpenConns(1)
-	t.Cleanup(func() { db.Close() })
-	st, err := NewStore(db, false, nil)
+	t.Cleanup(func() { _ = rawDB.Close() })
+	st, err := NewStore(gdb, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -365,7 +366,10 @@ func TestRemindMeDeliversLater(t *testing.T) {
 		t.Fatal("tick woke a session before its reminder in real time")
 	}
 	// DueSessions uses the tick time; claiming uses the wall clock, so move the item.
-	if _, err := h.rt.store.exec(ctx, `UPDATE agent_inbox SET deliver_at_ms = ? WHERE kind = ?`, nowMs()-1, KindReminder); err != nil {
+	if err := h.rt.store.gdb.WithContext(ctx).
+		Model(&controldb.AgentInboxRecord{}).
+		Where("kind = ?", KindReminder).
+		Update("deliver_at_ms", nowMs()-1).Error; err != nil {
 		t.Fatal(err)
 	}
 	h.rt.Tick(ctx, time.Now())

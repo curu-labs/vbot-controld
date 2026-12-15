@@ -33,12 +33,6 @@ func (cp *ControlPlane) BootstrapAdminFromEnv(ctx context.Context, username, pas
 	return local.BootstrapLocalAdmin(ctx, cp.defaultLocalOrg(), username, password)
 }
 
-func writeHTTPErrorJSON(w http.ResponseWriter, status int, msg string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{"error": msg})
-}
-
 // serveLocalLoginHTTP handles `POST /auth/local/login` and `POST /api/auth/login` (`VBOT-9`).
 func (cp *ControlPlane) serveLocalLoginHTTP(w http.ResponseWriter, r *http.Request) {
 	local := cp.ensureLocalAuthStore()

@@ -1,4 +1,4 @@
-package migrations_test
+package dbtest_test
 
 import (
 	"fmt"
@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/curu-labs/vbot-controld/control/connectors/channel"
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
-	"github.com/curu-labs/vbot-controld/control/storage/migrations"
 	"github.com/curu-labs/vbot-controld/control/vault"
 	providerdb "github.com/curu-labs/vbot-controld/sandbox-provider/db"
 	providermodel "github.com/curu-labs/vbot-controld/sandbox-provider/model"
@@ -22,8 +22,8 @@ func TestClusterStateTablesAcrossSQLiteAndPostgres(t *testing.T) {
 	for name, pg := range map[string]bool{"SQLite": false, "PostgreSQL": true} {
 		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
-			db := database(t, pg)
-			if err := migrations.Apply(db, pg); err != nil {
+			gdb := database(t, pg)
+			if err := controldb.Migrate(ctx, gdb); err != nil {
 				t.Fatal(err)
 			}
 
@@ -31,11 +31,11 @@ func TestClusterStateTablesAcrossSQLiteAndPostgres(t *testing.T) {
 			alice := tenant.Principal{OrgID: "org_pg", UserID: "alice"}
 
 			// 1. Feishu bind code generated on podA, redeemed atomically on podB (replay rejected).
-			fbA, err := channel.NewFeishuBridge(db, pg, v, nil)
+			fbA, err := channel.NewFeishuBridge(gdb, v, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			fbB, err := channel.NewFeishuBridge(db, pg, v, nil)
+			fbB, err := channel.NewFeishuBridge(gdb, v, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -65,11 +65,11 @@ func TestClusterStateTablesAcrossSQLiteAndPostgres(t *testing.T) {
 			}
 
 			// 2. OAuth state ticket persisted on podA (encrypted), consumed once across replicas.
-			appA, err := ecosystem.NewAppStore(db, pg, v, true)
+			appA, err := ecosystem.NewAppStore(gdb, v, true)
 			if err != nil {
 				t.Fatal(err)
 			}
-			appB, err := ecosystem.NewAppStore(db, pg, v, true)
+			appB, err := ecosystem.NewAppStore(gdb, v, true)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -98,7 +98,7 @@ func TestClusterStateTablesAcrossSQLiteAndPostgres(t *testing.T) {
 			}
 
 			// 3. Sandbox distributed lock contention & atomic TakeExpiredSandboxes.
-			sbStore, err := providerdb.NewSQLMetadataStore(db, pg)
+			sbStore, err := providerdb.NewFromGORM(ctx, gdb)
 			if err != nil {
 				t.Fatal(err)
 			}

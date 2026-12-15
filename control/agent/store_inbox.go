@@ -4,11 +4,34 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strconv"
 	"strings"
+
+	controldb "github.com/curu-labs/vbot-controld/control/db"
+	"gorm.io/gorm"
 )
 
 // ── Inbox ───────────────────────────────────────────────────────────────────
+
+func fromDBInboxItem(r controldb.AgentInboxRecord) InboxItem {
+	it := InboxItem{
+		ID:          r.ID,
+		SessionID:   r.SessionID,
+		Kind:        r.Kind,
+		Sender:      r.Sender,
+		SenderName:  r.SenderName,
+		Text:        r.Text,
+		DeliverAtMs: r.DeliverAtMs,
+		DedupeKey:   r.DedupeKey,
+		Status:      r.Status,
+		CreatedAtMs: r.CreatedAtMs,
+		Depth:       r.Depth,
+		Taint:       r.Taint != 0,
+	}
+	if r.DataJSON != "" {
+		it.Data = json.RawMessage(r.DataJSON)
+	}
+	return it
+}
 
 // Enqueue adds an inbox item. A duplicate dedupe key returns ok=false.
 func (s *Store) Enqueue(ctx context.Context, it InboxItem) (InboxItem, bool, error) {
@@ -24,43 +47,34 @@ func (s *Store) Enqueue(ctx context.Context, it InboxItem) (InboxItem, bool, err
 	}
 	it.Status = statusPending
 	if it.DedupeKey != "" {
-		var n int
-		if err := s.db.QueryRowContext(ctx, s.rebind(`SELECT COUNT(*) FROM agent_inbox WHERE dedupe_key = ?`), it.DedupeKey).Scan(&n); err == nil && n > 0 {
+		var n int64
+		if err := s.gdb.WithContext(ctx).
+			Model(&controldb.AgentInboxRecord{}).
+			Where("dedupe_key = ?", it.DedupeKey).
+			Count(&n).Error; err == nil && n > 0 {
 			return it, false, nil
 		}
 	}
-	_, err := s.exec(ctx, `INSERT INTO agent_inbox (id, session_id, kind, sender, sender_name, text, data_json, depth, taint, deliver_at_ms, dedupe_key, status, created_at_ms)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		it.ID, it.SessionID, it.Kind, it.Sender, it.SenderName, it.Text, string(it.Data), it.Depth, boolInt(it.Taint), it.DeliverAtMs, it.DedupeKey, it.Status, it.CreatedAtMs)
+	rec := controldb.AgentInboxRecord{
+		ID:          it.ID,
+		SessionID:   it.SessionID,
+		Kind:        it.Kind,
+		Sender:      it.Sender,
+		SenderName:  it.SenderName,
+		Text:        it.Text,
+		DataJSON:    string(it.Data),
+		Depth:       it.Depth,
+		Taint:       boolInt(it.Taint),
+		DeliverAtMs: it.DeliverAtMs,
+		DedupeKey:   it.DedupeKey,
+		Status:      it.Status,
+		CreatedAtMs: it.CreatedAtMs,
+	}
+	err := s.gdb.WithContext(ctx).Create(&rec).Error
 	if err != nil && it.DedupeKey != "" && strings.Contains(strings.ToLower(err.Error()), "unique") {
 		return it, false, nil
 	}
 	return it, err == nil, err
-}
-
-const inboxCols = `id, session_id, kind, sender, sender_name, text, data_json, depth, taint, deliver_at_ms, dedupe_key, status, created_at_ms`
-
-func (s *Store) queryInbox(ctx context.Context, q string, args ...any) ([]InboxItem, error) {
-	rows, err := s.db.QueryContext(ctx, s.rebind(q), args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []InboxItem
-	for rows.Next() {
-		var it InboxItem
-		var data string
-		var taint int
-		if err := rows.Scan(&it.ID, &it.SessionID, &it.Kind, &it.Sender, &it.SenderName, &it.Text, &data, &it.Depth, &taint, &it.DeliverAtMs, &it.DedupeKey, &it.Status, &it.CreatedAtMs); err != nil {
-			return nil, err
-		}
-		if data != "" {
-			it.Data = json.RawMessage(data)
-		}
-		it.Taint = taint != 0
-		out = append(out, it)
-	}
-	return out, rows.Err()
 }
 
 // The inbox is consumed in two phases: ClaimDue marks due items processing for
@@ -71,17 +85,28 @@ func (s *Store) queryInbox(ctx context.Context, q string, args ...any) ([]InboxI
 // ClaimDue marks the session's due items processing for runID and returns
 // them oldest first.
 func (s *Store) ClaimDue(ctx context.Context, sessionID, runID string, at int64) ([]InboxItem, error) {
-	items, err := s.queryInbox(ctx, `SELECT `+inboxCols+` FROM agent_inbox WHERE session_id = ? AND status = ? AND deliver_at_ms <= ? ORDER BY deliver_at_ms ASC, created_at_ms ASC LIMIT 50`, sessionID, statusPending, at)
-	if err != nil {
+	var rows []controldb.AgentInboxRecord
+	if err := s.gdb.WithContext(ctx).
+		Where("session_id = ? AND status = ? AND deliver_at_ms <= ?", sessionID, statusPending, at).
+		Order("deliver_at_ms ASC, created_at_ms ASC").
+		Limit(50).
+		Find(&rows).Error; err != nil {
 		return nil, err
 	}
-	out := items[:0]
-	for _, it := range items {
-		res, err := s.exec(ctx, `UPDATE agent_inbox SET status = ?, claimed_run_id = ? WHERE id = ? AND status = ?`, statusProcessing, runID, it.ID, statusPending)
-		if err != nil {
-			return nil, err
+	out := make([]InboxItem, 0, len(rows))
+	for _, r := range rows {
+		res := s.gdb.WithContext(ctx).
+			Model(&controldb.AgentInboxRecord{}).
+			Where("id = ? AND status = ?", r.ID, statusPending).
+			Updates(map[string]any{
+				"status":         statusProcessing,
+				"claimed_run_id": runID,
+			})
+		if res.Error != nil {
+			return nil, res.Error
 		}
-		if n, _ := res.RowsAffected(); n == 1 {
+		if res.RowsAffected == 1 {
+			it := fromDBInboxItem(r)
 			it.Status = statusProcessing
 			out = append(out, it)
 		}
@@ -93,62 +118,90 @@ func (s *Store) ClaimDue(ctx context.Context, sessionID, runID string, at int64)
 // stream, marks the items runID claimed consumed, and flags the session to
 // resume until the run ends, all in one transaction.
 func (s *Store) CommitInbox(ctx context.Context, runID string, ids []string, e Entry) (Entry, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	var out Entry
+	err := s.gdb.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var err error
+		if out, err = s.appendEntry(ctx, tx, e); err != nil {
+			return err
+		}
+		now := nowMs()
+		for _, id := range ids {
+			res := tx.Model(&controldb.AgentInboxRecord{}).
+				Where("id = ? AND status = ? AND claimed_run_id = ?", id, statusProcessing, runID).
+				Updates(map[string]any{
+					"status":         statusConsumed,
+					"consumed_at_ms": now,
+				})
+			if res.Error != nil {
+				return res.Error
+			}
+			if res.RowsAffected != 1 {
+				return fmt.Errorf("inbox item %s is no longer claimed by run %s", id, runID)
+			}
+		}
+		return tx.Model(&controldb.AgentSessionRecord{}).
+			Where("session_id = ? AND resume_at_ms = 0", out.SessionID).
+			Update("resume_at_ms", now).Error
+	})
 	if err != nil {
 		return e, err
 	}
-	defer tx.Rollback()
-	if e, err = s.appendEntry(ctx, tx, e); err != nil {
-		return e, err
-	}
-	now := nowMs()
-	for _, id := range ids {
-		res, err := tx.ExecContext(ctx, s.rebind(`UPDATE agent_inbox SET status = ?, consumed_at_ms = ? WHERE id = ? AND status = ? AND claimed_run_id = ?`),
-			statusConsumed, now, id, statusProcessing, runID)
-		if err != nil {
-			return e, err
-		}
-		if n, _ := res.RowsAffected(); n != 1 {
-			return e, fmt.Errorf("inbox item %s is no longer claimed by run %s", id, runID)
-		}
-	}
-	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE agent_sessions SET resume_at_ms = ? WHERE session_id = ? AND resume_at_ms = 0`), now, e.SessionID); err != nil {
-		return e, err
-	}
-	return e, tx.Commit()
+	return out, nil
 }
 
 // ReleaseClaims returns items claimed by a run that never committed them to
 // pending. Call it holding the session's lease, before claiming.
 func (s *Store) ReleaseClaims(ctx context.Context, sessionID string) error {
-	_, err := s.exec(ctx, `UPDATE agent_inbox SET status = ?, claimed_run_id = '' WHERE session_id = ? AND status = ?`, statusPending, sessionID, statusProcessing)
-	return err
+	return s.gdb.WithContext(ctx).
+		Model(&controldb.AgentInboxRecord{}).
+		Where("session_id = ? AND status = ?", sessionID, statusProcessing).
+		Updates(map[string]any{
+			"status":         statusPending,
+			"claimed_run_id": "",
+		}).Error
 }
 
 // FindByDedupe returns the inbox item holding a dedupe key.
 func (s *Store) FindByDedupe(ctx context.Context, key string) (InboxItem, bool, error) {
-	items, err := s.queryInbox(ctx, `SELECT `+inboxCols+` FROM agent_inbox WHERE dedupe_key = ? LIMIT 1`, key)
-	if err != nil || len(items) == 0 {
+	var rows []controldb.AgentInboxRecord
+	if err := s.gdb.WithContext(ctx).
+		Where("dedupe_key = ?", key).
+		Limit(1).
+		Find(&rows).Error; err != nil || len(rows) == 0 {
 		return InboxItem{}, false, err
 	}
-	return items[0], true, nil
+	return fromDBInboxItem(rows[0]), true, nil
 }
 
 // Runnable reports whether the session should run now: a resume is due, or
 // it has due inbox items and is not backing off after a failure.
 func (s *Store) Runnable(ctx context.Context, sessionID string, at int64) bool {
-	var n int
-	_ = s.db.QueryRowContext(ctx, s.rebind(`SELECT COUNT(*) FROM agent_sessions a WHERE a.session_id = ? AND (
-		(a.resume_at_ms > 0 AND a.resume_at_ms <= ?)
-		OR ((a.fail_count = 0 OR (a.resume_at_ms > 0 AND a.resume_at_ms <= ?)) AND EXISTS (
-			SELECT 1 FROM agent_inbox i WHERE i.session_id = a.session_id AND i.status IN (?, ?) AND i.deliver_at_ms <= ?)))`),
-		sessionID, at, at, statusPending, statusProcessing, at).Scan(&n)
+	var n int64
+	_ = s.gdb.WithContext(ctx).
+		Table("agent_sessions AS a").
+		Where(`a.session_id = ? AND (
+			(a.resume_at_ms > 0 AND a.resume_at_ms <= ?)
+			OR ((a.fail_count = 0 OR (a.resume_at_ms > 0 AND a.resume_at_ms <= ?)) AND EXISTS (
+				SELECT 1 FROM agent_inbox i WHERE i.session_id = a.session_id AND i.status IN (?, ?) AND i.deliver_at_ms <= ?)))`,
+			sessionID, at, at, statusPending, statusProcessing, at).
+		Count(&n).Error
 	return n > 0
 }
 
 // PendingInbox lists a session's undelivered items (queued messages and reminders).
 func (s *Store) PendingInbox(ctx context.Context, sessionID string) ([]InboxItem, error) {
-	return s.queryInbox(ctx, `SELECT `+inboxCols+` FROM agent_inbox WHERE session_id = ? AND status = ? ORDER BY deliver_at_ms ASC`, sessionID, statusPending)
+	var rows []controldb.AgentInboxRecord
+	if err := s.gdb.WithContext(ctx).
+		Where("session_id = ? AND status = ?", sessionID, statusPending).
+		Order("deliver_at_ms ASC").
+		Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	out := make([]InboxItem, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, fromDBInboxItem(r))
+	}
+	return out, nil
 }
 
 // CancelInbox cancels pending items; empty ids cancels the session's pending
@@ -167,11 +220,14 @@ func (s *Store) CancelInbox(ctx context.Context, sessionID string, ids []string)
 		if len(ids) == 0 && it.Sender != SenderUser || len(ids) > 0 && !want[it.ID] {
 			continue
 		}
-		res, err := s.exec(ctx, `UPDATE agent_inbox SET status = ? WHERE id = ? AND status = ?`, statusCancelled, it.ID, statusPending)
-		if err != nil {
-			return out, err
+		res := s.gdb.WithContext(ctx).
+			Model(&controldb.AgentInboxRecord{}).
+			Where("id = ? AND status = ?", it.ID, statusPending).
+			Update("status", statusCancelled)
+		if res.Error != nil {
+			return out, res.Error
 		}
-		if n, _ := res.RowsAffected(); n == 1 {
+		if res.RowsAffected == 1 {
 			out = append(out, it.ID)
 		}
 	}
@@ -180,42 +236,38 @@ func (s *Store) CancelInbox(ctx context.Context, sessionID string, ids []string)
 
 // UpdateInboxText edits a still-pending item.
 func (s *Store) UpdateInboxText(ctx context.Context, sessionID, id, text string) (bool, error) {
-	res, err := s.exec(ctx, `UPDATE agent_inbox SET text = ? WHERE id = ? AND session_id = ? AND status = ?`, text, id, sessionID, statusPending)
-	if err != nil {
-		return false, err
+	res := s.gdb.WithContext(ctx).
+		Model(&controldb.AgentInboxRecord{}).
+		Where("id = ? AND session_id = ? AND status = ?", id, sessionID, statusPending).
+		Update("text", text)
+	if res.Error != nil {
+		return false, res.Error
 	}
-	n, _ := res.RowsAffected()
-	return n == 1, nil
+	return res.RowsAffected == 1, nil
 }
 
 // DueSessions lists sessions with no live loop that should run: a resume is
 // due (unprocessed input in the stream, or a retry after a failure), or due
 // inbox items wait and the session is not backing off.
 func (s *Store) DueSessions(ctx context.Context, at int64, limit int) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, s.rebind(`SELECT i.session_id FROM agent_inbox i JOIN agent_sessions a ON a.session_id = i.session_id
-		WHERE i.status IN (?, ?) AND i.deliver_at_ms <= ? AND (a.loop_owner = '' OR a.lease_until_ms < ?) AND (a.fail_count = 0 OR (a.resume_at_ms > 0 AND a.resume_at_ms <= ?))
-		UNION
-		SELECT a.session_id FROM agent_sessions a
-		WHERE a.resume_at_ms > 0 AND a.resume_at_ms <= ? AND (a.loop_owner = '' OR a.lease_until_ms < ?)
-		LIMIT `+strconv.Itoa(limit)), statusPending, statusProcessing, at, at, at, at, at)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
 	var out []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		out = append(out, id)
-	}
-	return out, rows.Err()
+	err := s.gdb.WithContext(ctx).
+		Raw(`SELECT i.session_id FROM agent_inbox i JOIN agent_sessions a ON a.session_id = i.session_id
+			WHERE i.status IN (?, ?) AND i.deliver_at_ms <= ? AND (a.loop_owner = '' OR a.lease_until_ms < ?) AND (a.fail_count = 0 OR (a.resume_at_ms > 0 AND a.resume_at_ms <= ?))
+			UNION
+			SELECT a.session_id FROM agent_sessions a
+			WHERE a.resume_at_ms > 0 AND a.resume_at_ms <= ? AND (a.loop_owner = '' OR a.lease_until_ms < ?)
+			LIMIT ?`, statusPending, statusProcessing, at, at, at, at, at, limit).
+		Scan(&out).Error
+	return out, err
 }
 
 // CountFuture counts pending items scheduled after now (reminders).
 func (s *Store) CountFuture(ctx context.Context, sessionID string, at int64) int {
-	var n int
-	_ = s.db.QueryRowContext(ctx, s.rebind(`SELECT COUNT(*) FROM agent_inbox WHERE session_id = ? AND status = ? AND deliver_at_ms > ?`), sessionID, statusPending, at).Scan(&n)
-	return n
+	var n int64
+	_ = s.gdb.WithContext(ctx).
+		Model(&controldb.AgentInboxRecord{}).
+		Where("session_id = ? AND status = ? AND deliver_at_ms > ?", sessionID, statusPending, at).
+		Count(&n).Error
+	return int(n)
 }

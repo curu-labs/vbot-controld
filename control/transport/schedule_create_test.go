@@ -10,10 +10,10 @@ import (
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/agent/office"
 	"github.com/curu-labs/vbot-controld/control/bot"
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/policy"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/storage/cluster"
-	sessionsqlite "github.com/curu-labs/vbot-controld/control/storage/sqlite"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
 
@@ -91,13 +91,13 @@ func TestParseScheduleCreateArgsModes(t *testing.T) {
 
 func TestScheduleCreateOneTimeAndSameMinuteDelivery(t *testing.T) {
 	ctx := context.Background()
-	db, err := sessionsqlite.OpenDB(":memory:")
+	gdb, rawDB, _, err := controldb.Open(ctx, controldb.Config{DSN: ":memory:"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer rawDB.Close()
 
-	store, err := agent.NewStore(db, false, cluster.NewMemoryEventBus(128))
+	store, err := agent.NewStore(gdb, cluster.NewMemoryEventBus(128))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,13 +181,13 @@ func TestScheduleCreateOneTimeAndSameMinuteDelivery(t *testing.T) {
 
 func TestScheduleCRUDAndReminderCancel(t *testing.T) {
 	ctx := context.Background()
-	db, err := sessionsqlite.OpenDB(":memory:")
+	gdb, rawDB, _, err := controldb.Open(ctx, controldb.Config{DSN: ":memory:"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer rawDB.Close()
 
-	store, err := agent.NewStore(db, false, cluster.NewMemoryEventBus(128))
+	store, err := agent.NewStore(gdb, cluster.NewMemoryEventBus(128))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -24,8 +24,11 @@ func (cp *ControlPlane) ensureTakeoverCoordinator() *devices.Coordinator {
 	cp.subsysMu.Lock()
 	defer cp.subsysMu.Unlock()
 	if cp.Takeovers == nil && cp.Agent != nil {
-		db, pg := cp.Agent.Store().DB()
-		c, err := devices.NewCoordinator(db, pg, devices.DefaultIdleTimeout)
+		gdb, ok := cp.gormDatabase()
+		if !ok {
+			return nil
+		}
+		c, err := devices.NewCoordinator(gdb, devices.DefaultIdleTimeout)
 		if err != nil {
 			log.Printf("[controld] desktop takeovers: %v", err)
 			return nil

@@ -2,7 +2,6 @@ package transport
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"sort"
 	"strings"
@@ -10,11 +9,14 @@ import (
 
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/api"
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/devices"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	"github.com/curu-labs/vbot-controld/control/policy"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/tenant"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type authorization struct {
@@ -30,56 +32,83 @@ type availableScope struct {
 func mcpScope(rt ecosystem.ResolvedMcpRoute) authorization {
 	return authorization{Kind: "mcp_call", Scope: rt.ConnectionID + ":" + rt.RemoteTool}
 }
+
 func (cp *ControlPlane) botAuthorized(ctx context.Context, p tenant.Principal, botID string, a authorization) bool {
-	var ok bool
-	err := cp.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM bot_authorizations WHERE org_id=$1 AND user_id=$2 AND bot_id=$3 AND action_kind=$4 AND scope=$5)`, p.OrgID, p.UserID, botID, a.Kind, a.Scope).Scan(&ok)
-	return err == nil && ok
+	gdb, ok := cp.gormDatabase()
+	if !ok {
+		return false
+	}
+	var count int64
+	err := gdb.WithContext(ctx).
+		Model(&controldb.BotAuthorizationRecord{}).
+		Where("org_id = ? AND user_id = ? AND bot_id = ? AND action_kind = ? AND scope = ?",
+			p.OrgID, p.UserID, botID, a.Kind, a.Scope).
+		Limit(1).
+		Count(&count).Error
+	return err == nil && count > 0
 }
 
-func writeAuthorization(ctx context.Context, tx *sql.Tx, p tenant.Principal, botID string, a authorization) error {
+func writeAuthorization(ctx context.Context, tx *gorm.DB, p tenant.Principal, botID string, a authorization) error {
 	connID, tool, ok := strings.Cut(a.Scope, ":")
 	if !ok || tool == "" || a.Kind != "mcp_call" {
 		return tenant.ErrForbidden
 	}
-	var perms string
-	err := tx.QueryRowContext(ctx, `UPDATE bot_app_grants SET enabled=enabled WHERE org_id=$1 AND user_id=$2 AND bot_id=$3 AND connection_id=$4 AND enabled=1 RETURNING tool_perms_json`, p.OrgID, p.UserID, botID, connID).Scan(&perms)
-	if err == sql.ErrNoRows {
-		return tenant.ErrForbidden
+	var grant controldb.BotAppGrantRecord
+	res := tx.WithContext(ctx).
+		Model(&grant).
+		Clauses(clause.Returning{Columns: []clause.Column{{Name: "tool_perms_json"}}}).
+		Where("org_id = ? AND user_id = ? AND bot_id = ? AND connection_id = ? AND enabled = 1",
+			p.OrgID, p.UserID, botID, connID).
+		UpdateColumn("enabled", gorm.Expr("enabled"))
+	if res.Error != nil {
+		return res.Error
 	}
-	if err != nil {
-		return err
+	if res.RowsAffected == 0 {
+		return tenant.ErrForbidden
 	}
 	var current map[string]string
-	if json.Unmarshal([]byte(perms), &current) != nil || current[tool] == ecosystem.PermModeDeny {
+	if json.Unmarshal([]byte(grant.ToolPermsJSON), &current) != nil || current[tool] == ecosystem.PermModeDeny {
 		return tenant.ErrForbidden
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO bot_authorizations(org_id,user_id,bot_id,action_kind,scope,created_at_ms)
-        VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`, p.OrgID, p.UserID, botID, a.Kind, a.Scope, time.Now().UnixMilli())
-	return err
+	rec := controldb.BotAuthorizationRecord{
+		OrgID:       p.OrgID,
+		UserID:      p.UserID,
+		BotID:       botID,
+		ActionKind:  a.Kind,
+		Scope:       a.Scope,
+		CreatedAtMs: time.Now().UnixMilli(),
+	}
+	return tx.WithContext(ctx).
+		Clauses(clause.OnConflict{DoNothing: true}).
+		Create(&rec).Error
 }
 
 func (cp *ControlPlane) saveAuthorizations(ctx context.Context, p tenant.Principal, id string, items []authorization) error {
-	tx, err := cp.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	res, err := tx.ExecContext(ctx, "UPDATE bots SET bot_id=bot_id WHERE org_id=$1 AND user_id=$2 AND bot_id=$3", p.OrgID, p.UserID, id)
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n != 1 {
+	gdb, ok := cp.gormDatabase()
+	if !ok {
 		return tenant.ErrForbidden
 	}
-	if _, err = tx.ExecContext(ctx, "DELETE FROM bot_authorizations WHERE org_id=$1 AND user_id=$2 AND bot_id=$3", p.OrgID, p.UserID, id); err != nil {
-		return err
-	}
-	for _, a := range items {
-		if err = writeAuthorization(ctx, tx, p, id, a); err != nil {
+	return gdb.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		res := tx.Model(&controldb.BotRecord{}).
+			Where("org_id = ? AND user_id = ? AND bot_id = ?", p.OrgID, p.UserID, id).
+			UpdateColumn("bot_id", gorm.Expr("bot_id"))
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected != 1 {
+			return tenant.ErrForbidden
+		}
+		if err := tx.Where("org_id = ? AND user_id = ? AND bot_id = ?", p.OrgID, p.UserID, id).
+			Delete(&controldb.BotAuthorizationRecord{}).Error; err != nil {
 			return err
 		}
-	}
-	return tx.Commit()
+		for _, a := range items {
+			if err := writeAuthorization(ctx, tx, p, id, a); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (cp *ControlPlane) handleAuthorizationsRPC(ctx context.Context, caller tenant.Principal, method string, params json.RawMessage) (any, *protocol.RpcError, bool) {
@@ -127,21 +156,20 @@ func (cp *ControlPlane) handleAuthorizationsRPC(ctx context.Context, caller tena
 		}
 		return map[string]any{"authorizations": p.Items}, nil, true
 	}
-	rows, err := cp.DB.QueryContext(ctx, "SELECT action_kind,scope FROM bot_authorizations WHERE org_id=$1 AND user_id=$2 AND bot_id=$3 ORDER BY action_kind,scope", caller.OrgID, caller.UserID, p.BotID)
-	if err != nil {
+	gdb, ok := cp.gormDatabase()
+	if !ok {
+		return nil, mapDomainError(tenant.ErrForbidden), true
+	}
+	var rows []controldb.BotAuthorizationRecord
+	if err := gdb.WithContext(ctx).
+		Where("org_id = ? AND user_id = ? AND bot_id = ?", caller.OrgID, caller.UserID, p.BotID).
+		Order("action_kind ASC, scope ASC").
+		Find(&rows).Error; err != nil {
 		return nil, mapDomainError(err), true
 	}
-	defer rows.Close()
-	items := []authorization{}
-	for rows.Next() {
-		var a authorization
-		if err = rows.Scan(&a.Kind, &a.Scope); err != nil {
-			return nil, mapDomainError(err), true
-		}
-		items = append(items, a)
-	}
-	if err = rows.Err(); err != nil {
-		return nil, mapDomainError(err), true
+	items := make([]authorization, 0, len(rows))
+	for _, r := range rows {
+		items = append(items, authorization{Kind: r.ActionKind, Scope: r.Scope})
 	}
 	return map[string]any{"authorizations": items, "available_scopes": scopes}, nil, true
 }
@@ -178,7 +206,7 @@ func (cp *ControlPlane) rememberApproval(ctx context.Context, p tenant.Principal
 		if rule == "" {
 			return nil, invalidParams("invalid device arguments")
 		}
-		return func(ctx context.Context, tx *sql.Tx) error {
+		return func(ctx context.Context, tx *gorm.DB) error {
 			return devices.Remember(ctx, tx, p, d.RunnerID, pv.DeviceRevision, rule)
 		}, nil
 	case "mcp_call":
@@ -200,7 +228,7 @@ func (cp *ControlPlane) rememberApproval(ctx context.Context, p tenant.Principal
 		if policy.Decide(policy.Call{Name: a.ToolName, Args: a.Arguments, Effect: protocol.EffectSandbox}, rules).Verdict != policy.VerdictAllow {
 			return nil, mapDomainError(tenant.ErrForbidden)
 		}
-		return func(ctx context.Context, tx *sql.Tx) error {
+		return func(ctx context.Context, tx *gorm.DB) error {
 			return writeAuthorization(ctx, tx, p, b.BotID, mcpScope(rt))
 		}, nil
 	}

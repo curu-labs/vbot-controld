@@ -2,62 +2,44 @@ package agent
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
-	"github.com/curu-labs/vbot-controld/control/storage/cluster"
-	"github.com/curu-labs/vbot-controld/control/storage/migrations"
-	"github.com/google/uuid"
-	"strconv"
 	"strings"
 	"time"
+
+	controldb "github.com/curu-labs/vbot-controld/control/db"
+	"github.com/curu-labs/vbot-controld/control/storage/cluster"
+	"github.com/google/uuid"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // Store persists the runtime: sessions, the model stream, chat messages,
 // client events, the inbox, background tasks and pending actions.
 type Store struct {
-	db       *sql.DB
+	gdb      *gorm.DB
 	postgres bool
 	bus      cluster.EventBus
 }
 
-// NewStore creates the runtime tables. bus carries client events across pods;
-// nil uses an in-memory bus.
-func NewStore(db *sql.DB, postgres bool, bus cluster.EventBus) (*Store, error) {
+// NewStore wraps an initialized *gorm.DB handle. bus carries client events
+// across pods; nil uses an in-memory bus.
+func NewStore(gdb *gorm.DB, bus cluster.EventBus) (*Store, error) {
+	if gdb == nil {
+		return nil, errors.New("nil gorm database handle")
+	}
 	if bus == nil {
 		bus = cluster.NewMemoryEventBus(0)
 	}
-	s := &Store{db: db, postgres: postgres, bus: bus}
-	if err := migrations.Apply(db, postgres); err != nil {
-		return nil, err
-	}
-	return s, nil
+	return &Store{
+		gdb:      gdb,
+		postgres: gdb.Name() == "postgres",
+		bus:      bus,
+	}, nil
 }
 
-// DB exposes the underlying connection for business stores sharing it.
-func (s *Store) DB() (*sql.DB, bool) { return s.db, s.postgres }
-
-func (s *Store) rebind(q string) string {
-	if !s.postgres {
-		return q
-	}
-	var b strings.Builder
-	n := 1
-	for i := 0; i < len(q); i++ {
-		if q[i] == '?' {
-			b.WriteByte('$')
-			b.WriteString(strconv.Itoa(n))
-			n++
-			continue
-		}
-		b.WriteByte(q[i])
-	}
-	return b.String()
-}
-
-func (s *Store) exec(ctx context.Context, q string, args ...any) (sql.Result, error) {
-	return s.db.ExecContext(ctx, s.rebind(q), args...)
-}
+// GORM exposes the underlying *gorm.DB handle for domain stores sharing it.
+func (s *Store) GORM() *gorm.DB { return s.gdb }
 
 func nowMs() int64 { return time.Now().UnixMilli() }
 
@@ -72,15 +54,21 @@ func boolInt(b bool) int {
 
 // ── Sessions ────────────────────────────────────────────────────────────────
 
-const sessionCols = `session_id, org_id, user_id, bot_id, runner_id, status, active_run_id, notes_md, notes_version, window_start_seq, created_at_ms, updated_at_ms`
-
-func scanSession(row interface{ Scan(...any) error }) (Session, error) {
-	var m Session
-	err := row.Scan(&m.SessionID, &m.OrgID, &m.UserID, &m.BotID, &m.RunnerID, &m.Status, &m.ActiveRunID, &m.Notes, &m.NotesVersion, &m.WindowStartSeq, &m.CreatedAtMs, &m.UpdatedAtMs)
-	if errors.Is(err, sql.ErrNoRows) {
-		return Session{}, ErrSessionNotFound
+func fromDBSession(r controldb.AgentSessionRecord) Session {
+	return Session{
+		SessionID:      r.SessionID,
+		OrgID:          r.OrgID,
+		UserID:         r.UserID,
+		BotID:          r.BotID,
+		RunnerID:       r.RunnerID,
+		Status:         r.Status,
+		ActiveRunID:    r.ActiveRunID,
+		Notes:          r.NotesMD,
+		NotesVersion:   r.NotesVersion,
+		WindowStartSeq: r.WindowStartSeq,
+		CreatedAtMs:    r.CreatedAtMs,
+		UpdatedAtMs:    r.UpdatedAtMs,
 	}
-	return m, err
 }
 
 // CreateSession inserts a session; SessionID is generated when empty.
@@ -90,13 +78,32 @@ func (s *Store) CreateSession(ctx context.Context, m Session) (Session, error) {
 	}
 	now := nowMs()
 	m.Status, m.CreatedAtMs, m.UpdatedAtMs = SessionIdle, now, now
-	_, err := s.exec(ctx, `INSERT INTO agent_sessions (session_id, org_id, user_id, bot_id, runner_id, status, created_at_ms, updated_at_ms)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, m.SessionID, m.OrgID, m.UserID, m.BotID, m.RunnerID, m.Status, now, now)
+	rec := controldb.AgentSessionRecord{
+		SessionID:   m.SessionID,
+		OrgID:       m.OrgID,
+		UserID:      m.UserID,
+		BotID:       m.BotID,
+		RunnerID:    m.RunnerID,
+		Status:      m.Status,
+		CreatedAtMs: now,
+		UpdatedAtMs: now,
+	}
+	err := s.gdb.WithContext(ctx).Create(&rec).Error
 	return m, err
 }
 
 func (s *Store) GetSession(ctx context.Context, sessionID string) (Session, error) {
-	return scanSession(s.db.QueryRowContext(ctx, s.rebind(`SELECT `+sessionCols+` FROM agent_sessions WHERE session_id = ?`), sessionID))
+	var rec controldb.AgentSessionRecord
+	err := s.gdb.WithContext(ctx).
+		Where("session_id = ?", sessionID).
+		First(&rec).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return Session{}, ErrSessionNotFound
+	}
+	if err != nil {
+		return Session{}, err
+	}
+	return fromDBSession(rec), nil
 }
 
 // ListSessions lists a user's sessions, most recently updated first.
@@ -104,42 +111,66 @@ func (s *Store) ListSessions(ctx context.Context, orgID, userID string, limit in
 	if limit <= 0 || limit > 500 {
 		limit = 200
 	}
-	rows, err := s.db.QueryContext(ctx, s.rebind(`SELECT `+sessionCols+` FROM agent_sessions WHERE org_id = ? AND user_id = ?
-		ORDER BY updated_at_ms DESC LIMIT `+strconv.Itoa(limit)), orgID, userID)
+	var rows []controldb.AgentSessionRecord
+	err := s.gdb.WithContext(ctx).
+		Where("org_id = ? AND user_id = ?", orgID, userID).
+		Order("updated_at_ms DESC").
+		Limit(limit).
+		Find(&rows).Error
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []Session
-	for rows.Next() {
-		m, err := scanSession(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, m)
+	out := make([]Session, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, fromDBSession(r))
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // SetBot binds a session to its bot.
 func (s *Store) SetBot(ctx context.Context, sessionID, botID string) error {
-	_, err := s.exec(ctx, `UPDATE agent_sessions SET bot_id = ?, updated_at_ms = ? WHERE session_id = ?`, botID, nowMs(), sessionID)
-	return err
+	return s.gdb.WithContext(ctx).
+		Model(&controldb.AgentSessionRecord{}).
+		Where("session_id = ?", sessionID).
+		Updates(map[string]any{
+			"bot_id":        botID,
+			"updated_at_ms": nowMs(),
+		}).Error
 }
 
 func (s *Store) SetRunner(ctx context.Context, sessionID, runnerID string) error {
-	_, err := s.exec(ctx, `UPDATE agent_sessions SET runner_id = ?, updated_at_ms = ? WHERE session_id = ?`, runnerID, nowMs(), sessionID)
-	return err
+	return s.gdb.WithContext(ctx).
+		Model(&controldb.AgentSessionRecord{}).
+		Where("session_id = ?", sessionID).
+		Updates(map[string]any{
+			"runner_id":     runnerID,
+			"updated_at_ms": nowMs(),
+		}).Error
 }
 
 // DeleteSession removes a session and everything it owns.
 func (s *Store) DeleteSession(ctx context.Context, sessionID string) error {
-	for _, t := range []string{"agent_entries", "agent_messages", "agent_events", "agent_inbox", "agent_tasks", "agent_actions", "agent_sessions"} {
-		if _, err := s.exec(ctx, `DELETE FROM `+t+` WHERE session_id = ?`, sessionID); err != nil {
+	return s.gdb.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("session_id = ?", sessionID).Delete(&controldb.AgentEntryRecord{}).Error; err != nil {
 			return err
 		}
-	}
-	return nil
+		if err := tx.Where("session_id = ?", sessionID).Delete(&controldb.AgentMessageRecord{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("session_id = ?", sessionID).Delete(&controldb.AgentEventRecord{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("session_id = ?", sessionID).Delete(&controldb.AgentInboxRecord{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("session_id = ?", sessionID).Delete(&controldb.AgentTaskRecord{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("session_id = ?", sessionID).Delete(&controldb.AgentActionRecord{}).Error; err != nil {
+			return err
+		}
+		return tx.Where("session_id = ?", sessionID).Delete(&controldb.AgentSessionRecord{}).Error
+	})
 }
 
 // TryAcquire takes the session's loop lease when it is free or expired.
@@ -150,63 +181,84 @@ func (s *Store) TryAcquire(ctx context.Context, sessionID, owner string, leaseMs
 // TryAcquireLimited serializes admission per user, not the actual turn.
 // A full account leaves the inbox intact for the next scheduling pass.
 func (s *Store) TryAcquireLimited(ctx context.Context, sessionID, owner string, leaseMs int64, limit int) (bool, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	acquired := false
+	err := s.gdb.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if limit > 0 {
+			if s.postgres {
+				// The count runs in the next statement to see the preceding commit.
+				if err := tx.Exec(`SELECT pg_advisory_xact_lock(hashtextextended(org_id || ':' || user_id, 173)) FROM agent_sessions WHERE session_id = ?`, sessionID).Error; err != nil {
+					return err
+				}
+			} else {
+				if err := tx.Exec("UPDATE agent_sessions SET loop_owner = loop_owner WHERE 0").Error; err != nil {
+					return err
+				}
+			}
+			var active int64
+			err := tx.Table("agent_sessions AS a").
+				Joins("JOIN agent_sessions b ON a.org_id = b.org_id AND a.user_id = b.user_id").
+				Where("b.session_id = ? AND a.session_id <> b.session_id AND a.loop_owner <> '' AND a.lease_until_ms >= ?", sessionID, nowMs()).
+				Count(&active).Error
+			if err != nil {
+				return err
+			}
+			if int(active) >= limit {
+				return nil
+			}
+		}
+		now := nowMs()
+		res := tx.Model(&controldb.AgentSessionRecord{}).
+			Where("session_id = ? AND (loop_owner = '' OR lease_until_ms < ?)", sessionID, now).
+			Updates(map[string]any{
+				"loop_owner":       owner,
+				"lease_until_ms":   now + leaseMs,
+				"cancel_requested": 0,
+			})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 1 {
+			acquired = true
+		}
+		return nil
+	})
 	if err != nil {
 		return false, err
 	}
-	defer tx.Rollback()
-	if limit > 0 {
-		if s.postgres {
-			// The count runs in the next statement to see the preceding commit.
-			_, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended(org_id || ':' || user_id, 173))
-    FROM agent_sessions WHERE session_id=$1`, sessionID)
-		} else {
-			_, err = tx.ExecContext(ctx, "UPDATE agent_sessions SET loop_owner=loop_owner WHERE 0")
-		}
-		if err != nil {
-			return false, err
-		}
-		var active int
-		err = tx.QueryRowContext(ctx, s.rebind(`SELECT COUNT(*) FROM agent_sessions a JOIN agent_sessions b ON a.org_id=b.org_id AND a.user_id=b.user_id
-  WHERE b.session_id=? AND a.session_id<>b.session_id AND a.loop_owner<>'' AND a.lease_until_ms>=?`), sessionID, nowMs()).Scan(&active)
-		if err != nil || active >= limit {
-			return false, err
-		}
-	}
-	now := nowMs()
-	res, err := tx.ExecContext(ctx, s.rebind(`UPDATE agent_sessions SET loop_owner=?,lease_until_ms=?,cancel_requested=0
- WHERE session_id=? AND (loop_owner='' OR lease_until_ms<?)`), owner, now+leaseMs, sessionID, now)
-	if err != nil {
-		return false, err
-	}
-	if n, err := res.RowsAffected(); err != nil || n != 1 {
-		return false, err
-	}
-	if err = tx.Commit(); err != nil {
-		return false, err
-	}
-	return true, nil
+	return acquired, nil
 }
 
 // Renew extends a held lease and reports whether it is still held and whether
 // a cancel was requested.
 func (s *Store) Renew(ctx context.Context, sessionID, owner string, leaseMs int64) (held, cancel bool, err error) {
 	now := nowMs()
-	res, err := s.exec(ctx, `UPDATE agent_sessions SET lease_until_ms = ? WHERE session_id = ? AND loop_owner = ? AND lease_until_ms>=?`, now+leaseMs, sessionID, owner, now)
-	if err != nil {
-		return false, false, err
+	res := s.gdb.WithContext(ctx).
+		Model(&controldb.AgentSessionRecord{}).
+		Where("session_id = ? AND loop_owner = ? AND lease_until_ms >= ?", sessionID, owner, now).
+		Update("lease_until_ms", now+leaseMs)
+	if res.Error != nil {
+		return false, false, res.Error
 	}
-	if n, _ := res.RowsAffected(); n != 1 {
+	if res.RowsAffected != 1 {
 		return false, false, nil
 	}
-	var c int
-	_ = s.db.QueryRowContext(ctx, s.rebind(`SELECT cancel_requested FROM agent_sessions WHERE session_id = ?`), sessionID).Scan(&c)
-	return true, c != 0, nil
+	var rec controldb.AgentSessionRecord
+	_ = s.gdb.WithContext(ctx).
+		Select("cancel_requested").
+		Where("session_id = ?", sessionID).
+		First(&rec).Error
+	return true, rec.CancelRequested != 0, nil
 }
 
 func (s *Store) Release(ctx context.Context, sessionID, owner string) error {
-	_, err := s.exec(ctx, `UPDATE agent_sessions SET loop_owner = '', lease_until_ms = 0, cancel_requested = 0 WHERE session_id = ? AND loop_owner = ?`, sessionID, owner)
-	return err
+	return s.gdb.WithContext(ctx).
+		Model(&controldb.AgentSessionRecord{}).
+		Where("session_id = ? AND loop_owner = ?", sessionID, owner).
+		Updates(map[string]any{
+			"loop_owner":       "",
+			"lease_until_ms":   0,
+			"cancel_requested": 0,
+		}).Error
 }
 
 // ── Resume and failure backoff ──────────────────────────────────────────────
@@ -222,17 +274,32 @@ func (s *Store) Release(ctx context.Context, sessionID, owner string) error {
 // the resume and keeps the failure count until new input resets it.
 // This also pauses failures before the first inbox claim (e.g. VM offline).
 func (s *Store) NoteFailure(ctx context.Context, sessionID, owner string, maxFails int) (count int, backoff time.Duration, gaveUp bool, err error) {
-	if err = s.db.QueryRowContext(ctx, s.rebind(`SELECT fail_count FROM agent_sessions WHERE session_id = ?`), sessionID).Scan(&count); err != nil {
+	var rec controldb.AgentSessionRecord
+	if err = s.gdb.WithContext(ctx).
+		Select("fail_count").
+		Where("session_id = ?", sessionID).
+		First(&rec).Error; err != nil {
 		return 0, 0, false, err
 	}
-	count++
+	count = rec.FailCount + 1
 	if count >= maxFails {
-		_, err = s.exec(ctx, `UPDATE agent_sessions SET fail_count = ?, resume_at_ms = 0 WHERE session_id = ? AND loop_owner = ?`, count, sessionID, owner)
+		err = s.gdb.WithContext(ctx).
+			Model(&controldb.AgentSessionRecord{}).
+			Where("session_id = ? AND loop_owner = ?", sessionID, owner).
+			Updates(map[string]any{
+				"fail_count":   count,
+				"resume_at_ms": 0,
+			}).Error
 		return count, 0, true, err
 	}
 	backoff = min(time.Minute<<min(count-1, 5), 30*time.Minute)
-	_, err = s.exec(ctx, `UPDATE agent_sessions SET fail_count = ?, resume_at_ms = ? WHERE session_id = ? AND loop_owner = ?`,
-		count, nowMs()+backoff.Milliseconds(), sessionID, owner)
+	err = s.gdb.WithContext(ctx).
+		Model(&controldb.AgentSessionRecord{}).
+		Where("session_id = ? AND loop_owner = ?", sessionID, owner).
+		Updates(map[string]any{
+			"fail_count":   count,
+			"resume_at_ms": nowMs() + backoff.Milliseconds(),
+		}).Error
 	return count, backoff, false, err
 }
 
@@ -240,103 +307,142 @@ func (s *Store) NoteFailure(ctx context.Context, sessionID, owner string, maxFai
 // cancel. It only applies while owner still holds the lease, so a run that
 // lost its lease does not clear a resume another pod now owns.
 func (s *Store) ClearResume(ctx context.Context, sessionID, owner string) error {
-	_, err := s.exec(ctx, `UPDATE agent_sessions SET resume_at_ms = CASE WHEN EXISTS(
-        SELECT 1 FROM agent_actions a WHERE a.session_id=agent_sessions.session_id AND a.status='approved')
-        THEN CAST(? AS BIGINT) ELSE 0 END, fail_count = 0 WHERE session_id = ? AND loop_owner = ?`, nowMs(), sessionID, owner)
-	return err
+	return s.gdb.WithContext(ctx).
+		Model(&controldb.AgentSessionRecord{}).
+		Where("session_id = ? AND loop_owner = ?", sessionID, owner).
+		Updates(map[string]any{
+			"resume_at_ms": gorm.Expr(
+				"CASE WHEN EXISTS(SELECT 1 FROM agent_actions a WHERE a.session_id = agent_sessions.session_id AND a.status = 'approved') THEN CAST(? AS BIGINT) ELSE 0 END",
+				nowMs(),
+			),
+			"fail_count": 0,
+		}).Error
 }
 
 func (s *Store) ResumeWaiting(ctx context.Context, orgID, userID, runnerID string) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, s.rebind(`UPDATE agent_sessions SET fail_count=0,resume_at_ms=?
-        WHERE org_id=? AND user_id=? AND runner_id=? AND fail_count>0
-        AND (EXISTS(SELECT 1 FROM agent_inbox i WHERE i.session_id=agent_sessions.session_id AND i.status='pending' AND deliver_at_ms<=?)
-        OR EXISTS(SELECT 1 FROM agent_actions a WHERE a.session_id=agent_sessions.session_id AND a.status='approved'))
-        RETURNING session_id`), nowMs(), orgID, userID, runnerID, nowMs())
+	now := nowMs()
+	var updated []controldb.AgentSessionRecord
+	err := s.gdb.WithContext(ctx).
+		Model(&updated).
+		Clauses(clause.Returning{Columns: []clause.Column{{Name: "session_id"}}}).
+		Where(`org_id = ? AND user_id = ? AND runner_id = ? AND fail_count > 0
+			AND (EXISTS(SELECT 1 FROM agent_inbox i WHERE i.session_id = agent_sessions.session_id AND i.status = 'pending' AND deliver_at_ms <= ?)
+			OR EXISTS(SELECT 1 FROM agent_actions a WHERE a.session_id = agent_sessions.session_id AND a.status = 'approved'))`,
+			orgID, userID, runnerID, now).
+		Updates(map[string]any{
+			"fail_count":   0,
+			"resume_at_ms": now,
+		}).Error
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
+	ids := make([]string, 0, len(updated))
+	for _, u := range updated {
+		ids = append(ids, u.SessionID)
 	}
-	return ids, rows.Err()
+	return ids, nil
 }
 
 // RequestResume makes the session's loop run now on whichever pod picks it up
 // (approved actions wait for it). It cuts a failure backoff short.
 func (s *Store) RequestResume(ctx context.Context, sessionID string) error {
 	now := nowMs()
-	_, err := s.exec(ctx, `UPDATE agent_sessions SET resume_at_ms = ? WHERE session_id = ? AND (resume_at_ms = 0 OR resume_at_ms > ?)`, now, sessionID, now)
-	return err
+	return s.gdb.WithContext(ctx).
+		Model(&controldb.AgentSessionRecord{}).
+		Where("session_id = ? AND (resume_at_ms = 0 OR resume_at_ms > ?)", sessionID, now).
+		Update("resume_at_ms", now).Error
 }
 
 // ResetBackoff gives the session a fresh attempt (new human input): it clears
 // the failure count and makes a pending resume due now.
 func (s *Store) ResetBackoff(ctx context.Context, sessionID string) error {
-	_, err := s.exec(ctx, `UPDATE agent_sessions SET fail_count = 0, resume_at_ms = CASE WHEN resume_at_ms > 0 THEN CAST(? AS BIGINT) ELSE 0 END WHERE session_id = ?`, nowMs(), sessionID)
-	return err
+	return s.gdb.WithContext(ctx).
+		Model(&controldb.AgentSessionRecord{}).
+		Where("session_id = ?", sessionID).
+		Updates(map[string]any{
+			"fail_count":   0,
+			"resume_at_ms": gorm.Expr("CASE WHEN resume_at_ms > 0 THEN CAST(? AS BIGINT) ELSE 0 END", nowMs()),
+		}).Error
 }
 
 // ReplyOwed reports whether a human message the loop has taken in is newer
 // than the employee's last message to the user.
 func (s *Store) ReplyOwed(ctx context.Context, sessionID string) bool {
 	var in, out int64
-	_ = s.db.QueryRowContext(ctx, s.rebind(`SELECT COALESCE(MAX(consumed_at_ms), 0) FROM agent_inbox WHERE session_id = ? AND kind = ? AND sender = ? AND status = ?`),
-		sessionID, KindMessage, SenderUser, statusConsumed).Scan(&in)
-	_ = s.db.QueryRowContext(ctx, s.rebind(`SELECT COALESCE(MAX(created_at_ms), 0) FROM agent_messages WHERE session_id = ? AND direction = 'out' AND peer = ?`),
-		sessionID, recipientUser).Scan(&out)
+	_ = s.gdb.WithContext(ctx).
+		Model(&controldb.AgentInboxRecord{}).
+		Select("COALESCE(MAX(consumed_at_ms), 0)").
+		Where("session_id = ? AND kind = ? AND sender = ? AND status = ?", sessionID, KindMessage, SenderUser, statusConsumed).
+		Scan(&in).Error
+	_ = s.gdb.WithContext(ctx).
+		Model(&controldb.AgentMessageRecord{}).
+		Select("COALESCE(MAX(created_at_ms), 0)").
+		Where("session_id = ? AND direction = 'out' AND peer = ?", sessionID, recipientUser).
+		Scan(&out).Error
 	return in > out
 }
 
 // RequestCancel flags a running loop on any pod to stop.
 func (s *Store) RequestCancel(ctx context.Context, sessionID string) (bool, error) {
-	res, err := s.exec(ctx, `UPDATE agent_sessions SET cancel_requested = 1 WHERE session_id = ? AND loop_owner <> ''`, sessionID)
-	if err != nil {
-		return false, err
+	res := s.gdb.WithContext(ctx).
+		Model(&controldb.AgentSessionRecord{}).
+		Where("session_id = ? AND loop_owner <> ''", sessionID).
+		Update("cancel_requested", 1)
+	if res.Error != nil {
+		return false, res.Error
 	}
-	n, _ := res.RowsAffected()
-	return n == 1, nil
+	return res.RowsAffected == 1, nil
 }
 
 func (s *Store) SetStatus(ctx context.Context, sessionID, status, runID string) error {
-	_, err := s.exec(ctx, `UPDATE agent_sessions SET status = ?, active_run_id = ?, updated_at_ms = ? WHERE session_id = ?`, status, runID, nowMs(), sessionID)
-	return err
+	return s.gdb.WithContext(ctx).
+		Model(&controldb.AgentSessionRecord{}).
+		Where("session_id = ?", sessionID).
+		Updates(map[string]any{
+			"status":        status,
+			"active_run_id": runID,
+			"updated_at_ms": nowMs(),
+		}).Error
 }
 
 // SaveNotes replaces the employee's notes and returns the new notes version.
 func (s *Store) SaveNotes(ctx context.Context, sessionID, notes string) (int64, error) {
-	if _, err := s.exec(ctx, `UPDATE agent_sessions SET notes_md = ?, notes_version = notes_version + 1, updated_at_ms = ? WHERE session_id = ?`, notes, nowMs(), sessionID); err != nil {
+	err := s.gdb.WithContext(ctx).
+		Model(&controldb.AgentSessionRecord{}).
+		Where("session_id = ?", sessionID).
+		Updates(map[string]any{
+			"notes_md":      notes,
+			"notes_version": gorm.Expr("notes_version + 1"),
+			"updated_at_ms": nowMs(),
+		}).Error
+	if err != nil {
 		return 0, err
 	}
-	var v int64
-	err := s.db.QueryRowContext(ctx, s.rebind(`SELECT notes_version FROM agent_sessions WHERE session_id = ?`), sessionID).Scan(&v)
-	return v, err
+	var rec controldb.AgentSessionRecord
+	if err := s.gdb.WithContext(ctx).
+		Select("notes_version").
+		Where("session_id = ?", sessionID).
+		First(&rec).Error; err != nil {
+		return 0, err
+	}
+	return rec.NotesVersion, nil
 }
 
 func (s *Store) SetWindowStart(ctx context.Context, sessionID string, seq int64) error {
-	_, err := s.exec(ctx, `UPDATE agent_sessions SET window_start_seq = ? WHERE session_id = ?`, seq, sessionID)
-	return err
+	return s.gdb.WithContext(ctx).
+		Model(&controldb.AgentSessionRecord{}).
+		Where("session_id = ?", sessionID).
+		Update("window_start_seq", seq).Error
 }
 
 // ── Stream entries ──────────────────────────────────────────────────────────
 
 // AppendEntry appends to the stream; only the loop holding the lease writes.
 func (s *Store) AppendEntry(ctx context.Context, e Entry) (Entry, error) {
-	return s.appendEntry(ctx, s.db, e)
+	return s.appendEntry(ctx, s.gdb.WithContext(ctx), e)
 }
 
-// dbtx is a *sql.DB or a *sql.Tx.
-type dbtx interface {
-	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
-	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
-}
-
-func (s *Store) appendEntry(ctx context.Context, q dbtx, e Entry) (Entry, error) {
+func (s *Store) appendEntry(ctx context.Context, db *gorm.DB, e Entry) (Entry, error) {
 	if e.CreatedAtMs == 0 {
 		e.CreatedAtMs = nowMs()
 	}
@@ -345,81 +451,83 @@ func (s *Store) appendEntry(ctx context.Context, q dbtx, e Entry) (Entry, error)
 		return e, err
 	}
 	var maxSeq int64
-	if err := q.QueryRowContext(ctx, s.rebind(`SELECT COALESCE(MAX(seq), 0) FROM agent_entries WHERE session_id = ?`), e.SessionID).Scan(&maxSeq); err != nil {
+	if err := db.WithContext(ctx).
+		Model(&controldb.AgentEntryRecord{}).
+		Select("COALESCE(MAX(seq), 0)").
+		Where("session_id = ?", e.SessionID).
+		Scan(&maxSeq).Error; err != nil {
 		return e, err
 	}
 	e.Seq = maxSeq + 1
-	_, err = q.ExecContext(ctx, s.rebind(`INSERT INTO agent_entries (session_id, seq, run_id, role, kind, blocks_json, thinking, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`),
-		e.SessionID, e.Seq, e.RunID, string(e.Role), e.Kind, string(raw), e.Thinking, e.CreatedAtMs)
-	return e, err
+	rec := controldb.AgentEntryRecord{
+		SessionID:   e.SessionID,
+		Seq:         e.Seq,
+		RunID:       e.RunID,
+		Role:        string(e.Role),
+		Kind:        e.Kind,
+		BlocksJSON:  string(raw),
+		Thinking:    e.Thinking,
+		CreatedAtMs: e.CreatedAtMs,
+	}
+	return e, db.WithContext(ctx).Create(&rec).Error
 }
 
 // ListEntries returns entries with seq in [fromSeq, toSeq] (toSeq 0 = no bound),
 // oldest first, at most limit (0 = all).
 func (s *Store) ListEntries(ctx context.Context, sessionID string, fromSeq, toSeq int64, limit int) ([]Entry, error) {
-	q := `SELECT seq, run_id, role, kind, blocks_json, thinking, created_at_ms FROM agent_entries WHERE session_id = ? AND seq >= ?`
-	args := []any{sessionID, fromSeq}
+	q := s.gdb.WithContext(ctx).
+		Model(&controldb.AgentEntryRecord{}).
+		Where("session_id = ? AND seq >= ?", sessionID, fromSeq)
 	if toSeq > 0 {
-		q += ` AND seq <= ?`
-		args = append(args, toSeq)
+		q = q.Where("seq <= ?", toSeq)
 	}
-	q += ` ORDER BY seq ASC`
+	q = q.Order("seq ASC")
 	if limit > 0 {
-		q += ` LIMIT ` + strconv.Itoa(limit)
+		q = q.Limit(limit)
 	}
-	rows, err := s.db.QueryContext(ctx, s.rebind(q), args...)
-	if err != nil {
+	var rows []controldb.AgentEntryRecord
+	if err := q.Find(&rows).Error; err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	var out []Entry
-	for rows.Next() {
-		e := Entry{SessionID: sessionID}
-		var role, blocks string
-		if err := rows.Scan(&e.Seq, &e.RunID, &role, &e.Kind, &blocks, &e.Thinking, &e.CreatedAtMs); err != nil {
-			return nil, err
+	for _, r := range rows {
+		e := Entry{
+			SessionID:   sessionID,
+			Seq:         r.Seq,
+			RunID:       r.RunID,
+			Role:        roleOf(r.Role),
+			Kind:        r.Kind,
+			Thinking:    r.Thinking,
+			CreatedAtMs: r.CreatedAtMs,
 		}
-		e.Role = roleOf(role)
-		_ = json.Unmarshal([]byte(blocks), &e.Blocks)
+		_ = json.Unmarshal([]byte(r.BlocksJSON), &e.Blocks)
 		out = append(out, e)
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // ListEntriesBefore pages the stream backwards: up to limit entries with seq
 // below beforeSeq (0 = from the end), optionally of one run, oldest first.
 func (s *Store) ListEntriesBefore(ctx context.Context, sessionID string, beforeSeq int64, runID string, limit int) ([]Entry, error) {
-	q := `SELECT seq FROM agent_entries WHERE session_id = ?`
-	args := []any{sessionID}
+	q := s.gdb.WithContext(ctx).
+		Model(&controldb.AgentEntryRecord{}).
+		Select("seq").
+		Where("session_id = ?", sessionID)
 	if beforeSeq > 0 {
-		q += ` AND seq < ?`
-		args = append(args, beforeSeq)
+		q = q.Where("seq < ?", beforeSeq)
 	}
 	if runID != "" {
-		q += ` AND run_id = ?`
-		args = append(args, runID)
+		q = q.Where("run_id = ?", runID)
 	}
-	q += ` ORDER BY seq DESC LIMIT ` + strconv.Itoa(limit)
-	var from, to int64
-	rows, err := s.db.QueryContext(ctx, s.rebind(q), args...)
-	if err != nil {
+	var seqs []int64
+	if err := q.Order("seq DESC").Limit(limit).Pluck("seq", &seqs).Error; err != nil {
 		return nil, err
 	}
-	for rows.Next() {
-		var seq int64
-		if err := rows.Scan(&seq); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		if to == 0 {
-			to = seq
-		}
-		from = seq
+	if len(seqs) == 0 {
+		return nil, nil
 	}
-	rows.Close()
-	if to == 0 {
-		return nil, rows.Err()
-	}
+	to := seqs[0]
+	from := seqs[len(seqs)-1]
 	entries, err := s.ListEntries(ctx, sessionID, from, to, 0)
 	if err != nil || runID == "" {
 		return entries, err
@@ -442,65 +550,73 @@ func (s *Store) AppendMessage(ctx context.Context, m ChatMessage) (ChatMessage, 
 	if m.CreatedAtMs == 0 {
 		m.CreatedAtMs = nowMs()
 	}
-	_, err := s.exec(ctx, `INSERT INTO agent_messages (id, session_id, direction, peer, peer_name, text, attachments_json, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		m.ID, m.SessionID, m.Direction, m.Peer, m.PeerName, m.Text, string(m.Attachments), m.CreatedAtMs)
-	return m, err
+	rec := controldb.AgentMessageRecord{
+		ID:              m.ID,
+		SessionID:       m.SessionID,
+		Direction:       m.Direction,
+		Peer:            m.Peer,
+		PeerName:        m.PeerName,
+		Text:            m.Text,
+		AttachmentsJSON: string(m.Attachments),
+		CreatedAtMs:     m.CreatedAtMs,
+	}
+	return m, s.gdb.WithContext(ctx).Create(&rec).Error
 }
 
 // ListMessages returns chat messages newest last. peer filters by counterpart,
 // query by substring; beforeMs pages backwards.
 func (s *Store) ListMessages(ctx context.Context, sessionID, peer, query string, beforeMs int64, limit int) ([]ChatMessage, error) {
-	q := `SELECT id, direction, peer, peer_name, text, attachments_json, created_at_ms FROM agent_messages WHERE session_id = ?`
-	args := []any{sessionID}
+	q := s.gdb.WithContext(ctx).
+		Model(&controldb.AgentMessageRecord{}).
+		Where("session_id = ?", sessionID)
 	if peer != "" {
-		q += ` AND peer = ?`
-		args = append(args, peer)
+		q = q.Where("peer = ?", peer)
 	}
 	if query != "" {
-		q += ` AND text LIKE ?`
-		args = append(args, "%"+query+"%")
+		q = q.Where("text LIKE ?", "%"+query+"%")
 	}
 	if beforeMs > 0 {
-		q += ` AND created_at_ms < ?`
-		args = append(args, beforeMs)
+		q = q.Where("created_at_ms < ?", beforeMs)
 	}
 	if limit <= 0 {
 		limit = 50
 	}
-	q += ` ORDER BY created_at_ms DESC LIMIT ` + strconv.Itoa(limit)
-	rows, err := s.db.QueryContext(ctx, s.rebind(q), args...)
-	if err != nil {
+	var rows []controldb.AgentMessageRecord
+	if err := q.Order("created_at_ms DESC").Limit(limit).Find(&rows).Error; err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []ChatMessage
-	for rows.Next() {
-		m := ChatMessage{SessionID: sessionID}
-		var att string
-		if err := rows.Scan(&m.ID, &m.Direction, &m.Peer, &m.PeerName, &m.Text, &att, &m.CreatedAtMs); err != nil {
-			return nil, err
+	out := make([]ChatMessage, 0, len(rows))
+	for _, r := range rows {
+		m := ChatMessage{
+			ID:          r.ID,
+			SessionID:   sessionID,
+			Direction:   r.Direction,
+			Peer:        r.Peer,
+			PeerName:    r.PeerName,
+			Text:        r.Text,
+			CreatedAtMs: r.CreatedAtMs,
 		}
-		if att != "" {
-			m.Attachments = json.RawMessage(att)
+		if r.AttachmentsJSON != "" {
+			m.Attachments = json.RawMessage(r.AttachmentsJSON)
 		}
 		out = append(out, m)
 	}
 	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
 		out[i], out[j] = out[j], out[i]
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // LatestInboundUserMessageText returns the most recent inbound user message text across a user's sessions.
 func (s *Store) LatestInboundUserMessageText(ctx context.Context, orgID, userID string) string {
 	var text string
-	_ = s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT m.text FROM agent_messages m
-			JOIN agent_sessions s ON s.session_id = m.session_id
-			WHERE s.org_id = ? AND s.user_id = ? AND m.direction = 'in' AND m.peer = 'user'
-			ORDER BY m.created_at_ms DESC LIMIT 1`),
-		orgID, userID,
-	).Scan(&text)
+	_ = s.gdb.WithContext(ctx).
+		Table("agent_messages AS m").
+		Select("m.text").
+		Joins("JOIN agent_sessions s ON s.session_id = m.session_id").
+		Where("s.org_id = ? AND s.user_id = ? AND m.direction = 'in' AND m.peer = 'user'", orgID, userID).
+		Order("m.created_at_ms DESC").
+		Limit(1).
+		Scan(&text).Error
 	return text
 }

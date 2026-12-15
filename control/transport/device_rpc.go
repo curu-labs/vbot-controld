@@ -12,10 +12,11 @@ import (
 )
 
 func (cp *ControlPlane) desktopRecords(ctx context.Context, caller tenant.Principal) ([]devices.Record, error) {
-	if cp.DB == nil {
+	gdb, ok := cp.gormDatabase()
+	if !ok {
 		return nil, tenant.ErrForbidden
 	}
-	records, err := (devices.Registry{DB: cp.DB}).List(ctx, caller)
+	records, err := (devices.Registry{GDB: gdb}).List(ctx, caller)
 	if err != nil {
 		return nil, err
 	}
@@ -70,7 +71,11 @@ func (cp *ControlPlane) handleDeviceRPC(ctx context.Context, caller tenant.Princ
 		if method == "device.delete" && d.Online {
 			return nil, invalidParams("请先断开这台电脑"), true
 		}
-		err := (devices.Registry{DB: cp.DB}).Update(ctx, caller, d, method, p.Grant, strings.TrimSpace(p.Name), p.Rule)
+		gdb, ok := cp.gormDatabase()
+		if !ok {
+			return nil, mapDomainError(tenant.ErrForbidden), true
+		}
+		err := (devices.Registry{GDB: gdb}).Update(ctx, caller, d, method, p.Grant, strings.TrimSpace(p.Name), p.Rule)
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}

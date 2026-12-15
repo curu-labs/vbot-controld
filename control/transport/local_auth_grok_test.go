@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/control/vault"
@@ -357,12 +358,11 @@ func TestCursorAuthAndGrokImport_VBOT8(t *testing.T) {
 	}
 
 	// Verify DB stores Vault-encrypted ciphertext, NEVER plaintext tokens!
-	db := cp.DB
-	var dbAccCipher, dbRefCipher string
-	if err := db.QueryRow(`SELECT access_cipher, refresh_cipher FROM cursor_sessions WHERE org_id = ? AND user_id = ?`, alice.OrgID, alice.UserID).Scan(&dbAccCipher, &dbRefCipher); err != nil {
+	var curRec controldb.CursorSessionRecord
+	if err := cp.GDB.Where("org_id = ? AND user_id = ?", alice.OrgID, alice.UserID).First(&curRec).Error; err != nil {
 		t.Fatalf("query cursor_sessions: %v", err)
 	}
-	if dbAccCipher == rawAccess || strings.Contains(dbAccCipher, rawAccess) || dbRefCipher == rawRefresh || strings.Contains(dbRefCipher, rawRefresh) {
+	if curRec.AccessCipher == rawAccess || strings.Contains(curRec.AccessCipher, rawAccess) || curRec.RefreshCipher == rawRefresh || strings.Contains(curRec.RefreshCipher, rawRefresh) {
 		t.Fatalf("cursor_sessions stored plaintext token instead of AES-256-GCM ciphertext!")
 	}
 
@@ -430,14 +430,18 @@ func TestCursorAuthAndGrokImport_VBOT8(t *testing.T) {
 	expiredJWT := makeMockCursorJWT(time.Now().Add(-5 * time.Minute))
 	expCipher, _ := cp.credentialVault().Encrypt(expiredJWT)
 	refCipher, _ := cp.credentialVault().Encrypt(rawRefresh)
-	_, _ = db.Exec(`UPDATE cursor_sessions SET access_cipher = ?, refresh_cipher = ? WHERE org_id = ? AND user_id = ?`, expCipher, refCipher, alice.OrgID, alice.UserID)
+	_ = cp.GDB.Model(&controldb.CursorSessionRecord{}).
+		Where("org_id = ? AND user_id = ?", alice.OrgID, alice.UserID).
+		Updates(map[string]any{"access_cipher": expCipher, "refresh_cipher": refCipher}).Error
 
 	if _, rerr := callRPC(alice, "grok.preview", map[string]any{"link": "https://x.ai/bot/" + shareID}); rerr != nil {
 		t.Fatalf("expected expired JWT to auto-renew seamlessly, got %+v", rerr)
 	}
 
 	// Now force renewal failure -> session cleared and returns `need_cursor_auth: true` prompt
-	_, _ = db.Exec(`UPDATE cursor_sessions SET access_cipher = ?, refresh_cipher = ? WHERE org_id = ? AND user_id = ?`, expCipher, refCipher, alice.OrgID, alice.UserID)
+	_ = cp.GDB.Model(&controldb.CursorSessionRecord{}).
+		Where("org_id = ? AND user_id = ?", alice.OrgID, alice.UserID).
+		Updates(map[string]any{"access_cipher": expCipher, "refresh_cipher": refCipher}).Error
 	mu.Lock()
 	forceRenewFail = true
 	mu.Unlock()

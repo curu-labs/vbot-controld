@@ -27,11 +27,11 @@ func (cp *ControlPlane) ensureBotStore() *bot.SQLStore {
 	}
 	cp.botsMu.Unlock()
 
-	db, pg, ok := cp.sqlDatabase()
+	gdb, ok := cp.gormDatabase()
 	if !ok {
 		return nil
 	}
-	st, err := bot.NewSQLStore(db, pg)
+	st, err := bot.NewSQLStore(gdb)
 	if err != nil {
 		return nil
 	}

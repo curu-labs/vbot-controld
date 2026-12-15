@@ -22,10 +22,10 @@ import (
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/bot"
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
-	"github.com/curu-labs/vbot-controld/control/storage/postgres"
 	redisstore "github.com/curu-labs/vbot-controld/control/storage/redis"
 	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
@@ -138,17 +138,17 @@ func TestReplicaCapacity(t *testing.T) {
 		t.Fatal("requires test PostgreSQL, disposable Redis, Runner and at least 3 users")
 	}
 	ctx := t.Context()
-	admin, err := postgres.OpenDB(dsn)
+	admin, adminRaw, _, err := controldb.OpenDialector(controldb.Config{DSN: dsn})
 	if err != nil {
 		t.Fatal(err)
 	}
 	key := "capacity_" + strings.ReplaceAll(uuid.NewString(), "-", "")
-	if _, err = admin.Exec("CREATE SCHEMA " + key); err != nil {
+	if err = admin.Exec("CREATE SCHEMA " + key).Error; err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		defer admin.Close()
-		if _, err := admin.Exec("DROP SCHEMA " + key + " CASCADE"); err != nil {
+		defer adminRaw.Close()
+		if err := admin.Exec("DROP SCHEMA " + key + " CASCADE").Error; err != nil {
 			t.Error(err)
 		}
 	})
@@ -164,13 +164,13 @@ func TestReplicaCapacity(t *testing.T) {
 	var pods [3]loadReplica
 	for i := range pods {
 		srv := httptest.NewUnstartedServer(nil)
-		db, err := postgres.OpenDB(u.String())
+		gdb, rawDB, _, err := controldb.Open(ctx, controldb.Config{DSN: u.String()})
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { db.Close() })
+		t.Cleanup(func() { _ = rawDB.Close() })
 		bus := redisstore.NewBackendWithOptions(redisstore.Options{Addr: addr, KeyPrefix: key})
-		st, err := agent.NewStore(db, true, bus)
+		st, err := agent.NewStore(gdb, bus)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -237,15 +237,18 @@ func TestReplicaCapacity(t *testing.T) {
 		}
 		return c.read("capacity_probe")
 	})
-	db := pods[0].cp.DB
+	gdb := pods[0].cp.GDB
 	var peakPending, peakLoops int
 	sample := func() {
-		var pending, loops int
-		if err := db.QueryRow(`SELECT (SELECT COUNT(*) FROM agent_inbox WHERE status IN ('pending','processing')), (SELECT COUNT(*) FROM agent_sessions WHERE loop_owner<>'')`).Scan(&pending, &loops); err != nil {
+		var pending, loops int64
+		if err := gdb.Model(&controldb.AgentInboxRecord{}).Where("status IN ?", []string{"pending", "processing"}).Count(&pending).Error; err != nil {
 			t.Error(err)
 		}
-		peakPending = max(peakPending, pending)
-		peakLoops = max(peakLoops, loops)
+		if err := gdb.Model(&controldb.AgentSessionRecord{}).Where("loop_owner <> ''").Count(&loops).Error; err != nil {
+			t.Error(err)
+		}
+		peakPending = max(peakPending, int(pending))
+		peakLoops = max(peakLoops, int(loops))
 	}
 	stop := make(chan struct{})
 	exited := make(chan struct{})
@@ -273,16 +276,21 @@ func TestReplicaCapacity(t *testing.T) {
 		})
 	}()
 	waitFor(t, "loop leases released", func() bool {
-		var n int
-		return db.QueryRow("SELECT count(*) FROM agent_sessions WHERE loop_owner<>''").Scan(&n) == nil && n == 0
+		var n int64
+		return gdb.Model(&controldb.AgentSessionRecord{}).Where("loop_owner <> ''").Count(&n).Error == nil && n == 0
 	})
-	var reports, unique, backlog int
-	if err := db.QueryRow(`SELECT COUNT(*),COUNT(DISTINCT session_id) FROM agent_messages WHERE direction='out'`).Scan(&reports, &unique); err != nil {
+	var outCounts struct {
+		Reports int64
+		Unique  int64
+	}
+	if err := gdb.Raw(`SELECT COUNT(*) AS reports, COUNT(DISTINCT session_id) AS unique FROM agent_messages WHERE direction = 'out'`).Scan(&outCounts).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := db.QueryRow(`SELECT COUNT(*) FROM agent_inbox WHERE status IN ('pending','processing')`).Scan(&backlog); err != nil {
+	var backlog int64
+	if err := gdb.Model(&controldb.AgentInboxRecord{}).Where("status IN ?", []string{"pending", "processing"}).Count(&backlog).Error; err != nil {
 		t.Fatal(err)
 	}
+	reports, unique := int(outCounts.Reports), int(outCounts.Unique)
 	t.Logf("peak_pending_or_processing=%d peak_leases=%d backlog=%d reports=%d duplicates=%d model_calls=%d", peakPending, peakLoops, backlog, reports, reports-unique, model.calls.Load())
 	if unique != active || reports != active || backlog != 0 || model.calls.Load() != int64(active*2) {
 		t.Fatal("active work did not converge")
@@ -314,8 +322,8 @@ func TestReplicaCapacity(t *testing.T) {
 	lag := time.Since(start)
 	t.Logf("abandoned inbox recovery=%v residual_lease=%v tick=%v", lag, lease, interval)
 	waitFor(t, "recovered loop release", func() bool {
-		var n int
-		return db.QueryRow("SELECT count(*) FROM agent_sessions WHERE loop_owner<>''").Scan(&n) == nil && n == 0
+		var n int64
+		return gdb.Model(&controldb.AgentSessionRecord{}).Where("loop_owner <> ''").Count(&n).Error == nil && n == 0
 	})
 	if lag < lease || len(sentToUser(t, pods[1].cp, c.sid)) != 1 {
 		t.Fatal("premature or duplicate recovery")

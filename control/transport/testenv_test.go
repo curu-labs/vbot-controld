@@ -3,7 +3,6 @@ package transport
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -16,12 +15,12 @@ import (
 	"time"
 
 	"github.com/curu-labs/vbot-controld/control/agent"
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/gorilla/websocket"
-	_ "modernc.org/sqlite"
 )
 
 // Shared test environment for the server package.
@@ -31,13 +30,15 @@ var testDBSeq atomic.Int64
 // newTestRuntime builds an agent runtime on a private in-memory SQLite database.
 func newTestRuntime(t *testing.T, runners agent.RunnerClient) *agent.Runtime {
 	t.Helper()
-	db, err := sql.Open("sqlite", fmt.Sprintf("file:srvtest%d?mode=memory&cache=shared", testDBSeq.Add(1)))
+	gdb, rawDB, _, err := controldb.Open(context.Background(), controldb.Config{
+		DSN:          fmt.Sprintf("file:srvtest%d?mode=memory&cache=shared", testDBSeq.Add(1)),
+		MaxOpenConns: 1,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	db.SetMaxOpenConns(1)
-	t.Cleanup(func() { _ = db.Close() })
-	st, err := agent.NewStore(db, false, nil)
+	t.Cleanup(func() { _ = rawDB.Close() })
+	st, err := agent.NewStore(gdb, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -28,11 +28,11 @@ func (cp *ControlPlane) ensureFeishuBridge() *channel.FeishuBridge {
 		return f
 	}
 	cp.subsysMu.Unlock()
-	db, pg, ok := cp.sqlDatabase()
+	gdb, ok := cp.gormDatabase()
 	if !ok {
 		return nil
 	}
-	fb, err := channel.NewFeishuBridge(db, pg, cp.credentialVault(), cp.FeishuHTTPClient)
+	fb, err := channel.NewFeishuBridge(gdb, cp.credentialVault(), cp.FeishuHTTPClient)
 	if err != nil {
 		return nil
 	}

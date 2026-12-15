@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -20,13 +19,12 @@ import (
 
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/agent/websearch"
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/identity/sso"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/storage/cluster"
-	sessionpg "github.com/curu-labs/vbot-controld/control/storage/postgres"
 	clusterredis "github.com/curu-labs/vbot-controld/control/storage/redis"
-	sessionsqlite "github.com/curu-labs/vbot-controld/control/storage/sqlite"
 	"github.com/curu-labs/vbot-controld/control/transport"
 	"github.com/curu-labs/vbot-controld/control/vault"
 	providerclient "github.com/curu-labs/vbot-controld/sandbox-provider/api/http/client"
@@ -265,21 +263,17 @@ func main() {
 		dir = cluster.NewMemoryRunnerDirectory()
 	}
 
-	var rawDB *sql.DB
-	var isPostgres bool
-	var err error
-	if *pgDSN != "" {
-		rawDB, err = sessionpg.OpenDB(*pgDSN)
-		isPostgres = true
-	} else {
-		rawDB, err = sessionsqlite.OpenDB(*dbPath)
+	dsn := strings.TrimSpace(*pgDSN)
+	if dsn == "" {
+		dsn = *dbPath
 	}
+	gdb, rawDB, _, err := controldb.Open(appCtx, controldb.Config{DSN: dsn})
 	if err != nil {
 		log.Fatalf("open database: %v", err)
 	}
 	defer rawDB.Close()
 
-	store, err := agent.NewStore(rawDB, isPostgres, hotBus)
+	store, err := agent.NewStore(gdb, hotBus)
 	if err != nil {
 		log.Fatalf("init agent store: %v", err)
 	}
@@ -390,7 +384,7 @@ func main() {
 			StateSecret:        *oidcStateSecret,
 			SessionTTL:         *accessTokenTTL,
 		}, authn)
-		oidcProv.AttachSQLStore(rawDB, isPostgres)
+		oidcProv.AttachStore(gdb)
 	}
 
 	hub := runner.NewClusterHub(*runnerToken, runner.HubOptions{
@@ -433,7 +427,7 @@ func main() {
 			IdleTTL:             *sandboxIdleTTL,
 			WaitForRunnerOnline: true,
 		})
-		if metaSt, merr := providerdb.NewSQLMetadataStore(rawDB, isPostgres); merr == nil {
+		if metaSt, merr := providerdb.NewFromGORM(appCtx, gdb); merr == nil {
 			sandboxMgr.AttachMetadataStore(metaSt)
 		}
 		sandboxMgr.StartReaper(appCtx, time.Minute)

@@ -17,10 +17,10 @@ import (
 
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/api"
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
-	"github.com/curu-labs/vbot-controld/control/storage/sqlite"
 	"github.com/curu-labs/vbot-controld/control/transport"
 	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
 	"github.com/curu-labs/vbot-controld/tenant"
@@ -48,36 +48,36 @@ func TestOfflineDelegation(t *testing.T) {
 			desk, cloud, state := t.TempDir(), t.TempDir(), t.TempDir()
 			dbFile := filepath.Join(state, "office.db")
 			if upgrade {
-				legacy, err := os.ReadFile("../control/storage/migrations/testdata/legacy.sql")
+				legacy, err := os.ReadFile("../control/db/dbtest/testdata/legacy.sql")
 				if err != nil {
 					t.Fatal(err)
 				}
-				db, err := sqlite.OpenDB(dbFile)
+				gdb, rawDB, _, err := controldb.OpenDialector(controldb.Config{DSN: dbFile})
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err = db.Exec(string(legacy)); err != nil {
+				if _, err = rawDB.Exec(string(legacy)); err != nil {
 					t.Fatal(err)
 				}
 				// The upgraded owner already has an employee and history.
 				for _, table := range []string{"bots", "sessions", "turn_checkpoints", "session_waits"} {
-					if _, err = db.Exec("UPDATE "+table+" SET org_id=?,user_id=? WHERE session_id='s'", user.OrgID, user.UserID); err != nil {
+					if err = gdb.Exec("UPDATE "+table+" SET org_id=?,user_id=? WHERE session_id='s'", user.OrgID, user.UserID).Error; err != nil {
 						t.Fatal(err)
 					}
 				}
-				if _, err = db.Exec("UPDATE sessions SET runner_id=? WHERE session_id='s'", machine); err != nil {
+				if err = gdb.Exec("UPDATE sessions SET runner_id=? WHERE session_id='s'", machine).Error; err != nil {
 					t.Fatal(err)
 				}
-				if err = db.Close(); err != nil {
+				if err = rawDB.Close(); err != nil {
 					t.Fatal(err)
 				}
 			}
 			start := func(provider llm.Provider) (*httptest.Server, *agent.Runtime, *runner.Hub, func()) {
-				db, err := sqlite.OpenDB(dbFile)
+				gdb, rawDB, _, err := controldb.Open(t.Context(), controldb.Config{DSN: dbFile})
 				if err != nil {
 					t.Fatal(err)
 				}
-				store, err := agent.NewStore(db, false, nil)
+				store, err := agent.NewStore(gdb, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -85,7 +85,7 @@ func TestOfflineDelegation(t *testing.T) {
 				rt := agent.New(store, nil, hub, agent.Config{MaxFailures: 1, ForegroundWait: 250 * time.Millisecond})
 				cp := transport.NewAuthenticatedControlPlane(rt, hub, provider, e2eAuthn)
 				srv := httptest.NewServer(cp.Handler())
-				stop := func() { srv.Close(); db.Close() }
+				stop := func() { srv.Close(); _ = rawDB.Close() }
 				return srv, rt, hub, stop
 			}
 			token := e2eToken(t)

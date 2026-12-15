@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 )
@@ -72,14 +73,16 @@ func newComputerHarness(t *testing.T, steps ...llm.ScriptedStep) (*harness, *fak
 // lastInbox is the text and taint of the newest action result in the inbox.
 func (h *harness) lastActionResult() (string, bool) {
 	h.t.Helper()
-	var text string
-	var taint int
-	err := h.rt.store.db.QueryRow(`SELECT text, taint FROM agent_inbox WHERE session_id = ? AND kind = ? ORDER BY created_at_ms DESC LIMIT 1`,
-		h.sess.SessionID, KindActionResult).Scan(&text, &taint)
+	var rec controldb.AgentInboxRecord
+	err := h.rt.store.gdb.
+		Where("session_id = ? AND kind = ?", h.sess.SessionID, KindActionResult).
+		Order("created_at_ms DESC").
+		Limit(1).
+		Take(&rec).Error
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	return text, taint != 0
+	return rec.Text, rec.Taint != 0
 }
 
 func (h *harness) askedWrite() Action {

@@ -131,9 +131,9 @@ func TestAccountModelIgnoresLegacySessionAndBotOverrides(t *testing.T) {
 	if resp := callRPC(t, handler, aliceTok, "bot.update", map[string]any{"bot_id": primary.BotID, "model": "claude-opus-5.5"}); resp.Error == nil || resp.Error.Code != api.CodeInvalidParams {
 		t.Fatalf("bot model override accepted: %+v", resp)
 	}
-	db, _ := cp.Agent.Store().DB()
+	gdb := cp.Agent.Store().GORM()
 	for _, table := range []string{"bots", "agent_sessions"} {
-		if _, err := db.Exec("UPDATE "+table+" SET model='old-gateway-only' WHERE session_id=?", primary.SessionID); err != nil {
+		if err := gdb.Table(table).Where("session_id = ?", primary.SessionID).Update("model", "old-gateway-only").Error; err != nil {
 			t.Fatal(err)
 		}
 	}

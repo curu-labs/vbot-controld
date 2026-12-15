@@ -2,7 +2,6 @@ package transport
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -16,29 +15,33 @@ import (
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/bot"
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/identity/sso"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	providermodel "github.com/curu-labs/vbot-controld/sandbox-provider/model"
 	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
 	"github.com/curu-labs/vbot-controld/tenant"
+	"gorm.io/gorm"
 )
 
 // cpTestSharedDB opens a file-backed SQLite database shared by several pods.
-func cpTestSharedDB(t *testing.T, name string) *sql.DB {
+func cpTestSharedDB(t *testing.T, name string) *gorm.DB {
 	t.Helper()
-	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), name))
+	gdb, rawDB, _, err := controldb.Open(context.Background(), controldb.Config{
+		DSN:          filepath.Join(t.TempDir(), name),
+		MaxOpenConns: 1,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	db.SetMaxOpenConns(1)
-	t.Cleanup(func() { _ = db.Close() })
-	return db
+	t.Cleanup(func() { _ = rawDB.Close() })
+	return gdb
 }
 
 // cpTestPodCP builds one pod's control plane on the shared database.
-func cpTestPodCP(t *testing.T, db *sql.DB, hub *runner.Hub, authn *tenant.Authenticator) *ControlPlane {
+func cpTestPodCP(t *testing.T, gdb *gorm.DB, hub *runner.Hub, authn *tenant.Authenticator) *ControlPlane {
 	t.Helper()
-	st, err := agent.NewStore(db, false, nil)
+	st, err := agent.NewStore(gdb, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -10,7 +10,6 @@ package bot
 import (
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -21,8 +20,11 @@ import (
 	"strings"
 	"time"
 
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const (
@@ -69,6 +71,24 @@ type SaveSkillInput struct {
 	Text        string `json:"text,omitempty"` // optional full SKILL.md (`---` YAML frontmatter + body)
 	Enabled     *bool  `json:"enabled,omitempty"`
 	Source      string `json:"source,omitempty"`
+}
+
+func fromDBSkill(r controldb.BotSkillRecord) Skill {
+	return Skill{
+		SkillID:     r.SkillID,
+		Scope:       r.Scope,
+		OrgID:       r.OrgID,
+		UserID:      r.UserID,
+		Name:        r.Name,
+		Description: r.Description,
+		Body:        r.Body,
+		SHA256:      r.SHA256,
+		CanUndo:     r.Scope == SkillScopeUser && r.PrevBody != "",
+		Enabled:     r.Enabled != 0,
+		Source:      r.Source,
+		CreatedAtMs: r.CreatedAtMs,
+		UpdatedAtMs: r.UpdatedAtMs,
+	}
 }
 
 func ValidateSkill(name, desc, body string) (string, string, string, error) {
@@ -169,22 +189,29 @@ func (s *SQLStore) SyncPublicSkillsFromDir(ctx context.Context, dir string) (int
 		src := "hub:" + strings.TrimSuffix(ent.Name(), ".md")
 		id := "sk_pub_" + name
 
-		var curID, curSource, curSHA string
-		qerr := s.db.QueryRowContext(
-			ctx,
-			s.rebind(`SELECT skill_id, source, sha256 FROM bot_skills WHERE scope = 'public' AND name = ?`),
-			name,
-		).Scan(&curID, &curSource, &curSHA)
+		var cur controldb.BotSkillRecord
+		qerr := s.gdb.WithContext(ctx).
+			Select("skill_id, source, sha256").
+			Where("scope = ? AND name = ?", SkillScopePublic, name).
+			First(&cur).Error
 
 		switch {
-		case errors.Is(qerr, sql.ErrNoRows):
-			_, ierr := s.db.ExecContext(
-				ctx,
-				s.rebind(`INSERT INTO bot_skills (skill_id, scope, org_id, user_id, name, description, body, sha256, enabled, source, created_at_ms, updated_at_ms)
-					VALUES (?, 'public', '', '', ?, ?, ?, ?, 1, ?, ?, ?)`),
-				id, name, desc, body, sum, src, nowMs, nowMs,
-			)
-			if ierr != nil {
+		case errors.Is(qerr, gorm.ErrRecordNotFound):
+			rec := controldb.BotSkillRecord{
+				SkillID:     id,
+				Scope:       SkillScopePublic,
+				OrgID:       "",
+				UserID:      "",
+				Name:        name,
+				Description: desc,
+				Body:        body,
+				SHA256:      sum,
+				Enabled:     1,
+				Source:      src,
+				CreatedAtMs: nowMs,
+				UpdatedAtMs: nowMs,
+			}
+			if ierr := s.gdb.WithContext(ctx).Create(&rec).Error; ierr != nil {
 				return synced, ierr
 			}
 			synced++
@@ -192,17 +219,21 @@ func (s *SQLStore) SyncPublicSkillsFromDir(ctx context.Context, dir string) (int
 		case qerr != nil:
 			return synced, qerr
 
-		case !isHubOrSeedSource(curSource):
+		case !isHubOrSeedSource(cur.Source):
 			// Admin edited (`source = 'admin'`) — preserve online customizations.
 			continue
 
-		case curSHA != sum || curSource != src:
-			_, uerr := s.db.ExecContext(
-				ctx,
-				s.rebind(`UPDATE bot_skills SET description = ?, body = ?, sha256 = ?, source = ?, updated_at_ms = ?
-					WHERE skill_id = ?`),
-				desc, body, sum, src, nowMs, curID,
-			)
+		case cur.SHA256 != sum || cur.Source != src:
+			uerr := s.gdb.WithContext(ctx).
+				Model(&controldb.BotSkillRecord{}).
+				Where("skill_id = ?", cur.SkillID).
+				Updates(map[string]any{
+					"description":   desc,
+					"body":          body,
+					"sha256":        sum,
+					"source":        src,
+					"updated_at_ms": nowMs,
+				}).Error
 			if uerr != nil {
 				return synced, uerr
 			}
@@ -221,30 +252,27 @@ func (s *SQLStore) RemoveHubPublicSkills(ctx context.Context, names []string) (i
 		if name == "" {
 			continue
 		}
-		var skillID, src string
-		err := s.db.QueryRowContext(
-			ctx,
-			s.rebind(`SELECT skill_id, source FROM bot_skills WHERE scope = 'public' AND name = ?`),
-			name,
-		).Scan(&skillID, &src)
-		if errors.Is(err, sql.ErrNoRows) {
+		var cur controldb.BotSkillRecord
+		err := s.gdb.WithContext(ctx).
+			Select("skill_id, source").
+			Where("scope = ? AND name = ?", SkillScopePublic, name).
+			First(&cur).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
 			continue
 		}
 		if err != nil {
 			return removed, err
 		}
-		if !isHubOrSeedSource(src) {
+		if !isHubOrSeedSource(cur.Source) {
 			continue
 		}
-		res, derr := s.db.ExecContext(
-			ctx,
-			s.rebind(`DELETE FROM bot_skills WHERE skill_id = ? AND source = ?`),
-			skillID, src,
-		)
-		if derr != nil {
-			return removed, derr
+		res := s.gdb.WithContext(ctx).
+			Where("skill_id = ? AND source = ?", cur.SkillID, cur.Source).
+			Delete(&controldb.BotSkillRecord{})
+		if res.Error != nil {
+			return removed, res.Error
 		}
-		if n, _ := res.RowsAffected(); n > 0 {
+		if res.RowsAffected > 0 {
 			removed++
 		}
 	}
@@ -254,111 +282,75 @@ func (s *SQLStore) RemoveHubPublicSkills(ctx context.Context, names []string) (i
 func (s *SQLStore) ListVisibleSkills(ctx context.Context, caller tenant.Principal, botID string, includeBody bool) ([]Skill, error) {
 	used := map[string]bool{}
 	if strings.TrimSpace(botID) != "" {
-		uRows, err := s.db.QueryContext(ctx, s.rebind(`SELECT skill_id FROM bot_skill_uses WHERE bot_id = ?`), botID)
-		if err == nil {
-			for uRows.Next() {
-				var sid string
-				if uRows.Scan(&sid) == nil {
-					used[sid] = true
-				}
+		var uses []controldb.BotSkillUseRecord
+		if err := s.gdb.WithContext(ctx).
+			Select("skill_id").
+			Where("bot_id = ?", botID).
+			Find(&uses).Error; err == nil {
+			for _, u := range uses {
+				used[u.SkillID] = true
 			}
-			uRows.Close()
 		}
 	}
 
-	rows, err := s.db.QueryContext(
-		ctx,
-		s.rebind(`SELECT skill_id, scope, org_id, user_id, name, description, body, sha256, prev_body, enabled, source, created_at_ms, updated_at_ms
-			FROM bot_skills
-			WHERE (scope = 'public' AND enabled = 1)
-			   OR (scope = 'user' AND org_id = ? AND user_id = ?)
-			ORDER BY CASE WHEN scope = 'user' THEN 0 ELSE 1 END, name ASC`),
-		caller.OrgID, caller.UserID,
-	)
+	var rows []controldb.BotSkillRecord
+	err := s.gdb.WithContext(ctx).
+		Where("(scope = ? AND enabled = 1) OR (scope = ? AND org_id = ? AND user_id = ?)",
+			SkillScopePublic, SkillScopeUser, caller.OrgID, caller.UserID).
+		Order("CASE WHEN scope = 'user' THEN 0 ELSE 1 END, name ASC").
+		Find(&rows).Error
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 
-	out := []Skill{}
-	for rows.Next() {
-		var sk Skill
-		var prevBody string
-		var enInt int
-		if err := rows.Scan(
-			&sk.SkillID, &sk.Scope, &sk.OrgID, &sk.UserID,
-			&sk.Name, &sk.Description, &sk.Body, &sk.SHA256,
-			&prevBody, &enInt, &sk.Source, &sk.CreatedAtMs, &sk.UpdatedAtMs,
-		); err != nil {
-			return nil, err
-		}
-		sk.Enabled = enInt != 0
-		sk.CanUndo = sk.Scope == SkillScopeUser && prevBody != ""
+	out := make([]Skill, 0, len(rows))
+	for _, r := range rows {
+		sk := fromDBSkill(r)
 		sk.UsedByBot = used[sk.SkillID]
 		if !includeBody {
 			sk.Body = ""
 		}
 		out = append(out, sk)
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func (s *SQLStore) GetVisibleSkillByName(ctx context.Context, caller tenant.Principal, name string) (Skill, error) {
 	clean := strings.TrimSpace(name)
-	var sk Skill
-	var prevBody string
-	var enInt int
+	var rec controldb.BotSkillRecord
 	// User skill takes precedence if enabled, otherwise public skill
-	err := s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT skill_id, scope, org_id, user_id, name, description, body, sha256, prev_body, enabled, source, created_at_ms, updated_at_ms
-			FROM bot_skills
-			WHERE enabled = 1 AND name = ?
-			  AND ((scope = 'user' AND org_id = ? AND user_id = ?) OR scope = 'public')
-			ORDER BY CASE WHEN scope = 'user' THEN 0 ELSE 1 END
-			LIMIT 1`),
-		clean, caller.OrgID, caller.UserID,
-	).Scan(
-		&sk.SkillID, &sk.Scope, &sk.OrgID, &sk.UserID,
-		&sk.Name, &sk.Description, &sk.Body, &sk.SHA256,
-		&prevBody, &enInt, &sk.Source, &sk.CreatedAtMs, &sk.UpdatedAtMs,
-	)
-	if errors.Is(err, sql.ErrNoRows) {
-		return Skill{}, ErrSkillNotFound
-	}
-	sk.Enabled = enInt != 0
-	sk.CanUndo = sk.Scope == SkillScopeUser && prevBody != ""
-	return sk, err
-}
-
-func (s *SQLStore) GetSkillByID(ctx context.Context, caller tenant.Principal, skillID string, allowAdminPublic bool) (Skill, error) {
-	var sk Skill
-	var prevBody string
-	var enInt int
-	err := s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT skill_id, scope, org_id, user_id, name, description, body, sha256, prev_body, enabled, source, created_at_ms, updated_at_ms
-			FROM bot_skills WHERE skill_id = ?`),
-		strings.TrimSpace(skillID),
-	).Scan(
-		&sk.SkillID, &sk.Scope, &sk.OrgID, &sk.UserID,
-		&sk.Name, &sk.Description, &sk.Body, &sk.SHA256,
-		&prevBody, &enInt, &sk.Source, &sk.CreatedAtMs, &sk.UpdatedAtMs,
-	)
-	if errors.Is(err, sql.ErrNoRows) {
+	err := s.gdb.WithContext(ctx).
+		Where("enabled = 1 AND name = ? AND ((scope = ? AND org_id = ? AND user_id = ?) OR scope = ?)",
+			clean, SkillScopeUser, caller.OrgID, caller.UserID, SkillScopePublic).
+		Order("CASE WHEN scope = 'user' THEN 0 ELSE 1 END").
+		First(&rec).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return Skill{}, ErrSkillNotFound
 	}
 	if err != nil {
 		return Skill{}, err
 	}
+	return fromDBSkill(rec), nil
+}
+
+func (s *SQLStore) GetSkillByID(ctx context.Context, caller tenant.Principal, skillID string, allowAdminPublic bool) (Skill, error) {
+	var rec controldb.BotSkillRecord
+	err := s.gdb.WithContext(ctx).
+		Where("skill_id = ?", strings.TrimSpace(skillID)).
+		First(&rec).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return Skill{}, ErrSkillNotFound
+	}
+	if err != nil {
+		return Skill{}, err
+	}
+	sk := fromDBSkill(rec)
 	if sk.Scope == SkillScopeUser && (sk.OrgID != caller.OrgID || sk.UserID != caller.UserID) {
 		return Skill{}, ErrSkillNotFound
 	}
-	if sk.Scope == SkillScopePublic && !sk.Enabled && !allowAdminPublic && enInt == 0 {
+	if sk.Scope == SkillScopePublic && !sk.Enabled && !allowAdminPublic {
 		return Skill{}, ErrSkillNotFound
 	}
-	sk.Enabled = enInt != 0
-	sk.CanUndo = sk.Scope == SkillScopeUser && prevBody != ""
 	return sk, nil
 }
 
@@ -366,12 +358,17 @@ func (s *SQLStore) RecordSkillUse(ctx context.Context, botID, skillID string) {
 	if strings.TrimSpace(botID) == "" || strings.TrimSpace(skillID) == "" {
 		return
 	}
-	_, _ = s.db.ExecContext(
-		ctx,
-		s.rebind(`INSERT INTO bot_skill_uses (bot_id, skill_id, updated_at_ms) VALUES (?, ?, ?)
-			ON CONFLICT (bot_id, skill_id) DO UPDATE SET updated_at_ms = EXCLUDED.updated_at_ms`),
-		botID, skillID, time.Now().UnixMilli(),
-	)
+	rec := controldb.BotSkillUseRecord{
+		BotID:       botID,
+		SkillID:     skillID,
+		UpdatedAtMs: time.Now().UnixMilli(),
+	}
+	_ = s.gdb.WithContext(ctx).
+		Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "bot_id"}, {Name: "skill_id"}},
+			DoUpdates: clause.AssignmentColumns([]string{"updated_at_ms"}),
+		}).
+		Create(&rec).Error
 }
 
 func (s *SQLStore) SaveUserSkill(ctx context.Context, caller tenant.Principal, in SaveSkillInput) (Skill, error) {
@@ -380,13 +377,13 @@ func (s *SQLStore) SaveUserSkill(ctx context.Context, caller tenant.Principal, i
 		return Skill{}, err
 	}
 	// Do not allow user skill to shadow a read-only public skill name (`bot-lite` parity)
-	var pubExists int
-	_ = s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT 1 FROM bot_skills WHERE scope = 'public' AND name = ? LIMIT 1`),
-		name,
-	).Scan(&pubExists)
-	if pubExists == 1 {
+	var pubCount int64
+	_ = s.gdb.WithContext(ctx).
+		Model(&controldb.BotSkillRecord{}).
+		Where("scope = ? AND name = ?", SkillScopePublic, name).
+		Limit(1).
+		Count(&pubCount).Error
+	if pubCount > 0 {
 		return Skill{}, fmt.Errorf("%w: 公共技能「%s」只读，请换一个名称保存自建技能", ErrSkillConflict, name)
 	}
 
@@ -401,65 +398,89 @@ func (s *SQLStore) SaveUserSkill(ctx context.Context, caller tenant.Principal, i
 		src = "user"
 	}
 
-	var curID, curName, curDesc, curBody string
-	lookupErr := s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT skill_id, name, description, body FROM bot_skills WHERE scope = 'user' AND org_id = ? AND user_id = ? AND (skill_id = ? OR name = ?) LIMIT 1`),
-		caller.OrgID, caller.UserID, strings.TrimSpace(in.SkillID), name,
-	).Scan(&curID, &curName, &curDesc, &curBody)
+	var cur controldb.BotSkillRecord
+	lookupErr := s.gdb.WithContext(ctx).
+		Select("skill_id, name, description, body").
+		Where("scope = ? AND org_id = ? AND user_id = ? AND (skill_id = ? OR name = ?)",
+			SkillScopeUser, caller.OrgID, caller.UserID, strings.TrimSpace(in.SkillID), name).
+		First(&cur).Error
 
-	if lookupErr == nil && curID != "" {
-		_, err = s.db.ExecContext(
-			ctx,
-			s.rebind(`UPDATE bot_skills SET name = ?, description = ?, body = ?, sha256 = ?, prev_name = ?, prev_description = ?, prev_body = ?, enabled = ?, source = ?, updated_at_ms = ?
-				WHERE skill_id = ? AND org_id = ? AND user_id = ?`),
-			name, desc, body, sum, curName, curDesc, curBody, enInt, src, nowMs, curID, caller.OrgID, caller.UserID,
-		)
+	if lookupErr == nil && cur.SkillID != "" {
+		err = s.gdb.WithContext(ctx).
+			Model(&controldb.BotSkillRecord{}).
+			Where("skill_id = ? AND org_id = ? AND user_id = ?", cur.SkillID, caller.OrgID, caller.UserID).
+			Updates(map[string]any{
+				"name":             name,
+				"description":      desc,
+				"body":             body,
+				"sha256":           sum,
+				"prev_name":        cur.Name,
+				"prev_description": cur.Description,
+				"prev_body":        cur.Body,
+				"enabled":          enInt,
+				"source":           src,
+				"updated_at_ms":    nowMs,
+			}).Error
 		if err != nil {
 			return Skill{}, err
 		}
-		return s.GetSkillByID(ctx, caller, curID, false)
+		return s.GetSkillByID(ctx, caller, cur.SkillID, false)
 	}
 
 	newID := "sk_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
-	_, err = s.db.ExecContext(
-		ctx,
-		s.rebind(`INSERT INTO bot_skills (skill_id, scope, org_id, user_id, name, description, body, sha256, enabled, source, created_at_ms, updated_at_ms)
-			VALUES (?, 'user', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
-		newID, caller.OrgID, caller.UserID, name, desc, body, sum, enInt, src, nowMs, nowMs,
-	)
-	if err != nil {
+	rec := controldb.BotSkillRecord{
+		SkillID:     newID,
+		Scope:       SkillScopeUser,
+		OrgID:       caller.OrgID,
+		UserID:      caller.UserID,
+		Name:        name,
+		Description: desc,
+		Body:        body,
+		SHA256:      sum,
+		Enabled:     enInt,
+		Source:      src,
+		CreatedAtMs: nowMs,
+		UpdatedAtMs: nowMs,
+	}
+	if err := s.gdb.WithContext(ctx).Select("*").Create(&rec).Error; err != nil {
 		return Skill{}, err
 	}
 	return s.GetSkillByID(ctx, caller, newID, false)
 }
 
 func (s *SQLStore) UndoUserSkill(ctx context.Context, caller tenant.Principal, skillID, expectSHA256 string) (Skill, error) {
-	var curSHA, prevName, prevDesc, prevBody string
-	err := s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT sha256, prev_name, prev_description, prev_body FROM bot_skills WHERE skill_id = ? AND scope = 'user' AND org_id = ? AND user_id = ?`),
-		strings.TrimSpace(skillID), caller.OrgID, caller.UserID,
-	).Scan(&curSHA, &prevName, &prevDesc, &prevBody)
-	if errors.Is(err, sql.ErrNoRows) {
+	var cur controldb.BotSkillRecord
+	err := s.gdb.WithContext(ctx).
+		Select("sha256, prev_name, prev_description, prev_body").
+		Where("skill_id = ? AND scope = ? AND org_id = ? AND user_id = ?",
+			strings.TrimSpace(skillID), SkillScopeUser, caller.OrgID, caller.UserID).
+		First(&cur).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return Skill{}, ErrSkillNotFound
 	}
 	if err != nil {
 		return Skill{}, err
 	}
-	if expectSHA256 != "" && expectSHA256 != curSHA {
+	if expectSHA256 != "" && expectSHA256 != cur.SHA256 {
 		return Skill{}, fmt.Errorf("%w: 技能已被再次修改，无法撤销旧版本", ErrSkillConflict)
 	}
-	if strings.TrimSpace(prevBody) == "" {
+	if strings.TrimSpace(cur.PrevBody) == "" {
 		return Skill{}, fmt.Errorf("%w: 没有可撤销的上一版本", ErrSkillConflict)
 	}
-	sum := SkillSHA256(prevName, prevDesc, prevBody)
-	_, err = s.db.ExecContext(
-		ctx,
-		s.rebind(`UPDATE bot_skills SET name = ?, description = ?, body = ?, sha256 = ?, prev_name = '', prev_description = '', prev_body = '', updated_at_ms = ?
-			WHERE skill_id = ? AND org_id = ? AND user_id = ?`),
-		prevName, prevDesc, prevBody, sum, time.Now().UnixMilli(), strings.TrimSpace(skillID), caller.OrgID, caller.UserID,
-	)
+	sum := SkillSHA256(cur.PrevName, cur.PrevDescription, cur.PrevBody)
+	err = s.gdb.WithContext(ctx).
+		Model(&controldb.BotSkillRecord{}).
+		Where("skill_id = ? AND org_id = ? AND user_id = ?", strings.TrimSpace(skillID), caller.OrgID, caller.UserID).
+		Updates(map[string]any{
+			"name":             cur.PrevName,
+			"description":      cur.PrevDescription,
+			"body":             cur.PrevBody,
+			"sha256":           sum,
+			"prev_name":        "",
+			"prev_description": "",
+			"prev_body":        "",
+			"updated_at_ms":    time.Now().UnixMilli(),
+		}).Error
 	if err != nil {
 		return Skill{}, err
 	}
@@ -468,15 +489,14 @@ func (s *SQLStore) UndoUserSkill(ctx context.Context, caller tenant.Principal, s
 
 func (s *SQLStore) DeleteUserSkill(ctx context.Context, caller tenant.Principal, idOrName string) error {
 	clean := strings.TrimSpace(idOrName)
-	res, err := s.db.ExecContext(
-		ctx,
-		s.rebind(`DELETE FROM bot_skills WHERE scope = 'user' AND org_id = ? AND user_id = ? AND (skill_id = ? OR name = ?)`),
-		caller.OrgID, caller.UserID, clean, clean,
-	)
-	if err != nil {
-		return err
+	res := s.gdb.WithContext(ctx).
+		Where("scope = ? AND org_id = ? AND user_id = ? AND (skill_id = ? OR name = ?)",
+			SkillScopeUser, caller.OrgID, caller.UserID, clean, clean).
+		Delete(&controldb.BotSkillRecord{})
+	if res.Error != nil {
+		return res.Error
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	if res.RowsAffected == 0 {
 		return ErrSkillNotFound
 	}
 	return nil
@@ -484,27 +504,27 @@ func (s *SQLStore) DeleteUserSkill(ctx context.Context, caller tenant.Principal,
 
 // Admin public skills management (`0004-admin` & `0003-skill`)
 func (s *SQLStore) ListPublicSkillsAdmin(ctx context.Context) ([]Skill, error) {
-	rows, err := s.db.QueryContext(
-		ctx,
-		s.rebind(`SELECT s.skill_id, s.scope, s.name, s.description, s.body, s.sha256, s.enabled, s.source, s.created_at_ms, s.updated_at_ms,
-			COALESCE((SELECT COUNT(*) FROM bot_skill_uses u WHERE u.skill_id = s.skill_id), 0) AS used_by_count
-			FROM bot_skills s WHERE s.scope = 'public' ORDER BY s.name ASC`),
-	)
+	type pubSkillRow struct {
+		controldb.BotSkillRecord
+		UsedByCount int `gorm:"column:used_by_count"`
+	}
+	var rows []pubSkillRow
+	err := s.gdb.WithContext(ctx).
+		Table("bot_skills AS s").
+		Select("s.*, COALESCE((SELECT COUNT(*) FROM bot_skill_uses u WHERE u.skill_id = s.skill_id), 0) AS used_by_count").
+		Where("s.scope = ?", SkillScopePublic).
+		Order("s.name ASC").
+		Scan(&rows).Error
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []Skill{}
-	for rows.Next() {
-		var sk Skill
-		var enInt int
-		if err := rows.Scan(&sk.SkillID, &sk.Scope, &sk.Name, &sk.Description, &sk.Body, &sk.SHA256, &enInt, &sk.Source, &sk.CreatedAtMs, &sk.UpdatedAtMs, &sk.UsedByCount); err != nil {
-			return nil, err
-		}
-		sk.Enabled = enInt != 0
+	out := make([]Skill, 0, len(rows))
+	for _, r := range rows {
+		sk := fromDBSkill(r.BotSkillRecord)
+		sk.UsedByCount = r.UsedByCount
 		out = append(out, sk)
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func (s *SQLStore) SavePublicSkillAdmin(ctx context.Context, in SaveSkillInput) (Skill, error) {
@@ -530,31 +550,44 @@ func (s *SQLStore) SavePublicSkillAdmin(ctx context.Context, in SaveSkillInput) 
 	if id == "" {
 		id = "sk_pub_" + name
 	}
-	_, err = s.db.ExecContext(
-		ctx,
-		s.rebind(`INSERT INTO bot_skills (skill_id, scope, org_id, user_id, name, description, body, sha256, enabled, source, created_at_ms, updated_at_ms)
-			VALUES (?, 'public', '', '', ?, ?, ?, ?, ?, 'admin', ?, ?)
-			ON CONFLICT (scope, org_id, user_id, name) DO UPDATE SET
-				description = EXCLUDED.description,
-				body = EXCLUDED.body,
-				sha256 = EXCLUDED.sha256,
-				enabled = EXCLUDED.enabled,
-				source = 'admin',
-				updated_at_ms = EXCLUDED.updated_at_ms`),
-		id, name, desc, body, sum, enInt, nowMs, nowMs,
-	)
+	rec := controldb.BotSkillRecord{
+		SkillID:     id,
+		Scope:       SkillScopePublic,
+		OrgID:       "",
+		UserID:      "",
+		Name:        name,
+		Description: desc,
+		Body:        body,
+		SHA256:      sum,
+		Enabled:     enInt,
+		Source:      "admin",
+		CreatedAtMs: nowMs,
+		UpdatedAtMs: nowMs,
+	}
+	err = s.gdb.WithContext(ctx).
+		Select("*").
+		Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "scope"}, {Name: "org_id"}, {Name: "user_id"}, {Name: "name"}},
+			DoUpdates: clause.Assignments(map[string]any{
+				"description":   desc,
+				"body":          body,
+				"sha256":        sum,
+				"enabled":       enInt,
+				"source":        "admin",
+				"updated_at_ms": nowMs,
+			}),
+		}).
+		Create(&rec).Error
 	if err != nil {
 		return Skill{}, err
 	}
-	var sk Skill
-	var gotEn int
-	err = s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT skill_id, scope, name, description, body, sha256, enabled, source, created_at_ms, updated_at_ms FROM bot_skills WHERE scope = 'public' AND name = ?`),
-		name,
-	).Scan(&sk.SkillID, &sk.Scope, &sk.Name, &sk.Description, &sk.Body, &sk.SHA256, &gotEn, &sk.Source, &sk.CreatedAtMs, &sk.UpdatedAtMs)
-	sk.Enabled = gotEn != 0
-	return sk, err
+	var stored controldb.BotSkillRecord
+	if err := s.gdb.WithContext(ctx).
+		Where("scope = ? AND name = ?", SkillScopePublic, name).
+		First(&stored).Error; err != nil {
+		return Skill{}, err
+	}
+	return fromDBSkill(stored), nil
 }
 
 func (s *SQLStore) TogglePublicSkillAdmin(ctx context.Context, skillIDOrName string, enabled bool) (Skill, error) {
@@ -566,31 +599,32 @@ func (s *SQLStore) TogglePublicSkillAdmin(ctx context.Context, skillIDOrName str
 	if enabled {
 		enInt = 1
 	}
-	res, err := s.db.ExecContext(
-		ctx,
-		s.rebind(`UPDATE bot_skills SET enabled = ?, updated_at_ms = ? WHERE scope = 'public' AND (skill_id = ? OR name = ?)`),
-		enInt, time.Now().UnixMilli(), clean, clean,
-	)
-	if err != nil {
-		return Skill{}, err
+	res := s.gdb.WithContext(ctx).
+		Model(&controldb.BotSkillRecord{}).
+		Where("scope = ? AND (skill_id = ? OR name = ?)", SkillScopePublic, clean, clean).
+		Updates(map[string]any{
+			"enabled":       enInt,
+			"updated_at_ms": time.Now().UnixMilli(),
+		})
+	if res.Error != nil {
+		return Skill{}, res.Error
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	if res.RowsAffected == 0 {
 		return Skill{}, ErrSkillNotFound
 	}
-	var sk Skill
-	var gotEn int
-	err = s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT skill_id, scope, name, description, body, sha256, enabled, source, created_at_ms, updated_at_ms FROM bot_skills WHERE scope = 'public' AND (skill_id = ? OR name = ?) LIMIT 1`),
-		clean, clean,
-	).Scan(&sk.SkillID, &sk.Scope, &sk.Name, &sk.Description, &sk.Body, &sk.SHA256, &gotEn, &sk.Source, &sk.CreatedAtMs, &sk.UpdatedAtMs)
-	sk.Enabled = gotEn != 0
-	return sk, err
+	var stored controldb.BotSkillRecord
+	if err := s.gdb.WithContext(ctx).
+		Where("scope = ? AND (skill_id = ? OR name = ?)", SkillScopePublic, clean, clean).
+		First(&stored).Error; err != nil {
+		return Skill{}, err
+	}
+	return fromDBSkill(stored), nil
 }
 
 func (s *SQLStore) DeletePublicSkillAdmin(ctx context.Context, skillID string) error {
-	_, err := s.db.ExecContext(ctx, s.rebind(`DELETE FROM bot_skills WHERE scope = 'public' AND (skill_id = ? OR name = ?)`), skillID, skillID)
-	return err
+	return s.gdb.WithContext(ctx).
+		Where("scope = ? AND (skill_id = ? OR name = ?)", SkillScopePublic, skillID, skillID).
+		Delete(&controldb.BotSkillRecord{}).Error
 }
 
 func (s *SQLStore) BuildSkillIndexSection(ctx context.Context, b Bot) string {

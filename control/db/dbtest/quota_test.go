@@ -1,4 +1,4 @@
-package migrations_test
+package dbtest_test
 
 import (
 	"errors"
@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/curu-labs/vbot-controld/control/agent"
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/storage/quota"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
@@ -14,12 +15,15 @@ func TestAccountAdmission(t *testing.T) {
 	for name, pg := range map[string]bool{"SQLite": false, "PostgreSQL": true} {
 		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
-			db := database(t, pg)
-			one, err := agent.NewStore(db, pg, nil)
+			gdb := database(t, pg)
+			if err := controldb.Migrate(ctx, gdb); err != nil {
+				t.Fatal(err)
+			}
+			one, err := agent.NewStore(gdb, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			two, err := agent.NewStore(db, pg, nil)
+			two, err := agent.NewStore(gdb, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -71,7 +75,7 @@ func TestAccountAdmission(t *testing.T) {
 			acquire(newSession("other", "alice"), true)
 			next := newSession("org", "alice")
 			acquire(next, false)
-			if _, err := db.Exec("UPDATE agent_sessions SET lease_until_ms=1 WHERE session_id=$1", owners[0]); err != nil {
+			if err := gdb.Model(&controldb.AgentSessionRecord{}).Where("session_id = ?", owners[0]).Update("lease_until_ms", 1).Error; err != nil {
 				t.Fatal(err)
 			}
 			acquire(next, true)
@@ -89,9 +93,9 @@ func TestAccountAdmission(t *testing.T) {
 			if err := one.ClearResume(ctx, owners[1], "owner"); err != nil {
 				t.Fatal(err)
 			}
-			var resume int64
-			if err := db.QueryRow("SELECT resume_at_ms FROM agent_sessions WHERE session_id=$1", owners[1]).Scan(&resume); err != nil || resume != 0 {
-				t.Fatalf("loop would be woken repeatedly %d: %v", resume, err)
+			var rec controldb.AgentSessionRecord
+			if err := gdb.Select("resume_at_ms").Where("session_id = ?", owners[1]).First(&rec).Error; err != nil || rec.ResumeAtMs != 0 {
+				t.Fatalf("loop would be woken repeatedly %d: %v", rec.ResumeAtMs, err)
 			}
 			limits := quota.Limits{PerOrg: 100, PerUser: 60}
 			now := time.Unix(1800000000, 0)
@@ -99,7 +103,7 @@ func TestAccountAdmission(t *testing.T) {
 			done := make(chan quota.Reservation, 12)
 			for range 12 {
 				go func() {
-					r, cap, err := limits.Reserve(ctx, db, user, now, 5, 5)
+					r, cap, err := limits.Reserve(ctx, gdb, user, now, 5, 5)
 					if err != nil && !errors.Is(err, tenant.ErrQuotaExceeded) {
 						t.Error(err)
 					}
@@ -118,26 +122,26 @@ func TestAccountAdmission(t *testing.T) {
 				t.Fatal("per-user admission", len(reservations))
 			}
 			bob := tenant.Principal{OrgID: user.OrgID, UserID: "bob"}
-			if _, cap, err := limits.Reserve(ctx, db, bob, now, 5, 100); err != nil || cap != 35 {
+			if _, cap, err := limits.Reserve(ctx, gdb, bob, now, 5, 100); err != nil || cap != 35 {
 				t.Fatalf("org output cap %d %v", cap, err)
 			}
-			if _, _, err := limits.Reserve(ctx, db, bob, now, 1, 1); !errors.Is(err, tenant.ErrQuotaExceeded) {
+			if _, _, err := limits.Reserve(ctx, gdb, bob, now, 1, 1); !errors.Is(err, tenant.ErrQuotaExceeded) {
 				t.Fatal("org limit", err)
 			}
 			if err := reservations[0].Settle(ctx, 6); err != nil {
 				t.Fatal(err)
 			}
-			if _, cap, err := limits.Reserve(ctx, db, bob, now, 1, 99); err != nil || cap != 3 {
+			if _, cap, err := limits.Reserve(ctx, gdb, bob, now, 1, 99); err != nil || cap != 3 {
 				t.Fatalf("settled cap %d %v", cap, err)
 			}
 			later := now.Add(time.Minute)
-			if _, _, err := limits.Reserve(ctx, db, user, later, 10, 50); err != nil {
+			if _, _, err := limits.Reserve(ctx, gdb, user, later, 10, 50); err != nil {
 				t.Fatal(err)
 			}
 			if err := reservations[1].Settle(ctx, 0); err != nil {
 				t.Fatal(err)
 			}
-			if _, _, err := limits.Reserve(ctx, db, user, later, 1, 1); !errors.Is(err, tenant.ErrQuotaExceeded) {
+			if _, _, err := limits.Reserve(ctx, gdb, user, later, 1, 1); !errors.Is(err, tenant.ErrQuotaExceeded) {
 				t.Fatal("late refund", err)
 			}
 		})

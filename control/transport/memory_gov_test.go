@@ -401,6 +401,9 @@ func TestPostChatAutoTidyAndManualTidy_VBOT3(t *testing.T) {
 	}
 
 	// While the employee is working, tidying waits for the next idle window.
+	// Pause the background 5ms auto-tidy worker before testing explicit TidySessionMemories / manual RPC
+	// so the background worker does not race to claim the 25ms rescheduled job right after SetStatus(Idle).
+	cp.SetAutoTidy(false, 0)
 	if err := st.SetStatus(ctx, sid, agent.SessionRunning, "run_busy"); err != nil {
 		t.Fatal(err)
 	}

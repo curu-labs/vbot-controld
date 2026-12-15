@@ -2,15 +2,66 @@ package agent
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
+
 	"github.com/curu-labs/vbot-controld/control/api"
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/control/storage/cluster"
-	"strconv"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // ── Background tasks ────────────────────────────────────────────────────────
+
+func fromDBTask(r controldb.AgentTaskRecord) Task {
+	return Task{
+		Handle:          r.Handle,
+		SessionID:       r.SessionID,
+		Kind:            r.Kind,
+		Title:           r.Title,
+		RemoteID:        r.RemoteID,
+		Status:          r.Status,
+		Result:          r.Result,
+		TimeoutMs:       r.TimeoutMs,
+		StartedAtMs:     r.StartedAtMs,
+		EndedAtMs:       r.EndedAtMs,
+		runnerID:        r.RunnerID,
+		runnerLease:     r.RunnerLease,
+		launchKey:       r.LaunchKey,
+		outputOffset:    r.OutputOffset,
+		pollUntil:       r.PollUntilMs,
+		foreground:      r.Foreground != 0,
+		CancelRequested: r.CancelRequested != 0,
+		desktopKey:      r.DesktopKey,
+		deviceRevision:  r.DeviceRevision,
+	}
+}
+
+func fromDBAction(r controldb.AgentActionRecord) Action {
+	a := Action{
+		ActionID:         r.ID,
+		SessionID:        r.SessionID,
+		RunID:            r.RunID,
+		Kind:             r.Kind,
+		ToolCallID:       r.ToolCallID,
+		ToolName:         r.ToolName,
+		Reason:           r.Reason,
+		Tainted:          r.Tainted != 0,
+		PreconditionHash: r.PreconditionHash,
+		Feedback:         r.Feedback,
+		Patched:          r.Patched != 0,
+		Status:           r.Status,
+		CreatedAtMs:      r.CreatedAtMs,
+	}
+	if r.ArgsJSON != "" {
+		a.Arguments = json.RawMessage(r.ArgsJSON)
+	}
+	if r.PreviewJSON != "" {
+		a.Preview = json.RawMessage(r.PreviewJSON)
+	}
+	return a
+}
 
 func (s *Store) CreateTask(ctx context.Context, t Task) (Task, error) {
 	if t.Handle == "" {
@@ -20,68 +71,113 @@ func (s *Store) CreateTask(ctx context.Context, t Task) (Task, error) {
 	if t.StartedAtMs == 0 {
 		t.StartedAtMs = nowMs()
 	}
-	_, err := s.exec(ctx, `INSERT INTO agent_tasks (handle, session_id, kind, title, remote_id, status, timeout_ms, started_at_ms, runner_id, runner_lease, launch_key, poll_until_ms, foreground,desktop_key,device_revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,?,?)`,
-		t.Handle, t.SessionID, t.Kind, t.Title, t.RemoteID, t.Status, t.TimeoutMs, t.StartedAtMs, t.runnerID, t.runnerLease, t.launchKey, t.pollUntil, boolInt(t.foreground), t.desktopKey, t.deviceRevision)
+	rec := controldb.AgentTaskRecord{
+		Handle:         t.Handle,
+		SessionID:      t.SessionID,
+		Kind:           t.Kind,
+		Title:          t.Title,
+		RemoteID:       t.RemoteID,
+		Status:         t.Status,
+		TimeoutMs:      t.TimeoutMs,
+		StartedAtMs:    t.StartedAtMs,
+		RunnerID:       t.runnerID,
+		RunnerLease:    t.runnerLease,
+		LaunchKey:      t.launchKey,
+		PollUntilMs:    t.pollUntil,
+		Foreground:     boolInt(t.foreground),
+		DesktopKey:     t.desktopKey,
+		DeviceRevision: t.deviceRevision,
+	}
+	err := s.gdb.WithContext(ctx).Create(&rec).Error
 	return t, err
 }
 
 // Under the employee session lease, block writes while an earlier shell
 // still owns this workspace. Read-only operations can proceed.
 func (s *Store) workspaceBusy(ctx context.Context, sid, runnerID string) bool {
-	var busy bool
-	err := s.db.QueryRowContext(ctx, s.rebind(`SELECT EXISTS(SELECT 1 FROM agent_tasks WHERE session_id=? AND runner_id=? AND status='running')`), sid, runnerID).Scan(&busy)
-	return err != nil || busy
+	var count int64
+	err := s.gdb.WithContext(ctx).
+		Model(&controldb.AgentTaskRecord{}).
+		Where("session_id = ? AND runner_id = ? AND status = ?", sid, runnerID, taskRunning).
+		Limit(1).
+		Count(&count).Error
+	return err != nil || count > 0
 }
 
-func (s *Store) queryTasks(ctx context.Context, q string, args ...any) ([]Task, error) {
-	rows, err := s.db.QueryContext(ctx, s.rebind(q), args...)
-	if err != nil {
-		return nil, err
+func toTasks(rows []controldb.AgentTaskRecord) []Task {
+	out := make([]Task, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, fromDBTask(r))
 	}
-	defer rows.Close()
-	var out []Task
-	for rows.Next() {
-		var t Task
-		if err := rows.Scan(&t.Handle, &t.SessionID, &t.Kind, &t.Title, &t.RemoteID, &t.Status, &t.Result, &t.TimeoutMs, &t.StartedAtMs, &t.EndedAtMs, &t.runnerID, &t.runnerLease, &t.launchKey, &t.outputOffset, &t.pollUntil, &t.foreground, &t.CancelRequested, &t.desktopKey, &t.deviceRevision); err != nil {
-			return nil, err
-		}
-		out = append(out, t)
-	}
-	return out, rows.Err()
+	return out
 }
-
-const taskCols = `handle, session_id, kind, title, remote_id, status, result, timeout_ms, started_at_ms, ended_at_ms, runner_id, runner_lease, launch_key, output_offset, poll_until_ms, foreground, cancel_requested, desktop_key, device_revision`
 
 // ListTasks lists a session's tasks, running first, then the latest finished.
 func (s *Store) ListTasks(ctx context.Context, sessionID string, limit int) ([]Task, error) {
 	if limit <= 0 {
 		limit = 20
 	}
-	return s.queryTasks(ctx, `SELECT `+taskCols+` FROM agent_tasks WHERE session_id = ? AND foreground = 0 ORDER BY CASE WHEN status = 'running' THEN 0 ELSE 1 END, started_at_ms DESC LIMIT `+strconv.Itoa(limit), sessionID)
+	var rows []controldb.AgentTaskRecord
+	if err := s.gdb.WithContext(ctx).
+		Where("session_id = ? AND foreground = 0", sessionID).
+		Order("CASE WHEN status = 'running' THEN 0 ELSE 1 END, started_at_ms DESC").
+		Limit(limit).
+		Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	return toTasks(rows), nil
 }
 
 func (s *Store) GetTask(ctx context.Context, handle string) (Task, error) {
-	ts, err := s.queryTasks(ctx, `SELECT `+taskCols+` FROM agent_tasks WHERE handle = ?`, handle)
-	if err != nil {
+	var rows []controldb.AgentTaskRecord
+	if err := s.gdb.WithContext(ctx).
+		Where("handle = ?", handle).
+		Limit(1).
+		Find(&rows).Error; err != nil {
 		return Task{}, err
 	}
-	if len(ts) == 0 {
+	if len(rows) == 0 {
 		return Task{}, ErrTaskNotFound
 	}
-	return ts[0], nil
+	return fromDBTask(rows[0]), nil
 }
 
 // RunningTasks lists running tasks of every session.
 func (s *Store) RunningTasks(ctx context.Context, limit int) ([]Task, error) {
-	return s.queryTasks(ctx, `SELECT `+taskCols+` FROM agent_tasks WHERE status = ? ORDER BY started_at_ms ASC LIMIT `+strconv.Itoa(limit), taskRunning)
+	var rows []controldb.AgentTaskRecord
+	if err := s.gdb.WithContext(ctx).
+		Where("status = ?", taskRunning).
+		Order("started_at_ms ASC").
+		Limit(limit).
+		Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	return toTasks(rows), nil
+}
+
+func (s *Store) runningRemoteTasksForUser(ctx context.Context, kind, remoteID, orgID, userID string) ([]Task, error) {
+	sub := s.gdb.WithContext(ctx).
+		Model(&controldb.AgentSessionRecord{}).
+		Select("session_id").
+		Where("org_id = ? AND user_id = ?", orgID, userID)
+	var rows []controldb.AgentTaskRecord
+	if err := s.gdb.WithContext(ctx).
+		Where("status = ? AND kind = ? AND remote_id = ? AND session_id IN (?)", taskRunning, kind, remoteID, sub).
+		Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	return toTasks(rows), nil
 }
 
 // HasRunningTaskOnRunner reports whether a session on the computer has a running
 // background task (the computer must stay awake).
 func (s *Store) HasRunningTaskOnRunner(ctx context.Context, runnerID string) bool {
-	var n int
-	err := s.db.QueryRowContext(ctx, s.rebind(`SELECT COUNT(*) FROM agent_tasks t JOIN agent_sessions a ON a.session_id = t.session_id
-		WHERE t.status = ? AND COALESCE(NULLIF(t.runner_id, ''), a.runner_id) = ?`), taskRunning, runnerID).Scan(&n)
+	var n int64
+	err := s.gdb.WithContext(ctx).
+		Table("agent_tasks AS t").
+		Joins("JOIN agent_sessions a ON a.session_id = t.session_id").
+		Where("t.status = ? AND COALESCE(NULLIF(t.runner_id, ''), a.runner_id) = ?", taskRunning, runnerID).
+		Count(&n).Error
 	return err == nil && n > 0
 }
 
@@ -93,57 +189,60 @@ func (s *Store) CreateAction(ctx context.Context, a Action) (Action, error) {
 	}
 	a.Status = statusPending
 	a.CreatedAtMs = nowMs()
-	_, err := s.exec(ctx, `INSERT INTO agent_actions (id, session_id, run_id, kind, tool_call_id, tool_name, args_json, reason, preview_json, tainted, precondition_hash, status, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		a.ActionID, a.SessionID, a.RunID, a.Kind, a.ToolCallID, a.ToolName, string(a.Arguments), a.Reason, string(a.Preview), boolInt(a.Tainted), a.PreconditionHash, a.Status, a.CreatedAtMs)
+	rec := controldb.AgentActionRecord{
+		ID:               a.ActionID,
+		SessionID:        a.SessionID,
+		RunID:            a.RunID,
+		Kind:             a.Kind,
+		ToolCallID:       a.ToolCallID,
+		ToolName:         a.ToolName,
+		ArgsJSON:         string(a.Arguments),
+		Reason:           a.Reason,
+		PreviewJSON:      string(a.Preview),
+		Tainted:          boolInt(a.Tainted),
+		PreconditionHash: a.PreconditionHash,
+		Status:           a.Status,
+		CreatedAtMs:      a.CreatedAtMs,
+	}
+	err := s.gdb.WithContext(ctx).Create(&rec).Error
 	return a, err
 }
 
-const actionCols = `id, session_id, run_id, kind, tool_call_id, tool_name, args_json, reason, preview_json, tainted, precondition_hash, feedback, patched, status, created_at_ms`
-
-func (s *Store) queryActions(ctx context.Context, q string, args ...any) ([]Action, error) {
-	rows, err := s.db.QueryContext(ctx, s.rebind(q), args...)
-	if err != nil {
-		return nil, err
+func toActions(rows []controldb.AgentActionRecord) []Action {
+	out := make([]Action, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, fromDBAction(r))
 	}
-	defer rows.Close()
-	var out []Action
-	for rows.Next() {
-		var a Action
-		var args, preview string
-		var tainted, patched int
-		if err := rows.Scan(&a.ActionID, &a.SessionID, &a.RunID, &a.Kind, &a.ToolCallID, &a.ToolName, &args, &a.Reason, &preview, &tainted, &a.PreconditionHash, &a.Feedback, &patched, &a.Status, &a.CreatedAtMs); err != nil {
-			return nil, err
-		}
-		if args != "" {
-			a.Arguments = json.RawMessage(args)
-		}
-		if preview != "" {
-			a.Preview = json.RawMessage(preview)
-		}
-		a.Tainted, a.Patched = tainted != 0, patched != 0
-		out = append(out, a)
-	}
-	return out, rows.Err()
+	return out
 }
 
 func (s *Store) GetAction(ctx context.Context, id string) (Action, error) {
-	as, err := s.queryActions(ctx, `SELECT `+actionCols+` FROM agent_actions WHERE id = ?`, id)
-	if err != nil {
+	var rows []controldb.AgentActionRecord
+	if err := s.gdb.WithContext(ctx).
+		Where("id = ?", id).
+		Limit(1).
+		Find(&rows).Error; err != nil {
 		return Action{}, err
 	}
-	if len(as) == 0 {
+	if len(rows) == 0 {
 		return Action{}, ErrActionNotFound
 	}
-	return as[0], nil
+	return fromDBAction(rows[0]), nil
 }
 
 // DecideAction moves a pending action to status; it fails when already decided.
 func (s *Store) DecideAction(ctx context.Context, id, status string) error {
-	res, err := s.exec(ctx, `UPDATE agent_actions SET status = ?, decided_at_ms = ? WHERE id = ? AND status = ?`, status, nowMs(), id, statusPending)
-	if err != nil {
-		return err
+	res := s.gdb.WithContext(ctx).
+		Model(&controldb.AgentActionRecord{}).
+		Where("id = ? AND status = ?", id, statusPending).
+		Updates(map[string]any{
+			"status":        status,
+			"decided_at_ms": nowMs(),
+		})
+	if res.Error != nil {
+		return res.Error
 	}
-	if n, _ := res.RowsAffected(); n != 1 {
+	if res.RowsAffected != 1 {
 		return ErrActionDecided
 	}
 	return nil
@@ -157,69 +256,111 @@ func (s *Store) ApproveAction(ctx context.Context, id string, args json.RawMessa
 }
 
 // RememberApproval commits a standing permission with the pending-action CAS.
-type RememberApproval func(context.Context, *sql.Tx) error
+type RememberApproval func(context.Context, *gorm.DB) error
 
 func (s *Store) approve(ctx context.Context, id string, args json.RawMessage, feedback string, remember RememberApproval) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	q := `UPDATE agent_actions SET status = ?, feedback = ?, decided_at_ms = ?`
-	params := []any{statusApproved, feedback, nowMs()}
-	if len(args) > 0 {
-		q += `, args_json = ?, patched = 1`
-		params = append(params, string(args))
-	}
-	res, err := tx.ExecContext(ctx, s.rebind(q+` WHERE id = ? AND status = ?`), append(params, id, statusPending)...)
-	if err != nil {
-		return err
-	}
-	if n, err := res.RowsAffected(); err != nil || n != 1 {
-		return ErrActionDecided
-	}
-	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE agent_sessions SET fail_count=0,resume_at_ms=? WHERE session_id=(SELECT session_id FROM agent_actions WHERE id=?)`), nowMs(), id); err != nil {
-		return err
-	}
-	if remember != nil {
-		if err := remember(ctx, tx); err != nil {
+	return s.gdb.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		now := nowMs()
+		updates := map[string]any{
+			"status":        statusApproved,
+			"feedback":      feedback,
+			"decided_at_ms": now,
+		}
+		if len(args) > 0 {
+			updates["args_json"] = string(args)
+			updates["patched"] = 1
+		}
+		res := tx.Model(&controldb.AgentActionRecord{}).
+			Where("id = ? AND status = ?", id, statusPending).
+			Updates(updates)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected != 1 {
+			return ErrActionDecided
+		}
+		sub := tx.Model(&controldb.AgentActionRecord{}).
+			Select("session_id").
+			Where("id = ?", id)
+		if err := tx.Model(&controldb.AgentSessionRecord{}).
+			Where("session_id = (?)", sub).
+			Updates(map[string]any{
+				"fail_count":   0,
+				"resume_at_ms": now,
+			}).Error; err != nil {
 			return err
 		}
-	}
-	return tx.Commit()
+		if remember != nil {
+			if err := remember(ctx, tx); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // MoveAction changes an action's status from one value to another; ok is
 // false when it was not in from (another run took it).
 func (s *Store) MoveAction(ctx context.Context, id, from, to string) (bool, error) {
-	res, err := s.exec(ctx, `UPDATE agent_actions SET status = ? WHERE id = ? AND status = ?`, to, id, from)
-	if err != nil {
-		return false, err
+	res := s.gdb.WithContext(ctx).
+		Model(&controldb.AgentActionRecord{}).
+		Where("id = ? AND status = ?", id, from).
+		Update("status", to)
+	if res.Error != nil {
+		return false, res.Error
 	}
-	n, _ := res.RowsAffected()
-	return n == 1, nil
+	return res.RowsAffected == 1, nil
 }
 
 // ActionsIn lists a session's actions in status, oldest decision first.
 func (s *Store) ActionsIn(ctx context.Context, sessionID, status string) ([]Action, error) {
-	return s.queryActions(ctx, `SELECT `+actionCols+` FROM agent_actions WHERE session_id = ? AND status = ? ORDER BY decided_at_ms ASC, created_at_ms ASC`, sessionID, status)
+	var rows []controldb.AgentActionRecord
+	if err := s.gdb.WithContext(ctx).
+		Where("session_id = ? AND status = ?", sessionID, status).
+		Order("decided_at_ms ASC, created_at_ms ASC").
+		Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	return toActions(rows), nil
 }
 
 // PendingActions lists a session's pending actions.
 func (s *Store) PendingActions(ctx context.Context, sessionID string) ([]Action, error) {
-	return s.queryActions(ctx, `SELECT `+actionCols+` FROM agent_actions WHERE session_id = ? AND status = ? ORDER BY created_at_ms ASC`, sessionID, statusPending)
+	var rows []controldb.AgentActionRecord
+	if err := s.gdb.WithContext(ctx).
+		Where("session_id = ? AND status = ?", sessionID, statusPending).
+		Order("created_at_ms ASC").
+		Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	return toActions(rows), nil
 }
 
 // PendingActionsForUser lists every pending action of a user's employees.
 func (s *Store) PendingActionsForUser(ctx context.Context, orgID, userID string) ([]Action, error) {
-	return s.queryActions(ctx, `SELECT a.id, a.session_id, a.run_id, a.kind, a.tool_call_id, a.tool_name, a.args_json, a.reason, a.preview_json, a.tainted, a.precondition_hash, a.feedback, a.patched, a.status, a.created_at_ms
-		FROM agent_actions a JOIN agent_sessions s ON s.session_id = a.session_id
-		WHERE s.org_id = ? AND s.user_id = ? AND a.status = ? ORDER BY a.created_at_ms ASC`, orgID, userID, statusPending)
+	var rows []controldb.AgentActionRecord
+	if err := s.gdb.WithContext(ctx).
+		Table("agent_actions AS a").
+		Select("a.*").
+		Joins("JOIN agent_sessions s ON s.session_id = a.session_id").
+		Where("s.org_id = ? AND s.user_id = ? AND a.status = ?", orgID, userID, statusPending).
+		Order("a.created_at_ms ASC").
+		Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	return toActions(rows), nil
 }
 
 // StaleActions lists pending actions created before cutoff.
 func (s *Store) StaleActions(ctx context.Context, cutoffMs int64) ([]Action, error) {
-	return s.queryActions(ctx, `SELECT `+actionCols+` FROM agent_actions WHERE status = ? AND created_at_ms < ? LIMIT 100`, statusPending, cutoffMs)
+	var rows []controldb.AgentActionRecord
+	if err := s.gdb.WithContext(ctx).
+		Where("status = ? AND created_at_ms < ?", statusPending, cutoffMs).
+		Limit(100).
+		Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	return toActions(rows), nil
 }
 
 // ── Client events ───────────────────────────────────────────────────────────
@@ -230,9 +371,13 @@ func transientEvent(kind string) bool { return api.Transient(kind) }
 // AppendEvent publishes a client event and persists the non-transient ones.
 func (s *Store) AppendEvent(ctx context.Context, sessionID, runID, kind string, payload any) (protocol.SessionEventParams, error) {
 	if adv, ok := s.bus.(cluster.SequenceAdvancer); ok {
-		var maxSeq uint64
-		if err := s.db.QueryRowContext(ctx, s.rebind(`SELECT COALESCE(MAX(seq), 0) FROM agent_events WHERE session_id = ?`), sessionID).Scan(&maxSeq); err == nil && maxSeq > 0 {
-			adv.EnsureMinSequence(sessionID, maxSeq)
+		var maxSeq int64
+		if err := s.gdb.WithContext(ctx).
+			Model(&controldb.AgentEventRecord{}).
+			Select("COALESCE(MAX(seq), 0)").
+			Where("session_id = ?", sessionID).
+			Scan(&maxSeq).Error; err == nil && maxSeq > 0 {
+			adv.EnsureMinSequence(sessionID, uint64(maxSeq))
 		}
 	}
 	evt, err := s.bus.Publish(ctx, sessionID, runID, kind, payload)
@@ -240,8 +385,20 @@ func (s *Store) AppendEvent(ctx context.Context, sessionID, runID, kind string, 
 		return evt, err
 	}
 	if !transientEvent(kind) {
-		_, err = s.exec(ctx, `INSERT INTO agent_events (session_id, seq, run_id, kind, payload_json, created_at_ms) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (session_id, seq) DO NOTHING`,
-			sessionID, int64(evt.Seq), runID, kind, string(evt.Payload), int64(evt.TimestampMs))
+		rec := controldb.AgentEventRecord{
+			SessionID:   sessionID,
+			Seq:         int64(evt.Seq),
+			RunID:       runID,
+			Kind:        kind,
+			PayloadJSON: string(evt.Payload),
+			CreatedAtMs: int64(evt.TimestampMs),
+		}
+		err = s.gdb.WithContext(ctx).
+			Clauses(clause.OnConflict{
+				Columns:   []clause.Column{{Name: "session_id"}, {Name: "seq"}},
+				DoNothing: true,
+			}).
+			Create(&rec).Error
 	}
 	return evt, err
 }
@@ -249,30 +406,35 @@ func (s *Store) AppendEvent(ctx context.Context, sessionID, runID, kind string, 
 // TurnStartSeq is the seq of the turn_started event of runID, or 0.
 func (s *Store) TurnStartSeq(ctx context.Context, sessionID, runID string) uint64 {
 	var seq int64
-	_ = s.db.QueryRowContext(ctx, s.rebind(`SELECT COALESCE(MIN(seq), 0) FROM agent_events WHERE session_id = ? AND run_id = ? AND kind = ?`),
-		sessionID, runID, api.EventTurnStarted).Scan(&seq)
+	_ = s.gdb.WithContext(ctx).
+		Model(&controldb.AgentEventRecord{}).
+		Select("COALESCE(MIN(seq), 0)").
+		Where("session_id = ? AND run_id = ? AND kind = ?", sessionID, runID, api.EventTurnStarted).
+		Scan(&seq).Error
 	return uint64(seq)
 }
 
 // ListEventsSince merges persisted events with the bus's recent ones.
 func (s *Store) ListEventsSince(ctx context.Context, sessionID string, afterSeq uint64) ([]protocol.SessionEventParams, error) {
-	rows, err := s.db.QueryContext(ctx, s.rebind(`SELECT run_id, seq, created_at_ms, kind, payload_json FROM agent_events WHERE session_id = ? AND seq > ? ORDER BY seq ASC`), sessionID, int64(afterSeq))
-	if err != nil {
+	var rows []controldb.AgentEventRecord
+	if err := s.gdb.WithContext(ctx).
+		Where("session_id = ? AND seq > ?", sessionID, int64(afterSeq)).
+		Order("seq ASC").
+		Find(&rows).Error; err != nil {
 		return nil, err
 	}
-	bySeq := map[uint64]protocol.SessionEventParams{}
-	for rows.Next() {
-		var e protocol.SessionEventParams
-		var payload string
-		var seq, ts int64
-		if err := rows.Scan(&e.TurnID, &seq, &ts, &e.Kind, &payload); err != nil {
-			rows.Close()
-			return nil, err
+	bySeq := make(map[uint64]protocol.SessionEventParams, len(rows))
+	for _, r := range rows {
+		e := protocol.SessionEventParams{
+			SessionID:   sessionID,
+			TurnID:      r.RunID,
+			Seq:         uint64(r.Seq),
+			TimestampMs: uint64(r.CreatedAtMs),
+			Kind:        r.Kind,
+			Payload:     json.RawMessage(r.PayloadJSON),
 		}
-		e.SessionID, e.Seq, e.TimestampMs, e.Payload = sessionID, uint64(seq), uint64(ts), json.RawMessage(payload)
 		bySeq[e.Seq] = e
 	}
-	rows.Close()
 	if hot, err := s.bus.ReplaySince(ctx, sessionID, afterSeq); err == nil {
 		for _, e := range hot {
 			bySeq[e.Seq] = e
@@ -292,7 +454,11 @@ func (s *Store) ListEventsSince(ctx context.Context, sessionID string, afterSeq 
 
 func (s *Store) LatestEventSeq(ctx context.Context, sessionID string) (uint64, error) {
 	var sqlSeq int64
-	_ = s.db.QueryRowContext(ctx, s.rebind(`SELECT COALESCE(MAX(seq), 0) FROM agent_events WHERE session_id = ?`), sessionID).Scan(&sqlSeq)
+	_ = s.gdb.WithContext(ctx).
+		Model(&controldb.AgentEventRecord{}).
+		Select("COALESCE(MAX(seq), 0)").
+		Where("session_id = ?", sessionID).
+		Scan(&sqlSeq).Error
 	hot, err := s.bus.LatestSequence(ctx, sessionID)
 	if err != nil || uint64(sqlSeq) > hot {
 		return uint64(sqlSeq), nil

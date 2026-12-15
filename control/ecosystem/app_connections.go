@@ -2,24 +2,25 @@ package ecosystem
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/curu-labs/vbot-controld/control/connectors/ssrf"
-	"github.com/curu-labs/vbot-controld/control/storage/migrations"
-	"github.com/curu-labs/vbot-controld/control/vault"
-	"github.com/curu-labs/vbot-controld/tenant"
-	"github.com/google/uuid"
 	"io"
 	"net/http"
 	"net/url"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/curu-labs/vbot-controld/control/connectors/ssrf"
+	controldb "github.com/curu-labs/vbot-controld/control/db"
+	"github.com/curu-labs/vbot-controld/control/vault"
+	"github.com/curu-labs/vbot-controld/tenant"
+	"github.com/google/uuid"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const (
@@ -153,8 +154,7 @@ type ResolvedMcpRoute struct {
 
 // AppStore manages multi-user encrypted connections, per-Bot grants, and Streamable HTTP MCP sessions.
 type AppStore struct {
-	db              *sql.DB
-	postgres        bool
+	gdb             *gorm.DB
 	vault           *vault.Vault
 	allowPrivate    bool
 	trustedCoderURL string
@@ -178,43 +178,20 @@ type streamableMcpSession struct {
 	ready        bool
 }
 
-func NewAppStore(db *sql.DB, postgres bool, v *vault.Vault, allowPrivate bool) (*AppStore, error) {
-	if db == nil {
-		return nil, errors.New("app store requires non-nil *sql.DB")
+// NewAppStore constructs an AppStore backed directly by a migrated `*gorm.DB`.
+func NewAppStore(gdb *gorm.DB, v *vault.Vault, allowPrivate bool) (*AppStore, error) {
+	if gdb == nil {
+		return nil, errors.New("app store requires non-nil *gorm.DB")
 	}
 	if v == nil {
 		v = vault.New("")
 	}
-	s := &AppStore{
-		db:           db,
-		postgres:     postgres,
+	return &AppStore{
+		gdb:          gdb,
 		vault:        v,
 		allowPrivate: allowPrivate,
 		httpClient:   ssrf.NewSafeHTTPClient(45*time.Second, allowPrivate),
-	}
-	if err := migrations.Apply(db, postgres); err != nil {
-		return nil, err
-	}
-	return s, nil
-}
-
-func (s *AppStore) rebind(query string) string {
-	if !s.postgres {
-		return query
-	}
-	var b strings.Builder
-	b.Grow(len(query) + 16)
-	idx := 1
-	for i := 0; i < len(query); i++ {
-		if query[i] == '?' {
-			b.WriteByte('$')
-			b.WriteString(strconv.Itoa(idx))
-			idx++
-		} else {
-			b.WriteByte(query[i])
-		}
-	}
-	return b.String()
+	}, nil
 }
 
 func normalizeSlug(raw, fallback string) string {
@@ -239,6 +216,28 @@ func ExposedMcpToolName(slug, tool string) string {
 		n = n[:64]
 	}
 	return n
+}
+
+func fromDBAppConnection(rec controldb.AppConnectionRecord) AppConnection {
+	c := AppConnection{
+		ConnectionID: rec.ConnectionID,
+		OrgID:        rec.OrgID,
+		UserID:       rec.UserID,
+		Name:         rec.Name,
+		Slug:         rec.Slug,
+		Kind:         rec.Kind,
+		EndpointURL:  rec.EndpointURL,
+		AuthHeader:   rec.AuthHeader,
+		AuthPrefix:   rec.AuthPrefix,
+		HasSecret:    rec.SecretCipher != "",
+		SecretMask:   rec.SecretMask,
+		Status:       rec.Status,
+		CreatedAtMs:  rec.CreatedAtMs,
+		UpdatedAtMs:  rec.UpdatedAtMs,
+		secretCipher: rec.SecretCipher,
+	}
+	_ = json.Unmarshal([]byte(rec.HeadersJSON), &c.Headers)
+	return c
 }
 
 func (s *AppStore) SaveConnection(ctx context.Context, caller tenant.Principal, in SaveConnectionInput) (AppConnection, error) {
@@ -365,21 +364,41 @@ func (s *AppStore) SaveConnection(ctx context.Context, caller tenant.Principal, 
 	}
 
 	if existing != nil {
-		_, err = s.db.ExecContext(
-			ctx,
-			s.rebind(`UPDATE app_connections SET name=?, slug=?, kind=?, endpoint_url=?, auth_header=?, auth_prefix=?, headers_json=?, secret_cipher=?, secret_mask=?, status='ok', updated_at_ms=? WHERE connection_id=? AND org_id=? AND user_id=?`),
-			conn.Name, conn.Slug, conn.Kind, conn.EndpointURL, conn.AuthHeader, conn.AuthPrefix,
-			string(headersBytes), conn.secretCipher, conn.SecretMask, conn.UpdatedAtMs,
-			conn.ConnectionID, caller.OrgID, caller.UserID,
-		)
+		err = s.gdb.WithContext(ctx).
+			Model(&controldb.AppConnectionRecord{}).
+			Where("connection_id = ? AND org_id = ? AND user_id = ?", conn.ConnectionID, caller.OrgID, caller.UserID).
+			Updates(map[string]any{
+				"name":          conn.Name,
+				"slug":          conn.Slug,
+				"kind":          conn.Kind,
+				"endpoint_url":  conn.EndpointURL,
+				"auth_header":   conn.AuthHeader,
+				"auth_prefix":   conn.AuthPrefix,
+				"headers_json":  string(headersBytes),
+				"secret_cipher": conn.secretCipher,
+				"secret_mask":   conn.SecretMask,
+				"status":        "ok",
+				"updated_at_ms": conn.UpdatedAtMs,
+			}).Error
 	} else {
-		_, err = s.db.ExecContext(
-			ctx,
-			s.rebind(`INSERT INTO app_connections (connection_id, org_id, user_id, name, slug, kind, endpoint_url, auth_header, auth_prefix, headers_json, secret_cipher, secret_mask, status, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
-			conn.ConnectionID, conn.OrgID, conn.UserID, conn.Name, conn.Slug, conn.Kind, conn.EndpointURL,
-			conn.AuthHeader, conn.AuthPrefix, string(headersBytes), conn.secretCipher, conn.SecretMask,
-			conn.Status, conn.CreatedAtMs, conn.UpdatedAtMs,
-		)
+		rec := controldb.AppConnectionRecord{
+			ConnectionID: conn.ConnectionID,
+			OrgID:        conn.OrgID,
+			UserID:       conn.UserID,
+			Name:         conn.Name,
+			Slug:         conn.Slug,
+			Kind:         conn.Kind,
+			EndpointURL:  conn.EndpointURL,
+			AuthHeader:   conn.AuthHeader,
+			AuthPrefix:   conn.AuthPrefix,
+			HeadersJSON:  string(headersBytes),
+			SecretCipher: conn.secretCipher,
+			SecretMask:   conn.SecretMask,
+			Status:       conn.Status,
+			CreatedAtMs:  conn.CreatedAtMs,
+			UpdatedAtMs:  conn.UpdatedAtMs,
+		}
+		err = s.gdb.WithContext(ctx).Select("*").Create(&rec).Error
 	}
 	if err != nil {
 		return AppConnection{}, err
@@ -566,18 +585,17 @@ func (s *AppStore) SaveAndVerifyConnection(ctx context.Context, caller tenant.Pr
 }
 
 func (s *AppStore) GetConnection(ctx context.Context, caller tenant.Principal, connID string) (AppConnection, error) {
-	row := s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT connection_id, org_id, user_id, name, slug, kind, endpoint_url, auth_header, auth_prefix, headers_json, secret_cipher, secret_mask, status, created_at_ms, updated_at_ms FROM app_connections WHERE connection_id = ?`),
-		connID,
-	)
-	c, err := scanAppConn(row)
-	if errors.Is(err, sql.ErrNoRows) {
+	var rec controldb.AppConnectionRecord
+	err := s.gdb.WithContext(ctx).
+		Where("connection_id = ?", connID).
+		First(&rec).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return AppConnection{}, ErrConnectionNotFound
 	}
 	if err != nil {
 		return AppConnection{}, err
 	}
+	c := fromDBAppConnection(rec)
 	if c.OrgID != caller.OrgID || c.UserID != caller.UserID {
 		return AppConnection{}, tenant.ErrForbidden
 	}
@@ -602,47 +620,36 @@ func (s *AppStore) DecryptConnectionSecret(ctx context.Context, caller tenant.Pr
 }
 
 func (s *AppStore) ListConnections(ctx context.Context, caller tenant.Principal) ([]AppConnection, error) {
-	rows, err := s.db.QueryContext(
-		ctx,
-		s.rebind(`SELECT connection_id, org_id, user_id, name, slug, kind, endpoint_url, auth_header, auth_prefix, headers_json, secret_cipher, secret_mask, status, created_at_ms, updated_at_ms FROM app_connections WHERE org_id = ? AND user_id = ? ORDER BY created_at_ms ASC`),
-		caller.OrgID, caller.UserID,
-	)
-	if err != nil {
+	var rows []controldb.AppConnectionRecord
+	if err := s.gdb.WithContext(ctx).
+		Where("org_id = ? AND user_id = ?", caller.OrgID, caller.UserID).
+		Order("created_at_ms ASC").
+		Find(&rows).Error; err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []AppConnection{}
-	for rows.Next() {
-		c, err := scanAppConn(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, c)
+	out := make([]AppConnection, len(rows))
+	for i := range rows {
+		out[i] = fromDBAppConnection(rows[i])
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func (s *AppStore) DeleteConnection(ctx context.Context, caller tenant.Principal, connID string) error {
 	if _, err := s.GetConnection(ctx, caller, connID); err != nil {
 		return err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	for _, stmt := range []string{
-		`DELETE FROM bot_app_grants WHERE connection_id = ? AND org_id = ? AND user_id = ?`,
-		`DELETE FROM app_connections WHERE connection_id = ? AND org_id = ? AND user_id = ?`,
-	} {
-		if _, err = tx.ExecContext(ctx, s.rebind(stmt), connID, caller.OrgID, caller.UserID); err != nil {
+	err := s.gdb.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("connection_id = ? AND org_id = ? AND user_id = ?", connID, caller.OrgID, caller.UserID).
+			Delete(&controldb.BotAppGrantRecord{}).Error; err != nil {
 			return err
 		}
-	}
-	if err := s.clearConnectionScopes(ctx, tx, caller, connID, ""); err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
+		if err := tx.Where("connection_id = ? AND org_id = ? AND user_id = ?", connID, caller.OrgID, caller.UserID).
+			Delete(&controldb.AppConnectionRecord{}).Error; err != nil {
+			return err
+		}
+		return s.clearConnectionScopes(tx, caller, connID, "")
+	})
+	if err != nil {
 		return err
 	}
 	s.invalidateSession(connID)
@@ -651,16 +658,14 @@ func (s *AppStore) DeleteConnection(ctx context.Context, caller tenant.Principal
 
 // Remove standing approvals with the grant. Reconnecting an app must not
 // silently restore approvals granted before access was revoked.
-func (s *AppStore) clearConnectionScopes(ctx context.Context, tx *sql.Tx, p tenant.Principal, connID, botID string) error {
+func (s *AppStore) clearConnectionScopes(tx *gorm.DB, p tenant.Principal, connID, botID string) error {
 	prefix := connID + ":"
-	q := `DELETE FROM bot_authorizations WHERE org_id=? AND user_id=? AND action_kind='mcp_call' AND substr(scope,1,length(?))=?`
-	args := []any{p.OrgID, p.UserID, prefix, prefix}
+	q := tx.Where("org_id = ? AND user_id = ? AND action_kind = 'mcp_call' AND substr(scope, 1, length(?)) = ?",
+		p.OrgID, p.UserID, prefix, prefix)
 	if botID != "" {
-		q += " AND bot_id=?"
-		args = append(args, botID)
+		q = q.Where("bot_id = ?", botID)
 	}
-	_, err := tx.ExecContext(ctx, s.rebind(q), args...)
-	return err
+	return q.Delete(&controldb.BotAuthorizationRecord{}).Error
 }
 
 func (s *AppStore) SaveBotGrant(ctx context.Context, caller tenant.Principal, grant BotConnectionGrant) error {
@@ -680,60 +685,61 @@ func (s *AppStore) SaveBotGrant(ctx context.Context, caller tenant.Principal, gr
 		enabledInt = 1
 	}
 	nowMs := time.Now().UnixMilli()
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	_, err = tx.ExecContext(
-		ctx,
-		s.rebind(`INSERT INTO bot_app_grants (bot_id, connection_id, org_id, user_id, enabled, tool_perms_json, updated_at_ms)
-			VALUES (?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT (bot_id, connection_id) DO UPDATE SET enabled = EXCLUDED.enabled, tool_perms_json = EXCLUDED.tool_perms_json, updated_at_ms = EXCLUDED.updated_at_ms`),
-		grant.BotID, grant.ConnectionID, caller.OrgID, caller.UserID, enabledInt, string(permsJSON), nowMs,
-	)
-	if err != nil {
-		return err
-	}
-	if !grant.Enabled {
-		if err = s.clearConnectionScopes(ctx, tx, caller, grant.ConnectionID, grant.BotID); err != nil {
+	return s.gdb.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		rec := controldb.BotAppGrantRecord{
+			BotID:         grant.BotID,
+			ConnectionID:  grant.ConnectionID,
+			OrgID:         caller.OrgID,
+			UserID:        caller.UserID,
+			Enabled:       enabledInt,
+			ToolPermsJSON: string(permsJSON),
+			UpdatedAtMs:   nowMs,
+		}
+		if err := tx.Select("*").Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "bot_id"}, {Name: "connection_id"}},
+			DoUpdates: clause.Assignments(map[string]any{
+				"enabled":         enabledInt,
+				"tool_perms_json": string(permsJSON),
+				"updated_at_ms":   nowMs,
+			}),
+		}).Create(&rec).Error; err != nil {
 			return err
 		}
-	} else {
+		if !grant.Enabled {
+			return s.clearConnectionScopes(tx, caller, grant.ConnectionID, grant.BotID)
+		}
 		for tool, mode := range cleanPerms {
 			if mode == PermModeDeny {
-				if _, err = tx.ExecContext(ctx, s.rebind(`DELETE FROM bot_authorizations WHERE org_id=? AND user_id=? AND bot_id=? AND action_kind='mcp_call' AND scope=?`), caller.OrgID, caller.UserID, grant.BotID, grant.ConnectionID+":"+tool); err != nil {
+				if err := tx.Where("org_id = ? AND user_id = ? AND bot_id = ? AND action_kind = 'mcp_call' AND scope = ?",
+					caller.OrgID, caller.UserID, grant.BotID, grant.ConnectionID+":"+tool).
+					Delete(&controldb.BotAuthorizationRecord{}).Error; err != nil {
 					return err
 				}
 			}
 		}
-	}
-	return tx.Commit()
+		return nil
+	})
 }
 
 func (s *AppStore) ListBotGrants(ctx context.Context, caller tenant.Principal, botID string) ([]BotConnectionGrant, error) {
-	rows, err := s.db.QueryContext(
-		ctx,
-		s.rebind(`SELECT bot_id, connection_id, enabled, tool_perms_json, updated_at_ms FROM bot_app_grants WHERE bot_id = ? AND org_id = ? AND user_id = ?`),
-		botID, caller.OrgID, caller.UserID,
-	)
-	if err != nil {
+	var rows []controldb.BotAppGrantRecord
+	if err := s.gdb.WithContext(ctx).
+		Where("bot_id = ? AND org_id = ? AND user_id = ?", botID, caller.OrgID, caller.UserID).
+		Find(&rows).Error; err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []BotConnectionGrant{}
-	for rows.Next() {
-		var g BotConnectionGrant
-		var en int
-		var rawPerms string
-		if err := rows.Scan(&g.BotID, &g.ConnectionID, &en, &rawPerms, &g.UpdatedAtMs); err != nil {
-			return nil, err
+	out := make([]BotConnectionGrant, len(rows))
+	for i, r := range rows {
+		g := BotConnectionGrant{
+			BotID:        r.BotID,
+			ConnectionID: r.ConnectionID,
+			Enabled:      r.Enabled != 0,
+			UpdatedAtMs:  r.UpdatedAtMs,
 		}
-		g.Enabled = en != 0
-		_ = json.Unmarshal([]byte(rawPerms), &g.ToolPerms)
-		out = append(out, g)
+		_ = json.Unmarshal([]byte(r.ToolPermsJSON), &g.ToolPerms)
+		out[i] = g
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // LookupGrantedForgeConnection returns non-secret connection metadata for an enabled `github` or `gitea`
@@ -846,26 +852,4 @@ func (s *AppStore) FindGrantedCoderConnection(ctx context.Context, caller tenant
 		return AppConnection{}, "", err
 	}
 	return s.DecryptConnectionSecret(ctx, caller, c.ConnectionID)
-}
-
-type appConnScanner interface {
-	Scan(dest ...any) error
-}
-
-func scanAppConn(r appConnScanner) (AppConnection, error) {
-	var c AppConnection
-	var headersRaw string
-	err := r.Scan(
-		&c.ConnectionID, &c.OrgID, &c.UserID,
-		&c.Name, &c.Slug, &c.Kind, &c.EndpointURL,
-		&c.AuthHeader, &c.AuthPrefix, &headersRaw,
-		&c.secretCipher, &c.SecretMask, &c.Status,
-		&c.CreatedAtMs, &c.UpdatedAtMs,
-	)
-	if err != nil {
-		return AppConnection{}, err
-	}
-	c.HasSecret = c.secretCipher != ""
-	_ = json.Unmarshal([]byte(headersRaw), &c.Headers)
-	return c, nil
 }

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/curu-labs/vbot-controld/control/api"
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/llm"
 )
 
@@ -18,18 +19,22 @@ func failStep(msg string) llm.ScriptedStep {
 // resumeState reads the session's persisted resume time and failure count.
 func (h *harness) resumeState() (resumeAt int64, fails int) {
 	h.t.Helper()
-	err := h.rt.store.db.QueryRow(`SELECT resume_at_ms, fail_count FROM agent_sessions WHERE session_id = ?`, h.sess.SessionID).Scan(&resumeAt, &fails)
+	var row controldb.AgentSessionRecord
+	err := h.rt.store.gdb.Where("session_id = ?", h.sess.SessionID).Take(&row).Error
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	return resumeAt, fails
+	return row.ResumeAtMs, row.FailCount
 }
 
 // resumeNow makes a pending resume due and ticks the scheduler.
 func (h *harness) resumeNow() {
 	h.t.Helper()
 	ctx := context.Background()
-	if _, err := h.rt.store.exec(ctx, `UPDATE agent_sessions SET resume_at_ms = ? WHERE session_id = ? AND resume_at_ms > 0`, nowMs()-1, h.sess.SessionID); err != nil {
+	if err := h.rt.store.gdb.WithContext(ctx).
+		Model(&controldb.AgentSessionRecord{}).
+		Where("session_id = ? AND resume_at_ms > 0", h.sess.SessionID).
+		Update("resume_at_ms", nowMs()-1).Error; err != nil {
 		h.t.Fatal(err)
 	}
 	h.rt.Tick(ctx, time.Now())
@@ -141,10 +146,10 @@ func TestUncommittedClaimIsDeliveredAgain(t *testing.T) {
 	if n := h.inboxEntries("崩溃前的消息"); n != 1 {
 		t.Fatalf("message streamed %d times", n)
 	}
-	var status, claimedBy string
-	_ = st.db.QueryRow(`SELECT status, claimed_run_id FROM agent_inbox WHERE id = ?`, it.ID).Scan(&status, &claimedBy)
-	if status != statusConsumed || claimedBy == "run_dead" {
-		t.Fatalf("item %s claimed by %q", status, claimedBy)
+	var rec controldb.AgentInboxRecord
+	_ = st.gdb.Where("id = ?", it.ID).Take(&rec).Error
+	if rec.Status != statusConsumed || rec.ClaimedRunID == "run_dead" {
+		t.Fatalf("item %s claimed by %q", rec.Status, rec.ClaimedRunID)
 	}
 }
 

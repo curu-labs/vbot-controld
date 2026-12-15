@@ -13,7 +13,7 @@
 
 本仓库为开源纯 Go 项目，按三大服务领域划分顶层目录（不使用 `internal/`，支持外部复用与扩展），保持高内聚、单向低耦合：
 
-- **`control/`（Bot 与用户管理）**：HTTP/WS/JSON-RPC 控制面编排（`transport`）、C2 客户端契约镜像（`api`）、数字员工运行时与办公提示词/联网搜索（`agent`、`agent/office`、`agent/websearch`）、模型网关（`llm`）、审批策略（`policy`）、Runner Hub 与协议（`runner`、`runner/protocol`）、企业 OIDC（`identity/sso`）、岗位/记忆/技能/调度/市场（`bot`）、远程桌面接管（`devices`）、飞书/GitForge/SSRF 防护（`connectors/{channel,gitforge,ssrf}`）、MCP/OAuth 目录/BYOK/本地账号（`ecosystem`）、凭据金库（`vault`）、`vcoder-cloud` 远端桥接（`vcoder`）及跨 Pod 总线与 SQL/Redis 存储（`storage`）。
+- **`control/`（Bot 与用户管理）**：Gin 分层 HTTP/WS/JSON-RPC 控制面编排（`transport`、`transport/{middleware,response}`）、GORM 双方言（PostgreSQL / SQLite）声明式 Schema 与事务化自动演进底座（`db`）、C2 客户端契约镜像（`api`）、数字员工运行时与办公提示词/联网搜索（`agent`、`agent/office`、`agent/websearch`）、模型网关（`llm`）、审批策略（`policy`）、Runner Hub 与协议（`runner`、`runner/protocol`）、企业 OIDC 与统一身份（`identity/{sso,local}`）、岗位/记忆/技能/调度/市场（`bot`）、BYOK 模型配置（`models`）、远程桌面接管（`devices`）、飞书/GitForge/SSRF 防护（`connectors/{channel,gitforge,ssrf}`）、MCP/OAuth 应用目录与岗位包导入（`ecosystem`）、凭据金库（`vault`）、`vcoder-cloud` 远端桥接（`vcoder`）及跨 Pod 总线与 SQL/Redis 存储（`storage`）。
 - **`tenant/`**：租户主体与 JWT 鉴权原语，控制面与沙箱供应商共用的无依赖叶子包。
 - **`sandbox/`（Bot 和用户沙箱环境）**：持久办公沙箱内的桌面与应用环境服务（`package sandbox`，含每 Bot 独立 Xvnc + XFCE 远程桌面生命周期、CDP 浏览器控制及后续沙箱内应用扩展），零控制面依赖。
 - **`sandbox-provider/`（沙箱环境供应商）**：沙箱核心契约（`model`）、多租户配额与休眠唤醒生命周期编排（`service`）、Gin 分层 HTTP 供给接口与零依赖客户端（`api/http`）、GORM 双方言元数据与分布式租约存储（`db`），以及 Kubernetes Pod + 持久 PVC 驱动（`kubernetes`）和远端多节点 Docker TCP `IP:Port` 驱动（`docker`）。

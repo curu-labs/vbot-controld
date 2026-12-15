@@ -73,8 +73,8 @@ func (cp *ControlPlane) autoTidyConfig() (bool, time.Duration) {
 }
 
 func (cp *ControlPlane) jobQueue() jobs.Queue {
-	db, _ := cp.Agent.Store().DB()
-	return jobs.Queue{DB: db}
+	gdb, _ := cp.gormDatabase()
+	return jobs.Queue{GDB: gdb}
 }
 
 func (cp *ControlPlane) schedulePrivateAutoTidy(ctx context.Context, sessionID string) {

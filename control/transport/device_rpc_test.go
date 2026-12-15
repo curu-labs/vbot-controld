@@ -10,7 +10,7 @@ import (
 
 func TestDeviceManagementRPC(t *testing.T) {
 	h := newSessionRPCHarness(t)
-	registry := devices.Registry{DB: h.cp.DB}
+	registry := devices.Registry{GDB: h.cp.GDB}
 	p := protocol.RunnerRegisterParams{OrgID: "org_acme", OwnerUserID: "user_alice", RunnerID: "desk", Mode: protocol.RunnerModeDesktopLocal, Hostname: "mac", WorkspaceRoot: "/reports"}
 	register := func() {
 		if err := registry.Register(t.Context(), p); err != nil {

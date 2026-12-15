@@ -6,22 +6,22 @@ import (
 	"testing"
 	"time"
 
-	"github.com/curu-labs/vbot-controld/control/storage/sqlite"
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 func TestEnterpriseUsers_ImmutableIdentityBindingAndDepartmentUpdates(t *testing.T) {
-	db, err := sqlite.OpenDB(":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-
-	st, err := NewStore(db, false)
-	if err != nil {
-		t.Fatal(err)
-	}
 	ctx := context.Background()
+	gdb, rawDB, _, err := controldb.Open(ctx, controldb.Config{DSN: ":memory:"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawDB.Close()
+
+	st, err := NewStore(gdb)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// 1. First IAM login provisions authoritative users + user_identities rows.
 	u1, err := st.ResolveOrProvisionExternalUser(ctx, ExternalIdentityInput{
@@ -108,17 +108,17 @@ func TestEnterpriseUsers_ImmutableIdentityBindingAndDepartmentUpdates(t *testing
 }
 
 func TestAuthSessions_RefreshRotationAndDisableRevocation(t *testing.T) {
-	db, err := sqlite.OpenDB(":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-
-	st, err := NewStore(db, false)
-	if err != nil {
-		t.Fatal(err)
-	}
 	ctx := context.Background()
+	gdb, rawDB, _, err := controldb.Open(ctx, controldb.Config{DSN: ":memory:"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawDB.Close()
+
+	st, err := NewStore(gdb)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	u, err := st.ResolveOrProvisionExternalUser(ctx, ExternalIdentityInput{
 		Provider:        "oidc:https://iam.corp.internal",

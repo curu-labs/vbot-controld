@@ -7,8 +7,10 @@ import (
 	"strings"
 	"time"
 
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
+	"gorm.io/gorm/clause"
 )
 
 type SaveScheduleInput struct {
@@ -104,29 +106,50 @@ func (s *SQLStore) SaveSchedule(ctx context.Context, caller tenant.Principal, in
 	}
 	nowMs := now.UnixMilli()
 
-	res, err := s.db.ExecContext(
-		ctx,
-		s.rebind(`INSERT INTO bot_schedules (schedule_id, bot_id, org_id, user_id, name, cron_expr, interval_minutes, once_at_ms, prompt, enabled, next_run_ms, last_run_ms, last_status, created_at_ms)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', ?)
-			ON CONFLICT (schedule_id) DO UPDATE SET
-				bot_id = EXCLUDED.bot_id,
-				name = EXCLUDED.name,
-				cron_expr = EXCLUDED.cron_expr,
-				interval_minutes = EXCLUDED.interval_minutes,
-				once_at_ms = EXCLUDED.once_at_ms,
-				prompt = EXCLUDED.prompt,
-				enabled = EXCLUDED.enabled,
-				next_run_ms = EXCLUDED.next_run_ms,
-				claim_until_ms = 0,
-				retry_count = 0
-			WHERE bot_schedules.org_id = EXCLUDED.org_id AND bot_schedules.user_id = EXCLUDED.user_id`),
-		schedID, b.BotID, caller.OrgID, caller.UserID, name, cronExpr, in.IntervalMinutes, in.OnceAtMs,
-		promptText, enInt, nextMs, nowMs,
-	)
-	if err != nil {
-		return Schedule{}, err
+	rec := controldb.BotScheduleRecord{
+		ScheduleID:      schedID,
+		BotID:           b.BotID,
+		OrgID:           caller.OrgID,
+		UserID:          caller.UserID,
+		Name:            name,
+		CronExpr:        cronExpr,
+		IntervalMinutes: in.IntervalMinutes,
+		OnceAtMs:        in.OnceAtMs,
+		Prompt:          promptText,
+		Enabled:         enInt,
+		NextRunMs:       nextMs,
+		ClaimUntilMs:    0,
+		RetryCount:      0,
+		LastRunMs:       0,
+		LastStatus:      "",
+		CreatedAtMs:     nowMs,
 	}
-	if rows, rerr := res.RowsAffected(); rerr == nil && rows == 0 {
+	res := s.gdb.WithContext(ctx).
+		Select("*").
+		Clauses(clause.OnConflict{
+			Columns:     []clause.Column{{Name: "schedule_id"}},
+			TargetWhere: clause.Where{},
+			Where: clause.Where{Exprs: []clause.Expression{
+				clause.Expr{SQL: "bot_schedules.org_id = excluded.org_id AND bot_schedules.user_id = excluded.user_id"},
+			}},
+			DoUpdates: clause.Assignments(map[string]any{
+				"bot_id":           b.BotID,
+				"name":             name,
+				"cron_expr":        cronExpr,
+				"interval_minutes": in.IntervalMinutes,
+				"once_at_ms":       in.OnceAtMs,
+				"prompt":           promptText,
+				"enabled":          enInt,
+				"next_run_ms":      nextMs,
+				"claim_until_ms":   0,
+				"retry_count":      0,
+			}),
+		}).
+		Create(&rec)
+	if res.Error != nil {
+		return Schedule{}, res.Error
+	}
+	if res.RowsAffected == 0 {
 		return Schedule{}, tenant.ErrForbidden
 	}
 	return Schedule{
@@ -149,45 +172,27 @@ func (s *SQLStore) ListSchedules(ctx context.Context, caller tenant.Principal, b
 	if _, err := s.GetBot(ctx, caller, botID); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.QueryContext(
-		ctx,
-		s.rebind(`SELECT schedule_id, bot_id, org_id, user_id, name, cron_expr, interval_minutes, once_at_ms, prompt, enabled, next_run_ms, last_run_ms, last_status, created_at_ms FROM bot_schedules WHERE bot_id = ? ORDER BY created_at_ms ASC`),
-		botID,
-	)
-	if err != nil {
+	var rows []controldb.BotScheduleRecord
+	if err := s.gdb.WithContext(ctx).
+		Where("bot_id = ?", botID).
+		Order("created_at_ms ASC").
+		Find(&rows).Error; err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []Schedule
-	for rows.Next() {
-		var sc Schedule
-		var en int
-		if err := rows.Scan(
-			&sc.ScheduleID, &sc.BotID, &sc.OrgID, &sc.UserID, &sc.Name,
-			&sc.CronExpr, &sc.IntervalMinutes, &sc.OnceAtMs, &sc.Prompt,
-			&en, &sc.NextRunMs, &sc.LastRunMs, &sc.LastStatus, &sc.CreatedAtMs,
-		); err != nil {
-			return nil, err
-		}
-		sc.Enabled = en != 0
-		out = append(out, sc)
+	out := make([]Schedule, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, fromDBSchedule(r))
 	}
-	if out == nil {
-		out = []Schedule{}
-	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func (s *SQLStore) DeleteSchedule(ctx context.Context, caller tenant.Principal, botID, scheduleID string) error {
 	if _, err := s.GetBot(ctx, caller, botID); err != nil {
 		return err
 	}
-	_, err := s.db.ExecContext(
-		ctx,
-		s.rebind(`DELETE FROM bot_schedules WHERE bot_id = ? AND schedule_id = ?`),
-		botID, scheduleID,
-	)
-	return err
+	return s.gdb.WithContext(ctx).
+		Where("bot_id = ? AND schedule_id = ?", botID, scheduleID).
+		Delete(&controldb.BotScheduleRecord{}).Error
 }
 
 // DispatchDue claims due routines (multi-pod safe) and hands each to deliver:
@@ -201,84 +206,93 @@ func (s *SQLStore) DispatchDue(ctx context.Context, now time.Time, deliver Routi
 	claimUntil := nowMs + scheduleClaimLeaseMs
 	fired := 0
 
-	// 1. Due schedules (ordered oldest-first)
-	rows, err := s.db.QueryContext(
-		ctx,
-		s.rebind(`SELECT s.schedule_id, s.bot_id, s.name, s.cron_expr, s.interval_minutes, s.once_at_ms, s.prompt, s.next_run_ms, s.retry_count, b.session_id, b.runner_id
-			FROM bot_schedules s JOIN bots b ON s.bot_id = b.bot_id
-			WHERE s.enabled = 1 AND s.next_run_ms <= ? AND s.claim_until_ms <= ?
-			ORDER BY s.next_run_ms ASC LIMIT 20`),
-		nowMs, nowMs,
-	)
+	type dueSched struct {
+		ScheduleID      string `gorm:"column:schedule_id"`
+		BotID           string `gorm:"column:bot_id"`
+		Name            string `gorm:"column:name"`
+		CronExpr        string `gorm:"column:cron_expr"`
+		IntervalMinutes int    `gorm:"column:interval_minutes"`
+		OnceAtMs        int64  `gorm:"column:once_at_ms"`
+		Prompt          string `gorm:"column:prompt"`
+		NextRunMs       int64  `gorm:"column:next_run_ms"`
+		RetryCount      int    `gorm:"column:retry_count"`
+		SessionID       string `gorm:"column:session_id"`
+		RunnerID        string `gorm:"column:runner_id"`
+	}
+	var list []dueSched
+	err := s.gdb.WithContext(ctx).
+		Table("bot_schedules AS s").
+		Select("s.schedule_id, s.bot_id, s.name, s.cron_expr, s.interval_minutes, s.once_at_ms, s.prompt, s.next_run_ms, s.retry_count, b.session_id, b.runner_id").
+		Joins("JOIN bots b ON s.bot_id = b.bot_id").
+		Where("s.enabled = 1 AND s.next_run_ms <= ? AND s.claim_until_ms <= ?", nowMs, nowMs).
+		Order("s.next_run_ms ASC").
+		Limit(20).
+		Scan(&list).Error
 	if err == nil {
-		type dueSched struct {
-			id, botID, name, cronExpr, prompt, sessionID, runnerID string
-			intervalMin, retryCount                                int
-			onceMs, nextRunMs                                      int64
-		}
-		var list []dueSched
-		for rows.Next() {
-			var d dueSched
-			if err := rows.Scan(&d.id, &d.botID, &d.name, &d.cronExpr, &d.intervalMin, &d.onceMs, &d.prompt, &d.nextRunMs, &d.retryCount, &d.sessionID, &d.runnerID); err == nil {
-				list = append(list, d)
-			}
-		}
-		rows.Close()
-
 		for _, d := range list {
 			// Phase 1: Atomic SQL claim lease so only ONE pod dispatches this due tick.
-			res, uerr := s.db.ExecContext(
-				ctx,
-				s.rebind(`UPDATE bot_schedules SET claim_until_ms = ?
-					WHERE schedule_id = ? AND enabled = 1 AND next_run_ms = ? AND claim_until_ms <= ?`),
-				claimUntil, d.id, d.nextRunMs, nowMs,
-			)
-			if uerr != nil {
-				continue
-			}
-			if n, _ := res.RowsAffected(); n == 0 {
+			res := s.gdb.WithContext(ctx).
+				Model(&controldb.BotScheduleRecord{}).
+				Where("schedule_id = ? AND enabled = 1 AND next_run_ms = ? AND claim_until_ms <= ?", d.ScheduleID, d.NextRunMs, nowMs).
+				Update("claim_until_ms", claimUntil)
+			if res.Error != nil || res.RowsAffected == 0 {
 				continue
 			}
 
 			var nextMs int64
 			nextEnabled := 1
-			if d.cronExpr != "" {
-				if nxt, cerr := NextCronTick(d.cronExpr, now); cerr == nil {
+			if d.CronExpr != "" {
+				if nxt, cerr := NextCronTick(d.CronExpr, now); cerr == nil {
 					nextMs = nxt.UnixMilli()
 				} else {
 					nextEnabled = 0
 					nextMs = nowMs + 86400_000
 				}
-			} else if d.intervalMin >= 3 {
-				nextMs = now.Add(time.Duration(d.intervalMin) * time.Minute).UnixMilli()
+			} else if d.IntervalMinutes >= 3 {
+				nextMs = now.Add(time.Duration(d.IntervalMinutes) * time.Minute).UnixMilli()
 			} else {
 				nextEnabled = 0
-				nextMs = d.onceMs
+				nextMs = d.OnceAtMs
 			}
 
-			if err := deliver(ctx, d.sessionID, d.runnerID, d.name, d.prompt); err != nil {
-				attempts := d.retryCount + 1
+			if err := deliver(ctx, d.SessionID, d.RunnerID, d.Name, d.Prompt); err != nil {
+				attempts := d.RetryCount + 1
 				backoffMs := int64(30_000) << (attempts - 1)
 				retryAtMs := nowMs + backoffMs
 				if attempts < maxScheduleDeliveryRetries && (nextEnabled == 0 || nextMs <= nowMs || retryAtMs < nextMs) {
-					_, _ = s.db.ExecContext(
-						ctx,
-						s.rebind(`UPDATE bot_schedules SET claim_until_ms = ?, retry_count = ?, last_status = ? WHERE schedule_id = ?`),
-						retryAtMs, attempts, fmt.Sprintf("retrying (%d/%d): %s", attempts, maxScheduleDeliveryRetries, err.Error()), d.id,
-					)
+					_ = s.gdb.WithContext(ctx).
+						Model(&controldb.BotScheduleRecord{}).
+						Where("schedule_id = ?", d.ScheduleID).
+						Updates(map[string]any{
+							"claim_until_ms": retryAtMs,
+							"retry_count":    attempts,
+							"last_status":    fmt.Sprintf("retrying (%d/%d): %s", attempts, maxScheduleDeliveryRetries, err.Error()),
+						}).Error
 				} else {
-					_, _ = s.db.ExecContext(
-						ctx,
-						s.rebind(`UPDATE bot_schedules SET next_run_ms = ?, enabled = ?, claim_until_ms = 0, retry_count = 0, last_run_ms = ?, last_status = ? WHERE schedule_id = ?`),
-						nextMs, nextEnabled, nowMs, "error: "+err.Error(), d.id,
-					)
+					_ = s.gdb.WithContext(ctx).
+						Model(&controldb.BotScheduleRecord{}).
+						Where("schedule_id = ?", d.ScheduleID).
+						Updates(map[string]any{
+							"next_run_ms":    nextMs,
+							"enabled":        nextEnabled,
+							"claim_until_ms": 0,
+							"retry_count":    0,
+							"last_run_ms":    nowMs,
+							"last_status":    "error: " + err.Error(),
+						}).Error
 				}
 			} else {
-				_, _ = s.db.ExecContext(
-					ctx,
-					s.rebind(`UPDATE bot_schedules SET next_run_ms = ?, enabled = ?, claim_until_ms = 0, retry_count = 0, last_run_ms = ?, last_status = 'triggered' WHERE schedule_id = ?`),
-					nextMs, nextEnabled, nowMs, d.id,
-				)
+				_ = s.gdb.WithContext(ctx).
+					Model(&controldb.BotScheduleRecord{}).
+					Where("schedule_id = ?", d.ScheduleID).
+					Updates(map[string]any{
+						"next_run_ms":    nextMs,
+						"enabled":        nextEnabled,
+						"claim_until_ms": 0,
+						"retry_count":    0,
+						"last_run_ms":    nowMs,
+						"last_status":    "triggered",
+					}).Error
 				fired++
 			}
 		}
