@@ -58,7 +58,7 @@
 | [`cmd/controld`](../cmd/controld/main.go) | 无状态办公协同控制面入口：装配 OIDC/JWT、Vault、GORM/SQL 双栈数据库（`control/db`）、Redis Streams、声明式 `vbot-hub/mcp` 同步、沙箱池驱动与飞书/Coder 桥接 | 禁止在 `ControlPlane` 上导出明文主密钥字段 |
 | [`cmd/provisionerd`](../cmd/provisionerd/main.go) | K8s 部署的沙箱供给守护入口：强制校验 `PROVISIONER_TOKEN`，通过 `-driver=k8s\|docker` 装配双渠道 `sandbox-provider/api/http.Server` | 控制面通过 `sandbox-provider/api/http/client`（纯 `net/http`，零 Gin 依赖）调用，不直接耦合底层容器运行时 |
 | [`cmd/sandboxd`](../cmd/sandboxd/main.go) | 云端 Office Machine 沙箱内环境服务入口：承载沙箱容器内本地应用与远程桌面回环 API（调用 `sandbox` 包） | 本地桌面端不打包该守护，仅随云端 Machine 镜像按需启动 |
-| [`control/db`](../control/db/) | 控制面 GORM 双方言（PostgreSQL / SQLite）连接底座、声明式实体 Schema（`entity_*.go`）与带 `pg_advisory_xact_lock` 的单事务原子迁移流水线（`AutoMigrate` + 历史会话投影 + 条件部分索引与用户目录回填） | 严禁依赖 `control/*` 业务包、`control/transport`、`sandbox` 或 `sandbox-provider` |
+| [`control/db`](../control/db/) | 控制面 GORM 双方言（PostgreSQL / SQLite）连接底座、声明式实体 Schema（`entity_*.go`）与带 `pg_advisory_xact_lock` 的单事务原子迁移流水线（`AutoMigrate` + 条件部分索引） | 严禁依赖 `control/*` 业务包、`control/transport`、`sandbox` 或 `sandbox-provider` |
 | [`control/transport`](../control/transport/) + [`middleware`](../control/transport/middleware/) / [`response`](../control/transport/response/) | `ControlPlane`：基于 Gin 分层的 HTTP/WS/JSON-RPC 路由引擎（`router.go`）、分层中间件（RequestID / Recovery / CORS / Bearer & Admin 鉴权）、统一 JSON 响应辅助以及按职责拆分的业务 RPC 处理器 | 禁止跨请求单机内存锁；禁止在工具列表准备阶段解密 Vault |
 | [`control/api`](../control/api/) | 客户端 API 契约 C2（[`api/`](../api/)）的 Go 镜像与黄金样本往返测试 | 只随 C2 规范变更，禁止引入本仓其他包 |
 | [`control/agent`](../control/agent/) + [`office`](../control/agent/office/) / [`websearch`](../control/agent/websearch/) | 数字员工运行时（单线程循环 + 收件箱 + 笔记 + 待批动作，见 [设计](design/digital-employee.md)）、办公提示词与工具、联网搜索 | 业务能力经 `agent.Host` 接入，禁止反向依赖 `control/transport` |
@@ -66,9 +66,9 @@
 | [`control/runner`](../control/runner/) + [`protocol`](../control/runner/protocol/) | `vbot-runner` WSS Hub 与跨 Pod 转发；`agent-rpc` 协议类型与内嵌 spec（C1 消费方，权威定义在 `agent-core/specs/agent-rpc/runner`） | 协议变更须与 C1 规范和黄金样本保持一致 |
 | [`control/identity/sso`](../control/identity/sso/) | 企业 OIDC 登录（授权码 + PKCE、跨 Pod 无状态 state、外部 ID Token 校验），签发 `tenant` JWT | 禁止在 state 中存放明文令牌；跨 Pod 部署必须共享 `StateSecret`（默认取 JWT secret） |
 | [`control/bot`](../control/bot/) | 岗位/记忆/技能/调度/市场与用量汇总 | 禁止反向依赖 `control/transport` |
-| [`control/devices`](../control/devices/) | 远程桌面接管租约协调（后续扩展设备表与 4 档授权） | 接管只能由远程桌面 `takeover.release` 交还 |
+| [`control/devices`](../control/devices/) | 远程桌面接管租约协调与设备 4 档授权（`user_devices` / `device_rules`） | 接管只能由远程桌面 `takeover.release` 交还 |
 | [`control/connectors`](../control/connectors/)：[`channel`](../control/connectors/channel/) / [`gitforge`](../control/connectors/gitforge/) / [`ssrf`](../control/connectors/ssrf/) | 飞书渠道、GitHub/Gitea 只读查询与 PR 评审、外部端点校验与防 DNS 重绑定 HTTP 客户端 | 外部地址一律经 `ssrf` 校验 |
-| [`control/ecosystem`](../control/ecosystem/) | `AppStore`：Streamable HTTP MCP 连接与授权、OAuth 应用目录、BYOK 模型配置、本地账号与 Cursor/Grok 导入（后续按 connectors / models / identity 拆分） | 禁止将明文凭据拼入工具返回值或日志 |
+| [`control/ecosystem`](../control/ecosystem/)、[`control/models`](../control/models/)、[`control/identity/local`](../control/identity/local/) | `AppStore`（Streamable HTTP MCP 连接与授权、OAuth 应用目录与 Cursor/Grok 导入）、`models.Store`（BYOK 模型配置与 `/v1/models` 探测）以及 `localauth.Store`（本地 PBKDF2 账号、会话吊销与权威 `users` 管理员控制） | 禁止将明文凭据拼入工具返回值或日志 |
 | [`control/vault`](../control/vault/) | AES-256-GCM 凭据金库（构造即擦除原始密钥缓冲） | 明文仅在使用点解密，禁止落盘或进入沙箱 |
 | [`control/vcoder`](../control/vcoder/) | K8s Coder `/api/v2` 客户端与 `vcoder-cloud` 远端 SWE 任务派发桥接 | 仅使用用户授权凭据查询/唤醒既有常驻 Workspace，禁止擅自创建或销毁用户环境 |
 | [`control/storage`](../control/storage/)：[`cluster`](../control/storage/cluster/) / [`redis`](../control/storage/redis/) / [`jobs`](../control/storage/jobs/) / [`quota`](../control/storage/quota/) | 跨 Pod 事件总线与 Runner 路由目录（内存实现 + Redis Streams 实现）、GORM 持久化后台作业队列与分钟级 Token 配额账本 | 跨 Pod 协调状态只落 PostgreSQL / Redis |

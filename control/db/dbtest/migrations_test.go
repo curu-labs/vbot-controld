@@ -1,7 +1,6 @@
 package dbtest_test
 
 import (
-	_ "embed"
 	"errors"
 	"net/url"
 	"os"
@@ -16,9 +15,6 @@ import (
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
-
-//go:embed testdata/legacy.sql
-var legacy string
 
 func database(t *testing.T, pg bool) *gorm.DB {
 	t.Helper()
@@ -86,82 +82,46 @@ func TestMigrations(t *testing.T) {
 					t.Fatalf("users %v: %v", users, err)
 				}
 			})
-			t.Run("upgrade_and_retry", func(t *testing.T) {
+			t.Run("declarative_evolution", func(t *testing.T) {
 				ctx := t.Context()
 				gdb := database(t, pg)
-				rawDB, err := gdb.DB()
-				if err != nil {
-					t.Fatal(err)
-				}
-				exec := func(q string) {
-					t.Helper()
-					if _, err := rawDB.Exec(q); err != nil {
-						t.Fatal(err)
-					}
-				}
-				exec(legacy)
-				exec("ALTER TABLE bots DROP COLUMN first_skill")
-				exec("UPDATE sessions SET user_id='wrong' WHERE session_id='s'")
-				if err := controldb.Migrate(ctx, gdb); err == nil || !strings.Contains(err.Error(), "inconsistent") {
-					t.Fatalf("cross-tenant upgrade: %v", err)
-				}
-				exec("UPDATE sessions SET user_id='u' WHERE session_id='s'")
-				exec("UPDATE entries SET blocks_json='oops' WHERE id='c'")
-				if err := controldb.Migrate(ctx, gdb); err == nil || !strings.Contains(err.Error(), "legacy entry c") {
-					t.Fatalf("bad history: %v", err)
-				}
-				if _, err := rawDB.Exec("SELECT 1 FROM agent_sessions"); err == nil {
-					t.Fatal("partial migration was committed")
-				}
-				exec(`UPDATE entries SET blocks_json='[{"type":"tool_result","content":"private"}]' WHERE id='c'`)
 				for range 2 {
 					if err := controldb.Migrate(ctx, gdb); err != nil {
 						t.Fatal(err)
 					}
 				}
+				if err := gdb.Exec("ALTER TABLE bots DROP COLUMN first_skill").Error; err != nil {
+					t.Fatal(err)
+				}
+				if err := controldb.Migrate(ctx, gdb); err != nil {
+					t.Fatal(err)
+				}
+				if !gdb.Migrator().HasColumn(&controldb.BotRecord{}, "first_skill") {
+					t.Fatal("expected AutoMigrate to restore dropped column first_skill")
+				}
 				store, err := agent.NewStore(gdb, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
+				if _, err := store.EnsureSession(ctx, agent.SessionSpec{
+					SessionID: "s",
+					OrgID:     "o",
+					UserID:    "u",
+					BotID:     "b",
+				}); err != nil {
+					t.Fatal(err)
+				}
 				s, err := store.GetSession(ctx, "s")
-				if err != nil || s.BotID != "b" || s.UserID != "u" || s.WindowStartSeq != 4 {
+				if err != nil || s.BotID != "b" || s.UserID != "u" || s.Status != "idle" {
 					t.Fatalf("session %+v: %v", s, err)
-				}
-				msgs, err := store.ListMessages(ctx, "s", "user", "", 0, 10)
-				if err != nil || len(msgs) != 3 {
-					t.Fatalf("messages %+v: %v", msgs, err)
-				}
-				found := map[string]string{}
-				for _, msg := range msgs {
-					found[msg.Text] = msg.Direction
-				}
-				if found["请整理报告"] != "in" || found["已完成"] != "out" || found["待处理"] != "in" {
-					t.Fatal(found)
-				}
-				pending, err := store.PendingInbox(ctx, "s")
-				if err != nil || len(pending) != 1 || pending[0].Text != "待处理" {
-					t.Fatalf("inbox %+v: %v", pending, err)
-				}
-				actions, err := store.PendingActionsForUser(ctx, "o", "u")
-				if err != nil || len(actions) != 2 {
-					t.Fatalf("actions %+v: %v", actions, err)
-				}
-				for _, a := range actions {
-					if a.Kind != "question" || len(agent.QuestionsOf(a)) != 1 || strings.Contains(string(a.Preview), "private") {
-						t.Fatalf("unsafe action %+v", a)
-					}
 				}
 				local, err := localauth.NewStore(gdb)
 				if err != nil {
 					t.Fatal(err)
 				}
 				users, err := local.ListTenantUsersAdmin(ctx)
-				if err != nil || len(users) != 1 || users[0].BotCount != 1 || users[0].SessionCount != 1 {
+				if err != nil || len(users) != 1 || users[0].SessionCount != 1 {
 					t.Fatalf("users %v: %v", users, err)
-				}
-				var n int64
-				if err := gdb.Table("entries").Count(&n).Error; err != nil || n != 5 {
-					t.Fatalf("legacy entries %d: %v", n, err)
 				}
 			})
 		})

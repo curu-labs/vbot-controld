@@ -23,7 +23,7 @@ var forbidden = []struct{ from, to, why string }{
 	{"control/db", "control", "control/db is the foundational schema/dialect layer and must not import control domain or transport packages"},
 	{"control/db", "sandbox", "control/db must not depend on sandbox"},
 	{"control/db", "sandbox-provider", "control/db must not depend on sandbox-provider"},
-	{"control/transport/response", "control", "transport/response is a pure HTTP response leaf"},
+	{"control/transport/response", "", "transport/response is a pure HTTP response leaf"},
 }
 
 // TestDependencyDirection keeps the three service domains one-way:
@@ -54,18 +54,21 @@ func TestDependencyDirection(t *testing.T) {
 				continue
 			}
 			for _, r := range forbidden {
-				if r.from == "control/db" && under(dir, "control/db/dbtest") {
+				if r.from == "control/db" && r.to == "control" && under(dir, "control/db/dbtest") {
 					continue
 				}
 				if under(dir, r.from) && (r.to == "" || (under(rel, r.to) && !under(rel, r.from))) {
 					t.Errorf("%s imports %s: %s", path, rel, r.why)
 				}
 			}
+			if dir == "control/db" && under(rel, "control/db/dbtest") {
+				t.Errorf("%s imports %s: control/db must not depend on test suite control/db/dbtest", path, rel)
+			}
 			if under(rel, "control/transport") && under(dir, "control") && !under(dir, "control/transport") {
 				t.Errorf("%s imports %s: domain packages must not depend on the transport layer", path, rel)
 			}
-			if under(dir, "control/transport/middleware") && under(rel, "control/transport") && !under(rel, "control/transport/response") {
-				t.Errorf("%s imports %s: transport/middleware may only depend on transport/response or leaf packages", path, rel)
+			if under(dir, "control/transport/middleware") && !under(rel, "control/transport/response") && rel != "tenant" {
+				t.Errorf("%s imports %s: transport/middleware may only depend on transport/response or tenant", path, rel)
 			}
 		}
 		return nil

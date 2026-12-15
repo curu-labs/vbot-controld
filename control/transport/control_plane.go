@@ -267,7 +267,13 @@ func (cp *ControlPlane) gormDatabase() (*gorm.DB, bool) {
 }
 
 func (cp *ControlPlane) bindSandboxStore() {
-	if cp.Sandboxes == nil || cp.Sandboxes.HasMetadataStore() {
+	if cp.Sandboxes == nil {
+		return
+	}
+	if cp.Agent != nil && cp.Agent.Store() != nil {
+		cp.Sandboxes.SetActivityGuard(cp.Agent.Store().HasRunningTaskOnRunner)
+	}
+	if cp.Sandboxes.HasMetadataStore() {
 		return
 	}
 	if gdb, ok := cp.gormDatabase(); ok {

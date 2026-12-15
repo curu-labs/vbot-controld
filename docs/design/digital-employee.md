@@ -96,9 +96,9 @@
 - **交付物与展开详情**：展示 `send` 附件与 `deliver_file` 登记文件；用户点击“查看详情/展开”时按需拉取完整消息流（含 `thought`、工具调用明细与 `agent_tasks` 后台任务列表）。
 - **废弃旧会话树接口**：客户端同步移除 `session.create / session.fork / session.rewind / session.set_model` 调用；跨仓契约 `specs/agent-rpc/runner`（C1）唯一权威源归属 `vbot-app`，本仓仅通过 golden vectors 校验协议兼容，不维护独立 spec 拷贝。
 
-## 8. 存储、版本化迁移与多 Pod 调度
+## 8. 存储、声明式迁移与多 Pod 调度
 
-所有数据库表统一纳入 `control/storage/migrations/` 版本化 SQL 管理（生产环境强制 Postgres，单机开发 SQLite 共用迁移；**禁止各业务包散装 `CREATE TABLE IF NOT EXISTS`**，并提供旧 `sessions / entries / bots` 历史对话平滑迁移脚本）：
+所有数据库表统一纳入 `control/db/` 声明式 GORM Schema 管理（生产环境强制 Postgres，单机开发 SQLite 共用迁移；**禁止各业务包散装 `CREATE TABLE IF NOT EXISTS`**）：
 
 | 表 | 作用 | 关键字段与约束 |
 |----|------|----------------|
@@ -134,7 +134,7 @@
 
 | 阶段 | 内容 | 合入与验收门禁 |
 |------|------|----------------|
-| **P0 安全与迁移底座** | Fail-closed 鉴权与三密钥分离、Origin/CORS 白名单与去 `?token=`、`control/storage/migrations` 版本化 SQL（含旧会话迁移）、持久化 `vbot_jobs` 与 `desktop_takeovers` 消除 `ControlPlane` 进程内状态 | 空密钥启动必败；多 Pod 并发记忆整理与接管互斥测试全绿 |
+| **P0 安全与迁移底座** | Fail-closed 鉴权与三密钥分离、Origin/CORS 白名单与去 `?token=`、`control/db` 声明式 GORM 迁移、持久化 `vbot_jobs` 与 `desktop_takeovers` 消除 `ControlPlane` 进程内状态 | 空密钥启动必败；多 Pod 并发记忆整理与接管互斥测试全绿 |
 | **P1 跨服务契约与 Webhook** | `vcoder-cloud` 接入 `/webhooks/vcoder` HMAC 推送入收件箱（区分 `awaiting_*` 中间态与终态，兜底探活共用 `poll_until_ms` 租约和 `next_poll_ms` 间隔）；移除 `swe_propose_pr` 与 `worktree.*` | 研发派单等审批不断联、N 副本零重复轮询 |
 | **P2-A 运行时可靠性闭环** | 两阶段收件箱（`processing → consumed` + DB 退避）、`send` 流式 `message_delta` + `attachments` + 污点传递门禁、Runner 托管可跨 Pod 取消的后台任务、三态门禁（批准前唤醒机器+执行锁+`precondition_hash`、补齐 `AskUserQuestion`、`takeover.release` 专属解锁）、`compact` 模型滑窗整理（防孤立 `tool_result`、扣减 Schema 预算、`notes_version` CAS、`history(include_stream=true)`）、首席 `colleague_notes_read`、员工工作区子目录隔离、恢复租户并发/TPM 限流 | `go test -count=1 -race ./...` 及休眠后批准、崩溃恢复、滑窗边界、污点传染 E2E 全绿 |
 | **P2-B 授权与客户端/岗位库同步** | `bot_authorizations` 入职授权、`local__*` 连接器与设备 4 档授权（默认 `ask`，废除暂行 `all`）、`browser_*` 直通 `sandboxd`；**同步升级 `vbot-app`（C1 权威 spec + C2 事件流适配）与 `vbot-hub`（C5 全量岗位/技能迁移至新原语）** | **跨仓合入门禁**：`vbot-controld`、`vbot-app`、`vbot-hub` 三仓联调通过后方可合入主干 |

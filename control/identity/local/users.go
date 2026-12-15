@@ -242,13 +242,6 @@ func (s *Store) ResolveOrProvisionExternalUser(ctx context.Context, in ExternalI
 				return err
 			}
 		} else {
-			var ctrl controldb.UserAdminControlRecord
-			_ = tx.Select("disabled, is_admin").
-				Where("org_id = ? AND user_id = ?", org, preferred).
-				First(&ctrl).Error
-			if ctrl.Disabled != 0 {
-				return ErrUserDisabled
-			}
 			rec = UserRecord{
 				OrgID:         org,
 				UserID:        preferred,
@@ -257,7 +250,7 @@ func (s *Store) ResolveOrProvisionExternalUser(ctx context.Context, in ExternalI
 				Email:         email,
 				Department:    dept,
 				AuthSource:    "sso",
-				IsAdmin:       ctrl.IsAdmin != 0,
+				IsAdmin:       false,
 				Disabled:      false,
 				CreatedAtMs:   nowMs,
 				UpdatedAtMs:   nowMs,

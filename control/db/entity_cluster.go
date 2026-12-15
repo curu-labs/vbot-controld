@@ -1,7 +1,5 @@
 package db
 
-import "time"
-
 // FeishuConfigRecord is the declarative GORM schema for `feishu_configs`.
 type FeishuConfigRecord struct {
 	OrgID             string `gorm:"column:org_id;type:text;not null;primaryKey;priority:1"`
@@ -10,11 +8,11 @@ type FeishuConfigRecord struct {
 	AppSecretCipher   string `gorm:"column:app_secret_cipher;type:text;not null;default:''"`
 	SecretMask        string `gorm:"column:secret_mask;type:text;not null;default:''"`
 	VerificationToken string `gorm:"column:verification_token;type:text;not null;default:''"`
-	APIBaseURL        string `gorm:"column:api_base_url;type:text;not null;default:''"`
+	APIBaseURL        string `gorm:"column:api_base_url;type:text;not null;default:'https://open.feishu.cn'"`
 	BoundOpenID       string `gorm:"column:bound_open_id;type:text;not null;default:''"`
 	AwayMode          int    `gorm:"column:away_mode;not null;default:0"`
-	PushEnabled       int    `gorm:"column:push_enabled;not null;default:0"`
-	PushDelaySec      int    `gorm:"column:push_delay_sec;not null;default:0"`
+	PushEnabled       int    `gorm:"column:push_enabled;not null;default:1"`
+	PushDelaySec      int    `gorm:"column:push_delay_sec;not null;default:180"`
 	UpdatedAtMs       int64  `gorm:"column:updated_at_ms;not null"`
 }
 
@@ -92,21 +90,3 @@ type VBotTokenLimitRecord struct {
 }
 
 func (VBotTokenLimitRecord) TableName() string { return "vbot_token_limits" }
-
-// CloudSandboxLockRecord is the declarative GORM schema for `cloud_sandbox_locks`.
-type CloudSandboxLockRecord struct {
-	LockKey      string `gorm:"column:lock_key;type:text;primaryKey"`
-	LeaseID      string `gorm:"column:lease_id;type:text;not null"`
-	LeaseUntilMs int64  `gorm:"column:lease_until_ms;not null;index:idx_cloud_sandbox_locks_exp"`
-}
-
-func (CloudSandboxLockRecord) TableName() string { return "cloud_sandbox_locks" }
-
-// VBotSchemaVersionRecord tracks historical step stamps (`vbot_schema_versions`)
-// so databases created prior to GORM declarative migration remain backward-compatible.
-type VBotSchemaVersionRecord struct {
-	Version   int       `gorm:"column:version;primaryKey;autoIncrement:false"`
-	AppliedAt time.Time `gorm:"column:applied_at;not null;default:CURRENT_TIMESTAMP"`
-}
-
-func (VBotSchemaVersionRecord) TableName() string { return "vbot_schema_versions" }

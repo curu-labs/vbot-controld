@@ -80,14 +80,3 @@ type LocalAccountRecord struct {
 }
 
 func (LocalAccountRecord) TableName() string { return "local_accounts" }
-
-// UserAdminControlRecord is the declarative GORM schema for `user_admin_controls`.
-type UserAdminControlRecord struct {
-	OrgID       string `gorm:"column:org_id;type:text;not null;primaryKey;priority:1"`
-	UserID      string `gorm:"column:user_id;type:text;not null;primaryKey;priority:2"`
-	Disabled    int    `gorm:"column:disabled;not null;default:0"`
-	IsAdmin     int    `gorm:"column:is_admin;not null;default:0"`
-	UpdatedAtMs int64  `gorm:"column:updated_at_ms;not null"`
-}
-
-func (UserAdminControlRecord) TableName() string { return "user_admin_controls" }

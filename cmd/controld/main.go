@@ -331,12 +331,13 @@ func main() {
 		resolvedOrgID = "default"
 	}
 
-	if err := transport.CheckServerSecrets(*jwtSecret, *vaultMasterKey, *oidcStateSecret, *oidcClientID != ""); err != nil {
+	oidcConfigured := *oidcClientID != "" && (*oidcIssuer != "" || (*oidcAuthURL != "" && *oidcTokenURL != ""))
+	if err := transport.CheckServerSecrets(*jwtSecret, *vaultMasterKey, *oidcStateSecret, oidcConfigured); err != nil {
 		log.Fatalf("[controld] %v", err)
 	}
 	authn := tenant.NewAuthenticator(*jwtSecret)
 	var oidcProv *sso.OIDCProvider
-	if *oidcClientID != "" && (*oidcIssuer != "" || (*oidcAuthURL != "" && *oidcTokenURL != "")) {
+	if oidcConfigured {
 		var parsedScopes []string
 		for _, sc := range strings.FieldsFunc(*oidcScopes, func(r rune) bool {
 			return r == ',' || r == ' ' || r == '\t'
@@ -415,9 +416,12 @@ func main() {
 			IdleTTL:             *sandboxIdleTTL,
 			WaitForRunnerOnline: true,
 		})
-		if metaSt, merr := providerdb.NewFromGORM(appCtx, gdb); merr == nil {
-			sandboxMgr.AttachMetadataStore(metaSt)
+		metaSt, merr := providerdb.NewFromGORM(appCtx, gdb)
+		if merr != nil {
+			log.Fatalf("[controld] migrate sandbox metadata store: %v", merr)
 		}
+		sandboxMgr.AttachMetadataStore(metaSt)
+		sandboxMgr.SetActivityGuard(store.HasRunningTaskOnRunner)
 		sandboxMgr.StartReaper(appCtx, time.Minute)
 	}
 

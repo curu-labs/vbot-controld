@@ -8,7 +8,7 @@ type AgentSessionRecord struct {
 	BotID           string `gorm:"column:bot_id;type:text;not null;default:''"`
 	RunnerID        string `gorm:"column:runner_id;type:text;not null;default:''"`
 	Model           string `gorm:"column:model;type:text;not null;default:''"`
-	Status          string `gorm:"column:status;type:text;not null;default:''"`
+	Status          string `gorm:"column:status;type:text;not null;default:'idle'"`
 	ActiveRunID     string `gorm:"column:active_run_id;type:text;not null;default:''"`
 	LoopOwner       string `gorm:"column:loop_owner;type:text;not null;default:''"`
 	LeaseUntilMs    int64  `gorm:"column:lease_until_ms;not null;default:0"`

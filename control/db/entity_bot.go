@@ -43,9 +43,9 @@ type BotMemoryRecord struct {
 	OrgID       string `gorm:"column:org_id;type:text;not null;index:idx_bot_memories_scoped,priority:1"`
 	UserID      string `gorm:"column:user_id;type:text;not null;index:idx_bot_memories_scoped,priority:2"`
 	Content     string `gorm:"column:content;type:text;not null"`
-	Scope       string `gorm:"column:scope;type:text;not null;default:'';index:idx_bot_memories_scoped,priority:3"`
+	Scope       string `gorm:"column:scope;type:text;not null;default:'bot';index:idx_bot_memories_scoped,priority:3"`
 	GroupID     string `gorm:"column:group_id;type:text;not null;default:''"`
-	Tier        string `gorm:"column:tier;type:text;not null;default:'';index:idx_bot_memories_scoped,priority:5"`
+	Tier        string `gorm:"column:tier;type:text;not null;default:'hot';index:idx_bot_memories_scoped,priority:5"`
 	Actor       string `gorm:"column:actor;type:text;not null;default:''"`
 	CreatedAtMs int64  `gorm:"column:created_at_ms;not null;index:idx_bot_memories_bot,priority:2,sort:desc;index:idx_bot_memories_scoped,priority:6,sort:desc"`
 	UpdatedAtMs int64  `gorm:"column:updated_at_ms;not null;default:0"`

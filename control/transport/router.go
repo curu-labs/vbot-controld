@@ -12,10 +12,13 @@ import (
 
 type authedHTTPHandler func(w http.ResponseWriter, r *http.Request, caller tenant.Principal)
 
+func init() {
+	gin.SetMode(gin.ReleaseMode)
+}
+
 // Engine builds a configured Gin HTTP router with layered middleware (RequestID,
 // Recovery, CORS, and Bearer/Admin authentication) for the ControlPlane.
 func (cp *ControlPlane) Engine() *gin.Engine {
-	gin.SetMode(gin.ReleaseMode)
 	engine := gin.New()
 	engine.HandleMethodNotAllowed = true
 	_ = engine.SetTrustedProxies(nil)
@@ -150,11 +153,7 @@ func (cp *ControlPlane) verifyHTTPAdmin(r *http.Request, caller tenant.Principal
 
 func syncPathValues(c *gin.Context) {
 	for _, p := range c.Params {
-		val := p.Value
-		if p.Key == "rest" {
-			val = strings.TrimPrefix(val, "/")
-		}
-		c.Request.SetPathValue(p.Key, val)
+		c.Request.SetPathValue(p.Key, p.Value)
 	}
 }
 

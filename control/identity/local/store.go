@@ -19,7 +19,6 @@ import (
 	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/tenant"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 const (
@@ -139,7 +138,7 @@ func VerifyLocalPassword(storedHash, password string) bool {
 	return subtle.ConstantTimeCompare(got, want) == 1
 }
 
-// CreateLocalAccount creates a local username/password user in `orgID` and syncs `user_admin_controls`.
+// CreateLocalAccount creates a local username/password user in `orgID` and syncs the `users` directory.
 func (s *Store) CreateLocalAccount(ctx context.Context, orgID, username, password string, isAdmin bool) (LocalAccount, error) {
 	org := strings.TrimSpace(orgID)
 	if org == "" {
@@ -366,34 +365,20 @@ func (s *Store) SetLocalPasswordAdmin(ctx context.Context, orgID, userID, newPas
 
 func (s *Store) IsUserDisabled(ctx context.Context, caller tenant.Principal) bool {
 	var usr controldb.UserRecord
-	if err := s.gdb.WithContext(ctx).
-		Select("disabled").
-		Where("org_id = ? AND user_id = ?", caller.OrgID, caller.UserID).
-		First(&usr).Error; err == nil {
-		return usr.Disabled != 0
-	}
-	var ctrl controldb.UserAdminControlRecord
 	err := s.gdb.WithContext(ctx).
 		Select("disabled").
 		Where("org_id = ? AND user_id = ?", caller.OrgID, caller.UserID).
-		First(&ctrl).Error
-	return err == nil && ctrl.Disabled != 0
+		First(&usr).Error
+	return err == nil && usr.Disabled != 0
 }
 
 func (s *Store) IsUserAdmin(ctx context.Context, caller tenant.Principal) bool {
 	var usr controldb.UserRecord
-	if err := s.gdb.WithContext(ctx).
-		Select("is_admin").
-		Where("org_id = ? AND user_id = ?", caller.OrgID, caller.UserID).
-		First(&usr).Error; err == nil {
-		return usr.IsAdmin != 0
-	}
-	var ctrl controldb.UserAdminControlRecord
 	err := s.gdb.WithContext(ctx).
 		Select("is_admin").
 		Where("org_id = ? AND user_id = ?", caller.OrgID, caller.UserID).
-		First(&ctrl).Error
-	return err == nil && ctrl.IsAdmin != 0
+		First(&usr).Error
+	return err == nil && usr.IsAdmin != 0
 }
 
 func (s *Store) SetUserAdminControl(ctx context.Context, orgID, userID string, disabled, isAdmin *bool) error {
@@ -404,14 +389,6 @@ func (s *Store) SetUserAdminControl(ctx context.Context, orgID, userID string, d
 		Where("org_id = ? AND user_id = ?", orgID, userID).
 		First(&usr).Error; err == nil {
 		curDis, curAdm = usr.Disabled, usr.IsAdmin
-	} else {
-		var ctrl controldb.UserAdminControlRecord
-		if cerr := s.gdb.WithContext(ctx).
-			Select("disabled, is_admin").
-			Where("org_id = ? AND user_id = ?", orgID, userID).
-			First(&ctrl).Error; cerr == nil {
-			curDis, curAdm = ctrl.Disabled, ctrl.IsAdmin
-		}
 	}
 	if disabled != nil {
 		if *disabled {
@@ -426,22 +403,6 @@ func (s *Store) SetUserAdminControl(ctx context.Context, orgID, userID string, d
 		} else {
 			curAdm = 0
 		}
-	}
-	nowMs := time.Now().UnixMilli()
-	ctrlRec := controldb.UserAdminControlRecord{
-		OrgID:       orgID,
-		UserID:      userID,
-		Disabled:    curDis,
-		IsAdmin:     curAdm,
-		UpdatedAtMs: nowMs,
-	}
-	if err := s.gdb.WithContext(ctx).
-		Clauses(clause.OnConflict{
-			Columns:   []clause.Column{{Name: "org_id"}, {Name: "user_id"}},
-			DoUpdates: clause.AssignmentColumns([]string{"disabled", "is_admin", "updated_at_ms"}),
-		}).
-		Create(&ctrlRec).Error; err != nil {
-		return err
 	}
 	if err := s.upsertUserControlSync(ctx, orgID, userID, curDis != 0, curAdm != 0, ""); err != nil {
 		return err
@@ -474,8 +435,8 @@ type adminUserRow struct {
 	UpdatedAtMs      int64  `gorm:"column:greatest_ts"`
 }
 
-// ListUsersForOrgAdmin lists users from the authoritative `users` directory
-// (merged with any legacy rows), strictly scoped to `orgID` when non-empty.
+// ListUsersForOrgAdmin lists users from the authoritative `users` directory,
+// strictly scoped to `orgID` when non-empty.
 func (s *Store) ListUsersForOrgAdmin(ctx context.Context, orgID string) ([]AdminUserSummary, error) {
 	orgFilter := strings.TrimSpace(orgID)
 	whereClause := ""
@@ -491,8 +452,8 @@ func (s *Store) ListUsersForOrgAdmin(ctx context.Context, orgID string) ([]Admin
 			COALESCE(usr.auth_source, '') AS auth_source,
 			COALESCE((SELECT COUNT(*) FROM bots b WHERE b.org_id = u.org_id AND b.user_id = u.user_id), 0) AS bot_count,
 			COALESCE((SELECT COUNT(*) FROM agent_sessions se WHERE se.org_id = u.org_id AND se.user_id = u.user_id), 0) AS session_count,
-			COALESCE(usr.disabled, ac.disabled, 0) AS disabled,
-			COALESCE(usr.is_admin, ac.is_admin, 0) AS is_admin,
+			COALESCE(usr.disabled, 0) AS disabled,
+			COALESCE(usr.is_admin, 0) AS is_admin,
 			CASE WHEN lc.api_key_cipher IS NOT NULL AND lc.api_key_cipher <> '' AND lc.enabled <> 0 THEN 1 ELSE 0 END AS has_byok,
 			CASE WHEN la.pass_hash IS NOT NULL AND la.pass_hash <> '' THEN 1 ELSE 0 END AS has_local_password,
 			COALESCE(lc.default_model, '') AS default_model,
@@ -508,13 +469,10 @@ func (s *Store) ListUsersForOrgAdmin(ctx context.Context, orgID string) ([]Admin
 				UNION ALL
 				SELECT org_id, user_id, updated_at_ms FROM user_llm_configs
 				UNION ALL
-				SELECT org_id, user_id, updated_at_ms FROM user_admin_controls
-				UNION ALL
 				SELECT org_id, username AS user_id, updated_at_ms FROM local_accounts
 			) combined GROUP BY org_id, user_id
 		) u
 		LEFT JOIN users usr ON usr.org_id = u.org_id AND usr.user_id = u.user_id
-		LEFT JOIN user_admin_controls ac ON ac.org_id = u.org_id AND ac.user_id = u.user_id
 		LEFT JOIN user_llm_configs lc ON lc.org_id = u.org_id AND lc.user_id = u.user_id
 		LEFT JOIN local_accounts la ON la.org_id = u.org_id AND la.username_lower = LOWER(u.user_id)
 		` + whereClause + `
@@ -553,7 +511,6 @@ func (s *Store) DeleteTenantUserData(ctx context.Context, orgID, userID string) 
 			&controldb.BotAppGrantRecord{},
 			&controldb.AppConnectionRecord{},
 			&controldb.UserLLMConfigRecord{},
-			&controldb.UserAdminControlRecord{},
 			&controldb.UserIdentityRecord{},
 			&controldb.AuthSessionRecord{},
 			&controldb.UserRecord{},

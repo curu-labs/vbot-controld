@@ -176,14 +176,6 @@ func (s *Store) RotateRefreshToken(ctx context.Context, rawRefresh string, ttl t
 			return ErrUserDisabled
 		}
 		if !found {
-			var ctrl controldb.UserAdminControlRecord
-			_ = tx.Select("disabled").
-				Where("org_id = ? AND user_id = ?", rec.OrgID, rec.UserID).
-				First(&ctrl).Error
-			if ctrl.Disabled != 0 {
-				disabledSessionID = rec.SessionID
-				return ErrUserDisabled
-			}
 			uRec = UserRecord{OrgID: rec.OrgID, UserID: rec.UserID, DisplayName: rec.UserID}
 		}
 
