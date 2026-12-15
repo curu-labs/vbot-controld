@@ -26,6 +26,9 @@ func (cp *ControlPlane) defaultLocalOrg() string {
 
 // BootstrapAdminFromEnv ensures `ADMIN_USERNAME` + `ADMIN_PASSWORD` creates or updates the initial local admin (`VBOT-9`).
 func (cp *ControlPlane) BootstrapAdminFromEnv(ctx context.Context, username, password string) (bool, error) {
+	if cp.DisableLocalLogin {
+		return false, nil
+	}
 	local := cp.ensureLocalAuthStore()
 	if local == nil {
 		return false, nil
@@ -41,6 +44,10 @@ func writeHTTPErrorJSON(w http.ResponseWriter, status int, msg string) {
 
 // serveLocalLoginHTTP handles `POST /auth/local/login` and `POST /api/auth/login` (`VBOT-9`).
 func (cp *ControlPlane) serveLocalLoginHTTP(w http.ResponseWriter, r *http.Request) {
+	if cp.DisableLocalLogin {
+		writeHTTPErrorJSON(w, http.StatusNotFound, "本地密码登录未启用")
+		return
+	}
 	local := cp.ensureLocalAuthStore()
 	if local == nil {
 		writeHTTPErrorJSON(w, http.StatusInternalServerError, "认证存储不可用")

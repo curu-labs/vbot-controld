@@ -207,6 +207,9 @@ func (cp *ControlPlane) buildRPCRegistry() *rpcRegistry {
 	// Platform admin operations (all guarded by requireAdminRPC)
 	for _, m := range []string{
 		"admin.overview", "admin.hub.status", "admin.hub.sync",
+		"admin.system.status", "admin.machines.list",
+		"admin.settings.get", "admin.settings.save",
+		"admin.operations.list", "admin.audit.list",
 		"admin.users.create", "admin.users.update", "admin.users.delete", "admin.users.revoke_sessions",
 		"admin.machines.control",
 		"admin.skills.list", "admin.skills.save", "admin.skills.toggle", "admin.skills.delete",

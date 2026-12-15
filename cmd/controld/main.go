@@ -80,6 +80,7 @@ func main() {
 	oidcInsecureTLS := flag.Bool("oidc-insecure-skip-verify", false, "Skip TLS certificate verification for internal OIDC endpoints (dev/testing only)")
 	allowedOriginsFlag := flag.String("allowed-origins", "", "Comma-separated allowed return origins for /auth/login redirects")
 	devSSO := flag.Bool("dev-sso", false, "Enable local developer SSO login redirect (/auth/login)")
+	disableLocalLogin := flag.Bool("disable-local-login", false, "Disable local password and developer logins, allowing configured enterprise SSO only (VBOT_DISABLE_LOCAL_LOGIN)")
 	adminUsername := flag.String("admin-username", "", "Bootstrap local admin username (ADMIN_USERNAME)")
 	adminPassword := flag.String("admin-password", "", "Bootstrap local admin password (ADMIN_PASSWORD)")
 
@@ -216,6 +217,11 @@ func main() {
 	applyEnvBool("oidc-insecure-skip-verify", oidcInsecureTLS, "VBOT_OIDC_INSECURE_SKIP_VERIFY", "VCODER_OIDC_INSECURE_SKIP_VERIFY", "OIDC_INSECURE_SKIP_VERIFY")
 	applyEnvString("allowed-origins", allowedOriginsFlag, "VBOT_ALLOWED_ORIGINS", "VCODER_ALLOWED_ORIGINS")
 	applyEnvBool("dev-sso", devSSO, "VBOT_DEV_SSO", "VCODER_DEV_SSO")
+	applyEnvBool("disable-local-login", disableLocalLogin, "VBOT_DISABLE_LOCAL_LOGIN")
+	if *disableLocalLogin && *devSSO {
+		log.Print("[controld] developer login suppressed by -disable-local-login")
+		*devSSO = false
+	}
 	if *devSSO {
 		if !devSSOBuilt {
 			log.Fatalf("[controld] -dev-sso / VBOT_DEV_SSO needs a build with `-tags devsso`: it signs a JWT for any org/user without authentication")
@@ -473,6 +479,7 @@ func main() {
 	cp.TokenLimits.PerUser = *maxUserTPM
 	cp.OIDC = oidcProv
 	cp.DevSSO = *devSSO
+	cp.DisableLocalLogin = *disableLocalLogin
 	cp.SingleOrgID = resolvedOrgID
 	cp.DefaultLocalOrg = resolvedOrgID
 	cp.AccessTokenTTL = *accessTokenTTL
@@ -480,6 +487,12 @@ func main() {
 	cp.AdminUsers = adminUsers
 	cp.AllowedOrigins = allowedOrigins
 	cp.Sandboxes = sandboxMgr
+	cp.SandboxDriver = strings.TrimSpace(*sandboxDriverName)
+	cp.SandboxIdleTTL = *sandboxIdleTTL
+	cp.MaxSandboxesPerUser = *maxSandboxesPerUser
+	cp.ProviderKind = *providerKind
+	cp.LLMBaseURL = resolvedBaseURL
+	cp.RedisEnabled = *redisAddr != ""
 	cp.WebDistDir = *webDist
 	cp.SetVault(vault.New(strings.TrimSpace(*vaultMasterKey)))
 	if strings.TrimSpace(*adminUsername) != "" && *adminPassword != "" {
@@ -490,6 +503,7 @@ func main() {
 		}
 	}
 	cp.AllowPrivateEndpoints = *allowPrivateMCP
+	cp.LoadPlatformSettings(appCtx)
 	cp.VCoderCloudURL = strings.TrimSpace(*vcoderCloudURL)
 	cp.VCoderServiceToken = strings.TrimSpace(*vcoderServiceToken)
 	if err := cp.ConfigureVCoderWebhook(getenv("VBOT_VCODER_WEBHOOK_URL"), getenv("VBOT_VCODER_WEBHOOK_SECRET")); err != nil {

@@ -34,7 +34,7 @@ func (cp *ControlPlane) gateway(ctx context.Context, s agent.Session) (*modelGat
 	if store == nil {
 		return nil, errors.New("usage ledger unavailable")
 	}
-	g := &modelGateway{provider: cp.Provider, models: map[llm.Purpose]llm.Model{}, usage: store, sessionID: s.SessionID, db: cp.DB, limits: cp.TokenLimits, owner: s.Principal()}
+	g := &modelGateway{provider: cp.Provider, models: map[llm.Purpose]llm.Model{}, usage: store, sessionID: s.SessionID, db: cp.DB, limits: cp.effectiveTokenLimits(), owner: s.Principal()}
 	catalog, main := cp.effectiveCatalog()
 	if ms := cp.ensureModelStore(); ms != nil {
 		provider, cfg, err := ms.BuildUserLLMProvider(ctx, s.Principal())

@@ -101,17 +101,23 @@ func (s *Store) CreateSession(ctx context.Context, orgID, userID, authMethod, us
 // IsSessionActive reports whether a server-tracked session exists, belongs to
 // `(orgID, userID)`, has not been revoked, and has not expired.
 func (s *Store) IsSessionActive(ctx context.Context, sessionID, orgID, userID string) (bool, error) {
+	return s.IsSessionActiveFor(ctx, sessionID, orgID, userID, nil)
+}
+
+// IsSessionActiveFor additionally checks the login method that created the
+// session. A user's current profile may differ from the original method.
+func (s *Store) IsSessionActiveFor(ctx context.Context, sessionID, orgID, userID string, allowMethod func(string) bool) (bool, error) {
 	sid := strings.TrimSpace(sessionID)
 	if sid == "" {
 		return true, nil
 	}
-	var dbOrg, dbUser string
+	var dbOrg, dbUser, authMethod string
 	var expiresAtMs, revokedAtMs int64
 	err := s.db.QueryRowContext(
 		ctx,
-		s.rebind(`SELECT org_id, user_id, expires_at_ms, revoked_at_ms FROM auth_sessions WHERE session_id = ?`),
+		s.rebind(`SELECT org_id, user_id, auth_method, expires_at_ms, revoked_at_ms FROM auth_sessions WHERE session_id = ?`),
 		sid,
-	).Scan(&dbOrg, &dbUser, &expiresAtMs, &revokedAtMs)
+	).Scan(&dbOrg, &dbUser, &authMethod, &expiresAtMs, &revokedAtMs)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -124,13 +130,19 @@ func (s *Store) IsSessionActive(ctx context.Context, sessionID, orgID, userID st
 	if dbOrg != orgID || dbUser != userID {
 		return false, nil
 	}
-	return true, nil
+	return allowMethod == nil || allowMethod(authMethod), nil
 }
 
 // RotateRefreshToken atomically verifies a refresh token, checks the account is
 // not disabled, rotates the refresh hash, extends session expiry, and returns
 // the session + fresh refresh token.
 func (s *Store) RotateRefreshToken(ctx context.Context, rawRefresh string, ttl time.Duration) (AuthSession, UserRecord, string, error) {
+	return s.RotateRefreshTokenFor(ctx, rawRefresh, ttl, nil)
+}
+
+// RotateRefreshTokenFor checks the original login method inside the same
+// transaction, before consuming the token or extending the session lifetime.
+func (s *Store) RotateRefreshTokenFor(ctx context.Context, rawRefresh string, ttl time.Duration, allowMethod func(string) bool) (AuthSession, UserRecord, string, error) {
 	trimmed := strings.TrimSpace(rawRefresh)
 	if trimmed == "" {
 		return AuthSession{}, UserRecord{}, "", ErrInvalidRefresh
@@ -172,6 +184,9 @@ func (s *Store) RotateRefreshToken(ctx context.Context, rawRefresh string, ttl t
 	}
 	if sess.RevokedAtMs != 0 || sess.ExpiresAtMs <= nowMs {
 		return AuthSession{}, UserRecord{}, "", ErrSessionRevoked
+	}
+	if allowMethod != nil && !allowMethod(sess.AuthMethod) {
+		return AuthSession{}, UserRecord{}, "", ErrInvalidRefresh
 	}
 
 	userRec, found, uerr := s.getUserTx(ctx, tx, sess.OrgID, sess.UserID)

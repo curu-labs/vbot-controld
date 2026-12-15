@@ -125,6 +125,9 @@ func (cp *ControlPlane) handleUserLLMRPC(ctx context.Context, caller tenant.Prin
 }
 
 func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Principal, method string, params json.RawMessage) (any, *protocol.RpcError, bool) {
+	if res, rpcErr, handled := cp.handleAdminSystemRPC(ctx, caller, method, params); handled {
+		return res, rpcErr, true
+	}
 	bots := cp.ensureBotStore()
 	apps := cp.ensureAppStore()
 	local := cp.ensureLocalAuthStore()
@@ -192,6 +195,9 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}
+		cp.recordAdminAudit(ctx, caller, "hub.sync", "hub", cp.HubDir, map[string]any{
+			"templates": st.TemplatesUpdated, "skills": st.SkillsUpdated, "apps": st.AppsUpdated,
+		})
 		return st, nil, true
 
 	case "admin.users.create":
@@ -222,6 +228,7 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 			}
 			return nil, mapDomainError(err), true
 		}
+		cp.recordAdminAudit(ctx, caller, "users.create", "user", created.Username, map[string]any{"is_admin": p.IsAdmin})
 		return created, nil, true
 
 	case "admin.users.update":
@@ -267,6 +274,9 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 				cp.Runners.DisconnectUserRunners(p.OrgID, p.UserID)
 			}
 		}
+		cp.recordAdminAudit(ctx, caller, "users.update", "user", p.UserID, map[string]any{
+			"disabled": p.Disabled, "is_admin": p.IsAdmin, "password_reset": p.Password != nil && *p.Password != "",
+		})
 		return map[string]any{"ok": true}, nil, true
 
 	case "admin.users.revoke_sessions":
@@ -292,6 +302,7 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 		if cp.Runners != nil {
 			cp.Runners.DisconnectUserRunners(org, uid)
 		}
+		cp.recordAdminAudit(ctx, caller, "users.revoke_sessions", "user", uid, map[string]any{"revoked_sessions": n})
 		return map[string]any{"ok": true, "revoked_sessions": n}, nil, true
 
 	case "admin.users.delete":
@@ -336,6 +347,7 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 		if err := local.DeleteTenantUserData(ctx, target.OrgID, target.UserID); err != nil {
 			return nil, mapDomainError(err), true
 		}
+		cp.recordAdminAudit(ctx, caller, "users.delete", "user", target.UserID, nil)
 		return map[string]any{"deleted": true}, nil, true
 
 	case "admin.machines.control":
@@ -374,20 +386,45 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 				if err != nil {
 					return nil, mapDomainError(err), true
 				}
+				cp.recordAdminAudit(ctx, caller, "machines.start", "machine", inst.SandboxID, map[string]any{"user_id": p.UserID})
 				return inst, nil, true
 			}
 			inst, _, err := cp.Sandboxes.WakeIfStopped(ctx, mid)
 			if err != nil {
 				return nil, mapDomainError(err), true
 			}
+			cp.recordAdminAudit(ctx, caller, "machines.start", "machine", inst.SandboxID, nil)
 			return inst, nil, true
 		case "stop":
 			if err := cp.Sandboxes.Hibernate(ctx, mid); err != nil {
 				return nil, mapDomainError(err), true
 			}
+			cp.recordAdminAudit(ctx, caller, "machines.stop", "machine", mid, map[string]any{"user_id": p.UserID})
 			return map[string]any{"machine_id": mid, "status": "stopped"}, nil, true
+		case "destroy":
+			target := tenant.Principal{OrgID: p.OrgID, UserID: strings.TrimSpace(p.UserID)}
+			if target.UserID == "" && mid != "" {
+				if db, pg, ok := cp.sqlDatabase(); ok && db != nil {
+					var ownerID string
+					if err := db.QueryRowContext(
+						ctx,
+						rebindAdminSQL(pg, `SELECT owner_user_id FROM cloud_sandboxes WHERE org_id = ? AND sandbox_id = ?`),
+						p.OrgID, mid,
+					).Scan(&ownerID); err == nil {
+						target.UserID = strings.TrimSpace(ownerID)
+					}
+				}
+			}
+			if target.UserID == "" {
+				return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "user_id is required to destroy machine"}, true
+			}
+			if err := cp.Sandboxes.Release(ctx, target, mid); err != nil {
+				return nil, mapDomainError(err), true
+			}
+			cp.recordAdminAudit(ctx, caller, "machines.destroy", "machine", mid, map[string]any{"user_id": target.UserID})
+			return map[string]any{"machine_id": mid, "status": "terminated"}, nil, true
 		default:
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "action must be start or stop"}, true
+			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "action must be start, stop, or destroy"}, true
 		}
 
 	case "admin.skills.list":
@@ -412,6 +449,7 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}
+		cp.recordAdminAudit(ctx, caller, "skills.save", "skill", sk.SkillID, map[string]any{"name": sk.Name})
 		return sk, nil, true
 
 	case "admin.skills.toggle":
@@ -429,6 +467,7 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}
+		cp.recordAdminAudit(ctx, caller, "skills.toggle", "skill", sk.SkillID, map[string]any{"enabled": p.Enabled})
 		return sk, nil, true
 
 	case "admin.skills.delete":
@@ -442,6 +481,7 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 		if err := bots.DeletePublicSkillAdmin(ctx, p.SkillID); err != nil {
 			return nil, mapDomainError(err), true
 		}
+		cp.recordAdminAudit(ctx, caller, "skills.delete", "skill", p.SkillID, nil)
 		return map[string]any{"deleted": true}, nil, true
 
 	case "admin.mcp.catalog.list":
@@ -466,6 +506,7 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}
+		cp.recordAdminAudit(ctx, caller, "apps.save", "app", saved.AppID, map[string]any{"slug": saved.Slug, "title": saved.Title})
 		return saved, nil, true
 
 	case "admin.mcp.catalog.toggle":
@@ -483,6 +524,7 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}
+		cp.recordAdminAudit(ctx, caller, "apps.toggle", "app", saved.AppID, map[string]any{"enabled": p.Enabled})
 		return saved, nil, true
 
 	case "admin.mcp.catalog.delete":
@@ -496,6 +538,7 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 		if err := apps.DeleteCatalogAppAdmin(ctx, p.AppID); err != nil {
 			return nil, mapDomainError(err), true
 		}
+		cp.recordAdminAudit(ctx, caller, "apps.delete", "app", p.AppID, nil)
 		return map[string]any{"deleted": true}, nil, true
 
 	case "admin.market.list":
@@ -540,6 +583,7 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}
+		cp.recordAdminAudit(ctx, caller, "market.save", "template", saved.TemplateID, map[string]any{"name": saved.Name, "enabled": enabled})
 		return saved, nil, true
 
 	case "admin.market.toggle":
@@ -557,6 +601,7 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}
+		cp.recordAdminAudit(ctx, caller, "market.toggle", "template", saved.TemplateID, map[string]any{"enabled": p.Enabled})
 		return saved, nil, true
 
 	case "admin.market.import_batch":
@@ -620,6 +665,7 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 				Name:       saved.Name,
 			})
 		}
+		cp.recordAdminAudit(ctx, caller, "market.import_batch", "template", "batch", map[string]any{"imported": imported, "total": len(p.Files)})
 		return map[string]any{
 			"imported": imported,
 			"results":  results,
@@ -636,6 +682,7 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 		if err := bots.DeleteMarketTemplateAdmin(ctx, p.TemplateID); err != nil {
 			return nil, mapDomainError(err), true
 		}
+		cp.recordAdminAudit(ctx, caller, "market.delete", "template", p.TemplateID, nil)
 		return map[string]any{"deleted": true}, nil, true
 	}
 

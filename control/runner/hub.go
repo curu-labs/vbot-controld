@@ -204,6 +204,38 @@ func (h *Hub) LookupRunnerOwner(ctx context.Context, runnerID string) (orgID, ow
 	return h.owner(ctx, runnerID)
 }
 
+// AdminRunnerSummary describes a live runner connected to this pod for org administrators.
+type AdminRunnerSummary struct {
+	RunnerSummary
+	OrgID       string `json:"org_id"`
+	OwnerUserID string `json:"owner_user_id"`
+}
+
+// ListAllRunnersForOrg lists every live runner connected to this pod belonging to orgID (or all if orgID is empty).
+func (h *Hub) ListAllRunnersForOrg(orgID string) []AdminRunnerSummary {
+	if h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make([]AdminRunnerSummary, 0, len(h.runners))
+	for _, c := range h.runners {
+		if orgID != "" && c.reg.OrgID != orgID {
+			continue
+		}
+		out = append(out, AdminRunnerSummary{
+			RunnerSummary: RunnerSummary{
+				RunnerID: c.reg.RunnerID, Mode: c.reg.Mode, Hostname: c.reg.Hostname, OS: c.reg.OS, Arch: c.reg.Arch,
+				WorkspaceRoot: c.reg.WorkspaceRoot, Capabilities: c.info.Capabilities, ProtocolVersion: c.info.ProtocolVersion,
+				RunnerVersion: c.reg.RunnerVersion, Sandboxed: c.info.Sandboxed, LastSeenMs: c.lastSeen.UnixMilli(),
+			},
+			OrgID:       c.reg.OrgID,
+			OwnerUserID: c.reg.OwnerUserID,
+		})
+	}
+	return out
+}
+
 // ListRunners lists the caller's runners connected to this pod.
 func (h *Hub) ListRunners(_ context.Context, caller tenant.Principal) []RunnerSummary {
 	h.mu.Lock()

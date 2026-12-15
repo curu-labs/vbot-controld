@@ -99,6 +99,7 @@ type ControlPlane struct {
 	autoTidyOn            bool
 	tidyDelay             time.Duration
 	DevSSO                bool
+	DisableLocalLogin     bool
 	SingleOrgID           string // when set, locks enterprise single-org deployment mode
 	DefaultLocalOrg       string
 	AccessTokenTTL        time.Duration
@@ -106,6 +107,14 @@ type ControlPlane struct {
 	AdminUsers            []string
 	AllowedOrigins        []string
 	WebDistDir            string
+	StartedAtMs           int64
+	SandboxDriver         string
+	SandboxIdleTTL        time.Duration
+	MaxSandboxesPerUser   int
+	ProviderKind          string
+	LLMBaseURL            string
+	RedisEnabled          bool
+	settingsMu            sync.RWMutex
 	upgrader              websocket.Upgrader
 	rpcOnce               sync.Once
 	rpcReg                *rpcRegistry
@@ -128,6 +137,7 @@ func NewAuthenticatedControlPlane(rt *agent.Runtime, runners *runner.Hub, provid
 		DefaultModel: defModel,
 		CompactModel: strings.TrimSpace(os.Getenv("VBOT_COMPACT_MODEL")),
 		MemoryModel:  strings.TrimSpace(os.Getenv("VBOT_MEMORY_MODEL")),
+		StartedAtMs:  time.Now().UnixMilli(),
 	}
 	cp.upgrader = websocket.Upgrader{
 		CheckOrigin:  func(r *http.Request) bool { return cp.originAllowed(r, r.Header.Get("Origin")) },
@@ -333,15 +343,29 @@ func (cp *ControlPlane) authenticateToken(ctx context.Context, token string) (te
 	return prin, nil
 }
 
+func (cp *ControlPlane) devLoginEnabled() bool {
+	return cp.DevSSO && !cp.DisableLocalLogin
+}
+
+func (cp *ControlPlane) allowsSessionMethod(method string) bool {
+	return !cp.DisableLocalLogin || method == "sso" || method == "token_exchange"
+}
+
 func (cp *ControlPlane) verifySessionActive(ctx context.Context, prin tenant.Principal) error {
 	if prin.SessionID == "" {
 		return nil
 	}
+	if cp.DisableLocalLogin && cp.activeSSO() == nil {
+		return tenant.ErrUnauthorized
+	}
 	local := cp.ensureLocalAuthStore()
 	if local == nil {
+		if cp.DisableLocalLogin {
+			return tenant.ErrUnauthorized
+		}
 		return nil
 	}
-	active, err := local.IsSessionActive(ctx, prin.SessionID, prin.OrgID, prin.UserID)
+	active, err := local.IsSessionActiveFor(ctx, prin.SessionID, prin.OrgID, prin.UserID, cp.allowsSessionMethod)
 	if err != nil {
 		return fmt.Errorf("%w: %v", tenant.ErrUnauthorized, err)
 	}
@@ -487,14 +511,14 @@ func (cp *ControlPlane) serveAuthConfig(w http.ResponseWriter, r *http.Request) 
 	provName := "Enterprise SSO"
 	if oidcOn {
 		provName = provider.ProviderName()
-	} else if cp.DevSSO {
+	} else if cp.devLoginEnabled() {
 		provName = "Dev Enterprise SSO"
 	}
 	writeJSON(w, map[string]any{
 		"sso_enabled":         oidcOn,
-		"dev_login_enabled":   cp.DevSSO,
-		"local_login_enabled": true,
-		"refresh_enabled":     true,
+		"dev_login_enabled":   cp.devLoginEnabled(),
+		"local_login_enabled": !cp.DisableLocalLogin,
+		"refresh_enabled":     !cp.DisableLocalLogin || oidcOn,
 		"default_local_org":   cp.defaultLocalOrg(),
 		"enterprise_org_id":   cp.defaultLocalOrg(),
 		"single_org_mode":     strings.TrimSpace(cp.SingleOrgID) != "",
@@ -537,7 +561,7 @@ func (cp *ControlPlane) serveAuthLogin(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, redirectURL, http.StatusFound)
 		return
 	}
-	if cp.DevSSO {
+	if cp.devLoginEnabled() {
 		safeOrigin, originErr := sso.SanitizeAllowedReturnOrigin(origin, cp.AllowedOrigins, len(cp.AllowedOrigins) > 0)
 		if originErr != nil {
 			http.Error(w, originErr.Error(), http.StatusBadRequest)
@@ -719,6 +743,10 @@ func (cp *ControlPlane) resolveExternalUserPrincipal(ctx context.Context, extID 
 }
 
 func (cp *ControlPlane) serveAuthRefresh(w http.ResponseWriter, r *http.Request) {
+	if cp.DisableLocalLogin && cp.activeSSO() == nil {
+		writeHTTPErrorJSON(w, http.StatusNotFound, "会话刷新未启用")
+		return
+	}
 	local := cp.ensureLocalAuthStore()
 	if local == nil {
 		writeHTTPErrorJSON(w, http.StatusInternalServerError, "认证存储不可用")
@@ -731,7 +759,7 @@ func (cp *ControlPlane) serveAuthRefresh(w http.ResponseWriter, r *http.Request)
 		writeHTTPErrorJSON(w, http.StatusBadRequest, "缺少 refresh_token")
 		return
 	}
-	sess, userRec, nextRefresh, err := local.RotateRefreshToken(r.Context(), req.RefreshToken, cp.refreshTokenTTL())
+	sess, userRec, nextRefresh, err := local.RotateRefreshTokenFor(r.Context(), req.RefreshToken, cp.refreshTokenTTL(), cp.allowsSessionMethod)
 	if err != nil {
 		status := http.StatusUnauthorized
 		if errors.Is(err, localauth.ErrUserDisabled) {

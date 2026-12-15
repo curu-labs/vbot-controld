@@ -175,9 +175,10 @@ func (r *Runtime) tryRun(sessionID string) {
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		r.running[sessionID] = cancel
+		maxTurns := r.cfg.MaxTurnsPerUser
 		r.mu.Unlock()
 
-		ok, err := r.store.TryAcquireLimited(ctx, sessionID, r.cfg.Owner, r.cfg.LeaseMs, r.cfg.MaxTurnsPerUser)
+		ok, err := r.store.TryAcquireLimited(ctx, sessionID, r.cfg.Owner, r.cfg.LeaseMs, maxTurns)
 		if err != nil && ctx.Err() == nil {
 			log.Printf("agent: acquire %s: %v", sessionID, err)
 		}
@@ -202,6 +203,26 @@ func (r *Runtime) Running(sessionID string) bool {
 	defer r.mu.Unlock()
 	_, ok := r.running[sessionID]
 	return ok
+}
+
+// MaxTurnsPerUser returns the current concurrent turn limit per user.
+func (r *Runtime) MaxTurnsPerUser() int {
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.cfg.MaxTurnsPerUser
+}
+
+// SetMaxTurnsPerUser updates the concurrent turn limit per user at runtime.
+func (r *Runtime) SetMaxTurnsPerUser(n int) {
+	if r == nil || n <= 0 {
+		return
+	}
+	r.mu.Lock()
+	r.cfg.MaxTurnsPerUser = n
+	r.mu.Unlock()
 }
 
 // Cancel stops the session's current run (the inbox is kept).
