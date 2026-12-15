@@ -21,6 +21,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/connectors/channel"
 	"github.com/curu-labs/vbot-controld/control/connectors/gitforge"
+	"github.com/curu-labs/vbot-controld/control/connectors/ssrf"
 	"github.com/curu-labs/vbot-controld/control/devices"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	localauth "github.com/curu-labs/vbot-controld/control/identity/local"
@@ -70,6 +71,7 @@ type ControlPlane struct {
 	Bots                  *bot.SQLStore
 	Apps                  *ecosystem.AppStore
 	Models                *models.Store
+	ModelProxy            *ssrf.ModelProxy
 	LocalAuth             *localauth.Store
 	Forge                 *gitforge.Client
 	Feishu                *channel.FeishuBridge

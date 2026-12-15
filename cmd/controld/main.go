@@ -20,6 +20,7 @@ import (
 
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/agent/websearch"
+	"github.com/curu-labs/vbot-controld/control/connectors/ssrf"
 	"github.com/curu-labs/vbot-controld/control/identity/sso"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
@@ -241,6 +242,11 @@ func main() {
 	applyEnvDuration("hub-sync-interval", hubSyncInterval, "VBOT_HUB_SYNC_INTERVAL")
 	applyEnvBool("allow-private-mcp", allowPrivateMCP, "VBOT_ALLOW_PRIVATE_MCP", "VCODER_ALLOW_PRIVATE_MCP")
 
+	modelProxy, err := ssrf.ParseModelProxy(getenv("VBOT_LLM_FAKE_IP_PROXY"), getenv("VBOT_LLM_FAKE_IP_HOSTS"))
+	if err != nil {
+		log.Fatal(err)
+	}
+
 	appCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
 
@@ -265,7 +271,6 @@ func main() {
 
 	var rawDB *sql.DB
 	var isPostgres bool
-	var err error
 	if *pgDSN != "" {
 		rawDB, err = sessionpg.OpenDB(*pgDSN)
 		isPostgres = true
@@ -447,6 +452,7 @@ func main() {
 	catalog, defaultModel := transport.LoadPlatformCatalogFromEnv(getenv)
 	rt := agent.New(store, nil, hub, agent.Config{Owner: *podID, MaxTurnsPerUser: *maxTurns})
 	cp := transport.NewAuthenticatedControlPlane(rt, hub, modelProvider, authn)
+	cp.ModelProxy = modelProxy
 	cp.WebSearch = webSearchMgr
 	cp.Catalog = catalog
 	cp.DefaultModel = defaultModel

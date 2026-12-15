@@ -54,6 +54,10 @@ type Store struct {
 }
 
 func NewStore(db *sql.DB, postgres bool, v *vault.Vault, allowPrivate bool) (*Store, error) {
+	return NewStoreWithProxy(db, postgres, v, allowPrivate, nil)
+}
+
+func NewStoreWithProxy(db *sql.DB, postgres bool, v *vault.Vault, allowPrivate bool, proxy *ssrf.ModelProxy) (*Store, error) {
 	if db == nil {
 		return nil, errors.New("models store requires non-nil *sql.DB")
 	}
@@ -65,7 +69,7 @@ func NewStore(db *sql.DB, postgres bool, v *vault.Vault, allowPrivate bool) (*St
 		postgres:     postgres,
 		vault:        v,
 		allowPrivate: allowPrivate,
-		httpClient:   ssrf.NewSafeHTTPClient(45*time.Second, allowPrivate),
+		httpClient:   ssrf.NewModelHTTPClient(45*time.Second, allowPrivate, proxy),
 	}
 	if err := migrations.Apply(db, postgres); err != nil {
 		return nil, err

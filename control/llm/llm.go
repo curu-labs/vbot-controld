@@ -16,6 +16,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/curu-labs/vbot-controld/control/connectors/ssrf"
 )
 
 type Role string
@@ -197,6 +199,14 @@ func modelKey(id string) string {
 // ErrIncomplete: the stream ended before the model finished.
 var ErrIncomplete = errors.New("llm: model stream ended before completion")
 
+// NetworkBlockedMessage is safe to display even when a wrapped URL contains credentials.
+const NetworkBlockedMessage = "模型地址被网络安全策略拦截。请检查网关地址和代理的 Fake-IP 设置，修复后再重试。"
+
+// IsNetworkBlocked detects an endpoint policy failure through HTTP and gateway wrappers.
+func IsNetworkBlocked(err error) bool {
+	return errors.Is(err, ssrf.ErrSSRFBlocked)
+}
+
 type statusError struct {
 	provider   string
 	code       int
@@ -206,6 +216,12 @@ type statusError struct {
 
 func (e *statusError) Error() string {
 	return fmt.Sprintf("%s status %d: %s", e.provider, e.code, e.body)
+}
+
+// IsRateLimited reports an actual HTTP 429 from the provider.
+func IsRateLimited(err error) bool {
+	var se *statusError
+	return errors.As(err, &se) && se.code == http.StatusTooManyRequests
 }
 
 func newStatusError(provider string, resp *http.Response) *statusError {
@@ -228,6 +244,10 @@ func retryAfter(v string, now time.Time) time.Duration {
 // server asked to wait.
 func Retryable(err error) (bool, time.Duration) {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false, 0
+	}
+	// net/http wraps a rejected dial in *url.Error, which also implements net.Error.
+	if IsNetworkBlocked(err) {
 		return false, 0
 	}
 	var se *statusError

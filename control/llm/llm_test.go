@@ -4,11 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/curu-labs/vbot-controld/control/connectors/ssrf"
 )
 
 type roundTrip func(*http.Request) (*http.Response, error)
@@ -186,7 +191,7 @@ func TestStreamErrors(t *testing.T) {
 	}
 	p := &Anthropic{BaseURL: "http://x", Client: server(429, http.Header{"Retry-After": {"3"}}, "slow down", nil, nil)}
 	_, err := p.StreamTurn(ctx, req, StreamCallbacks{})
-	if retry, after := Retryable(err); !retry || after != 3*time.Second || !strings.Contains(err.Error(), "slow down") {
+	if retry, after := Retryable(err); !IsRateLimited(err) || !retry || after != 3*time.Second || !strings.Contains(err.Error(), "slow down") {
 		t.Fatalf("429: %v %v %v", err, retry, after)
 	}
 	p.Client = server(400, nil, "bad", nil, nil)
@@ -200,6 +205,22 @@ func TestStreamErrors(t *testing.T) {
 	}
 }
 
+func TestBlockedModelEndpointIsNotRetryable(t *testing.T) {
+	client := &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
+		return nil, fmt.Errorf("%w: resolved to restricted IP 198.18.0.53", ssrf.ErrSSRFBlocked)
+	})}
+	for _, p := range []Provider{
+		&Anthropic{BaseURL: "https://example.com/anthropic", Client: client},
+		&OpenAI{BaseURL: "https://example.com", Client: client},
+	} {
+		_, err := p.StreamTurn(context.Background(), req, StreamCallbacks{})
+		err = fmt.Errorf("model gateway: %w", err)
+		if retry, after := Retryable(err); !IsNetworkBlocked(err) || IsRateLimited(err) || retry || after != 0 {
+			t.Errorf("%T blocked request: %v, retry=%v after=%v", p, err, retry, after)
+		}
+	}
+}
+
 func TestRetryable(t *testing.T) {
 	cases := []struct {
 		err  error
@@ -209,13 +230,19 @@ func TestRetryable(t *testing.T) {
 		{context.Canceled, false},
 		{ErrIncomplete, true},
 		{io.ErrUnexpectedEOF, true},
+		{&url.Error{Err: &net.DNSError{IsTemporary: true}}, true},
 		{&statusError{code: 503}, true},
 		{&statusError{code: 401}, false},
+		{ssrf.ErrSSRFBlocked, false},
+		{errors.New("429 " + ssrf.ErrSSRFBlocked.Error()), false},
 		{errors.New("boom"), false},
 	}
 	for _, c := range cases {
 		if got, _ := Retryable(c.err); got != c.want {
 			t.Errorf("Retryable(%v) = %v", c.err, got)
+		}
+		if IsRateLimited(c.err) {
+			t.Errorf("misclassified as HTTP 429: %v", c.err)
 		}
 	}
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)

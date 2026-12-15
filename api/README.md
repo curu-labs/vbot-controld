@@ -359,7 +359,7 @@ export interface DeviceView {
 | `turn_started` | 持久 | 会话运行态 | `{ turn_id: string }` |
 | `turn_completed` | 持久 | 会话运行态 & 用量 | `{ turn_id: string, spoke: boolean, usage?: { input_tokens: number, output_tokens: number, cache_read_tokens?: number } }` |
 | `turn_cancelled` | 持久 | 会话运行态 | `{ turn_id: string, reason: string }` |
-| `turn_failed` | 持久 | 错误提示条 | `{ turn_id: string, code?: string, error: string, retry_after_ms?: number }` —— `retry_after_ms` 为服务端自动续跑前的退避；`code="retry_exhausted"` 表示连续失败已停止自动重试，用户发新消息即重新开始 |
+| `turn_failed` | 持久 | 错误提示条 | `{ turn_id: string, code?: string, error: string, retry_after_ms?: number }` —— 仅 `code="RATE_LIMITED"` 表示模型服务返回 HTTP 429。`retry_after_ms` 为服务端自动重试前的等待时间，其他临时错误也可带此字段。`NETWORK_BLOCKED` 表示网络安全策略拦截，`retry_exhausted` 表示连续失败已达上限，二者均停止自动重试，用户发新消息可重新开始 |
 | `approval_requested` | 持久 | 审批卡 & 待办箱 | `PendingActionView`（`kind: "approval"`） |
 | `approval_resolved` | 持久 | 审批卡 & 待办箱 | `{ action_id: string, tool_call_id: string, decision: string, via: "desktop" \| "feishu" \| "system" }` |
 | `question_requested` | 持久 | 提问卡（含日期组件）& 待办箱 | `{ action_id: string, kind: "question", tool_call_id: string, questions: QuestionSpec[], created_at_ms: number }` |

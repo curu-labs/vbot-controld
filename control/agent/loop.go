@@ -143,24 +143,48 @@ func (r *Runtime) keepLease(ctx context.Context, cancel context.CancelFunc, sess
 	}
 }
 
-// failRun ends a failed run. The input stays in the stream and the session
-// resumes after a backoff, until MaxFailures in a row make it give up.
+const (
+	codeNetworkBlocked = "NETWORK_BLOCKED"
+	codeRateLimited    = "RATE_LIMITED"
+	codeRetryExhausted = "retry_exhausted"
+)
+
+// Never log or persist the blocked URL or an arbitrary rate-limit response body.
+func failureDetails(err error) (code, message string) {
+	switch {
+	case llm.IsNetworkBlocked(err):
+		return codeNetworkBlocked, llm.NetworkBlockedMessage
+	case llm.IsRateLimited(err):
+		return codeRateLimited, "模型服务暂时限制了请求频率。"
+	default:
+		return "", err.Error()
+	}
+}
+
+// failRun keeps input in the stream. A policy block needs a configuration
+// change, so only fresh input should wake the session again.
 func (r *Runtime) failRun(ctx context.Context, st *runState, err error) {
-	log.Printf("agent: session %s run %s: %v", st.sess.SessionID, st.runID, err)
+	code, message := failureDetails(err)
+	log.Printf("agent: session %s run %s: %s", st.sess.SessionID, st.runID, message)
+	failed := api.TurnFailed{TurnID: st.runID, Code: code, Error: message}
+	if code == codeNetworkBlocked {
+		if err := r.store.ClearResume(context.Background(), st.sess.SessionID, r.cfg.Owner); err != nil {
+			log.Printf("agent: session %s: clear resume: %v", st.sess.SessionID, err)
+		}
+		r.endRun(st, api.EventTurnFailed, failed)
+		return
+	}
 	count, backoff, gaveUp, nerr := r.store.NoteFailure(context.Background(), st.sess.SessionID, r.cfg.Owner, r.cfg.MaxFailures)
 	if nerr != nil {
 		log.Printf("agent: session %s: record failure: %v", st.sess.SessionID, nerr)
 	}
-	failed := api.TurnFailed{TurnID: st.runID, Error: err.Error(), RetryAfterMs: backoff.Milliseconds()}
+	failed.RetryAfterMs = backoff.Milliseconds()
 	if gaveUp {
 		failed.Code = codeRetryExhausted
-		failed.Error = fmt.Sprintf("%s（已连续失败 %d 次，停止自动重试；发一条新消息即可重新开始）", err.Error(), count)
+		failed.Error = fmt.Sprintf("%s（已连续失败 %d 次，停止自动重试；发一条新消息即可重新开始）", message, count)
 	}
 	r.endRun(st, api.EventTurnFailed, failed)
 }
-
-// codeRetryExhausted marks the turn_failed that ends automatic retries.
-const codeRetryExhausted = "retry_exhausted"
 
 func (r *Runtime) endRun(st *runState, kind string, payload any) {
 	ctx := context.Background()

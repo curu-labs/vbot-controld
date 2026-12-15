@@ -10,6 +10,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	localauth "github.com/curu-labs/vbot-controld/control/identity/local"
+	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/models"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	sandboxprovider "github.com/curu-labs/vbot-controld/sandbox-provider"
@@ -46,6 +47,13 @@ func (cp *ControlPlane) isAdminPrincipal(ctx context.Context, caller tenant.Prin
 type userLLMView struct {
 	models.UserLLMConfig
 	Ready bool `json:"llm_ready"`
+}
+
+func mapModelEndpointError(err error) *protocol.RpcError {
+	if llm.IsNetworkBlocked(err) {
+		return invalidParams(llm.NetworkBlockedMessage)
+	}
+	return mapDomainError(err)
 }
 
 func (cp *ControlPlane) handleUserLLMRPC(ctx context.Context, caller tenant.Principal, method string, params json.RawMessage) (any, *protocol.RpcError, bool) {
@@ -92,7 +100,7 @@ func (cp *ControlPlane) handleUserLLMRPC(ctx context.Context, caller tenant.Prin
 		}
 		cfg, err := ms.SaveUserLLMConfig(ctx, caller, in)
 		if err != nil {
-			return nil, mapDomainError(err), true
+			return nil, mapModelEndpointError(err), true
 		}
 		cp.resumePendingOnboarding(ctx, caller)
 		return userLLMView{UserLLMConfig: cfg, Ready: cp.llmReady(ctx, caller)}, nil, true
@@ -109,7 +117,7 @@ func (cp *ControlPlane) handleUserLLMRPC(ctx context.Context, caller tenant.Prin
 		_ = json.Unmarshal(params, &p)
 		foundModels, err := ms.ProbeLLMModels(ctx, caller, p.ProviderKind, p.BaseURL, p.APIKey)
 		if err != nil {
-			return nil, mapDomainError(err), true
+			return nil, mapModelEndpointError(err), true
 		}
 		return map[string]any{"models": foundModels}, nil, true
 	}

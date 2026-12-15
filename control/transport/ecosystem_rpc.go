@@ -71,7 +71,7 @@ func (cp *ControlPlane) ensureModelStore() *models.Store {
 	if !ok {
 		return nil
 	}
-	s, err := models.NewStore(db, pg, cp.credentialVault(), cp.AllowPrivateEndpoints)
+	s, err := models.NewStoreWithProxy(db, pg, cp.credentialVault(), cp.AllowPrivateEndpoints, cp.ModelProxy)
 	if err != nil {
 		return nil
 	}
