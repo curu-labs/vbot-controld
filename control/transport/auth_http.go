@@ -98,12 +98,9 @@ func (cp *ControlPlane) serveAuthConfig(w http.ResponseWriter, r *http.Request) 
 	provName := "Enterprise SSO"
 	if oidcOn {
 		provName = provider.ProviderName()
-	} else if cp.DevSSO {
-		provName = "Dev Enterprise SSO"
 	}
 	writeJSON(w, map[string]any{
 		"sso_enabled":         oidcOn,
-		"dev_login_enabled":   cp.DevSSO,
 		"local_login_enabled": true,
 		"refresh_enabled":     true,
 		"default_local_org":   cp.defaultLocalOrg(),
@@ -146,40 +143,6 @@ func (cp *ControlPlane) serveAuthLogin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		http.Redirect(w, r, redirectURL, http.StatusFound)
-		return
-	}
-	if cp.DevSSO {
-		safeOrigin, originErr := sso.SanitizeAllowedReturnOrigin(origin, cp.AllowedOrigins, len(cp.AllowedOrigins) > 0)
-		if originErr != nil {
-			http.Error(w, originErr.Error(), http.StatusBadRequest)
-			return
-		}
-		org := r.URL.Query().Get("org")
-		if fixed := strings.TrimSpace(cp.SingleOrgID); fixed != "" {
-			org = fixed
-		} else if org == "" {
-			org = cp.defaultLocalOrg()
-		}
-		user := r.URL.Query().Get("user")
-		if user == "" {
-			user = "dev@localhost"
-		}
-		prin := tenant.Principal{
-			OrgID:       org,
-			UserID:      user,
-			Email:       user,
-			DisplayName: strings.Split(user, "@")[0],
-		}
-		if local := cp.ensureLocalAuthStore(); local != nil && local.IsUserDisabled(r.Context(), prin) {
-			http.Error(w, localauth.ErrUserDisabled.Error(), http.StatusForbidden)
-			return
-		}
-		tok, refreshTok, _, err := cp.mintSessionTokens(r.Context(), prin, "dev_sso", r.UserAgent())
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		http.Redirect(w, r, buildClientTokenFragmentRedirect(safeOrigin, tok, refreshTok, prin), http.StatusFound)
 		return
 	}
 	http.Error(w, "SSO login is not enabled on this server", http.StatusNotFound)

@@ -91,7 +91,6 @@ type ControlPlane struct {
 	autoTidySet           bool
 	autoTidyOn            bool
 	tidyDelay             time.Duration
-	DevSSO                bool
 	SingleOrgID           string // when set, locks enterprise single-org deployment mode
 	DefaultLocalOrg       string
 	AccessTokenTTL        time.Duration

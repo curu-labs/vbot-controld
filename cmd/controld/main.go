@@ -1,17 +1,13 @@
 package main
 
 import (
-	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
-	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -78,7 +74,6 @@ func main() {
 	oidcCACert := flag.String("oidc-ca-cert", "", "Optional PEM CA certificate path for internal enterprise OIDC TLS")
 	oidcInsecureTLS := flag.Bool("oidc-insecure-skip-verify", false, "Skip TLS certificate verification for internal OIDC endpoints (dev/testing only)")
 	allowedOriginsFlag := flag.String("allowed-origins", "", "Comma-separated allowed return origins for /auth/login redirects")
-	devSSO := flag.Bool("dev-sso", false, "Enable local developer SSO login redirect (/auth/login)")
 	adminUsername := flag.String("admin-username", "", "Bootstrap local admin username (ADMIN_USERNAME)")
 	adminPassword := flag.String("admin-password", "", "Bootstrap local admin password (ADMIN_PASSWORD)")
 
@@ -118,7 +113,7 @@ func main() {
 		explicit[f.Name] = true
 	})
 
-	getenv, loadedEnvPath := makeLayeredGetenv(*envFile)
+	getenv, loadedEnvPath := transport.MakeLayeredGetenv(*envFile)
 	applyEnvString := func(flagName string, dst *string, keys ...string) {
 		if explicit[flagName] {
 			return
@@ -212,13 +207,6 @@ func main() {
 	applyEnvString("oidc-ca-cert", oidcCACert, "VBOT_OIDC_CA_CERT", "VCODER_OIDC_CA_CERT", "OIDC_CA_CERT")
 	applyEnvBool("oidc-insecure-skip-verify", oidcInsecureTLS, "VBOT_OIDC_INSECURE_SKIP_VERIFY", "VCODER_OIDC_INSECURE_SKIP_VERIFY", "OIDC_INSECURE_SKIP_VERIFY")
 	applyEnvString("allowed-origins", allowedOriginsFlag, "VBOT_ALLOWED_ORIGINS", "VCODER_ALLOWED_ORIGINS")
-	applyEnvBool("dev-sso", devSSO, "VBOT_DEV_SSO", "VCODER_DEV_SSO")
-	if *devSSO {
-		if !devSSOBuilt {
-			log.Fatalf("[controld] -dev-sso / VBOT_DEV_SSO needs a build with `-tags devsso`: it signs a JWT for any org/user without authentication")
-		}
-		log.Printf("[controld] WARNING: dev SSO is on — /auth/login issues a token for any org/user; never expose this server")
-	}
 	applyEnvString("admin-username", adminUsername, "ADMIN_USERNAME", "VBOT_ADMIN_USERNAME")
 	applyEnvString("admin-password", adminPassword, "ADMIN_PASSWORD", "VBOT_ADMIN_PASSWORD")
 	applyEnvString("sandbox-driver", sandboxDriverName, "VBOT_SANDBOX_DRIVER", "VCODER_SANDBOX_DRIVER")
@@ -343,7 +331,7 @@ func main() {
 		resolvedOrgID = "default"
 	}
 
-	if err := checkSecrets(*jwtSecret, *vaultMasterKey, *oidcStateSecret, *oidcClientID != ""); err != nil {
+	if err := transport.CheckServerSecrets(*jwtSecret, *vaultMasterKey, *oidcStateSecret, *oidcClientID != ""); err != nil {
 		log.Fatalf("[controld] %v", err)
 	}
 	authn := tenant.NewAuthenticator(*jwtSecret)
@@ -451,7 +439,6 @@ func main() {
 	cp.TokenLimits.PerOrg = *maxOrgTPM
 	cp.TokenLimits.PerUser = *maxUserTPM
 	cp.OIDC = oidcProv
-	cp.DevSSO = *devSSO
 	cp.SingleOrgID = resolvedOrgID
 	cp.DefaultLocalOrg = resolvedOrgID
 	cp.AccessTokenTTL = *accessTokenTTL
@@ -504,125 +491,4 @@ func main() {
 		log.Fatalf("server exited: %v", err)
 	}
 	log.Printf("[controld] shutdown complete")
-}
-
-func makeLayeredGetenv(explicitEnvFile string) (func(string) string, string) {
-	dotEnv, loadedPath := loadDefaultDotEnv(explicitEnvFile)
-	var fileEnv map[string]string
-	home := os.Getenv("VCODER_HOME")
-	if home == "" && dotEnv != nil {
-		home = dotEnv["VCODER_HOME"]
-	}
-	if home == "" {
-		if userHome, err := os.UserHomeDir(); err == nil && userHome != "" {
-			home = filepath.Join(userHome, ".vcoder")
-		}
-	}
-	if home != "" {
-		if raw, err := os.ReadFile(filepath.Join(home, "settings.json")); err == nil {
-			var parsed struct {
-				Env map[string]string `json:"env"`
-			}
-			if json.Unmarshal(raw, &parsed) == nil {
-				fileEnv = parsed.Env
-			}
-		}
-	}
-	return func(key string) string {
-		if v := os.Getenv(key); v != "" {
-			return v
-		}
-		if dotEnv != nil {
-			if v := dotEnv[key]; v != "" {
-				return v
-			}
-		}
-		if fileEnv != nil {
-			return fileEnv[key]
-		}
-		return ""
-	}, loadedPath
-}
-
-func loadDefaultDotEnv(explicitPath string) (map[string]string, string) {
-	var candidates []string
-	if strings.TrimSpace(explicitPath) != "" {
-		candidates = []string{strings.TrimSpace(explicitPath)}
-	} else {
-		candidates = []string{".env", filepath.Join("..", ".env")}
-	}
-	for _, cand := range candidates {
-		vals, err := parseDotEnvFile(cand)
-		if err == nil {
-			return vals, cand
-		}
-	}
-	return nil, ""
-}
-
-func parseDotEnvFile(path string) (map[string]string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-
-	out := make(map[string]string)
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		if after, ok := strings.CutPrefix(line, "export "); ok {
-			line = strings.TrimSpace(after)
-		}
-		eq := strings.IndexByte(line, '=')
-		if eq <= 0 {
-			continue
-		}
-		key := strings.TrimSpace(line[:eq])
-		val := strings.TrimSpace(line[eq+1:])
-		if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
-			quote := val[0]
-			val = val[1 : len(val)-1]
-			if quote == '"' {
-				val = strings.NewReplacer(`\"`, `"`, `\n`, "\n", `\\`, `\`).Replace(val)
-			}
-		} else if hash := strings.Index(val, " #"); hash >= 0 {
-			val = strings.TrimSpace(val[:hash])
-		}
-		if key != "" {
-			out[key] = val
-		}
-	}
-	return out, scanner.Err()
-}
-
-// minSecretBytes is the shortest accepted JWT, vault or state secret.
-const minSecretBytes = 32
-
-// checkSecrets fails closed: the server does not start without its secrets,
-// and each secret protects one thing only (JWTs, the credential vault, login
-// state), so one leak does not open the others.
-func checkSecrets(jwtSecret, vaultKey, stateSecret string, oidc bool) error {
-	jwtSecret, vaultKey, stateSecret = strings.TrimSpace(jwtSecret), strings.TrimSpace(vaultKey), strings.TrimSpace(stateSecret)
-	if len(jwtSecret) < minSecretBytes {
-		return fmt.Errorf("-jwt-secret (VBOT_JWT_SECRET) must be at least %d bytes", minSecretBytes)
-	}
-	if len(vaultKey) < minSecretBytes {
-		return fmt.Errorf("-vault-key (VBOT_VAULT_KEY) must be at least %d bytes", minSecretBytes)
-	}
-	if vaultKey == jwtSecret {
-		return errors.New("-vault-key must differ from -jwt-secret")
-	}
-	if oidc {
-		if len(stateSecret) < minSecretBytes {
-			return fmt.Errorf("-oidc-state-secret (VBOT_OIDC_STATE_SECRET) must be at least %d bytes when OIDC is configured", minSecretBytes)
-		}
-		if stateSecret == jwtSecret || stateSecret == vaultKey {
-			return errors.New("-oidc-state-secret must differ from -jwt-secret and -vault-key")
-		}
-	}
-	return nil
 }

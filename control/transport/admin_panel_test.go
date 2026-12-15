@@ -212,18 +212,16 @@ func TestAdminPanel_UserLifecycle_Apps_Bots_AndSkills(t *testing.T) {
 	}
 }
 
-// Dev SSO only lets anyone log in as anyone; it must not make them admin.
-func TestDevSSODoesNotGrantAdmin(t *testing.T) {
-	authn := tenant.NewAuthenticator("dev-sso-admin-secret")
+func TestOrdinaryUserNotGrantedAdminWithoutExplicitListing(t *testing.T) {
+	authn := tenant.NewAuthenticator("sso-admin-secret")
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
-	cp.DevSSO = true
 	ctx := context.Background()
 	if cp.isAdminPrincipal(ctx, tenant.Principal{OrgID: "local", UserID: "dev@localhost", Email: "dev@localhost"}) {
-		t.Fatal("dev SSO made an ordinary user admin")
+		t.Fatal("ordinary user must not be admin")
 	}
 	cp.AdminUsers = []string{"dev@localhost"}
 	if !cp.isAdminPrincipal(ctx, tenant.Principal{OrgID: "local", UserID: "dev@localhost", Email: "dev@localhost"}) {
-		t.Fatal("a listed admin user lost admin under dev SSO")
+		t.Fatal("explicitly listed admin user must be admin")
 	}
 }

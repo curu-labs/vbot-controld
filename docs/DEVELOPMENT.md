@@ -159,8 +159,7 @@
 go test -count=1 -race ./...
 
 # 2. 编译三大纯 Go 服务端守护进程
-# -tags devsso 才能启用 -dev-sso（开发登录可冒充任意 org/user）；正式构建会拒绝启动
-go build -tags devsso -o bin/controld ./cmd/controld
+go build -o bin/controld ./cmd/controld
 go build -o bin/provisionerd ./cmd/provisionerd
 go build -o bin/sandboxd ./cmd/sandboxd
 
@@ -169,8 +168,11 @@ mkdir -p data
 ./bin/controld \
   -addr 127.0.0.1:8787 \
   -db ./data/controld.sqlite \
-  -hub-dir ../vbot-hub \
-  -dev-sso   # dev-sso 不再自动授予管理员；需要时设置 VBOT_ADMIN_USERS=dev@localhost
+  -jwt-secret "local-dev-jwt-secret-at-least-32b" \
+  -vault-key "local-dev-vault-key-at-least-32b!" \
+  -admin-username admin \
+  -admin-password "change-me-local-admin" \
+  -hub-dir ../vbot-hub
 ```
 
 ---

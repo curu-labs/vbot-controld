@@ -31,15 +31,17 @@
 需要 **Go ≥ 1.26.2**（见 [`go.mod`](go.mod)）。本仓库编译与单元测试完全自包含闭环，不依赖其他仓库；若本机需启用本地进程执行器模式或运行可选的跨进程 E2E，可从 [`agent-core` Releases](https://github.com/curu-labs/agent-core/releases) 下载预编译 `vbot-runner` 二进制。
 
 ```bash
-# -tags devsso enables the dev login (-dev-sso); release builds refuse it.
-go build -tags devsso -o bin/controld ./cmd/controld
+go build -o bin/controld ./cmd/controld
 
 mkdir -p data
 ./bin/controld \
   -addr 127.0.0.1:8787 \
   -db ./data/vbot.sqlite \
-  -hub-dir ../vbot-hub \
-  -dev-sso   # anyone can log in as anyone; set VBOT_ADMIN_USERS=dev@localhost for admin
+  -jwt-secret "local-dev-jwt-secret-at-least-32b" \
+  -vault-key "local-dev-vault-key-at-least-32b!" \
+  -admin-username admin \
+  -admin-password "change-me-local-admin" \
+  -hub-dir ../vbot-hub
 ```
 
 随后启动 **[`vbot-app`](https://github.com/curu-labs/vbot-app)** 桌面工作台连接 `http://127.0.0.1:8787`。
