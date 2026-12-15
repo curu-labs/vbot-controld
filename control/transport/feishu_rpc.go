@@ -17,43 +17,13 @@ import (
 	"github.com/curu-labs/vbot-controld/control/connectors/channel"
 	"github.com/curu-labs/vbot-controld/control/policy"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
+	"github.com/curu-labs/vbot-controld/control/transport/response"
 	"github.com/curu-labs/vbot-controld/tenant"
+	"github.com/gin-gonic/gin"
 )
 
-func (cp *ControlPlane) ensureFeishuBridge() *channel.FeishuBridge {
-	cp.subsysMu.Lock()
-	if cp.Feishu != nil {
-		f := cp.Feishu
-		cp.subsysMu.Unlock()
-		return f
-	}
-	cp.subsysMu.Unlock()
-	gdb, ok := cp.gormDatabase()
-	if !ok {
-		return nil
-	}
-	fb, err := channel.NewFeishuBridge(gdb, cp.credentialVault(), cp.FeishuHTTPClient)
-	if err != nil {
-		return nil
-	}
-	cp.subsysMu.Lock()
-	if cp.Feishu == nil {
-		fb.SetOnScanConnected(func(ctx context.Context, caller tenant.Principal, _ string, paired bool) {
-			cp.autoResolvePendingToolGate(ctx, caller, office.ToolRequestFeishuConnect, "")
-			if paired {
-				cp.autoResolvePendingToolGate(ctx, caller, office.ToolRequestFeishuPair, "")
-			}
-		})
-		cp.Feishu = fb
-	} else {
-		fb = cp.Feishu
-	}
-	cp.subsysMu.Unlock()
-	return fb
-}
-
 func (cp *ControlPlane) syncFeishuApprovalResolved(ctx context.Context, approvalID, resolvedBy, decision string) {
-	if fb := cp.ensureFeishuBridge(); fb != nil {
+	if fb := cp.Feishu; fb != nil {
 		fb.SyncCardResolved(ctx, approvalID, resolvedBy, decision)
 	}
 }
@@ -70,7 +40,7 @@ func (cp *ControlPlane) prepareFeishuTool(
 		return true, policy.VerdictAllow, "", nil, nil
 
 	case office.ToolRequestFeishuConnect:
-		fb := cp.ensureFeishuBridge()
+		fb := cp.Feishu
 		if fb == nil {
 			return true, "", "", nil, errors.New("feishu bridge unavailable")
 		}
@@ -91,7 +61,7 @@ func (cp *ControlPlane) prepareFeishuTool(
 		}, nil
 
 	case office.ToolRequestFeishuPair:
-		fb := cp.ensureFeishuBridge()
+		fb := cp.Feishu
 		if fb == nil {
 			return true, "", "", nil, errors.New("feishu bridge unavailable")
 		}
@@ -121,7 +91,7 @@ func (cp *ControlPlane) executeFeishuTool(
 ) (bool, string, bool, bool, error) {
 	switch toolName {
 	case office.ToolSetAway:
-		fb := cp.ensureFeishuBridge()
+		fb := cp.Feishu
 		if fb == nil {
 			return true, "", true, false, errors.New("feishu bridge unavailable")
 		}
@@ -138,7 +108,7 @@ func (cp *ControlPlane) executeFeishuTool(
 		return true, "已关闭飞书外出模式。", false, false, nil
 
 	case office.ToolRequestFeishuConnect:
-		fb := cp.ensureFeishuBridge()
+		fb := cp.Feishu
 		if fb == nil {
 			return true, "", true, false, errors.New("feishu bridge unavailable")
 		}
@@ -154,7 +124,7 @@ func (cp *ControlPlane) executeFeishuTool(
 		return true, `{"status":"cancelled"}`, false, false, nil
 
 	case office.ToolRequestFeishuPair:
-		fb := cp.ensureFeishuBridge()
+		fb := cp.Feishu
 		if fb == nil {
 			return true, "", true, false, errors.New("feishu bridge unavailable")
 		}
@@ -170,7 +140,7 @@ func (cp *ControlPlane) executeFeishuTool(
 func (cp *ControlPlane) handleFeishuRPC(ctx context.Context, caller tenant.Principal, method string, params json.RawMessage) (any, *protocol.RpcError, bool) {
 	switch method {
 	case "channel.feishu.status":
-		fb := cp.ensureFeishuBridge()
+		fb := cp.Feishu
 		if fb == nil {
 			return channel.FeishuConfig{}, nil, true
 		}
@@ -181,7 +151,7 @@ func (cp *ControlPlane) handleFeishuRPC(ctx context.Context, caller tenant.Princ
 		return cfg, nil, true
 
 	case "channel.feishu.configure":
-		fb := cp.ensureFeishuBridge()
+		fb := cp.Feishu
 		if fb == nil {
 			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "feishu bridge unavailable"}, true
 		}
@@ -199,7 +169,7 @@ func (cp *ControlPlane) handleFeishuRPC(ctx context.Context, caller tenant.Princ
 		return cfg, nil, true
 
 	case "channel.feishu.bind_code":
-		fb := cp.ensureFeishuBridge()
+		fb := cp.Feishu
 		if fb == nil {
 			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "feishu bridge unavailable"}, true
 		}
@@ -210,7 +180,7 @@ func (cp *ControlPlane) handleFeishuRPC(ctx context.Context, caller tenant.Princ
 		}, nil, true
 
 	case "channel.feishu.set_away":
-		fb := cp.ensureFeishuBridge()
+		fb := cp.Feishu
 		if fb == nil {
 			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "feishu bridge unavailable"}, true
 		}
@@ -227,7 +197,7 @@ func (cp *ControlPlane) handleFeishuRPC(ctx context.Context, caller tenant.Princ
 		return cfg, nil, true
 
 	case "channel.feishu.push_policy":
-		fb := cp.ensureFeishuBridge()
+		fb := cp.Feishu
 		if fb == nil {
 			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "feishu bridge unavailable"}, true
 		}
@@ -245,7 +215,7 @@ func (cp *ControlPlane) handleFeishuRPC(ctx context.Context, caller tenant.Princ
 		return cfg, nil, true
 
 	case "channel.feishu.scan.start":
-		fb := cp.ensureFeishuBridge()
+		fb := cp.Feishu
 		if fb == nil {
 			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "feishu bridge unavailable"}, true
 		}
@@ -256,7 +226,7 @@ func (cp *ControlPlane) handleFeishuRPC(ctx context.Context, caller tenant.Princ
 		return st, nil, true
 
 	case "channel.feishu.scan.status":
-		fb := cp.ensureFeishuBridge()
+		fb := cp.Feishu
 		if fb == nil {
 			return map[string]any{"status": "none"}, nil, true
 		}
@@ -265,19 +235,20 @@ func (cp *ControlPlane) handleFeishuRPC(ctx context.Context, caller tenant.Princ
 	return nil, nil, false
 }
 
-func (cp *ControlPlane) serveFeishuEvents(w http.ResponseWriter, r *http.Request) {
+func (cp *ControlPlane) serveFeishuEvents(c *gin.Context) {
+	r := c.Request
 	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		response.AbortPlainError(c, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	fb := cp.ensureFeishuBridge()
+	fb := cp.Feishu
 	if fb == nil {
-		http.Error(w, "feishu unavailable", http.StatusServiceUnavailable)
+		response.AbortPlainError(c, http.StatusServiceUnavailable, "feishu unavailable")
 		return
 	}
 	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	if err != nil {
-		http.Error(w, "bad body", http.StatusBadRequest)
+		response.AbortPlainError(c, http.StatusBadRequest, "bad body")
 		return
 	}
 
@@ -305,7 +276,7 @@ func (cp *ControlPlane) serveFeishuEvents(w http.ResponseWriter, r *http.Request
 		} `json:"event"`
 	}
 	if err := json.Unmarshal(rawBody, &envelope); err != nil {
-		http.Error(w, "invalid json", http.StatusBadRequest)
+		response.AbortPlainError(c, http.StatusBadRequest, "invalid json")
 		return
 	}
 	incomingTok := envelope.Header.Token
@@ -313,17 +284,17 @@ func (cp *ControlPlane) serveFeishuEvents(w http.ResponseWriter, r *http.Request
 		incomingTok = envelope.Token
 	}
 	if !fb.VerifyWebhookToken(r.Context(), nil, envelope.Header.AppID, incomingTok) {
-		http.Error(w, "invalid feishu verification token", http.StatusForbidden)
+		response.AbortPlainError(c, http.StatusForbidden, "invalid feishu verification token")
 		return
 	}
 
 	if envelope.Type == "url_verification" || envelope.Challenge != "" {
-		writeJSON(w, map[string]string{"challenge": envelope.Challenge})
+		c.JSON(http.StatusOK, gin.H{"challenge": envelope.Challenge})
 		return
 	}
 
 	if envelope.Header.EventType != "im.message.receive_v1" {
-		writeJSON(w, map[string]any{"ok": true})
+		c.JSON(http.StatusOK, gin.H{"ok": true})
 		return
 	}
 	openID := strings.TrimSpace(envelope.Event.Sender.SenderID.OpenID)
@@ -333,40 +304,40 @@ func (cp *ControlPlane) serveFeishuEvents(w http.ResponseWriter, r *http.Request
 	_ = json.Unmarshal([]byte(envelope.Event.Message.Content), &contentObj)
 	text := strings.TrimSpace(contentObj.Text)
 	if text == "" || openID == "" {
-		writeJSON(w, map[string]any{"ok": true})
+		c.JSON(http.StatusOK, gin.H{"ok": true})
 		return
 	}
 
 	if after, ok := strings.CutPrefix(text, "绑定"); ok {
 		if !fb.MarkEventSeen(r.Context(), envelope.Header.EventID) {
-			writeJSON(w, map[string]any{"ok": true, "deduped": true})
+			c.JSON(http.StatusOK, gin.H{"ok": true, "deduped": true})
 			return
 		}
 		code := strings.TrimSpace(after)
 		if prin, bound := fb.RedeemBindCode(r.Context(), code, openID); bound {
 			cp.autoResolvePendingToolGate(r.Context(), prin, office.ToolRequestFeishuPair, "")
 			_ = fb.SendPrivateText(r.Context(), prin, "VBot", "飞书私聊已成功绑定！现在你可以直接在这里给首席助理下达指令或处理待办审批。")
-			writeJSON(w, map[string]any{"ok": true, "bound": true})
+			c.JSON(http.StatusOK, gin.H{"ok": true, "bound": true})
 			return
 		}
 	}
 
 	caller, ok := fb.LookupPrincipalByOpenID(r.Context(), envelope.Header.AppID, openID)
 	if !ok {
-		writeJSON(w, map[string]any{"ok": true, "ignored": "unbound_sender"})
+		c.JSON(http.StatusOK, gin.H{"ok": true, "ignored": "unbound_sender"})
 		return
 	}
 	if !fb.VerifyWebhookToken(r.Context(), &caller, envelope.Header.AppID, incomingTok) {
-		http.Error(w, "invalid feishu verification token", http.StatusForbidden)
+		response.AbortPlainError(c, http.StatusForbidden, "invalid feishu verification token")
 		return
 	}
 	if !fb.MarkEventSeen(r.Context(), envelope.Header.EventID) {
-		writeJSON(w, map[string]any{"ok": true, "deduped": true})
+		c.JSON(http.StatusOK, gin.H{"ok": true, "deduped": true})
 		return
 	}
-	bots := cp.ensureBotStore()
+	bots := cp.Bots
 	if bots == nil || cp.Agent == nil {
-		writeJSON(w, map[string]any{"ok": false})
+		c.JSON(http.StatusOK, gin.H{"ok": false})
 		return
 	}
 	list, _ := bots.ListBots(r.Context(), caller)
@@ -401,17 +372,18 @@ func (cp *ControlPlane) serveFeishuEvents(w http.ResponseWriter, r *http.Request
 		routedID = chief.BotID
 		_, _ = cp.deliverFromUser(r.Context(), caller, chief.SessionID, "【来自用户飞书私聊】\n"+text, nil, "")
 	}
-	writeJSON(w, map[string]any{"ok": chief != nil, "routed_bot": routedID})
+	c.JSON(http.StatusOK, gin.H{"ok": chief != nil, "routed_bot": routedID})
 }
 
-func (cp *ControlPlane) serveFeishuCardAction(w http.ResponseWriter, r *http.Request) {
+func (cp *ControlPlane) serveFeishuCardAction(c *gin.Context) {
+	r := c.Request
 	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		response.AbortPlainError(c, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	fb := cp.ensureFeishuBridge()
+	fb := cp.Feishu
 	if fb == nil {
-		http.Error(w, "feishu unavailable", http.StatusServiceUnavailable)
+		response.AbortPlainError(c, http.StatusServiceUnavailable, "feishu unavailable")
 		return
 	}
 	type cardAction struct {
@@ -437,11 +409,11 @@ func (cp *ControlPlane) serveFeishuCardAction(w http.ResponseWriter, r *http.Req
 		} `json:"event"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 512<<10)).Decode(&payload); err != nil {
-		http.Error(w, "invalid json", http.StatusBadRequest)
+		response.AbortPlainError(c, http.StatusBadRequest, "invalid json")
 		return
 	}
 	if payload.Challenge != "" {
-		writeJSON(w, map[string]string{"challenge": payload.Challenge})
+		c.JSON(http.StatusOK, gin.H{"challenge": payload.Challenge})
 		return
 	}
 	act := payload.Action
@@ -455,7 +427,7 @@ func (cp *ControlPlane) serveFeishuCardAction(w http.ResponseWriter, r *http.Req
 	}
 	cardRec, hasCard := fb.GetCardRecord(r.Context(), gateID)
 	if !hasCard || (val.SessionID != "" && cardRec.SessionID != val.SessionID) {
-		http.Error(w, "unknown or unauthorized feishu approval card", http.StatusForbidden)
+		response.AbortPlainError(c, http.StatusForbidden, "unknown or unauthorized feishu approval card")
 		return
 	}
 	cardOwner := tenant.Principal{OrgID: cardRec.OrgID, UserID: cardRec.UserID}
@@ -464,7 +436,7 @@ func (cp *ControlPlane) serveFeishuCardAction(w http.ResponseWriter, r *http.Req
 		incomingTok = payload.Token
 	}
 	if !fb.VerifyWebhookToken(r.Context(), &cardOwner, "", incomingTok) {
-		http.Error(w, "invalid feishu verification token", http.StatusForbidden)
+		response.AbortPlainError(c, http.StatusForbidden, "invalid feishu verification token")
 		return
 	}
 	reqCtx := tenant.WithPrincipal(r.Context(), cardOwner)
@@ -472,44 +444,44 @@ func (cp *ControlPlane) serveFeishuCardAction(w http.ResponseWriter, r *http.Req
 	if val.QuestionID != "" && cp.Agent != nil {
 		a, rerr := cp.ownedAction(reqCtx, cardOwner, val.QuestionID, api.ActionQuestion)
 		if rerr != nil {
-			writeJSON(w, map[string]any{"toast": map[string]any{"type": "warning", "content": "无效的提问卡片参数"}})
+			c.JSON(http.StatusOK, gin.H{"toast": gin.H{"type": "warning", "content": "无效的提问卡片参数"}})
 			return
 		}
 		answers, err := channel.ParseQuestionForm(agent.QuestionsOf(a), act.FormValue)
 		if err != nil {
-			writeJSON(w, map[string]any{"toast": map[string]any{"type": "warning", "content": err.Error()}})
+			c.JSON(http.StatusOK, gin.H{"toast": gin.H{"type": "warning", "content": err.Error()}})
 			return
 		}
 		if rerr := cp.respondAction(reqCtx, val.QuestionID, agent.Decision{
 			Allow: true, Answers: answers, Via: api.ViaFeishu,
 		}); rerr != nil {
-			writeJSON(w, map[string]any{
-				"toast": map[string]any{"type": "info", "content": "该问题已在桌面端或其他入口回答完毕"},
+			c.JSON(http.StatusOK, gin.H{
+				"toast": gin.H{"type": "info", "content": "该问题已在桌面端或其他入口回答完毕"},
 			})
 			return
 		}
-		writeJSON(w, map[string]any{
-			"toast": map[string]any{"type": "success", "content": "已在飞书提交回答，AI 同事继续执行"},
+		c.JSON(http.StatusOK, gin.H{
+			"toast": gin.H{"type": "success", "content": "已在飞书提交回答，AI 同事继续执行"},
 		})
 		return
 	}
 	if val.ApprovalID == "" || cp.Agent == nil {
-		writeJSON(w, map[string]any{"toast": map[string]any{"type": "warning", "content": "无效的审批卡片参数"}})
+		c.JSON(http.StatusOK, gin.H{"toast": gin.H{"type": "warning", "content": "无效的审批卡片参数"}})
 		return
 	}
 	if _, rerr := cp.ownedAction(reqCtx, cardOwner, val.ApprovalID, api.ActionApproval); rerr != nil {
-		writeJSON(w, map[string]any{"toast": map[string]any{"type": "warning", "content": "无效的审批卡片参数"}})
+		c.JSON(http.StatusOK, gin.H{"toast": gin.H{"type": "warning", "content": "无效的审批卡片参数"}})
 		return
 	}
 	if rerr := cp.respondAction(reqCtx, val.ApprovalID, agent.Decision{
 		Allow: val.Decision != "deny", Via: api.ViaFeishu,
 	}); rerr != nil {
-		writeJSON(w, map[string]any{
-			"toast": map[string]any{"type": "info", "content": "该事项已在桌面端或其他入口处理完毕"},
+		c.JSON(http.StatusOK, gin.H{
+			"toast": gin.H{"type": "info", "content": "该事项已在桌面端或其他入口处理完毕"},
 		})
 		return
 	}
-	writeJSON(w, map[string]any{
-		"toast": map[string]any{"type": "success", "content": "已在飞书完成审批，AI 同事继续执行"},
+	c.JSON(http.StatusOK, gin.H{
+		"toast": gin.H{"type": "success", "content": "已在飞书完成审批，AI 同事继续执行"},
 	})
 }

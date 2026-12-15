@@ -181,8 +181,6 @@ func TestReplicaCapacity(t *testing.T) {
 		cp.TokenLimits.PerUser = 250000
 		cp.SetAutoTidy(false, 0)
 		cp.Sandboxes = cpTestSandboxes(t, auth, hub)
-		cp.ensureBotStore()
-		cp.ensureAppStore()
 		srv.Config.Handler = cp.Handler()
 		srv.Start()
 		t.Cleanup(srv.Close)

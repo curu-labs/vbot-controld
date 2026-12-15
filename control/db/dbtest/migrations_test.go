@@ -103,7 +103,7 @@ func TestMigrations(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := store.EnsureSession(ctx, agent.SessionSpec{
+				if _, err := store.CreateSession(ctx, agent.Session{
 					SessionID: "s",
 					OrgID:     "o",
 					UserID:    "u",

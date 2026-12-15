@@ -15,7 +15,9 @@ import (
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	localauth "github.com/curu-labs/vbot-controld/control/identity/local"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
+	"github.com/curu-labs/vbot-controld/control/transport/response"
 	"github.com/curu-labs/vbot-controld/tenant"
+	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 )
 
@@ -37,27 +39,28 @@ func wsToken(r *http.Request) string {
 	return r.Header.Get("Authorization")
 }
 
-func (cp *ControlPlane) serveClientWS(w http.ResponseWriter, r *http.Request) {
+func (cp *ControlPlane) serveClientWS(c *gin.Context) {
+	r := c.Request
 	if origin := r.Header.Get("Origin"); !cp.originAllowed(r, origin) {
-		http.Error(w, "origin not allowed", http.StatusForbidden)
+		response.AbortPlainError(c, http.StatusForbidden, "origin not allowed")
 		return
 	}
 	offered := websocket.Subprotocols(r)
 	if len(offered) > 0 && !slices.Contains(offered, clientSubprotocol) {
-		http.Error(w, "unsupported client protocol; this server speaks "+clientSubprotocol, http.StatusBadRequest)
+		response.AbortPlainError(c, http.StatusBadRequest, "unsupported client protocol; this server speaks "+clientSubprotocol)
 		return
 	}
 	caller, err := cp.authenticateToken(r.Context(), wsToken(r))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnauthorized)
+		response.AbortPlainError(c, http.StatusUnauthorized, err.Error())
 		return
 	}
-	if local := cp.ensureLocalAuthStore(); local != nil && local.IsUserDisabled(r.Context(), caller) {
-		http.Error(w, localauth.ErrUserDisabled.Error(), http.StatusForbidden)
+	if local := cp.LocalAuth; local != nil && local.IsUserDisabled(r.Context(), caller) {
+		response.AbortPlainError(c, http.StatusForbidden, localauth.ErrUserDisabled.Error())
 		return
 	}
 
-	conn, err := cp.upgrader.Upgrade(w, r, nil)
+	conn, err := cp.upgrader.Upgrade(c.Writer, r, nil)
 	if err != nil {
 		return
 	}
@@ -158,10 +161,11 @@ func (cp *ControlPlane) serveClientWS(w http.ResponseWriter, r *http.Request) {
 	subsMu.Unlock()
 }
 
-func (cp *ControlPlane) serveHTTPRPC(w http.ResponseWriter, r *http.Request) {
+func (cp *ControlPlane) serveHTTPRPC(c *gin.Context) {
+	r := c.Request
 	caller, err := cp.authenticateRequest(r)
 	if err != nil {
-		writeJSON(w, protocol.RawFrame{
+		c.JSON(http.StatusOK, protocol.RawFrame{
 			JSONRPC: protocol.JSONRPCVersion,
 			ID:      json.RawMessage(`"unauth"`),
 			Error:   &protocol.RpcError{Code: CodeUnauthorized, Message: err.Error()},
@@ -171,7 +175,7 @@ func (cp *ControlPlane) serveHTTPRPC(w http.ResponseWriter, r *http.Request) {
 
 	var req protocol.RawFrame
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, protocol.RawFrame{
+		c.JSON(http.StatusOK, protocol.RawFrame{
 			JSONRPC: protocol.JSONRPCVersion,
 			ID:      json.RawMessage(`"invalid"`),
 			Error:   &protocol.RpcError{Code: protocol.CodeParseError, Message: err.Error()},
@@ -181,7 +185,7 @@ func (cp *ControlPlane) serveHTTPRPC(w http.ResponseWriter, r *http.Request) {
 	ctx := tenant.WithPrincipal(r.Context(), caller)
 	res, rpcErr := cp.dispatchClientMethod(ctx, caller, req.Method, req.Params)
 	if rpcErr != nil {
-		writeJSON(w, protocol.RawFrame{
+		c.JSON(http.StatusOK, protocol.RawFrame{
 			JSONRPC: protocol.JSONRPCVersion,
 			ID:      req.ID,
 			Error:   rpcErr,
@@ -189,7 +193,7 @@ func (cp *ControlPlane) serveHTTPRPC(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rawRes, _ := json.Marshal(res)
-	writeJSON(w, protocol.RawFrame{
+	c.JSON(http.StatusOK, protocol.RawFrame{
 		JSONRPC: protocol.JSONRPCVersion,
 		ID:      req.ID,
 		Result:  rawRes,
@@ -199,7 +203,7 @@ func (cp *ControlPlane) serveHTTPRPC(w http.ResponseWriter, r *http.Request) {
 func (cp *ControlPlane) dispatchClientMethod(ctx context.Context, caller tenant.Principal, method string, params json.RawMessage) (any, *protocol.RpcError) {
 	cp.bindSandboxStore()
 	cp.ensureHubSyncedOnce(ctx)
-	if local := cp.ensureLocalAuthStore(); local != nil && method != "auth.whoami" && local.IsUserDisabled(ctx, caller) {
+	if local := cp.LocalAuth; local != nil && method != "auth.whoami" && local.IsUserDisabled(ctx, caller) {
 		return nil, &protocol.RpcError{Code: CodeForbidden, Message: "账号已被管理员禁用"}
 	}
 	h, ok := cp.rpcRegistry().lookup(method)

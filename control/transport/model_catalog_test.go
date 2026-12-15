@@ -51,8 +51,8 @@ func TestPlatformModelCatalogue(t *testing.T) {
 	tok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: time.Now().Add(time.Hour).Unix()})
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, &modelRecordingProvider{}, hub, nil, authn)
-	cp.SetVault(vault.New("catalogue-vault-key"))
 	cp.AllowPrivateEndpoints = true // the user's gateway below is an httptest server
+	cp.SetVault(vault.New("catalogue-vault-key"))
 	cp.HubDir = resolveTestHubDir(t)
 	if _, err := cp.SyncHub(context.Background(), true); err != nil {
 		t.Fatal(err)

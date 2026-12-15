@@ -15,6 +15,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/connectors/channel"
 	"github.com/curu-labs/vbot-controld/control/runner"
+	"github.com/curu-labs/vbot-controld/control/transport/response"
 	"github.com/curu-labs/vbot-controld/control/vault"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
@@ -28,7 +29,7 @@ func TestFeishuPushPolicy_DelayedTimeoutDisableAndAway(t *testing.T) {
 	feishuAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/auth/v3/tenant_access_token/internal"):
-			writeJSON(w, map[string]any{"code": 0, "tenant_access_token": "tok_test", "expire": 7200})
+			response.WriteJSON(w, map[string]any{"code": 0, "tenant_access_token": "tok_test", "expire": 7200})
 		case strings.Contains(r.URL.Path, "/im/v1/messages") && r.Method == http.MethodPost:
 			var body struct {
 				Content string `json:"content"`
@@ -39,9 +40,9 @@ func TestFeishuPushPolicy_DelayedTimeoutDisableAndAway(t *testing.T) {
 			id := "om_push_" + string(rune('0'+seq))
 			pushed = append(pushed, body.Content)
 			mu.Unlock()
-			writeJSON(w, map[string]any{"code": 0, "data": map[string]any{"message_id": id}})
+			response.WriteJSON(w, map[string]any{"code": 0, "data": map[string]any{"message_id": id}})
 		default:
-			writeJSON(w, map[string]any{"code": 0})
+			response.WriteJSON(w, map[string]any{"code": 0})
 		}
 	}))
 	defer feishuAPI.Close()
@@ -72,7 +73,7 @@ func TestFeishuPushPolicy_DelayedTimeoutDisableAndAway(t *testing.T) {
 		Code string `json:"code"`
 	}
 	_ = json.Unmarshal(mustRPC("channel.feishu.bind_code", map[string]any{}), &bind)
-	if _, ok := cp.ensureFeishuBridge().RedeemBindCode(ctx, bind.Code, "ou_alice"); !ok {
+	if _, ok := cp.Feishu.RedeemBindCode(ctx, bind.Code, "ou_alice"); !ok {
 		t.Fatal("RedeemBindCode failed")
 	}
 
@@ -84,7 +85,7 @@ func TestFeishuPushPolicy_DelayedTimeoutDisableAndAway(t *testing.T) {
 	}
 
 	// Create bot + session with a desktop user message (user is active in App)
-	bots := cp.ensureBotStore()
+	bots := cp.Bots
 	b, err := bots.CreateBot(ctx, caller, "sess_delay_1", bot.CreateBotInput{Name: "首席助理", Role: "chief", RunnerID: "vm-1", IsPrimary: true})
 	if err != nil {
 		t.Fatal(err)

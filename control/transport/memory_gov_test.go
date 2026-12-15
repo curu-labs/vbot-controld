@@ -74,7 +74,7 @@ func TestScopedMemoryArchival_UndoJournal_AndTeamMemory_VBOT1_2_4(t *testing.T) 
 	ctx := context.Background()
 	hub := runner.NewHub("")
 	cp := NewControlPlane(newTestRuntime(t, hub), hub, nil)
-	bots := cp.ensureBotStore()
+	bots := cp.Bots
 	// Lower personal active cap to 3 items so we can test archival deterministically and quickly.
 	bots.SetBotMemoryQuota(3, 4000)
 
@@ -336,7 +336,7 @@ func TestPostChatAutoTidyAndManualTidy_VBOT3(t *testing.T) {
 
 	// Turn 1: casual greeting -> auto-tidy reviews the chat and makes no change.
 	chat("早上好！", 1)
-	bots := cp.ensureBotStore()
+	bots := cp.Bots
 	memsAfterTurn1, _ := bots.ListScopedMemories(ctx, alice, bot.MemoryScopeBot, created.BotID, "", "", 0)
 	if len(memsAfterTurn1) != 0 {
 		t.Fatalf("expected 0 memories when conversation has no durable info, got %+v", memsAfterTurn1)
@@ -468,7 +468,7 @@ func TestJobsSurviveControlPlaneReplacement(t *testing.T) {
 		wg.Go(func() { cp.runMemoryJobs(workers, 5*time.Millisecond) })
 	}
 	waitFor(t, "new pod to tidy session", func() bool {
-		rows, _ := a.ensureBotStore().ListMemoryJournal(ctx, u, bot.MemoryScopeBot, botA.BotID, "", 20)
+		rows, _ := a.Bots.ListMemoryJournal(ctx, u, bot.MemoryScopeBot, botA.BotID, "", 20)
 		return len(rows) == 1
 	})
 	cancel()

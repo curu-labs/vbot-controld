@@ -14,7 +14,10 @@ import (
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
+	"github.com/curu-labs/vbot-controld/control/transport/middleware"
+	"github.com/curu-labs/vbot-controld/control/transport/response"
 	"github.com/curu-labs/vbot-controld/tenant"
+	"github.com/gin-gonic/gin"
 )
 
 const (
@@ -40,7 +43,7 @@ func (cp *ControlPlane) BuildSessionMarkdownExport(ctx context.Context, caller t
 	}
 
 	botName := "对话"
-	if bots := cp.ensureBotStore(); bots != nil {
+	if bots := cp.Bots; bots != nil {
 		if b, ok, berr := bots.GetBotBySession(ctx, sid); berr == nil && ok && strings.TrimSpace(b.Name) != "" {
 			botName = strings.TrimSpace(b.Name)
 		}
@@ -65,31 +68,31 @@ func (cp *ControlPlane) BuildSessionMarkdownExport(ctx context.Context, caller t
 	return filename, sb.String(), nil
 }
 
-// serveSessionExportHTTP serves `GET /api/sessions/{id}/export.md` as a downloadable `.md` attachment.
-func (cp *ControlPlane) serveSessionExportHTTP(w http.ResponseWriter, r *http.Request, caller tenant.Principal) {
-	sid, _ := url.PathUnescape(strings.TrimSpace(r.PathValue("id")))
+// serveSessionExportHTTP serves `GET /api/sessions/:id/export.md` as a downloadable `.md` attachment.
+func (cp *ControlPlane) serveSessionExportHTTP(c *gin.Context) {
+	caller, _ := middleware.Principal(c)
+	sid, _ := url.PathUnescape(strings.TrimSpace(c.Param("id")))
 	if sid == "" {
-		http.NotFound(w, r)
+		response.AbortPlainError(c, http.StatusNotFound, "404 page not found")
 		return
 	}
-	filename, md, err := cp.BuildSessionMarkdownExport(r.Context(), caller, sid, time.Now())
+	filename, md, err := cp.BuildSessionMarkdownExport(c.Request.Context(), caller, sid, time.Now())
 	if err != nil {
 		if errors.Is(err, ErrSessionExportNotFound) {
-			http.Error(w, "会话不存在", http.StatusNotFound)
+			response.AbortPlainError(c, http.StatusNotFound, "会话不存在")
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		response.AbortPlainError(c, http.StatusInternalServerError, err.Error())
 		return
 	}
-	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
-	w.Header().Set("Content-Disposition", "attachment; filename=\"chat.md\"; filename*=UTF-8''"+url.PathEscape(filename))
-	_, _ = w.Write([]byte(md))
+	c.Header("Content-Disposition", "attachment; filename=\"chat.md\"; filename*=UTF-8''"+url.PathEscape(filename))
+	c.Data(http.StatusOK, "text/markdown; charset=utf-8", []byte(md))
 }
 
 // collectRedactedBotChats gathers selectable user & assistant messages for a Bot's conversation (`bot-lite` `chats.go` parity),
 // stripping hidden bootstrap triggers and redacting the user's BYOK LLM key and high-entropy tokens.
 func (cp *ControlPlane) collectRedactedBotChats(ctx context.Context, caller tenant.Principal, botID string, selectedIDs []string) ([]bot.BotSharedChatSession, error) {
-	bots := cp.ensureBotStore()
+	bots := cp.Bots
 	if bots == nil || cp.Agent == nil {
 		return nil, bot.ErrBotNotFound
 	}
@@ -107,7 +110,7 @@ func (cp *ControlPlane) collectRedactedBotChats(ctx context.Context, caller tena
 	}
 
 	var userAPIKey string
-	if ms := cp.ensureModelStore(); ms != nil {
+	if ms := cp.Models; ms != nil {
 		if _, plainKey, hasKey, kerr := ms.ResolveUserLLMSecret(ctx, caller); kerr == nil && hasKey {
 			userAPIKey = strings.TrimSpace(plainKey)
 		}

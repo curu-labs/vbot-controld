@@ -130,8 +130,8 @@ func TestM4_CrossBotDelegation_FeishuDualSync_AndDesktopTakeoverResume(t *testin
 	authn := tenant.NewAuthenticator("")
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, prov, hub, nil, authn)
-	cp.SetVault(vault.New("m4-test-vault-key"))
 	cp.FeishuHTTPClient = feishuAPI.Client()
+	cp.SetVault(vault.New("m4-test-vault-key"))
 	cp.HubDir = resolveTestHubDir(t)
 
 	srv := httptest.NewServer(cp.Handler())
@@ -304,7 +304,7 @@ func TestM4_CrossBotDelegation_FeishuDualSync_AndDesktopTakeoverResume(t *testin
 		"conn_id":    "desk_win_1",
 		"target_url": "https://sso.example.com/login",
 	})
-	if !cp.ensureTakeoverCoordinator().IsTakenOver(ctx, sweBot.BotID, time.Now()) {
+	if !cp.Takeovers.IsTakenOver(ctx, sweBot.BotID, time.Now()) {
 		t.Fatalf("expected SWE Bot desktop to be marked taken over")
 	}
 	_, _, _, _, prepErr := cp.PrepareBotCloudTool(

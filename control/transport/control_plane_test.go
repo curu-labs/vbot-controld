@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -76,15 +75,9 @@ func TestControlPlaneWebBotEndpointsAndTenantIsolation(t *testing.T) {
 
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
-
-	webDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(webDir, "index.html"), []byte("<!doctype html><title>VCoder Web Bot</title>"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	cp.WebDistDir = webDir
 	handler := cp.Handler()
 
-	// 1. CORS preflight on /rpc and SPA fallback on /.
+	// 1. CORS preflight on /rpc and 404 on unknown routes.
 	// CORS answers allowlisted origins only (C2 §1.1).
 	for origin, allowed := range map[string]bool{
 		"tauri://localhost":       true,
@@ -100,10 +93,10 @@ func TestControlPlaneWebBotEndpointsAndTenantIsolation(t *testing.T) {
 			t.Fatalf("CORS preflight from %s: status %d, allow-origin %q, want allowed=%v", origin, optRec.Code, got, allowed)
 		}
 	}
-	spaRec := httptest.NewRecorder()
-	handler.ServeHTTP(spaRec, httptest.NewRequest(http.MethodGet, "/sessions/sess_123", nil))
-	if spaRec.Code != http.StatusOK || !strings.Contains(spaRec.Body.String(), "VCoder Web Bot") {
-		t.Fatalf("expected SPA index.html fallback, got %d: %s", spaRec.Code, spaRec.Body.String())
+	notFoundRec := httptest.NewRecorder()
+	handler.ServeHTTP(notFoundRec, httptest.NewRequest(http.MethodGet, "/sessions/sess_123", nil))
+	if notFoundRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on unknown non-API route, got %d: %s", notFoundRec.Code, notFoundRec.Body.String())
 	}
 
 	// 2. Alice's and Bob's resident sessions, with a seeded chat exchange for Alice.

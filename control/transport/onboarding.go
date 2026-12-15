@@ -99,7 +99,7 @@ func (cp *ControlPlane) startBotOnboarding(
 	if !force && !cp.isLLMReadyForOnboarding(ctx, caller) {
 		return false, "", nil
 	}
-	st := cp.ensureBotStore()
+	st := cp.Bots
 	if st == nil {
 		return false, "", nil
 	}
@@ -166,7 +166,7 @@ func (cp *ControlPlane) resumePendingOnboarding(ctx context.Context, caller tena
 	if !cp.isLLMReadyForOnboarding(ctx, caller) {
 		return 0
 	}
-	st := cp.ensureBotStore()
+	st := cp.Bots
 	if st == nil {
 		return 0
 	}

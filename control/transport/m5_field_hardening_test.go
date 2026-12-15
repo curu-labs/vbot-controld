@@ -113,8 +113,8 @@ func TestM5_ColleagueDeliverables_UsageAccounting_BotSpec_AndActionExpiry(t *tes
 	authn := tenant.NewAuthenticator("")
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, prov, hub, nil, authn)
-	cp.SetVault(vault.New("m5-test-vault-key"))
 	cp.AllowPrivateEndpoints = true
+	cp.SetVault(vault.New("m5-test-vault-key"))
 	cp.HubDir = resolveTestHubDir(t)
 
 	srv := httptest.NewServer(cp.Handler())

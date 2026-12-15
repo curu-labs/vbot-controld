@@ -10,8 +10,6 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-type authedHTTPHandler func(w http.ResponseWriter, r *http.Request, caller tenant.Principal)
-
 func init() {
 	gin.SetMode(gin.ReleaseMode)
 }
@@ -19,6 +17,9 @@ func init() {
 // Engine builds a configured Gin HTTP router with layered middleware (RequestID,
 // Recovery, CORS, and Bearer/Admin authentication) for the ControlPlane.
 func (cp *ControlPlane) Engine() *gin.Engine {
+	cp.bindSandboxStore()
+	cp.bindOIDCStore()
+
 	engine := gin.New()
 	engine.HandleMethodNotAllowed = true
 	_ = engine.SetTrustedProxies(nil)
@@ -38,25 +39,25 @@ func (cp *ControlPlane) Engine() *gin.Engine {
 	})
 
 	if cp.Runners != nil {
-		engine.Any("/ws/runner", wrapStdHandler(cp.Runners.ServeWS))
-		engine.Any("/internal/runner-rpc", wrapStdHandler(cp.Runners.ServeInternalForward))
+		engine.Any("/ws/runner", gin.WrapF(cp.Runners.ServeWS))
+		engine.Any("/internal/runner-rpc", gin.WrapF(cp.Runners.ServeInternalForward))
 	}
 
 	// Authentication & Enterprise Identity endpoints
-	engine.GET("/auth/config", wrapStdHandler(cp.serveAuthConfig))
-	engine.GET("/auth/login", wrapStdHandler(cp.serveAuthLogin))
-	engine.GET("/auth/oidc/login", wrapStdHandler(cp.serveAuthLogin))
-	engine.GET("/api/auth/oidc/login", wrapStdHandler(cp.serveAuthLogin))
-	engine.POST("/auth/local/login", wrapStdHandler(cp.serveLocalLoginHTTP))
-	engine.POST("/api/auth/login", wrapStdHandler(cp.serveLocalLoginHTTP))
-	engine.POST("/auth/refresh", wrapStdHandler(cp.serveAuthRefresh))
-	engine.POST("/api/auth/refresh", wrapStdHandler(cp.serveAuthRefresh))
-	engine.POST("/auth/logout", wrapStdHandler(cp.serveAuthLogout))
-	engine.POST("/api/auth/logout", wrapStdHandler(cp.serveAuthLogout))
-	engine.POST("/auth/logout-all", reqAuthJSON, wrapAuthedHandler(cp.serveAuthLogoutAll))
-	engine.POST("/api/auth/logout-all", reqAuthJSON, wrapAuthedHandler(cp.serveAuthLogoutAll))
-	engine.POST("/api/auth/password", reqAuthJSON, wrapAuthedHandler(cp.serveLocalPasswordHTTP))
-	engine.POST("/api/admin/users", reqAdminJSON, wrapAuthedHandler(cp.serveAdminUsersHTTP))
+	engine.GET("/auth/config", cp.serveAuthConfig)
+	engine.GET("/auth/login", cp.serveAuthLogin)
+	engine.GET("/auth/oidc/login", cp.serveAuthLogin)
+	engine.GET("/api/auth/oidc/login", cp.serveAuthLogin)
+	engine.POST("/auth/local/login", cp.serveLocalLoginHTTP)
+	engine.POST("/api/auth/login", cp.serveLocalLoginHTTP)
+	engine.POST("/auth/refresh", cp.serveAuthRefresh)
+	engine.POST("/api/auth/refresh", cp.serveAuthRefresh)
+	engine.POST("/auth/logout", cp.serveAuthLogout)
+	engine.POST("/api/auth/logout", cp.serveAuthLogout)
+	engine.POST("/auth/logout-all", reqAuthJSON, cp.serveAuthLogoutAll)
+	engine.POST("/api/auth/logout-all", reqAuthJSON, cp.serveAuthLogoutAll)
+	engine.POST("/api/auth/password", reqAuthJSON, cp.serveLocalPasswordHTTP)
+	engine.POST("/api/admin/users", reqAdminJSON, cp.serveAdminUsersHTTP)
 
 	callbackPaths := map[string]bool{
 		"/auth/callback":          true,
@@ -65,70 +66,65 @@ func (cp *ControlPlane) Engine() *gin.Engine {
 		"/api/auth/oidc/callback": true,
 	}
 	for _, p := range []string{"/auth/callback", "/auth/oidc/callback", "/api/auth/callback", "/api/auth/oidc/callback"} {
-		engine.GET(p, wrapStdHandler(cp.serveAuthCallback))
+		engine.GET(p, cp.serveAuthCallback)
 	}
 	if cp.OIDC != nil {
 		if customCb := strings.TrimSpace(cp.OIDC.RedirectCallbackPath()); customCb != "" && !callbackPaths[customCb] && isSafeCustomCallbackPath(customCb) {
-			engine.GET(customCb, wrapStdHandler(cp.serveAuthCallback))
+			engine.GET(customCb, cp.serveAuthCallback)
 		}
 	}
 
-	engine.POST("/auth/token/exchange", wrapStdHandler(cp.serveAuthTokenExchange))
-	engine.GET("/auth/mcp/oauth/callback", wrapStdHandler(cp.serveMcpOAuthCallbackHTTP))
+	engine.POST("/auth/token/exchange", cp.serveAuthTokenExchange)
+	engine.GET("/auth/mcp/oauth/callback", cp.serveMcpOAuthCallbackHTTP)
 
 	// Authenticated REST APIs
 	apiGroup := engine.Group("/api")
 	{
-		apiGroup.GET("/usage", reqAuth, wrapAuthedHandler(cp.serveUserUsageHTTP))
+		apiGroup.GET("/usage", reqAuth, cp.serveUserUsageHTTP)
 
 		teamMems := apiGroup.Group("/team-memories", reqAuthJSON)
-		teamMems.GET("", wrapAuthedHandler(cp.serveTeamMemoriesHTTP))
-		teamMems.POST("", wrapAuthedHandler(cp.serveTeamMemoriesHTTP))
-		teamMems.GET("/journal", wrapAuthedRestHandler("journal", cp.serveTeamMemoriesHTTP))
-		teamMems.PATCH("/:memoryID", wrapAuthedParamHandler("memoryID", cp.serveTeamMemoriesHTTP))
-		teamMems.DELETE("/:memoryID", wrapAuthedParamHandler("memoryID", cp.serveTeamMemoriesHTTP))
+		teamMems.GET("", cp.serveListTeamMemoriesHTTP)
+		teamMems.POST("", cp.serveCreateTeamMemoryHTTP)
+		teamMems.GET("/journal", cp.serveListTeamMemoryJournalHTTP)
+		teamMems.PATCH("/:memoryID", cp.servePatchTeamMemoryHTTP)
+		teamMems.DELETE("/:memoryID", cp.serveDeleteTeamMemoryHTTP)
 
-		apiGroup.POST("/memory-journal/:id/undo", reqAuthJSON, wrapAuthedHandler(cp.serveMemoryJournalHTTP))
+		apiGroup.POST("/memory-journal/:id/undo", reqAuthJSON, cp.serveMemoryJournalHTTP)
 
 		botUpload := apiGroup.Group("/bots/:botID/upload", reqAuth)
-		botUpload.PUT("", wrapAuthedHandler(cp.serveBotUploadHTTP))
-		botUpload.POST("", wrapAuthedHandler(cp.serveBotUploadHTTP))
+		botUpload.PUT("", cp.serveBotUploadHTTP)
+		botUpload.POST("", cp.serveBotUploadHTTP)
 
 		botMems := apiGroup.Group("/bots/:botID/memories", reqAuthJSON)
-		botMems.GET("", wrapAuthedHandler(cp.serveBotMemoriesHTTP))
-		botMems.POST("", wrapAuthedHandler(cp.serveBotMemoriesHTTP))
-		botMems.GET("/journal", wrapAuthedRestHandler("journal", cp.serveBotMemoriesHTTP))
-		botMems.POST("/tidy", wrapAuthedRestHandler("tidy", cp.serveBotMemoriesHTTP))
-		botMems.PATCH("/:memoryID", wrapAuthedParamHandler("memoryID", cp.serveBotMemoriesHTTP))
-		botMems.DELETE("/:memoryID", wrapAuthedParamHandler("memoryID", cp.serveBotMemoriesHTTP))
+		botMems.GET("", cp.serveListBotMemoriesHTTP)
+		botMems.POST("", cp.serveCreateBotMemoryHTTP)
+		botMems.GET("/journal", cp.serveListBotMemoryJournalHTTP)
+		botMems.POST("/tidy", cp.serveTidyBotMemoriesHTTP)
+		botMems.PATCH("/:memoryID", cp.servePatchBotMemoryHTTP)
+		botMems.DELETE("/:memoryID", cp.serveDeleteBotMemoryHTTP)
 
-		apiGroup.GET("/sessions/:id/export.md", reqAuth, wrapAuthedHandler(cp.serveSessionExportHTTP))
-		apiGroup.GET("/sessions/:id/export", reqAuth, wrapAuthedHandler(cp.serveSessionExportHTTP))
-		apiGroup.GET("/deliverables/:id/content", reqAuth, wrapAuthedHandler(cp.serveDeliverableContentHTTP))
+		apiGroup.GET("/sessions/:id/export.md", reqAuth, cp.serveSessionExportHTTP)
+		apiGroup.GET("/sessions/:id/export", reqAuth, cp.serveSessionExportHTTP)
+		apiGroup.GET("/deliverables/:id/content", reqAuth, cp.serveDeliverableContentHTTP)
 	}
 
 	// Webhooks
 	webhooks := engine.Group("/webhooks")
 	{
-		webhooks.POST("/vcoder", wrapStdHandler(cp.serveVCoderWebhook))
-		webhooks.POST("/feishu/events", wrapStdHandler(cp.serveFeishuEvents))
-		webhooks.POST("/feishu/card", wrapStdHandler(cp.serveFeishuCardAction))
+		webhooks.POST("/vcoder", cp.serveVCoderWebhook)
+		webhooks.POST("/feishu/events", cp.serveFeishuEvents)
+		webhooks.POST("/feishu/card", cp.serveFeishuCardAction)
 	}
 
 	// Client WebSocket & JSON-RPC
-	engine.Any("/ws/client", wrapStdHandler(cp.serveClientWS))
-	engine.POST("/rpc", wrapStdHandler(cp.serveHTTPRPC))
+	engine.Any("/ws/client", cp.serveClientWS)
+	engine.POST("/rpc", cp.serveHTTPRPC)
 
 	engine.NoMethod(func(c *gin.Context) {
 		response.AbortPlainError(c, http.StatusMethodNotAllowed, http.StatusText(http.StatusMethodNotAllowed))
 	})
 
 	engine.NoRoute(func(c *gin.Context) {
-		distDir := strings.TrimSpace(cp.WebDistDir)
-		if distDir != "" && (c.Request.Method == http.MethodGet || c.Request.Method == http.MethodHead) {
-			cp.serveWebBotSPA(distDir).ServeHTTP(c.Writer, c.Request)
-			return
-		}
 		response.AbortPlainError(c, http.StatusNotFound, "404 page not found")
 	})
 
@@ -141,7 +137,7 @@ func (cp *ControlPlane) Handler() http.Handler {
 }
 
 func (cp *ControlPlane) verifyHTTPAdmin(r *http.Request, caller tenant.Principal) (int, string) {
-	local := cp.ensureLocalAuthStore()
+	local := cp.LocalAuth
 	if local == nil {
 		return http.StatusInternalServerError, "认证存储不可用"
 	}
@@ -149,57 +145,6 @@ func (cp *ControlPlane) verifyHTTPAdmin(r *http.Request, caller tenant.Principal
 		return http.StatusForbidden, "需要管理员权限"
 	}
 	return 0, ""
-}
-
-func syncPathValues(c *gin.Context) {
-	for _, p := range c.Params {
-		c.Request.SetPathValue(p.Key, p.Value)
-	}
-}
-
-func wrapStdHandler(fn http.HandlerFunc) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		syncPathValues(c)
-		fn(c.Writer, c.Request)
-	}
-}
-
-func wrapAuthedHandler(fn authedHTTPHandler) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		caller, ok := middleware.Principal(c)
-		if !ok {
-			response.AbortPlainError(c, http.StatusUnauthorized, tenant.ErrUnauthorized.Error())
-			return
-		}
-		syncPathValues(c)
-		fn(c.Writer, c.Request, caller)
-	}
-}
-
-func wrapAuthedRestHandler(fixedRest string, fn authedHTTPHandler) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		caller, ok := middleware.Principal(c)
-		if !ok {
-			response.AbortPlainError(c, http.StatusUnauthorized, tenant.ErrUnauthorized.Error())
-			return
-		}
-		syncPathValues(c)
-		c.Request.SetPathValue("rest", fixedRest)
-		fn(c.Writer, c.Request, caller)
-	}
-}
-
-func wrapAuthedParamHandler(paramKey string, fn authedHTTPHandler) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		caller, ok := middleware.Principal(c)
-		if !ok {
-			response.AbortPlainError(c, http.StatusUnauthorized, tenant.ErrUnauthorized.Error())
-			return
-		}
-		syncPathValues(c)
-		c.Request.SetPathValue("rest", c.Param(paramKey))
-		fn(c.Writer, c.Request, caller)
-	}
 }
 
 func isSafeCustomCallbackPath(customCb string) bool {
@@ -233,12 +178,4 @@ func isSafeCustomCallbackPath(customCb string) bool {
 		}
 	}
 	return true
-}
-
-func writeJSON(w http.ResponseWriter, v any) {
-	response.WriteJSON(w, v)
-}
-
-func writeHTTPErrorJSON(w http.ResponseWriter, status int, msg string) {
-	response.WriteErrorJSON(w, status, msg)
 }

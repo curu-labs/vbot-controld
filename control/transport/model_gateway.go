@@ -30,14 +30,14 @@ type modelGateway struct {
 }
 
 func (cp *ControlPlane) gateway(ctx context.Context, s agent.Session) (*modelGateway, error) {
-	store := cp.ensureBotStore()
+	store := cp.Bots
 	if store == nil {
 		return nil, errors.New("usage ledger unavailable")
 	}
 	gdb, _ := cp.gormDatabase()
 	g := &modelGateway{provider: cp.Provider, models: map[llm.Purpose]llm.Model{}, usage: store, sessionID: s.SessionID, gdb: gdb, limits: cp.TokenLimits, owner: s.Principal()}
 	catalog, main := cp.effectiveCatalog()
-	if ms := cp.ensureModelStore(); ms != nil {
+	if ms := cp.Models; ms != nil {
 		provider, cfg, err := ms.BuildUserLLMProvider(ctx, s.Principal())
 		if err != nil {
 			return nil, fmt.Errorf("read gateway configuration: %w", err)

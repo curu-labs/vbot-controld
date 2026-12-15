@@ -67,7 +67,7 @@ func (cp *ControlPlane) ExecuteScopedMemoryTool(
 	toolName string,
 	rawArgs json.RawMessage,
 ) (string, error) {
-	st := cp.ensureBotStore()
+	st := cp.Bots
 	if st == nil {
 		return "", bot.ErrBotNotFound
 	}
@@ -271,7 +271,7 @@ func mapMemoryError(err error) *protocol.RpcError {
 }
 
 func (cp *ControlPlane) handleMemoryGovRPC(ctx context.Context, caller tenant.Principal, method string, params json.RawMessage) (any, *protocol.RpcError, bool) {
-	st := cp.ensureBotStore()
+	st := cp.Bots
 
 	switch method {
 	case "bot.memories.list":

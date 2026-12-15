@@ -230,8 +230,8 @@ func (cp *ControlPlane) SyncHub(ctx context.Context, force bool) (HubSyncStatus,
 	}
 	ctx, cancel := context.WithTimeout(ctx, jobs.Timeout)
 	defer cancel()
-	bots := cp.ensureBotStore()
-	apps := cp.ensureAppStore()
+	bots := cp.Bots
+	apps := cp.Apps
 	var errs []string
 	var nTpl, nSk, nApps int
 	var rmTpl, rmSk, rmApps int

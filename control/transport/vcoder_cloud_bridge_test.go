@@ -54,10 +54,10 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	mockModel := &noopOfficeLLM{}
 	cp := newTestCP(t, mockModel, hub, nil, authn)
-	cp.SetVault(vault.New("vault-master-32-byte-seed"))
 	cp.TrustedCoderURL = "http://coder.coder.svc.cluster.local"
 	cp.VCoderCloudURL = "http://vcoder-cloudd.vcoder-system.svc.cluster.local:8788"
 	cp.VCoderServiceToken = "shared-svc-token"
+	cp.SetVault(vault.New("vault-master-32-byte-seed"))
 
 	const key = "0123456789abcdef0123456789abcdef"
 	if cp.ConfigureVCoderWebhook("", "one") == nil {
@@ -181,7 +181,7 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *
 	_ = json.Unmarshal(botsRaw, &parsedBots)
 	chief := parsedBots.Bots[0]
 
-	apps := cp.ensureAppStore()
+	apps := cp.Apps
 	tok := "coder_session_alice_secret"
 	conn, err := apps.SaveConnection(ctx, alice, ecosystem.SaveConnectionInput{
 		Name:        "K8s Coder",
@@ -365,7 +365,7 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *
 	}
 	_ = json.Unmarshal(bobRaw, &bobBots)
 
-	aliceSched, err := cp.ensureBotStore().SaveSchedule(ctx, alice, bot.SaveScheduleInput{
+	aliceSched, err := cp.Bots.SaveSchedule(ctx, alice, bot.SaveScheduleInput{
 		BotID:    chief.BotID,
 		Name:     "晨间汇报",
 		CronExpr: "0 9 * * 1-5",
@@ -374,7 +374,7 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *
 	if err != nil {
 		t.Fatalf("Alice SaveSchedule: %v", err)
 	}
-	_, hijackErr := cp.ensureBotStore().SaveSchedule(ctx, bob, bot.SaveScheduleInput{
+	_, hijackErr := cp.Bots.SaveSchedule(ctx, bob, bot.SaveScheduleInput{
 		ScheduleID: aliceSched.ScheduleID,
 		BotID:      bobBots.Bots[0].BotID,
 		Name:       "篡改任务",

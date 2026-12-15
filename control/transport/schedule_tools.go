@@ -57,7 +57,7 @@ func (cp *ControlPlane) prepareScheduleTool(
 		return true, policy.VerdictAllow, "", nil, nil
 
 	case office.ToolScheduleCreate:
-		bots := cp.ensureBotStore()
+		bots := cp.Bots
 		if bots == nil {
 			return true, "", "", nil, errors.New("bot store unavailable")
 		}
@@ -78,7 +78,7 @@ func (cp *ControlPlane) prepareScheduleTool(
 		return true, policy.VerdictAsk, parsed.reason, preview, nil
 
 	case office.ToolScheduleUpdate:
-		bots := cp.ensureBotStore()
+		bots := cp.Bots
 		if bots == nil {
 			return true, "", "", nil, errors.New("bot store unavailable")
 		}
@@ -103,7 +103,7 @@ func (cp *ControlPlane) prepareScheduleTool(
 		return true, policy.VerdictAsk, parsed.reason, preview, nil
 
 	case office.ToolScheduleDelete:
-		bots := cp.ensureBotStore()
+		bots := cp.Bots
 		if bots == nil {
 			return true, "", "", nil, errors.New("bot store unavailable")
 		}
@@ -163,7 +163,7 @@ func (cp *ControlPlane) executeScheduleTool(
 ) (handled bool, output string, isError bool, taint bool, err error) {
 	switch toolName {
 	case office.ToolScheduleList:
-		bots := cp.ensureBotStore()
+		bots := cp.Bots
 		if bots == nil {
 			return true, "", true, false, errors.New("bot store unavailable")
 		}
@@ -218,7 +218,7 @@ func (cp *ControlPlane) executeScheduleTool(
 		return true, strings.TrimSpace(sb.String()), false, false, nil
 
 	case office.ToolScheduleCreate:
-		bots := cp.ensureBotStore()
+		bots := cp.Bots
 		if bots == nil {
 			return true, "", true, false, errors.New("bot store unavailable")
 		}
@@ -235,7 +235,7 @@ func (cp *ControlPlane) executeScheduleTool(
 		return true, fmt.Sprintf("已创建定时任务「%s」（ID: %s），下次执行时间：%s。用户可在「例行工作」中查看或管理。", sc.Name, sc.ScheduleID, nextStr), false, false, nil
 
 	case office.ToolScheduleUpdate:
-		bots := cp.ensureBotStore()
+		bots := cp.Bots
 		if bots == nil {
 			return true, "", true, false, errors.New("bot store unavailable")
 		}
@@ -263,7 +263,7 @@ func (cp *ControlPlane) executeScheduleTool(
 		return true, fmt.Sprintf("已更新定时任务「%s」（ID: %s），调度：%s，下次执行时间：%s。", sc.Name, sc.ScheduleID, describeScheduleCadence(sc), nextStr), false, false, nil
 
 	case office.ToolScheduleDelete:
-		bots := cp.ensureBotStore()
+		bots := cp.Bots
 		if bots == nil {
 			return true, "", true, false, errors.New("bot store unavailable")
 		}

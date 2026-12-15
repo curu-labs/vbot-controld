@@ -18,29 +18,13 @@ import (
 	"github.com/curu-labs/vbot-controld/tenant"
 )
 
-func (cp *ControlPlane) ensureVCoderCloudClient() *vcoder.Client {
-	cp.appsMu.Lock()
-	defer cp.appsMu.Unlock()
-	if cp.VCoderCloud != nil {
-		return cp.VCoderCloud
-	}
-	cp.VCoderCloud = vcoder.NewClient(vcoder.ClientConfig{
-		BaseURL:         cp.VCoderCloudURL,
-		ServiceToken:    cp.VCoderServiceToken,
-		TrustedCoderURL: cp.TrustedCoderURL,
-		AllowPrivate:    cp.AllowPrivateEndpoints,
-		Authn:           cp.Authn,
-	})
-	return cp.VCoderCloud
-}
-
 func (cp *ControlPlane) withCoderCredentials(
 	ctx context.Context,
 	caller tenant.Principal,
 	botID string,
 	fn func(endpoint, token string) error,
 ) error {
-	apps := cp.ensureAppStore()
+	apps := cp.Apps
 	if apps == nil {
 		return errors.New("app store unavailable")
 	}
@@ -76,7 +60,7 @@ func (cp *ControlPlane) PollTask(ctx context.Context, s agent.Session, job agent
 	if job.Kind != taskKindVCoder {
 		return snap, errors.New("unsupported remote task")
 	}
-	cli := cp.ensureVCoderCloudClient()
+	cli := cp.VCoderCloud
 	if cli == nil || !cli.Enabled() {
 		return snap, vcoder.ErrNotConfigured
 	}
@@ -94,7 +78,7 @@ func (cp *ControlPlane) PollTask(ctx context.Context, s agent.Session, job agent
 		snap.Summary = fmt.Sprintf("编程任务 %s 已完成。%s", t.TaskID, t.Summary)
 		if t.PRURL != "" {
 			snap.Summary += "\nPR：" + t.PRURL
-			if bots := cp.ensureBotStore(); bots != nil {
+			if bots := cp.Bots; bots != nil {
 				_, err = bots.UpsertDeliverable(ctx, s.Principal(), bot.UpsertDeliverableInput{BotID: s.BotID, SessionID: s.SessionID, Kind: "pr", Name: t.Title, TargetRef: t.PRURL, Note: "VCoder Cloud " + t.TaskID})
 				if err != nil {
 					return snap, err
@@ -135,24 +119,24 @@ func (cp *ControlPlane) prepareVCoderCloudTool(
 	}
 	switch toolName {
 	case office.ToolCoderWorkspacesList, office.ToolCoderWorkspaceWake:
-		if _, cerr := cp.ensureAppStore().LookupGrantedCoderConnection(ctx, caller, prof.BotID, ""); cerr != nil {
+		if _, cerr := cp.Apps.LookupGrantedCoderConnection(ctx, caller, prof.BotID, ""); cerr != nil {
 			return true, "", "", nil, cerr
 		}
 		return true, policy.VerdictAllow, "", nil, nil
 
 	case office.ToolVCoderTaskStatus, office.ToolVCoderTaskSteer, office.ToolVCoderTaskCancel:
-		cli := cp.ensureVCoderCloudClient()
+		cli := cp.VCoderCloud
 		if cli == nil || !cli.Enabled() {
 			return true, "", "", nil, vcoder.ErrNotConfigured
 		}
 		return true, policy.VerdictAllow, "", nil, nil
 
 	case office.ToolVCoderTaskDispatch:
-		cli := cp.ensureVCoderCloudClient()
+		cli := cp.VCoderCloud
 		if cli == nil || !cli.Enabled() {
 			return true, "", "", nil, vcoder.ErrNotConfigured
 		}
-		if _, cerr := cp.ensureAppStore().LookupGrantedCoderConnection(ctx, caller, prof.BotID, ""); cerr != nil {
+		if _, cerr := cp.Apps.LookupGrantedCoderConnection(ctx, caller, prof.BotID, ""); cerr != nil {
 			return true, "", "", nil, cerr
 		}
 		var p struct {
@@ -188,7 +172,7 @@ func (cp *ControlPlane) buildDispatchRequestWithVaultSecrets(
 	in.CoderURL = coderURL
 	in.CoderToken = coderTok
 
-	if ms := cp.ensureModelStore(); ms != nil {
+	if ms := cp.Models; ms != nil {
 		// Delegate optional per-user BYOK model config securely over internal service link
 		if cfg, apiKey, found, lerr := ms.ResolveUserLLMSecret(ctx, caller); lerr == nil && found && cfg.Enabled && apiKey != "" {
 			in.LLMProvider = cfg.ProviderKind
@@ -199,7 +183,7 @@ func (cp *ControlPlane) buildDispatchRequestWithVaultSecrets(
 			}
 		}
 	}
-	if apps := cp.ensureAppStore(); apps != nil {
+	if apps := cp.Apps; apps != nil {
 		_ = apps.WithGrantedForgeSecret(ctx, caller, botID, "", func(fConn ecosystem.AppConnection, fSec string) error {
 			if fSec != "" {
 				in.ForgeKind = fConn.Kind
@@ -234,7 +218,7 @@ func (cp *ControlPlane) executeVCoderCloudTool(
 	if !office.IsVCoderCloudTool(toolName) {
 		return false, "", false, false, nil
 	}
-	cli := cp.ensureVCoderCloudClient()
+	cli := cp.VCoderCloud
 
 	switch toolName {
 	case office.ToolCoderWorkspacesList:
@@ -282,7 +266,7 @@ func (cp *ControlPlane) executeVCoderCloudTool(
 			return true, "", true, false, derr
 		}
 		if detail.Task.CoderWebIDEURL != "" {
-			if bots := cp.ensureBotStore(); bots != nil {
+			if bots := cp.Bots; bots != nil {
 				_, _ = bots.UpsertDeliverable(ctx, caller, bot.UpsertDeliverableInput{
 					BotID:     prof.BotID,
 					SessionID: sessionID,
@@ -311,7 +295,7 @@ func (cp *ControlPlane) executeVCoderCloudTool(
 			return true, "", true, false, gerr
 		}
 		if detail.Task.PRURL != "" {
-			if bots := cp.ensureBotStore(); bots != nil {
+			if bots := cp.Bots; bots != nil {
 				_, _ = bots.UpsertDeliverable(ctx, caller, bot.UpsertDeliverableInput{
 					BotID:     prof.BotID,
 					SessionID: sessionID,
@@ -374,13 +358,13 @@ func (cp *ControlPlane) handleVCoderCloudRPC(
 		if err != nil {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: err.Error()}, true
 		}
-		list, err := cp.ensureVCoderCloudClient().ListCoderWorkspaces(ctx, caller, coderURL, coderTok)
+		list, err := cp.VCoderCloud.ListCoderWorkspaces(ctx, caller, coderURL, coderTok)
 		if err != nil {
 			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: err.Error()}, true
 		}
 		return map[string]any{
 			"workspaces":         list,
-			"vcoder_cloud_ready": cp.ensureVCoderCloudClient().Enabled(),
+			"vcoder_cloud_ready": cp.VCoderCloud.Enabled(),
 		}, nil, true
 
 	case "coder.workspaces.wake":
@@ -396,20 +380,20 @@ func (cp *ControlPlane) handleVCoderCloudRPC(
 		if err != nil {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: err.Error()}, true
 		}
-		res, err := cp.ensureVCoderCloudClient().WakeCoderWorkspace(ctx, caller, coderURL, coderTok, p.WorkspaceOwner, p.WorkspaceName)
+		res, err := cp.VCoderCloud.WakeCoderWorkspace(ctx, caller, coderURL, coderTok, p.WorkspaceOwner, p.WorkspaceName)
 		if err != nil {
 			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: err.Error()}, true
 		}
 		return res, nil, true
 
 	case "vcoder.tasks.list":
-		list, err := cp.ensureVCoderCloudClient().ListTasks(ctx, caller)
+		list, err := cp.VCoderCloud.ListTasks(ctx, caller)
 		if err != nil {
 			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: err.Error()}, true
 		}
 		return map[string]any{
 			"tasks":              list,
-			"vcoder_cloud_ready": cp.ensureVCoderCloudClient().Enabled(),
+			"vcoder_cloud_ready": cp.VCoderCloud.Enabled(),
 		}, nil, true
 
 	case "vcoder.tasks.get":
@@ -419,7 +403,7 @@ func (cp *ControlPlane) handleVCoderCloudRPC(
 		if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.TaskID) == "" {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "task_id is required"}, true
 		}
-		detail, err := cp.ensureVCoderCloudClient().GetTask(ctx, caller, p.TaskID)
+		detail, err := cp.VCoderCloud.GetTask(ctx, caller, p.TaskID)
 		if err != nil {
 			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: err.Error()}, true
 		}
@@ -435,7 +419,7 @@ func (cp *ControlPlane) handleVCoderCloudRPC(
 		}
 		var sessionID string
 		if p.BotID != "" {
-			b, err := cp.ensureBotStore().GetBot(ctx, caller, p.BotID)
+			b, err := cp.Bots.GetBot(ctx, caller, p.BotID)
 			if err != nil {
 				return nil, mapDomainError(err), true
 			}
@@ -445,7 +429,7 @@ func (cp *ControlPlane) handleVCoderCloudRPC(
 		if err != nil {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: err.Error()}, true
 		}
-		detail, err := cp.ensureVCoderCloudClient().DispatchTask(ctx, caller, req)
+		detail, err := cp.VCoderCloud.DispatchTask(ctx, caller, req)
 		if err != nil {
 			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: err.Error()}, true
 		}
@@ -465,7 +449,7 @@ func (cp *ControlPlane) handleVCoderCloudRPC(
 		if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.TaskID) == "" {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "task_id and prompt are required"}, true
 		}
-		res, err := cp.ensureVCoderCloudClient().SteerTask(ctx, caller, p.TaskID, p.Prompt, p.Priority)
+		res, err := cp.VCoderCloud.SteerTask(ctx, caller, p.TaskID, p.Prompt, p.Priority)
 		if err != nil {
 			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: err.Error()}, true
 		}
@@ -480,7 +464,7 @@ func (cp *ControlPlane) handleVCoderCloudRPC(
 		if strings.TrimSpace(taskID) == "" {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "task_id is required"}, true
 		}
-		res, err := cp.ensureVCoderCloudClient().ApproveTaskGate(ctx, caller, taskID, p)
+		res, err := cp.VCoderCloud.ApproveTaskGate(ctx, caller, taskID, p)
 		if err != nil {
 			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: err.Error()}, true
 		}
@@ -493,7 +477,7 @@ func (cp *ControlPlane) handleVCoderCloudRPC(
 		if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.TaskID) == "" {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "task_id is required"}, true
 		}
-		res, err := cp.ensureVCoderCloudClient().CancelTask(ctx, caller, p.TaskID)
+		res, err := cp.VCoderCloud.CancelTask(ctx, caller, p.TaskID)
 		if err != nil {
 			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: err.Error()}, true
 		}

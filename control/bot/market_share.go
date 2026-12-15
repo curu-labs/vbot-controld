@@ -134,6 +134,33 @@ func (s *SQLStore) CreateExportDraft(ctx context.Context, caller tenant.Principa
 	}, nil
 }
 
+// GetExportDraft 取回自己生成的导出草稿（对话里的分享预览卡用）；别人的草稿一律按不存在处理。
+func (s *SQLStore) GetExportDraft(ctx context.Context, caller tenant.Principal, draftID string) (ExportDraft, error) {
+	var rec controldb.BotExportDraftRecord
+	err := s.gdb.WithContext(ctx).
+		Select("bot_id, payload_json, created_at_ms").
+		Where("draft_id = ? AND org_id = ? AND user_id = ?", strings.TrimSpace(draftID), caller.OrgID, caller.UserID).
+		First(&rec).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return ExportDraft{}, ErrShareNotFound
+	}
+	if err != nil {
+		return ExportDraft{}, err
+	}
+	var pkg BotSpecPackage
+	if err := json.Unmarshal([]byte(rec.PayloadJSON), &pkg); err != nil {
+		return ExportDraft{}, err
+	}
+	code, _ := s.GetBotShareCode(ctx, caller, rec.BotID)
+	return ExportDraft{
+		DraftID:     strings.TrimSpace(draftID),
+		BotID:       rec.BotID,
+		ShareCode:   FormatShareCode(code),
+		Package:     pkg,
+		CreatedAtMs: rec.CreatedAtMs,
+	}, nil
+}
+
 func (s *SQLStore) PublishBotShare(ctx context.Context, caller tenant.Principal, botID, draftID string) (string, BotSpecPackage, error) {
 	code, pkg, _, _, err := s.PublishBotShareWithChats(ctx, caller, botID, draftID, nil)
 	return code, pkg, err

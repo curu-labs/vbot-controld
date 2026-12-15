@@ -36,7 +36,7 @@ func TestVaultBoundary_NoExportedMasterKeyAndZeroDecryptMetadataLookup(t *testin
 
 	ctx := context.Background()
 	alice := tenant.Principal{OrgID: "org_curu", UserID: "alice"}
-	_, _ = cpA.ensureBotStore().SyncTemplatesFromDir(ctx, filepath.Join(resolveTestHubDir(t), "bots"))
+	_, _ = cpA.Bots.SyncTemplatesFromDir(ctx, filepath.Join(resolveTestHubDir(t), "bots"))
 
 	b, err := cpA.createBotWithPrimarySession(ctx, alice, bot.CreateBotInput{
 		TemplateID: "swe-engineer",
@@ -45,7 +45,7 @@ func TestVaultBoundary_NoExportedMasterKeyAndZeroDecryptMetadataLookup(t *testin
 		t.Fatal(err)
 	}
 
-	appsA := cpA.ensureAppStore()
+	appsA := cpA.Apps
 	secret := "ghp_super_secret_pat_1234567890"
 	conn, err := appsA.SaveConnection(ctx, alice, ecosystem.SaveConnectionInput{
 		Kind:        ecosystem.ConnKindGitHub,
@@ -69,7 +69,7 @@ func TestVaultBoundary_NoExportedMasterKeyAndZeroDecryptMetadataLookup(t *testin
 	cpB := NewControlPlane(rt, nil, nil)
 	cpB.AllowPrivateEndpoints = true
 	cpB.SetVault(vault.New("master-key-beta-mismatch"))
-	appsB := cpB.ensureAppStore()
+	appsB := cpB.Apps
 
 	meta, err := appsB.LookupGrantedForgeConnection(ctx, alice, b.BotID, "")
 	if err != nil {

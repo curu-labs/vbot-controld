@@ -106,7 +106,7 @@ func TestScheduleCreateOneTimeAndSameMinuteDelivery(t *testing.T) {
 	cp := NewAuthenticatedControlPlane(rt, hub, nil, tenant.NewAuthenticator("test-secret-012345678901234567890123"))
 
 	caller := tenant.Principal{OrgID: "local", UserID: "dev@localhost"}
-	bots := cp.ensureBotStore()
+	bots := cp.Bots
 	sessID := "sess-schedule-test"
 	b, err := bots.CreateBot(ctx, caller, sessID, bot.CreateBotInput{
 		Name:      "首席助理",
@@ -196,7 +196,7 @@ func TestScheduleCRUDAndReminderCancel(t *testing.T) {
 	cp := NewAuthenticatedControlPlane(rt, hub, nil, tenant.NewAuthenticator("test-secret-012345678901234567890123"))
 
 	caller := tenant.Principal{OrgID: "local", UserID: "dev@localhost"}
-	bots := cp.ensureBotStore()
+	bots := cp.Bots
 	b, err := bots.CreateBot(ctx, caller, "sess-schedule-crud", bot.CreateBotInput{
 		Name: "首席助理", Role: "chief", RunnerID: "vm-test", IsPrimary: true,
 	})

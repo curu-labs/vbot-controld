@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -68,7 +67,7 @@ func TestLiveOnlySubscriptionUsesRealCursorAndReplaysSetupGap(t *testing.T) {
 				t.Fatal(err)
 			}
 			cp := NewAuthenticatedControlPlane(agent.New(store, nil, nil, agent.Config{}), nil, nil, auth)
-			ln, stop := startInprocServer(t, http.HandlerFunc(cp.serveClientWS))
+			ln, stop := startInprocServer(t, cp.Handler())
 			defer stop()
 			conn := dialInprocWS(t, ln, "/ws/client", token)
 			defer conn.Close()

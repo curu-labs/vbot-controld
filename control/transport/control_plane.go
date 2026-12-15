@@ -4,13 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/curu-labs/vbot-controld/control/agent"
+	"github.com/curu-labs/vbot-controld/control/agent/office"
 	"github.com/curu-labs/vbot-controld/control/agent/websearch"
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/bot"
@@ -41,8 +44,13 @@ const (
 	CodeQuotaExceeded = api.CodeQuotaExceeded
 )
 
+type autoTidySetting struct {
+	enabled bool
+	delay   time.Duration
+}
+
 // ControlPlane exposes `/ws/runner`, `/ws/client`, `/rpc`, `/internal/runner-rpc`, `/auth/*`, `/healthz`,
-// dynamic Cloud Sandbox VM provisioning, and optional static Web Bot SPA hosting (`WebDistDir`).
+// and dynamic Cloud Sandbox VM provisioning.
 type ControlPlane struct {
 	// Agent runs every employee (docs/design/digital-employee.md).
 	Agent   *agent.Runtime
@@ -83,21 +91,13 @@ type ControlPlane struct {
 	AllowPrivateEndpoints bool
 	EnableAutoOnboarding  bool
 	vault                 *vault.Vault
-	vaultMu               sync.RWMutex
-	botsMu                sync.Mutex
-	appsMu                sync.Mutex
-	subsysMu              sync.Mutex
-	tidyMu                sync.Mutex
-	autoTidySet           bool
-	autoTidyOn            bool
-	tidyDelay             time.Duration
+	autoTidy              atomic.Pointer[autoTidySetting]
 	SingleOrgID           string // when set, locks enterprise single-org deployment mode
 	DefaultLocalOrg       string
 	AccessTokenTTL        time.Duration
 	RefreshTokenTTL       time.Duration
 	AdminUsers            []string
 	AllowedOrigins        []string
-	WebDistDir            string
 	upgrader              websocket.Upgrader
 	rpcOnce               sync.Once
 	rpcReg                *rpcRegistry
@@ -120,6 +120,7 @@ func NewAuthenticatedControlPlane(rt *agent.Runtime, runners *runner.Hub, provid
 		DefaultModel: defModel,
 		CompactModel: strings.TrimSpace(os.Getenv("VBOT_COMPACT_MODEL")),
 		MemoryModel:  strings.TrimSpace(os.Getenv("VBOT_MEMORY_MODEL")),
+		vault:        vault.New(""),
 	}
 	cp.upgrader = websocket.Upgrader{
 		CheckOrigin:  func(r *http.Request) bool { return cp.originAllowed(r, r.Header.Get("Origin")) },
@@ -134,31 +135,74 @@ func NewAuthenticatedControlPlane(rt *agent.Runtime, runners *runner.Hub, provid
 			runners.SetPrincipalGuard(cp.verifyActiveUserPrincipal)
 		}
 	}
-	_ = cp.ensureBotStore()
+	cp.initSubsystems()
 	return cp
 }
 
-// SetVault seals the pre-derived AES-256-GCM credential vault onto the ControlPlane
-// so raw master key strings never sit exposed on exported struct fields.
-func (cp *ControlPlane) SetVault(v *vault.Vault) {
-	cp.vaultMu.Lock()
-	cp.vault = v
-	cp.vaultMu.Unlock()
-}
-
-func (cp *ControlPlane) credentialVault() *vault.Vault {
-	cp.vaultMu.RLock()
-	v := cp.vault
-	cp.vaultMu.RUnlock()
-	if v != nil {
-		return v
-	}
-	cp.vaultMu.Lock()
-	defer cp.vaultMu.Unlock()
+func (cp *ControlPlane) initSubsystems() {
 	if cp.vault == nil {
 		cp.vault = vault.New("")
 	}
-	return cp.vault
+	cp.Forge = gitforge.NewClient(cp.AllowPrivateEndpoints)
+	cp.VCoderCloud = vcoder.NewClient(vcoder.ClientConfig{
+		BaseURL:         cp.VCoderCloudURL,
+		ServiceToken:    cp.VCoderServiceToken,
+		TrustedCoderURL: cp.TrustedCoderURL,
+		AllowPrivate:    cp.AllowPrivateEndpoints,
+		Authn:           cp.Authn,
+	})
+	gdb, ok := cp.gormDatabase()
+	if !ok {
+		return
+	}
+	if cp.Bots == nil {
+		if st, err := bot.NewSQLStore(gdb); err == nil {
+			cp.Bots = st
+		}
+	}
+	if cp.LocalAuth == nil {
+		if st, err := localauth.NewStore(gdb); err == nil {
+			cp.LocalAuth = st
+		}
+	}
+	if cp.Takeovers == nil && cp.Agent != nil {
+		if tk, err := devices.NewCoordinator(gdb, devices.DefaultIdleTimeout); err == nil {
+			cp.Takeovers = tk
+		} else {
+			log.Printf("[controld] desktop takeovers: %v", err)
+		}
+	}
+	if apps, err := ecosystem.NewAppStore(gdb, cp.vault, cp.AllowPrivateEndpoints); err == nil {
+		apps.SetTrustedCoderURL(cp.TrustedCoderURL)
+		apps.SetOnAppConnected(func(ctx context.Context, caller tenant.Principal, slug, _ string) {
+			cp.autoResolvePendingToolGate(ctx, caller, office.ToolAppConnect, slug)
+		})
+		cp.Apps = apps
+	}
+	if ms, err := models.NewStore(gdb, cp.vault, cp.AllowPrivateEndpoints); err == nil {
+		cp.Models = ms
+	}
+	if fb, err := channel.NewFeishuBridge(gdb, cp.vault, cp.FeishuHTTPClient); err == nil {
+		fb.SetOnScanConnected(func(ctx context.Context, caller tenant.Principal, _ string, paired bool) {
+			cp.autoResolvePendingToolGate(ctx, caller, office.ToolRequestFeishuConnect, "")
+			if paired {
+				cp.autoResolvePendingToolGate(ctx, caller, office.ToolRequestFeishuPair, "")
+			}
+		})
+		cp.Feishu = fb
+	}
+	cp.bindSandboxStore()
+	cp.bindOIDCStore()
+}
+
+// SetVault seals the pre-derived AES-256-GCM credential vault onto the ControlPlane
+// and refreshes vault-backed stores so raw master key strings never sit exposed on exported struct fields.
+func (cp *ControlPlane) SetVault(v *vault.Vault) {
+	if v == nil {
+		v = vault.New("")
+	}
+	cp.vault = v
+	cp.initSubsystems()
 }
 
 // authenticateRequest authenticates a client request by its Authorization
@@ -189,14 +233,10 @@ func (cp *ControlPlane) authenticateToken(ctx context.Context, token string) (te
 }
 
 func (cp *ControlPlane) verifySessionActive(ctx context.Context, prin tenant.Principal) error {
-	if prin.SessionID == "" {
+	if prin.SessionID == "" || cp.LocalAuth == nil {
 		return nil
 	}
-	local := cp.ensureLocalAuthStore()
-	if local == nil {
-		return nil
-	}
-	active, err := local.IsSessionActive(ctx, prin.SessionID, prin.OrgID, prin.UserID)
+	active, err := cp.LocalAuth.IsSessionActive(ctx, prin.SessionID, prin.OrgID, prin.UserID)
 	if err != nil {
 		return fmt.Errorf("%w: %v", tenant.ErrUnauthorized, err)
 	}
@@ -210,7 +250,7 @@ func (cp *ControlPlane) verifyActiveUserPrincipal(ctx context.Context, prin tena
 	if err := cp.verifySessionActive(ctx, prin); err != nil {
 		return err
 	}
-	if local := cp.ensureLocalAuthStore(); local != nil && local.IsUserDisabled(ctx, prin) {
+	if cp.LocalAuth != nil && cp.LocalAuth.IsUserDisabled(ctx, prin) {
 		return fmt.Errorf("%w: %s", tenant.ErrForbidden, localauth.ErrUserDisabled.Error())
 	}
 	return nil
@@ -233,8 +273,8 @@ func (cp *ControlPlane) refreshTokenTTL() time.Duration {
 func (cp *ControlPlane) mintSessionTokens(ctx context.Context, prin tenant.Principal, authMethod, userAgent string) (accessJWT, refreshToken string, expiresAt time.Time, err error) {
 	expiresAt = time.Now().Add(cp.accessTokenTTL())
 	prin.ExpUnix = expiresAt.Unix()
-	if local := cp.ensureLocalAuthStore(); local != nil {
-		sid, rawRefresh, _, serr := local.CreateSession(ctx, prin.OrgID, prin.UserID, authMethod, userAgent, cp.refreshTokenTTL())
+	if cp.LocalAuth != nil {
+		sid, rawRefresh, _, serr := cp.LocalAuth.CreateSession(ctx, prin.OrgID, prin.UserID, authMethod, userAgent, cp.refreshTokenTTL())
 		if serr != nil {
 			return "", "", time.Time{}, serr
 		}
@@ -251,7 +291,10 @@ func (cp *ControlPlane) mintSessionTokens(ctx context.Context, prin tenant.Princ
 // AttachGORM binds a pre-migrated *gorm.DB shared across all control-plane stores.
 func (cp *ControlPlane) AttachGORM(gdb *gorm.DB) {
 	cp.GDB = gdb
-	_ = cp.ensureBotStore()
+	cp.Bots = nil
+	cp.LocalAuth = nil
+	cp.Takeovers = nil
+	cp.initSubsystems()
 }
 
 func (cp *ControlPlane) gormDatabase() (*gorm.DB, bool) {

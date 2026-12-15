@@ -37,7 +37,7 @@ func (cp *ControlPlane) isAdminPrincipal(ctx context.Context, caller tenant.Prin
 	if caller.UserID == "admin_root" && cp.OIDC == nil && strings.TrimSpace(cp.SingleOrgID) == "" {
 		return true
 	}
-	if local := cp.ensureLocalAuthStore(); local != nil && local.IsUserAdmin(ctx, caller) {
+	if local := cp.LocalAuth; local != nil && local.IsUserAdmin(ctx, caller) {
 		return true
 	}
 	return false
@@ -49,7 +49,7 @@ type userLLMView struct {
 }
 
 func (cp *ControlPlane) handleUserLLMRPC(ctx context.Context, caller tenant.Principal, method string, params json.RawMessage) (any, *protocol.RpcError, bool) {
-	ms := cp.ensureModelStore()
+	ms := cp.Models
 
 	switch method {
 	case "user.llm.get":
@@ -117,9 +117,9 @@ func (cp *ControlPlane) handleUserLLMRPC(ctx context.Context, caller tenant.Prin
 }
 
 func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Principal, method string, params json.RawMessage) (any, *protocol.RpcError, bool) {
-	bots := cp.ensureBotStore()
-	apps := cp.ensureAppStore()
-	local := cp.ensureLocalAuthStore()
+	bots := cp.Bots
+	apps := cp.Apps
+	local := cp.LocalAuth
 
 	switch method {
 	case "admin.overview":

@@ -28,7 +28,7 @@ var errNoEmployee = errors.New("session has no employee")
 
 func (cp *ControlPlane) botProfile(ctx context.Context, st *bot.SQLStore, b bot.Bot) office.BotRuntimeProfile {
 	section := st.BuildSystemPromptSection(ctx, b)
-	if apps := cp.ensureAppStore(); apps != nil {
+	if apps := cp.Apps; apps != nil {
 		section += apps.BuildBotAppsPromptSection(ctx, tenant.Principal{OrgID: b.OrgID, UserID: b.UserID}, b.BotID)
 	}
 	return office.BotRuntimeProfile{
@@ -44,7 +44,7 @@ func (cp *ControlPlane) botProfile(ctx context.Context, st *bot.SQLStore, b bot.
 
 // Employee resolves the bot behind a session for the next step.
 func (cp *ControlPlane) Employee(ctx context.Context, s agent.Session) (agent.Employee, error) {
-	st := cp.ensureBotStore()
+	st := cp.Bots
 	if st == nil {
 		return agent.Employee{}, errors.New("bot store unavailable")
 	}
@@ -224,7 +224,7 @@ func (cp *ControlPlane) BeforeRun(ctx context.Context, s agent.Session, runID st
 		if err != nil {
 			return err
 		}
-		st := cp.ensureBotStore()
+		st := cp.Bots
 		if st == nil {
 			return errors.New("bot store unavailable")
 		}
@@ -244,7 +244,7 @@ func (cp *ControlPlane) BeforeRun(ctx context.Context, s agent.Session, runID st
 			return err
 		}
 	}
-	if st := cp.ensureBotStore(); st != nil {
+	if st := cp.Bots; st != nil {
 		return st.CheckSessionDailyBudget(ctx, s.SessionID, time.Now())
 	}
 	return nil
@@ -266,7 +266,7 @@ func (cp *ControlPlane) EnsureRunnerAwake(ctx context.Context, sessionID, runID,
 
 // ResolveBot finds a colleague of the same user by id, name or role.
 func (cp *ControlPlane) ResolveBot(ctx context.Context, s agent.Session, name string) (string, string, string, error) {
-	st := cp.ensureBotStore()
+	st := cp.Bots
 	if st == nil {
 		return "", "", "", errors.New("bot store unavailable")
 	}
@@ -292,7 +292,7 @@ func (cp *ControlPlane) ResolveBot(ctx context.Context, s agent.Session, name st
 // SentToUser pushes the message to Feishu while the user is away from the desk
 // (unless the user disabled proactive Feishu push notifications).
 func (cp *ControlPlane) SentToUser(ctx context.Context, s agent.Session, botName, text string) {
-	fb := cp.ensureFeishuBridge()
+	fb := cp.Feishu
 	if fb == nil {
 		return
 	}
@@ -324,7 +324,7 @@ func (cp *ControlPlane) isUserActiveOnFeishu(ctx context.Context, caller tenant.
 }
 
 func (cp *ControlPlane) pushActionToFeishu(ctx context.Context, caller tenant.Principal, sessionID, botName string, a agent.Action) bool {
-	fb := cp.ensureFeishuBridge()
+	fb := cp.Feishu
 	if fb == nil || shouldSkipFeishuActionPush(a) {
 		return false
 	}
@@ -361,7 +361,7 @@ func (cp *ControlPlane) pushActionToFeishu(ctx context.Context, caller tenant.Pr
 // message came from Feishu DM). Otherwise, while the user is in the App, the
 // scheduler pushes only if the action remains unanswered past `push_delay_sec`.
 func (cp *ControlPlane) ActionCreated(ctx context.Context, s agent.Session, botName string, a agent.Action) {
-	fb := cp.ensureFeishuBridge()
+	fb := cp.Feishu
 	if fb == nil || shouldSkipFeishuActionPush(a) {
 		return
 	}
@@ -379,7 +379,7 @@ func (cp *ControlPlane) ActionCreated(ctx context.Context, s agent.Session, botN
 // takeovers to Feishu once they have waited unanswered past the user's
 // configured `push_delay_sec`.
 func (cp *ControlPlane) dispatchDelayedFeishuPushes(ctx context.Context, now time.Time) int {
-	fb := cp.ensureFeishuBridge()
+	fb := cp.Feishu
 	if fb == nil || cp.Agent == nil {
 		return 0
 	}
@@ -387,7 +387,7 @@ func (cp *ControlPlane) dispatchDelayedFeishuPushes(ctx context.Context, now tim
 	if err != nil || len(configs) == 0 {
 		return 0
 	}
-	bots := cp.ensureBotStore()
+	bots := cp.Bots
 	nowMs := now.UnixMilli()
 	pushed := 0
 	for _, cfg := range configs {
@@ -426,7 +426,7 @@ func (cp *ControlPlane) dispatchDelayedFeishuPushes(ctx context.Context, now tim
 
 // RunEnded updates the unread marker and schedules memory tidying.
 func (cp *ControlPlane) RunEnded(ctx context.Context, s agent.Session, lastSeq uint64, spoke bool) {
-	if st := cp.ensureBotStore(); st != nil {
+	if st := cp.Bots; st != nil {
 		_ = st.MarkTurnFinished(ctx, s.SessionID, lastSeq, !spoke)
 	}
 	if spoke {

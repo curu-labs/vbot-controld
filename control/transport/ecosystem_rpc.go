@@ -5,113 +5,10 @@ import (
 	"encoding/json"
 	"strings"
 
-	"github.com/curu-labs/vbot-controld/control/agent/office"
-	"github.com/curu-labs/vbot-controld/control/connectors/gitforge"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
-	localauth "github.com/curu-labs/vbot-controld/control/identity/local"
-	"github.com/curu-labs/vbot-controld/control/models"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
-
-func (cp *ControlPlane) ensureAppStore() *ecosystem.AppStore {
-	cp.appsMu.Lock()
-	if cp.Apps != nil {
-		s := cp.Apps
-		cp.appsMu.Unlock()
-		return s
-	}
-	cp.appsMu.Unlock()
-
-	gdb, ok := cp.gormDatabase()
-	if !ok {
-		return nil
-	}
-	s, err := ecosystem.NewAppStore(gdb, cp.credentialVault(), cp.AllowPrivateEndpoints)
-	if err != nil {
-		return nil
-	}
-	s.SetTrustedCoderURL(cp.TrustedCoderURL)
-
-	cp.appsMu.Lock()
-	if cp.Apps == nil {
-		s.SetOnAppConnected(func(ctx context.Context, caller tenant.Principal, slug, _ string) {
-			cp.autoResolvePendingToolGate(ctx, caller, office.ToolAppConnect, slug)
-		})
-		cp.Apps = s
-	} else {
-		s = cp.Apps
-	}
-	if cp.Forge == nil {
-		cp.Forge = gitforge.NewClient(cp.AllowPrivateEndpoints)
-	}
-	cp.appsMu.Unlock()
-	return s
-}
-
-func (cp *ControlPlane) ensureModelStore() *models.Store {
-	cp.appsMu.Lock()
-	if cp.Models != nil {
-		s := cp.Models
-		cp.appsMu.Unlock()
-		return s
-	}
-	cp.appsMu.Unlock()
-
-	gdb, ok := cp.gormDatabase()
-	if !ok {
-		return nil
-	}
-	s, err := models.NewStore(gdb, cp.credentialVault(), cp.AllowPrivateEndpoints)
-	if err != nil {
-		return nil
-	}
-	cp.appsMu.Lock()
-	if cp.Models == nil {
-		cp.Models = s
-	} else {
-		s = cp.Models
-	}
-	cp.appsMu.Unlock()
-	return s
-}
-
-func (cp *ControlPlane) ensureLocalAuthStore() *localauth.Store {
-	cp.appsMu.Lock()
-	if cp.LocalAuth != nil {
-		s := cp.LocalAuth
-		cp.appsMu.Unlock()
-		return s
-	}
-	cp.appsMu.Unlock()
-
-	gdb, ok := cp.gormDatabase()
-	if !ok {
-		return nil
-	}
-	s, err := localauth.NewStore(gdb)
-	if err != nil {
-		return nil
-	}
-	cp.appsMu.Lock()
-	if cp.LocalAuth == nil {
-		cp.LocalAuth = s
-	} else {
-		s = cp.LocalAuth
-	}
-	cp.appsMu.Unlock()
-	return s
-}
-
-func (cp *ControlPlane) ensureForgeClient() *gitforge.Client {
-	_ = cp.ensureAppStore()
-	cp.appsMu.Lock()
-	defer cp.appsMu.Unlock()
-	if cp.Forge == nil {
-		cp.Forge = gitforge.NewClient(cp.AllowPrivateEndpoints)
-	}
-	return cp.Forge
-}
 
 // --- JSON-RPC Handlers for Multi-User Connections & Per-Bot Grants ---
 
@@ -122,7 +19,7 @@ type BotGrantView struct {
 }
 
 func (cp *ControlPlane) handleEcosystemRPC(ctx context.Context, caller tenant.Principal, method string, params json.RawMessage) (any, *protocol.RpcError, bool) {
-	apps := cp.ensureAppStore()
+	apps := cp.Apps
 	switch method {
 	case "ecosystem.connections.list":
 		if apps == nil {
@@ -226,7 +123,7 @@ func (cp *ControlPlane) handleEcosystemRPC(ctx context.Context, caller tenant.Pr
 		if err := json.Unmarshal(params, &p); err != nil || p.BotID == "" {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "missing bot_id"}, true
 		}
-		if st := cp.ensureBotStore(); st != nil {
+		if st := cp.Bots; st != nil {
 			if _, err := st.GetBot(ctx, caller, p.BotID); err != nil {
 				return nil, mapDomainError(err), true
 			}
@@ -262,7 +159,7 @@ func (cp *ControlPlane) handleEcosystemRPC(ctx context.Context, caller tenant.Pr
 		if err := json.Unmarshal(params, &in); err != nil || in.BotID == "" || in.ConnectionID == "" {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "invalid bot.grants.save"}, true
 		}
-		if st := cp.ensureBotStore(); st != nil {
+		if st := cp.Bots; st != nil {
 			if _, err := st.GetBot(ctx, caller, in.BotID); err != nil {
 				return nil, mapDomainError(err), true
 			}

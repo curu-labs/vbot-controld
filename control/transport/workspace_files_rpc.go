@@ -14,7 +14,10 @@ import (
 
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
+	"github.com/curu-labs/vbot-controld/control/transport/middleware"
+	"github.com/curu-labs/vbot-controld/control/transport/response"
 	"github.com/curu-labs/vbot-controld/tenant"
+	"github.com/gin-gonic/gin"
 )
 
 const (
@@ -48,7 +51,7 @@ func (cp *ControlPlane) uploadFileToBotWorkspace(ctx context.Context, caller ten
 	if cleanName == "" {
 		return "", errors.New("文件名不合法（不能为空且不能以 . 开头）")
 	}
-	st := cp.ensureBotStore()
+	st := cp.Bots
 	if st == nil {
 		return "", bot.ErrBotNotFound
 	}
@@ -88,7 +91,7 @@ func (cp *ControlPlane) uploadFileToBotWorkspace(ctx context.Context, caller ten
 }
 
 func (cp *ControlPlane) readDeliverableBytes(ctx context.Context, caller tenant.Principal, deliverableID string, download bool) (bot.Deliverable, []byte, string, error) {
-	st := cp.ensureBotStore()
+	st := cp.Bots
 	if st == nil {
 		return bot.Deliverable{}, nil, "", bot.ErrDeliverableInvalid
 	}
@@ -143,31 +146,33 @@ func (cp *ControlPlane) readDeliverableBytes(ctx context.Context, caller tenant.
 	return d, rawBytes, ct, nil
 }
 
-func (cp *ControlPlane) serveBotUploadHTTP(w http.ResponseWriter, r *http.Request, caller tenant.Principal) {
-	botID := strings.TrimSpace(r.PathValue("botID"))
-	fileName := r.URL.Query().Get("name")
-	rawBytes, err := io.ReadAll(io.LimitReader(r.Body, MaxWorkspaceUploadBytes+1))
+func (cp *ControlPlane) serveBotUploadHTTP(c *gin.Context) {
+	caller, _ := middleware.Principal(c)
+	botID := strings.TrimSpace(c.Param("botID"))
+	fileName := c.Query("name")
+	rawBytes, err := io.ReadAll(io.LimitReader(c.Request.Body, MaxWorkspaceUploadBytes+1))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		response.AbortPlainError(c, http.StatusBadRequest, err.Error())
 		return
 	}
 	if len(rawBytes) > MaxWorkspaceUploadBytes {
-		http.Error(w, "file exceeds 10 MB limit", http.StatusRequestEntityTooLarge)
+		response.AbortPlainError(c, http.StatusRequestEntityTooLarge, "file exceeds 10 MB limit")
 		return
 	}
-	relPath, err := cp.uploadFileToBotWorkspace(tenant.WithPrincipal(r.Context(), caller), caller, botID, fileName, rawBytes)
+	relPath, err := cp.uploadFileToBotWorkspace(tenant.WithPrincipal(c.Request.Context(), caller), caller, botID, fileName, rawBytes)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		response.AbortPlainError(c, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, map[string]any{"path": relPath, "size": len(rawBytes)})
+	c.JSON(http.StatusOK, gin.H{"path": relPath, "size": len(rawBytes)})
 }
 
-func (cp *ControlPlane) serveDeliverableContentHTTP(w http.ResponseWriter, r *http.Request, caller tenant.Principal) {
-	delivID := strings.TrimSpace(r.PathValue("id"))
-	download := r.URL.Query().Get("download") == "1"
+func (cp *ControlPlane) serveDeliverableContentHTTP(c *gin.Context) {
+	caller, _ := middleware.Principal(c)
+	delivID := strings.TrimSpace(c.Param("id"))
+	download := c.Query("download") == "1"
 
-	d, data, ct, err := cp.readDeliverableBytes(tenant.WithPrincipal(r.Context(), caller), caller, delivID, download)
+	d, data, ct, err := cp.readDeliverableBytes(tenant.WithPrincipal(c.Request.Context(), caller), caller, delivID, download)
 	if err != nil {
 		status := http.StatusBadGateway
 		if errors.Is(err, bot.ErrDeliverableInvalid) {
@@ -175,17 +180,16 @@ func (cp *ControlPlane) serveDeliverableContentHTTP(w http.ResponseWriter, r *ht
 		} else if strings.Contains(err.Error(), "大小上限") {
 			status = http.StatusRequestEntityTooLarge
 		}
-		http.Error(w, err.Error(), status)
+		response.AbortPlainError(c, status, err.Error())
 		return
 	}
-	w.Header().Set("X-Content-Type-Options", "nosniff")
+	c.Header("X-Content-Type-Options", "nosniff")
 	if download || !isInlineSafeContentType(ct) {
-		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": path.Base(d.TargetRef)}))
-	} else {
-		w.Header().Set("Content-Type", ct)
+		c.Header("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": path.Base(d.TargetRef)}))
+		c.Data(http.StatusOK, "application/octet-stream", data)
+		return
 	}
-	_, _ = w.Write(data)
+	c.Data(http.StatusOK, ct, data)
 }
 
 func (cp *ControlPlane) handleWorkspaceFilesRPC(ctx context.Context, caller tenant.Principal, method string, params json.RawMessage) (any, *protocol.RpcError, bool) {

@@ -7,14 +7,15 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
 	localauth "github.com/curu-labs/vbot-controld/control/identity/local"
 	"github.com/curu-labs/vbot-controld/control/identity/sso"
+	"github.com/curu-labs/vbot-controld/control/transport/middleware"
+	"github.com/curu-labs/vbot-controld/control/transport/response"
 	"github.com/curu-labs/vbot-controld/tenant"
+	"github.com/gin-gonic/gin"
 )
 
 // DefaultAllowedOrigins are the browser origins of the Tauri desktop app,
@@ -47,29 +48,6 @@ func (cp *ControlPlane) originAllowed(r *http.Request, origin string) bool {
 	return false
 }
 
-func (cp *ControlPlane) serveWebBotSPA(distDir string) http.Handler {
-	fs := http.FileServer(http.Dir(distDir))
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		clean := filepath.Clean(strings.TrimPrefix(r.URL.Path, "/"))
-		if clean == "." || clean == "" || clean == "index.html" {
-			w.Header().Set("Cache-Control", "no-cache")
-			http.ServeFile(w, r, filepath.Join(distDir, "index.html"))
-			return
-		}
-		fullPath := filepath.Join(distDir, clean)
-		if info, err := os.Stat(fullPath); err == nil && !info.IsDir() {
-			if clean == "assets/index.js" || clean == "assets/index.css" {
-				w.Header().Set("Cache-Control", "no-cache")
-			}
-			fs.ServeHTTP(w, r)
-			return
-		}
-		// SPA fallback to index.html for client-side routes
-		w.Header().Set("Cache-Control", "no-cache")
-		http.ServeFile(w, r, filepath.Join(distDir, "index.html"))
-	})
-}
-
 func inferRequestOrigin(r *http.Request) string {
 	if r == nil {
 		return ""
@@ -92,14 +70,14 @@ func inferRequestOrigin(r *http.Request) string {
 	return proto + "://" + host
 }
 
-func (cp *ControlPlane) serveAuthConfig(w http.ResponseWriter, r *http.Request) {
+func (cp *ControlPlane) serveAuthConfig(c *gin.Context) {
 	provider := cp.activeSSO()
 	oidcOn := provider != nil
 	provName := "Enterprise SSO"
 	if oidcOn {
 		provName = provider.ProviderName()
 	}
-	writeJSON(w, map[string]any{
+	c.JSON(http.StatusOK, gin.H{
 		"sso_enabled":         oidcOn,
 		"local_login_enabled": true,
 		"refresh_enabled":     true,
@@ -112,8 +90,9 @@ func (cp *ControlPlane) serveAuthConfig(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
-func (cp *ControlPlane) serveAuthLogin(w http.ResponseWriter, r *http.Request) {
-	origin := r.URL.Query().Get("origin")
+func (cp *ControlPlane) serveAuthLogin(c *gin.Context) {
+	r := c.Request
+	origin := c.Query("origin")
 	if origin == "" {
 		origin = "/"
 	}
@@ -139,32 +118,33 @@ func (cp *ControlPlane) serveAuthLogin(w http.ResponseWriter, r *http.Request) {
 			if errors.Is(err, tenant.ErrForbidden) {
 				status = http.StatusBadRequest
 			}
-			http.Error(w, err.Error(), status)
+			response.AbortPlainError(c, status, err.Error())
 			return
 		}
-		http.Redirect(w, r, redirectURL, http.StatusFound)
+		c.Redirect(http.StatusFound, redirectURL)
 		return
 	}
-	http.Error(w, "SSO login is not enabled on this server", http.StatusNotFound)
+	response.AbortPlainError(c, http.StatusNotFound, "SSO login is not enabled on this server")
 }
 
-func (cp *ControlPlane) serveAuthCallback(w http.ResponseWriter, r *http.Request) {
+func (cp *ControlPlane) serveAuthCallback(c *gin.Context) {
+	r := c.Request
 	provider := cp.activeSSO()
 	if provider == nil {
-		http.Error(w, "OIDC is not enabled", http.StatusNotFound)
+		response.AbortPlainError(c, http.StatusNotFound, "OIDC is not enabled")
 		return
 	}
-	if errParam := r.URL.Query().Get("error"); errParam != "" {
-		http.Error(w, "IdP returned error: "+errParam, http.StatusUnauthorized)
+	if errParam := c.Query("error"); errParam != "" {
+		response.AbortPlainError(c, http.StatusUnauthorized, "IdP returned error: "+errParam)
 		return
 	}
-	state := r.URL.Query().Get("state")
-	code := r.URL.Query().Get("code")
+	state := c.Query("state")
+	code := c.Query("code")
 
 	if extProv, ok := provider.(sso.ExternalIdentityProvider); ok {
 		extID, returnOrigin, err := extProv.AuthenticateCallback(r.Context(), state, code)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusUnauthorized)
+			response.AbortPlainError(c, http.StatusUnauthorized, err.Error())
 			return
 		}
 		prin, err := cp.resolveExternalUserPrincipal(r.Context(), extID)
@@ -173,47 +153,48 @@ func (cp *ControlPlane) serveAuthCallback(w http.ResponseWriter, r *http.Request
 			if errors.Is(err, localauth.ErrUserDisabled) {
 				status = http.StatusForbidden
 			}
-			http.Error(w, err.Error(), status)
+			response.AbortPlainError(c, status, err.Error())
 			return
 		}
 		accessJWT, refreshTok, _, err := cp.mintSessionTokens(r.Context(), prin, "sso", r.UserAgent())
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			response.AbortPlainError(c, http.StatusInternalServerError, err.Error())
 			return
 		}
-		http.Redirect(w, r, buildClientTokenFragmentRedirect(returnOrigin, accessJWT, refreshTok, prin), http.StatusFound)
+		c.Redirect(http.StatusFound, buildClientTokenFragmentRedirect(returnOrigin, accessJWT, refreshTok, prin))
 		return
 	}
 
 	prin, vcoderJWT, returnOrigin, err := provider.HandleCallback(r.Context(), state, code)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnauthorized)
+		response.AbortPlainError(c, http.StatusUnauthorized, err.Error())
 		return
 	}
-	if local := cp.ensureLocalAuthStore(); local != nil && local.IsUserDisabled(r.Context(), prin) {
-		http.Error(w, localauth.ErrUserDisabled.Error(), http.StatusForbidden)
+	if local := cp.LocalAuth; local != nil && local.IsUserDisabled(r.Context(), prin) {
+		response.AbortPlainError(c, http.StatusForbidden, localauth.ErrUserDisabled.Error())
 		return
 	}
-	http.Redirect(w, r, buildClientTokenFragmentRedirect(returnOrigin, vcoderJWT, "", prin), http.StatusFound)
+	c.Redirect(http.StatusFound, buildClientTokenFragmentRedirect(returnOrigin, vcoderJWT, "", prin))
 }
 
-func (cp *ControlPlane) serveAuthTokenExchange(w http.ResponseWriter, r *http.Request) {
+func (cp *ControlPlane) serveAuthTokenExchange(c *gin.Context) {
+	r := c.Request
 	provider := cp.activeSSO()
 	if provider == nil {
-		http.Error(w, "OIDC is not enabled", http.StatusNotFound)
+		response.AbortPlainError(c, http.StatusNotFound, "OIDC is not enabled")
 		return
 	}
 	var req struct {
 		IDToken string `json:"id_token"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.IDToken == "" {
-		http.Error(w, "missing id_token", http.StatusBadRequest)
+		response.AbortPlainError(c, http.StatusBadRequest, "missing id_token")
 		return
 	}
 	if extProv, ok := provider.(sso.ExternalIdentityProvider); ok {
 		extID, err := extProv.AuthenticateExternalIDToken(r.Context(), req.IDToken)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusUnauthorized)
+			response.AbortPlainError(c, http.StatusUnauthorized, err.Error())
 			return
 		}
 		prin, err := cp.resolveExternalUserPrincipal(r.Context(), extID)
@@ -222,15 +203,15 @@ func (cp *ControlPlane) serveAuthTokenExchange(w http.ResponseWriter, r *http.Re
 			if errors.Is(err, localauth.ErrUserDisabled) {
 				status = http.StatusForbidden
 			}
-			http.Error(w, err.Error(), status)
+			response.AbortPlainError(c, status, err.Error())
 			return
 		}
 		accessJWT, refreshTok, expiresAt, err := cp.mintSessionTokens(r.Context(), prin, "token_exchange", r.UserAgent())
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			response.AbortPlainError(c, http.StatusInternalServerError, err.Error())
 			return
 		}
-		writeJSON(w, map[string]any{
+		c.JSON(http.StatusOK, gin.H{
 			"token":         accessJWT,
 			"refresh_token": refreshTok,
 			"expires_at":    expiresAt.Unix(),
@@ -240,14 +221,14 @@ func (cp *ControlPlane) serveAuthTokenExchange(w http.ResponseWriter, r *http.Re
 	}
 	prin, vcoderJWT, err := provider.VerifyExternalIDToken(r.Context(), req.IDToken)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnauthorized)
+		response.AbortPlainError(c, http.StatusUnauthorized, err.Error())
 		return
 	}
-	if local := cp.ensureLocalAuthStore(); local != nil && local.IsUserDisabled(r.Context(), prin) {
-		http.Error(w, localauth.ErrUserDisabled.Error(), http.StatusForbidden)
+	if local := cp.LocalAuth; local != nil && local.IsUserDisabled(r.Context(), prin) {
+		response.AbortPlainError(c, http.StatusForbidden, localauth.ErrUserDisabled.Error())
 		return
 	}
-	writeJSON(w, map[string]any{
+	c.JSON(http.StatusOK, gin.H{
 		"token":     vcoderJWT,
 		"principal": prin,
 	})
@@ -260,7 +241,7 @@ func (cp *ControlPlane) resolveExternalUserPrincipal(ctx context.Context, extID 
 	if strings.TrimSpace(extID.OrgID) == "" {
 		extID.OrgID = cp.defaultLocalOrg()
 	}
-	local := cp.ensureLocalAuthStore()
+	local := cp.LocalAuth
 	if local == nil {
 		return tenant.Principal{
 			OrgID:       extID.OrgID,
@@ -292,17 +273,18 @@ func (cp *ControlPlane) resolveExternalUserPrincipal(ctx context.Context, extID 
 	}, nil
 }
 
-func (cp *ControlPlane) serveAuthRefresh(w http.ResponseWriter, r *http.Request) {
-	local := cp.ensureLocalAuthStore()
+func (cp *ControlPlane) serveAuthRefresh(c *gin.Context) {
+	r := c.Request
+	local := cp.LocalAuth
 	if local == nil {
-		writeHTTPErrorJSON(w, http.StatusInternalServerError, "认证存储不可用")
+		response.AbortErrorJSON(c, http.StatusInternalServerError, "认证存储不可用")
 		return
 	}
 	var req struct {
 		RefreshToken string `json:"refresh_token"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.RefreshToken) == "" {
-		writeHTTPErrorJSON(w, http.StatusBadRequest, "缺少 refresh_token")
+		response.AbortErrorJSON(c, http.StatusBadRequest, "缺少 refresh_token")
 		return
 	}
 	sess, userRec, nextRefresh, err := local.RotateRefreshToken(r.Context(), req.RefreshToken, cp.refreshTokenTTL())
@@ -311,7 +293,7 @@ func (cp *ControlPlane) serveAuthRefresh(w http.ResponseWriter, r *http.Request)
 		if errors.Is(err, localauth.ErrUserDisabled) {
 			status = http.StatusForbidden
 		}
-		writeHTTPErrorJSON(w, status, err.Error())
+		response.AbortErrorJSON(c, status, err.Error())
 		return
 	}
 	expiresAt := time.Now().Add(cp.accessTokenTTL())
@@ -326,10 +308,10 @@ func (cp *ControlPlane) serveAuthRefresh(w http.ResponseWriter, r *http.Request)
 	}
 	accessJWT, err := cp.Authn.SignToken(prin)
 	if err != nil {
-		writeHTTPErrorJSON(w, http.StatusInternalServerError, "签发访问凭证失败")
+		response.AbortErrorJSON(c, http.StatusInternalServerError, "签发访问凭证失败")
 		return
 	}
-	writeJSON(w, map[string]any{
+	c.JSON(http.StatusOK, gin.H{
 		"token":         accessJWT,
 		"refresh_token": nextRefresh,
 		"expires_at":    expiresAt.Unix(),
@@ -339,8 +321,9 @@ func (cp *ControlPlane) serveAuthRefresh(w http.ResponseWriter, r *http.Request)
 	})
 }
 
-func (cp *ControlPlane) serveAuthLogout(w http.ResponseWriter, r *http.Request) {
-	local := cp.ensureLocalAuthStore()
+func (cp *ControlPlane) serveAuthLogout(c *gin.Context) {
+	r := c.Request
+	local := cp.LocalAuth
 	if local != nil {
 		var req struct {
 			RefreshToken string `json:"refresh_token"`
@@ -353,18 +336,19 @@ func (cp *ControlPlane) serveAuthLogout(w http.ResponseWriter, r *http.Request) 
 			_ = local.RevokeSession(r.Context(), prin.SessionID)
 		}
 	}
-	writeJSON(w, map[string]any{"ok": true})
+	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
-func (cp *ControlPlane) serveAuthLogoutAll(w http.ResponseWriter, r *http.Request, caller tenant.Principal) {
+func (cp *ControlPlane) serveAuthLogoutAll(c *gin.Context) {
+	caller, _ := middleware.Principal(c)
 	var revoked int64
-	if local := cp.ensureLocalAuthStore(); local != nil {
-		revoked, _ = local.RevokeUserSessions(r.Context(), caller.OrgID, caller.UserID)
+	if local := cp.LocalAuth; local != nil {
+		revoked, _ = local.RevokeUserSessions(c.Request.Context(), caller.OrgID, caller.UserID)
 	}
 	if cp.Runners != nil {
 		cp.Runners.DisconnectUserRunners(caller.OrgID, caller.UserID)
 	}
-	writeJSON(w, map[string]any{"ok": true, "revoked_sessions": revoked})
+	c.JSON(http.StatusOK, gin.H{"ok": true, "revoked_sessions": revoked})
 }
 
 func buildClientTokenFragmentRedirect(origin, vcoderJWT, refreshToken string, prin tenant.Principal) string {

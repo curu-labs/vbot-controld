@@ -11,37 +11,16 @@ import (
 
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/api"
-	"github.com/curu-labs/vbot-controld/control/devices"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/sandbox"
 	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
 )
 
-// ensureTakeoverCoordinator returns the desktop takeover leases, kept in the
-// runtime's database; nil without a runtime.
-func (cp *ControlPlane) ensureTakeoverCoordinator() *devices.Coordinator {
-	cp.subsysMu.Lock()
-	defer cp.subsysMu.Unlock()
-	if cp.Takeovers == nil && cp.Agent != nil {
-		gdb, ok := cp.gormDatabase()
-		if !ok {
-			return nil
-		}
-		c, err := devices.NewCoordinator(gdb, devices.DefaultIdleTimeout)
-		if err != nil {
-			log.Printf("[controld] desktop takeovers: %v", err)
-			return nil
-		}
-		cp.Takeovers = c
-	}
-	return cp.Takeovers
-}
-
 // reapIdleTakeovers ends desktop takeovers left idle and tells clients. The
 // takeover action stays pending: only the user handing back completes it.
 func (cp *ControlPlane) reapIdleTakeovers(ctx context.Context, now time.Time) {
-	tk := cp.ensureTakeoverCoordinator()
+	tk := cp.Takeovers
 	if tk == nil {
 		return
 	}
@@ -112,12 +91,12 @@ func (cp *ControlPlane) handleTakeoverRPC(ctx context.Context, caller tenant.Pri
 		if err := json.Unmarshal(params, &p); err != nil || p.BotID == "" {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "missing bot_id"}, true
 		}
-		if bots := cp.ensureBotStore(); bots != nil {
+		if bots := cp.Bots; bots != nil {
 			if _, err := bots.GetBot(ctx, caller, p.BotID); err != nil {
 				return nil, mapDomainError(err), true
 			}
 		}
-		tk := cp.ensureTakeoverCoordinator()
+		tk := cp.Takeovers
 		if tk == nil {
 			return nil, takeoverUnavailable, true
 		}
@@ -132,8 +111,8 @@ func (cp *ControlPlane) handleTakeoverRPC(ctx context.Context, caller tenant.Pri
 		if err := json.Unmarshal(params, &p); err != nil || p.BotID == "" || p.ConnID == "" {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "missing bot_id or conn_id"}, true
 		}
-		bots := cp.ensureBotStore()
-		tk := cp.ensureTakeoverCoordinator()
+		bots := cp.Bots
+		tk := cp.Takeovers
 		if bots == nil || tk == nil {
 			return nil, takeoverUnavailable, true
 		}
@@ -156,12 +135,12 @@ func (cp *ControlPlane) handleTakeoverRPC(ctx context.Context, caller tenant.Pri
 		if err := json.Unmarshal(params, &p); err != nil || p.BotID == "" {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "missing bot_id"}, true
 		}
-		if bots := cp.ensureBotStore(); bots != nil {
+		if bots := cp.Bots; bots != nil {
 			if _, err := bots.GetBot(ctx, caller, p.BotID); err != nil {
 				return nil, mapDomainError(err), true
 			}
 		}
-		tk := cp.ensureTakeoverCoordinator()
+		tk := cp.Takeovers
 		if tk == nil {
 			return nil, takeoverUnavailable, true
 		}
@@ -176,8 +155,8 @@ func (cp *ControlPlane) handleTakeoverRPC(ctx context.Context, caller tenant.Pri
 		if err := json.Unmarshal(params, &p); err != nil || p.BotID == "" || p.ConnID == "" {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "missing bot_id or conn_id"}, true
 		}
-		bots := cp.ensureBotStore()
-		tk := cp.ensureTakeoverCoordinator()
+		bots := cp.Bots
+		tk := cp.Takeovers
 		if bots == nil || tk == nil {
 			return nil, takeoverUnavailable, true
 		}

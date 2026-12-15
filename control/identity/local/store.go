@@ -19,6 +19,7 @@ import (
 	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/tenant"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const (

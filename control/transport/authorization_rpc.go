@@ -122,14 +122,14 @@ func (cp *ControlPlane) handleAuthorizationsRPC(ctx context.Context, caller tena
 	if json.Unmarshal(params, &p) != nil || p.BotID == "" {
 		return nil, invalidParams("missing bot_id"), true
 	}
-	st := cp.ensureBotStore()
-	if st == nil {
+	st := cp.Bots
+	if st == nil || cp.Apps == nil {
 		return nil, mapDomainError(tenant.ErrForbidden), true
 	}
 	if _, err := st.GetBot(ctx, caller, p.BotID); err != nil {
 		return nil, mapDomainError(tenant.ErrForbidden), true
 	}
-	_, routes := cp.ensureAppStore().ResolveBotMcpTools(ctx, caller, p.BotID)
+	_, routes := cp.Apps.ResolveBotMcpTools(ctx, caller, p.BotID)
 	allowed := map[authorization]bool{}
 	scopes := []availableScope{}
 	for _, rt := range routes {
@@ -183,7 +183,10 @@ func (cp *ControlPlane) rememberApproval(ctx context.Context, p tenant.Principal
 	if err != nil {
 		return nil, mapDomainError(err)
 	}
-	b, err := cp.ensureBotStore().GetBot(ctx, p, s.BotID)
+	if cp.Bots == nil {
+		return nil, mapDomainError(tenant.ErrForbidden)
+	}
+	b, err := cp.Bots.GetBot(ctx, p, s.BotID)
 	if err != nil {
 		return nil, mapDomainError(tenant.ErrForbidden)
 	}
@@ -220,7 +223,10 @@ func (cp *ControlPlane) rememberApproval(ctx context.Context, p tenant.Principal
 		if json.Unmarshal(a.Preview, &frozen) != nil || frozen.BotID != b.BotID {
 			return nil, mapDomainError(tenant.ErrForbidden)
 		}
-		_, routes := cp.ensureAppStore().ResolveBotMcpTools(ctx, p, b.BotID)
+		if cp.Apps == nil {
+			return nil, mapDomainError(tenant.ErrForbidden)
+		}
+		_, routes := cp.Apps.ResolveBotMcpTools(ctx, p, b.BotID)
 		rt, ok := routes[a.ToolName]
 		if !ok || rt.ConnectionID != frozen.ConnectionID || rt.RemoteTool != pv.ToolName || rt.Mode != ecosystem.PermModeAsk {
 			return nil, mapDomainError(tenant.ErrForbidden)

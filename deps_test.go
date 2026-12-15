@@ -54,7 +54,7 @@ func TestDependencyDirection(t *testing.T) {
 				continue
 			}
 			for _, r := range forbidden {
-				if r.from == "control/db" && r.to == "control" && under(dir, "control/db/dbtest") {
+				if r.from == "control/db" && (r.to == "control" || r.to == "sandbox-provider") && under(dir, "control/db/dbtest") {
 					continue
 				}
 				if under(dir, r.from) && (r.to == "" || (under(rel, r.to) && !under(rel, r.from))) {

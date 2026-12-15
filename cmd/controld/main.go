@@ -46,7 +46,6 @@ func main() {
 	runnerToken := flag.String("runner-token", "", "Static runner token (when jwt-secret is unset)")
 	providerKind := flag.String("provider", "anthropic", "LLM provider: anthropic | openai (env VBOT_LLM_PROVIDER)")
 	baseURL := flag.String("llm-base-url", "", "LLM gateway base URL")
-	webDist := flag.String("web-dist", "", "Optional Web Bot static dist directory to serve at /")
 
 	// Enterprise Single-Org Identity & OIDC / IAM flags
 	enterpriseOrgID := flag.String("org-id", "", "Fixed single-enterprise organization ID for private deployment (env VBOT_ORG_ID, default: default)")
@@ -181,7 +180,6 @@ func main() {
 	applyEnvString("llm-base-url", baseURL, "VBOT_LLM_BASE_URL", "VCODER_LLM_BASE_URL")
 	providerChosen := explicit["provider"] || strings.TrimSpace(getenv("VBOT_LLM_PROVIDER")) != ""
 	applyEnvString("provider", providerKind, "VBOT_LLM_PROVIDER")
-	applyEnvString("web-dist", webDist, "VBOT_WEB_DIST", "VCODER_WEB_DIST")
 	applyEnvString("org-id", enterpriseOrgID, "VBOT_ORG_ID", "VBOT_OIDC_DEFAULT_ORG", "VCODER_OIDC_DEFAULT_ORG", "OIDC_DEFAULT_ORG")
 	applyEnvDuration("access-token-ttl", accessTokenTTL, "VBOT_ACCESS_TOKEN_TTL")
 	applyEnvDuration("refresh-token-ttl", refreshTokenTTL, "VBOT_REFRESH_TOKEN_TTL")
@@ -450,7 +448,10 @@ func main() {
 	cp.AdminUsers = adminUsers
 	cp.AllowedOrigins = allowedOrigins
 	cp.Sandboxes = sandboxMgr
-	cp.WebDistDir = *webDist
+	cp.AllowPrivateEndpoints = *allowPrivateMCP
+	cp.VCoderCloudURL = strings.TrimSpace(*vcoderCloudURL)
+	cp.VCoderServiceToken = strings.TrimSpace(*vcoderServiceToken)
+	cp.TrustedCoderURL = strings.TrimSpace(*trustedCoderURL)
 	cp.SetVault(vault.New(strings.TrimSpace(*vaultMasterKey)))
 	if strings.TrimSpace(*adminUsername) != "" && *adminPassword != "" {
 		if created, berr := cp.BootstrapAdminFromEnv(appCtx, *adminUsername, *adminPassword); berr != nil {
@@ -459,13 +460,9 @@ func main() {
 			log.Printf("[controld] bootstrapped initial local admin account %q in org %q", *adminUsername, cp.DefaultLocalOrg)
 		}
 	}
-	cp.AllowPrivateEndpoints = *allowPrivateMCP
-	cp.VCoderCloudURL = strings.TrimSpace(*vcoderCloudURL)
-	cp.VCoderServiceToken = strings.TrimSpace(*vcoderServiceToken)
 	if err := cp.ConfigureVCoderWebhook(getenv("VBOT_VCODER_WEBHOOK_URL"), getenv("VBOT_VCODER_WEBHOOK_SECRET")); err != nil {
 		log.Fatal(err)
 	}
-	cp.TrustedCoderURL = strings.TrimSpace(*trustedCoderURL)
 	cp.HubDir = strings.TrimSpace(*hubDir)
 	cp.HubMCPDir = strings.TrimSpace(*hubMCPDir)
 	cp.StartHubSync(appCtx, *hubSyncInterval)
@@ -477,8 +474,8 @@ func main() {
 	if loadedEnvPath != "" {
 		log.Printf("[controld] loaded defaults from %s", loadedEnvPath)
 	}
-	log.Printf("[controld] listening on %s (provider=%s, pg=%t, redis=%t, auth=%t, oidc=%t, websearch=%t, sandbox=%q, web=%q)",
-		*addr, *providerKind, *pgDSN != "", *redisAddr != "", authn.Enabled(), oidcProv != nil && oidcProv.Enabled(), webSearchMgr.Enabled(), *sandboxDriverName, *webDist)
+	log.Printf("[controld] listening on %s (provider=%s, pg=%t, redis=%t, auth=%t, oidc=%t, websearch=%t, sandbox=%q)",
+		*addr, *providerKind, *pgDSN != "", *redisAddr != "", authn.Enabled(), oidcProv != nil && oidcProv.Enabled(), webSearchMgr.Enabled(), *sandboxDriverName)
 
 	srv := &http.Server{
 		Addr:              *addr,

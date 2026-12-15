@@ -24,7 +24,7 @@ func (cp *ControlPlane) importBotPackage(
 	runnerOverride string,
 	includeChats bool,
 ) (bot.Bot, error) {
-	st := cp.ensureBotStore()
+	st := cp.Bots
 	if st == nil {
 		return bot.Bot{}, bot.ErrBotNotFound
 	}
@@ -147,7 +147,7 @@ func (cp *ControlPlane) executeMarketShareTool(
 	toolName string,
 	rawArgs json.RawMessage,
 ) (bool, string, bool, bool, error) {
-	bots := cp.ensureBotStore()
+	bots := cp.Bots
 
 	switch toolName {
 	case office.ToolBotExport:
@@ -261,7 +261,7 @@ func (cp *ControlPlane) executeMarketShareTool(
 }
 
 func (cp *ControlPlane) handleMarketShareRPC(ctx context.Context, caller tenant.Principal, method string, params json.RawMessage) (any, *protocol.RpcError, bool) {
-	bots := cp.ensureBotStore()
+	bots := cp.Bots
 
 	switch method {
 	case "bot.export_draft":
@@ -278,6 +278,22 @@ func (cp *ControlPlane) handleMarketShareRPC(ctx context.Context, caller tenant.
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "missing bot_id"}, true
 		}
 		draft, err := bots.CreateExportDraft(ctx, caller, p.BotID, p.Memories, p.Skills, p.GettingStarted)
+		if err != nil {
+			return nil, mapDomainError(err), true
+		}
+		return draft, nil, true
+
+	case "bot.export_draft.get":
+		if bots == nil {
+			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "bot store unavailable"}, true
+		}
+		var p struct {
+			DraftID string `json:"draft_id"`
+		}
+		if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.DraftID) == "" {
+			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "missing draft_id"}, true
+		}
+		draft, err := bots.GetExportDraft(ctx, caller, p.DraftID)
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}

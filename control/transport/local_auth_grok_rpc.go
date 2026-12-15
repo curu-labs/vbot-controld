@@ -11,7 +11,10 @@ import (
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	localauth "github.com/curu-labs/vbot-controld/control/identity/local"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
+	"github.com/curu-labs/vbot-controld/control/transport/middleware"
+	"github.com/curu-labs/vbot-controld/control/transport/response"
 	"github.com/curu-labs/vbot-controld/tenant"
+	"github.com/gin-gonic/gin"
 )
 
 func (cp *ControlPlane) defaultLocalOrg() string {
@@ -26,7 +29,7 @@ func (cp *ControlPlane) defaultLocalOrg() string {
 
 // BootstrapAdminFromEnv ensures `ADMIN_USERNAME` + `ADMIN_PASSWORD` creates or updates the initial local admin (`VBOT-9`).
 func (cp *ControlPlane) BootstrapAdminFromEnv(ctx context.Context, username, password string) (bool, error) {
-	local := cp.ensureLocalAuthStore()
+	local := cp.LocalAuth
 	if local == nil {
 		return false, nil
 	}
@@ -34,10 +37,11 @@ func (cp *ControlPlane) BootstrapAdminFromEnv(ctx context.Context, username, pas
 }
 
 // serveLocalLoginHTTP handles `POST /auth/local/login` and `POST /api/auth/login` (`VBOT-9`).
-func (cp *ControlPlane) serveLocalLoginHTTP(w http.ResponseWriter, r *http.Request) {
-	local := cp.ensureLocalAuthStore()
+func (cp *ControlPlane) serveLocalLoginHTTP(c *gin.Context) {
+	r := c.Request
+	local := cp.LocalAuth
 	if local == nil {
-		writeHTTPErrorJSON(w, http.StatusInternalServerError, "认证存储不可用")
+		response.AbortErrorJSON(c, http.StatusInternalServerError, "认证存储不可用")
 		return
 	}
 	var req struct {
@@ -46,7 +50,7 @@ func (cp *ControlPlane) serveLocalLoginHTTP(w http.ResponseWriter, r *http.Reque
 		Password string `json:"password"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeHTTPErrorJSON(w, http.StatusBadRequest, "请求格式不正确")
+		response.AbortErrorJSON(c, http.StatusBadRequest, "请求格式不正确")
 		return
 	}
 	org := strings.TrimSpace(req.OrgID)
@@ -58,7 +62,7 @@ func (cp *ControlPlane) serveLocalLoginHTTP(w http.ResponseWriter, r *http.Reque
 	acc, err := local.AuthenticateLocalAccount(r.Context(), org, req.Username, req.Password)
 	if err != nil {
 		// Always return uniform error message to prevent username enumeration (`VBOT-9`).
-		writeHTTPErrorJSON(w, http.StatusUnauthorized, localauth.ErrLocalAuthFailed.Error())
+		response.AbortErrorJSON(c, http.StatusUnauthorized, localauth.ErrLocalAuthFailed.Error())
 		return
 	}
 	_ = local.TouchLocalLogin(r.Context(), acc.OrgID, acc.Username, acc.IsAdmin)
@@ -70,10 +74,10 @@ func (cp *ControlPlane) serveLocalLoginHTTP(w http.ResponseWriter, r *http.Reque
 	isAdmin := acc.IsAdmin || cp.isAdminPrincipal(r.Context(), prin)
 	token, refreshTok, expiresAt, serr := cp.mintSessionTokens(r.Context(), prin, "local", r.UserAgent())
 	if serr != nil {
-		writeHTTPErrorJSON(w, http.StatusInternalServerError, "签发登录凭证失败")
+		response.AbortErrorJSON(c, http.StatusInternalServerError, "签发登录凭证失败")
 		return
 	}
-	writeJSON(w, map[string]any{
+	c.JSON(http.StatusOK, gin.H{
 		"token":         token,
 		"refresh_token": refreshTok,
 		"expires_at":    expiresAt.Unix(),
@@ -85,14 +89,16 @@ func (cp *ControlPlane) serveLocalLoginHTTP(w http.ResponseWriter, r *http.Reque
 }
 
 // serveLocalPasswordHTTP handles `POST /api/auth/password` (`VBOT-9`).
-func (cp *ControlPlane) serveLocalPasswordHTTP(w http.ResponseWriter, r *http.Request, caller tenant.Principal) {
-	local := cp.ensureLocalAuthStore()
+func (cp *ControlPlane) serveLocalPasswordHTTP(c *gin.Context) {
+	caller, _ := middleware.Principal(c)
+	r := c.Request
+	local := cp.LocalAuth
 	if local == nil {
-		writeHTTPErrorJSON(w, http.StatusInternalServerError, "认证存储不可用")
+		response.AbortErrorJSON(c, http.StatusInternalServerError, "认证存储不可用")
 		return
 	}
 	if local.IsUserDisabled(r.Context(), caller) {
-		writeHTTPErrorJSON(w, http.StatusForbidden, "账号已被管理员禁用")
+		response.AbortErrorJSON(c, http.StatusForbidden, "账号已被管理员禁用")
 		return
 	}
 	var req struct {
@@ -100,23 +106,25 @@ func (cp *ControlPlane) serveLocalPasswordHTTP(w http.ResponseWriter, r *http.Re
 		New string `json:"new"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeHTTPErrorJSON(w, http.StatusBadRequest, "请求格式不正确")
+		response.AbortErrorJSON(c, http.StatusBadRequest, "请求格式不正确")
 		return
 	}
 	if err := local.ChangeLocalPassword(r.Context(), caller, req.Old, req.New); err != nil {
 		if localauth.IsValidationError(err) {
-			writeHTTPErrorJSON(w, http.StatusBadRequest, err.Error())
+			response.AbortErrorJSON(c, http.StatusBadRequest, err.Error())
 			return
 		}
-		writeHTTPErrorJSON(w, http.StatusInternalServerError, err.Error())
+		response.AbortErrorJSON(c, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, map[string]any{"status": "ok"})
+	c.JSON(http.StatusOK, gin.H{"status": "ok"})
 }
 
 // serveAdminUsersHTTP handles `POST /api/admin/users` (`VBOT-9`).
-func (cp *ControlPlane) serveAdminUsersHTTP(w http.ResponseWriter, r *http.Request, caller tenant.Principal) {
-	local := cp.ensureLocalAuthStore()
+func (cp *ControlPlane) serveAdminUsersHTTP(c *gin.Context) {
+	caller, _ := middleware.Principal(c)
+	r := c.Request
+	local := cp.LocalAuth
 	var req struct {
 		OrgID    string `json:"org_id"`
 		Username string `json:"username"`
@@ -124,12 +132,12 @@ func (cp *ControlPlane) serveAdminUsersHTTP(w http.ResponseWriter, r *http.Reque
 		IsAdmin  bool   `json:"is_admin"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeHTTPErrorJSON(w, http.StatusBadRequest, "请求格式不正确")
+		response.AbortErrorJSON(c, http.StatusBadRequest, "请求格式不正确")
 		return
 	}
 	org := strings.TrimSpace(req.OrgID)
 	if org != "" && org != caller.OrgID {
-		writeHTTPErrorJSON(w, http.StatusForbidden, "不允许跨组织创建账号")
+		response.AbortErrorJSON(c, http.StatusForbidden, "不允许跨组织创建账号")
 		return
 	}
 	org = caller.OrgID
@@ -140,17 +148,15 @@ func (cp *ControlPlane) serveAdminUsersHTTP(w http.ResponseWriter, r *http.Reque
 	if err != nil {
 		switch {
 		case errors.Is(err, localauth.ErrLocalUserExists):
-			writeHTTPErrorJSON(w, http.StatusConflict, localauth.ErrLocalUserExists.Error())
+			response.AbortErrorJSON(c, http.StatusConflict, localauth.ErrLocalUserExists.Error())
 		case localauth.IsValidationError(err):
-			writeHTTPErrorJSON(w, http.StatusBadRequest, err.Error())
+			response.AbortErrorJSON(c, http.StatusBadRequest, err.Error())
 		default:
-			writeHTTPErrorJSON(w, http.StatusInternalServerError, err.Error())
+			response.AbortErrorJSON(c, http.StatusInternalServerError, err.Error())
 		}
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusCreated)
-	_ = json.NewEncoder(w).Encode(created)
+	c.JSON(http.StatusCreated, created)
 }
 
 func mapGrokError(err error) *protocol.RpcError {
@@ -169,8 +175,8 @@ func mapGrokError(err error) *protocol.RpcError {
 }
 
 func (cp *ControlPlane) handleLocalAuthAndGrokRPC(ctx context.Context, caller tenant.Principal, method string, params json.RawMessage) (any, *protocol.RpcError, bool) {
-	apps := cp.ensureAppStore()
-	local := cp.ensureLocalAuthStore()
+	apps := cp.Apps
+	local := cp.LocalAuth
 
 	switch method {
 	case "auth.password.change":

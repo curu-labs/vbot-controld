@@ -36,7 +36,7 @@ func (cp *ControlPlane) resolveRunnerExecutor() RunnerToolExecutor {
 // --- M3 + M4 `office.BotHooks` Cloud Tools & MCP Methods ---
 
 func (cp *ControlPlane) ResolveBotCloudTools(ctx context.Context, caller tenant.Principal, runnerID string, prof office.BotRuntimeProfile) []llm.ToolSpec {
-	apps := cp.ensureAppStore()
+	apps := cp.Apps
 	var out []llm.ToolSpec
 	if apps != nil {
 		mcpSpecs, _ := apps.ResolveBotMcpTools(ctx, caller, prof.BotID)
@@ -105,13 +105,13 @@ func (cp *ControlPlane) PrepareBotCloudTool(
 	}
 
 	if office.IsBrowserTool(toolName) {
-		if tk := cp.ensureTakeoverCoordinator(); tk != nil && tk.IsTakenOver(ctx, prof.BotID, time.Now()) {
+		if tk := cp.Takeovers; tk != nil && tk.IsTakenOver(ctx, prof.BotID, time.Now()) {
 			return true, "", "", nil, errors.New("用户正在亲自操作电脑屏幕（桌面接管中），请勿执行 browser_* 操作；你可以先处理非屏幕工作或稍后再试")
 		}
 		return true, policy.VerdictAllow, "", nil, nil
 	}
 
-	apps := cp.ensureAppStore()
+	apps := cp.Apps
 	if apps == nil {
 		return false, "", "", nil, nil
 	}
@@ -246,7 +246,7 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 
 	switch toolName {
 	case office.ToolDeliverFile:
-		bots := cp.ensureBotStore()
+		bots := cp.Bots
 		if bots == nil {
 			return "", true, false, errors.New("bot store unavailable")
 		}
@@ -289,7 +289,7 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 		if err := json.Unmarshal(rawArgs, &p); err != nil || strings.TrimSpace(p.Message) == "" {
 			return "", true, false, errors.New("notify_feishu requires non-empty message")
 		}
-		fb := cp.ensureFeishuBridge()
+		fb := cp.Feishu
 		if fb == nil {
 			return "", true, false, errors.New("feishu bridge unavailable")
 		}
@@ -300,7 +300,7 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 	}
 
 	if office.IsBrowserTool(toolName) {
-		if tk := cp.ensureTakeoverCoordinator(); tk != nil && tk.IsTakenOver(ctx, prof.BotID, time.Now()) {
+		if tk := cp.Takeovers; tk != nil && tk.IsTakenOver(ctx, prof.BotID, time.Now()) {
 			return "用户正在亲自操作电脑屏幕，请等待用户交还桌面后再试。", true, false, nil
 		}
 		out, berr := cp.executeBrowserToolOnRunner(ctx, sessionID, prof.BotID, runnerID, toolName, rawArgs)
@@ -311,8 +311,8 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 		return out, false, true, nil
 	}
 
-	apps := cp.ensureAppStore()
-	forge := cp.ensureForgeClient()
+	apps := cp.Apps
+	forge := cp.Forge
 	if apps == nil || forge == nil {
 		return "", true, false, errors.New("ecosystem store unavailable")
 	}
