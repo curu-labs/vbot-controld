@@ -24,7 +24,7 @@ func (cp *ControlPlane) importBotPackage(
 	runnerOverride string,
 	includeChats bool,
 ) (bot.Bot, error) {
-	st := cp.ensureBotStore()
+	st := cp.Bots
 	if st == nil {
 		return bot.Bot{}, bot.ErrBotNotFound
 	}
@@ -147,7 +147,7 @@ func (cp *ControlPlane) executeMarketShareTool(
 	toolName string,
 	rawArgs json.RawMessage,
 ) (bool, string, bool, bool, error) {
-	bots := cp.ensureBotStore()
+	bots := cp.Bots
 
 	switch toolName {
 	case office.ToolBotExport:
@@ -261,7 +261,7 @@ func (cp *ControlPlane) executeMarketShareTool(
 }
 
 func (cp *ControlPlane) handleMarketShareRPC(ctx context.Context, caller tenant.Principal, method string, params json.RawMessage) (any, *protocol.RpcError, bool) {
-	bots := cp.ensureBotStore()
+	bots := cp.Bots
 
 	switch method {
 	case "bot.export_draft":

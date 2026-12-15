@@ -2,7 +2,6 @@ package bot
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -10,8 +9,8 @@ import (
 	"testing"
 	"time"
 
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/tenant"
-	_ "modernc.org/sqlite"
 )
 
 func seedTestBotsFromHub(t *testing.T, st *SQLStore) {
@@ -40,13 +39,13 @@ func seedTestBotsFromHub(t *testing.T, st *SQLStore) {
 }
 
 func TestBotLifecycleMemoriesAndSchedules(t *testing.T) {
-	db, err := sql.Open("sqlite", ":memory:")
+	gdb, rawDB, _, err := controldb.Open(context.Background(), controldb.Config{DSN: ":memory:"})
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	defer db.Close()
+	defer rawDB.Close()
 
-	st, err := NewSQLStore(db, false)
+	st, err := NewSQLStore(gdb)
 	if err != nil {
 		t.Fatalf("NewSQLStore: %v", err)
 	}
@@ -137,13 +136,13 @@ func TestBotLifecycleMemoriesAndSchedules(t *testing.T) {
 }
 
 func TestReliableScheduleRetry(t *testing.T) {
-	db, err := sql.Open("sqlite", ":memory:")
+	gdb, rawDB, _, err := controldb.Open(context.Background(), controldb.Config{DSN: ":memory:"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer rawDB.Close()
 
-	st, err := NewSQLStore(db, false)
+	st, err := NewSQLStore(gdb)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,13 +203,13 @@ func TestReliableScheduleRetry(t *testing.T) {
 }
 
 func TestZeroCompileSeedAndDirectoryHotUpdate(t *testing.T) {
-	db, err := sql.Open("sqlite", ":memory:")
+	gdb, rawDB, _, err := controldb.Open(context.Background(), controldb.Config{DSN: ":memory:"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer rawDB.Close()
 
-	st, err := NewSQLStore(db, false)
+	st, err := NewSQLStore(gdb)
 	if err != nil {
 		t.Fatal(err)
 	}

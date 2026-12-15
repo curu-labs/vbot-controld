@@ -8,7 +8,6 @@ package bot
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,8 +16,11 @@ import (
 	"time"
 	"unicode/utf8"
 
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const (
@@ -224,6 +226,19 @@ func NormalizeDeliverPath(wsRoot, rawPath string) string {
 	return p
 }
 
+func fromDBDeliverable(r controldb.BotDeliverableRecord) Deliverable {
+	return Deliverable{
+		DeliverableID: r.DeliverableID,
+		BotID:         r.BotID,
+		SessionID:     r.SessionID,
+		Kind:          r.Kind,
+		Name:          r.Name,
+		TargetRef:     r.TargetRef,
+		Note:          r.Note,
+		UpdatedAtMs:   r.UpdatedAtMs,
+	}
+}
+
 func (s *SQLStore) UpsertDeliverable(ctx context.Context, caller tenant.Principal, in UpsertDeliverableInput) (Deliverable, error) {
 	b, err := s.GetBot(ctx, caller, in.BotID)
 	if err != nil {
@@ -245,103 +260,121 @@ func (s *SQLStore) UpsertDeliverable(ctx context.Context, caller tenant.Principa
 	nowMs := time.Now().UnixMilli()
 	delivID := "dlv_" + strings.ReplaceAll(uuid.NewString()[:10], "-", "")
 
-	_, err = s.db.ExecContext(
-		ctx,
-		s.rebind(`INSERT INTO bot_deliverables (deliverable_id, bot_id, org_id, user_id, session_id, kind, name, target_ref, note, updated_at_ms)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT (bot_id, kind, target_ref) DO UPDATE SET name=EXCLUDED.name, note=EXCLUDED.note, updated_at_ms=EXCLUDED.updated_at_ms`),
-		delivID, b.BotID, caller.OrgID, caller.UserID, b.SessionID, kind, name, target, note, nowMs,
-	)
-	if err != nil {
+	rec := controldb.BotDeliverableRecord{
+		DeliverableID: delivID,
+		BotID:         b.BotID,
+		OrgID:         caller.OrgID,
+		UserID:        caller.UserID,
+		SessionID:     b.SessionID,
+		Kind:          kind,
+		Name:          name,
+		TargetRef:     target,
+		Note:          note,
+		UpdatedAtMs:   nowMs,
+	}
+	if err := s.gdb.WithContext(ctx).
+		Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "bot_id"}, {Name: "kind"}, {Name: "target_ref"}},
+			DoUpdates: clause.AssignmentColumns([]string{"name", "note", "updated_at_ms"}),
+		}).
+		Create(&rec).Error; err != nil {
 		return Deliverable{}, err
 	}
 
-	var out Deliverable
-	err = s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT deliverable_id, bot_id, session_id, kind, name, target_ref, note, updated_at_ms FROM bot_deliverables WHERE bot_id = ? AND kind = ? AND target_ref = ?`),
-		b.BotID, kind, target,
-	).Scan(&out.DeliverableID, &out.BotID, &out.SessionID, &out.Kind, &out.Name, &out.TargetRef, &out.Note, &out.UpdatedAtMs)
-	return out, err
+	var stored controldb.BotDeliverableRecord
+	if err := s.gdb.WithContext(ctx).
+		Where("bot_id = ? AND kind = ? AND target_ref = ?", b.BotID, kind, target).
+		First(&stored).Error; err != nil {
+		return Deliverable{}, err
+	}
+	return fromDBDeliverable(stored), nil
 }
 
 func (s *SQLStore) ListDeliverables(ctx context.Context, caller tenant.Principal, botID string) ([]Deliverable, error) {
 	if _, err := s.GetBot(ctx, caller, botID); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.QueryContext(
-		ctx,
-		s.rebind(`SELECT deliverable_id, bot_id, session_id, kind, name, target_ref, note, updated_at_ms FROM bot_deliverables WHERE bot_id = ? ORDER BY updated_at_ms DESC LIMIT 100`),
-		botID,
-	)
+	var rows []controldb.BotDeliverableRecord
+	err := s.gdb.WithContext(ctx).
+		Where("bot_id = ?", botID).
+		Order("updated_at_ms DESC").
+		Limit(100).
+		Find(&rows).Error
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	out := []Deliverable{}
-	for rows.Next() {
-		var d Deliverable
-		if err := rows.Scan(&d.DeliverableID, &d.BotID, &d.SessionID, &d.Kind, &d.Name, &d.TargetRef, &d.Note, &d.UpdatedAtMs); err != nil {
-			return nil, err
-		}
-		out = append(out, d)
+	out := make([]Deliverable, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, fromDBDeliverable(r))
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func (s *SQLStore) DeleteDeliverable(ctx context.Context, caller tenant.Principal, botID, deliverableID string) error {
 	if _, err := s.GetBot(ctx, caller, botID); err != nil {
 		return err
 	}
-	_, err := s.db.ExecContext(
-		ctx,
-		s.rebind(`DELETE FROM bot_deliverables WHERE bot_id = ? AND deliverable_id = ?`),
-		botID, deliverableID,
-	)
-	return err
+	return s.gdb.WithContext(ctx).
+		Where("bot_id = ? AND deliverable_id = ?", botID, deliverableID).
+		Delete(&controldb.BotDeliverableRecord{}).Error
 }
 
 func (s *SQLStore) GetDeliverableByID(ctx context.Context, caller tenant.Principal, deliverableID string) (Deliverable, string, error) {
-	var d Deliverable
-	var runnerID string
-	err := s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT d.deliverable_id, d.bot_id, d.session_id, d.kind, d.name, d.target_ref, d.note, d.updated_at_ms, COALESCE(b.runner_id, '')
-			FROM bot_deliverables d
-			JOIN bots b ON b.bot_id = d.bot_id
-			WHERE d.deliverable_id = ? AND d.org_id = ? AND d.user_id = ?`),
-		strings.TrimSpace(deliverableID), caller.OrgID, caller.UserID,
-	).Scan(&d.DeliverableID, &d.BotID, &d.SessionID, &d.Kind, &d.Name, &d.TargetRef, &d.Note, &d.UpdatedAtMs, &runnerID)
-	if errors.Is(err, sql.ErrNoRows) {
+	var row struct {
+		controldb.BotDeliverableRecord
+		RunnerID string `gorm:"column:runner_id"`
+	}
+	err := s.gdb.WithContext(ctx).
+		Table("bot_deliverables AS d").
+		Select("d.deliverable_id, d.bot_id, d.session_id, d.kind, d.name, d.target_ref, d.note, d.updated_at_ms, COALESCE(b.runner_id, '') AS runner_id").
+		Joins("JOIN bots b ON b.bot_id = d.bot_id").
+		Where("d.deliverable_id = ? AND d.org_id = ? AND d.user_id = ?", strings.TrimSpace(deliverableID), caller.OrgID, caller.UserID).
+		Take(&row).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return Deliverable{}, "", ErrDeliverableInvalid
 	}
-	return d, runnerID, err
+	if err != nil {
+		return Deliverable{}, "", err
+	}
+	return fromDBDeliverable(row.BotDeliverableRecord), row.RunnerID, nil
 }
 
 // --- G2: Progressive Autonomy (`GetSchedule` for Dry Run / Run Now) ---
+
+func fromDBSchedule(r controldb.BotScheduleRecord) Schedule {
+	return Schedule{
+		ScheduleID:      r.ScheduleID,
+		BotID:           r.BotID,
+		OrgID:           r.OrgID,
+		UserID:          r.UserID,
+		Name:            r.Name,
+		CronExpr:        r.CronExpr,
+		IntervalMinutes: r.IntervalMinutes,
+		OnceAtMs:        r.OnceAtMs,
+		Prompt:          r.Prompt,
+		Enabled:         r.Enabled != 0,
+		NextRunMs:       r.NextRunMs,
+		LastRunMs:       r.LastRunMs,
+		LastStatus:      r.LastStatus,
+		CreatedAtMs:     r.CreatedAtMs,
+	}
+}
 
 func (s *SQLStore) GetSchedule(ctx context.Context, caller tenant.Principal, botID, scheduleID string) (Schedule, error) {
 	if _, err := s.GetBot(ctx, caller, botID); err != nil {
 		return Schedule{}, err
 	}
-	var sc Schedule
-	var enInt int
-	err := s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT schedule_id, bot_id, org_id, user_id, name, cron_expr, interval_minutes, once_at_ms, prompt, enabled, next_run_ms, last_run_ms, last_status, created_at_ms
-			FROM bot_schedules WHERE bot_id = ? AND schedule_id = ?`),
-		botID, scheduleID,
-	).Scan(
-		&sc.ScheduleID, &sc.BotID, &sc.OrgID, &sc.UserID, &sc.Name,
-		&sc.CronExpr, &sc.IntervalMinutes, &sc.OnceAtMs, &sc.Prompt,
-		&enInt, &sc.NextRunMs, &sc.LastRunMs, &sc.LastStatus, &sc.CreatedAtMs,
-	)
-	if errors.Is(err, sql.ErrNoRows) {
+	var rec controldb.BotScheduleRecord
+	err := s.gdb.WithContext(ctx).
+		Where("bot_id = ? AND schedule_id = ?", botID, scheduleID).
+		First(&rec).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return Schedule{}, ErrScheduleNotFound
 	}
-	sc.Enabled = enInt != 0
-	return sc, err
+	if err != nil {
+		return Schedule{}, err
+	}
+	return fromDBSchedule(rec), nil
 }
 
 // --- G3: Per-Bot Token Accounting & Daily Budget Circuit Breaker ---
@@ -351,7 +384,7 @@ func dayKeyFor(now time.Time) string {
 }
 
 func (s *SQLStore) RecordSessionTurnUsage(ctx context.Context, sessionID string, inputTokens, outputTokens int, now time.Time) {
-	s.RecordSessionCallUsage(ctx, RecordUsageCallInput{
+	_ = s.RecordSessionCallUsage(ctx, RecordUsageCallInput{
 		SessionID:    sessionID,
 		InputTokens:  inputTokens,
 		OutputTokens: outputTokens,
@@ -366,14 +399,19 @@ func (s *SQLStore) SetDailyTokenLimit(ctx context.Context, caller tenant.Princip
 	if limit < 0 {
 		limit = 0
 	}
-	_, err := s.db.ExecContext(
-		ctx,
-		s.rebind(`INSERT INTO bot_budgets (bot_id, org_id, user_id, daily_token_limit, updated_at_ms)
-			VALUES (?, ?, ?, ?, ?)
-			ON CONFLICT (bot_id) DO UPDATE SET daily_token_limit = EXCLUDED.daily_token_limit, updated_at_ms = EXCLUDED.updated_at_ms`),
-		botID, caller.OrgID, caller.UserID, limit, time.Now().UnixMilli(),
-	)
-	return err
+	rec := controldb.BotBudgetRecord{
+		BotID:           botID,
+		OrgID:           caller.OrgID,
+		UserID:          caller.UserID,
+		DailyTokenLimit: limit,
+		UpdatedAtMs:     time.Now().UnixMilli(),
+	}
+	return s.gdb.WithContext(ctx).
+		Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "bot_id"}},
+			DoUpdates: clause.AssignmentColumns([]string{"daily_token_limit", "updated_at_ms"}),
+		}).
+		Create(&rec).Error
 }
 
 func (s *SQLStore) CheckSessionDailyBudget(ctx context.Context, sessionID string, now time.Time) error {
@@ -384,24 +422,23 @@ func (s *SQLStore) CheckSessionDailyBudget(ctx context.Context, sessionID string
 	if err != nil || !ok {
 		return nil
 	}
-	var limit int64
-	err = s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT daily_token_limit FROM bot_budgets WHERE bot_id = ?`),
-		b.BotID,
-	).Scan(&limit)
-	if err != nil || limit <= 0 {
+	var budget controldb.BotBudgetRecord
+	err = s.gdb.WithContext(ctx).
+		Select("daily_token_limit").
+		Where("bot_id = ?", b.BotID).
+		First(&budget).Error
+	if err != nil || budget.DailyTokenLimit <= 0 {
 		return nil
 	}
 	dk := dayKeyFor(now)
-	var inTok, outTok int64
-	_ = s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT input_tokens, output_tokens FROM bot_usage_daily WHERE bot_id = ? AND day_key = ?`),
-		b.BotID, dk,
-	).Scan(&inTok, &outTok)
-	if inTok+outTok >= limit {
-		return fmt.Errorf("%w: %s 今日已消耗 %d tokens，达到设定的单日预算上限 (%d tokens)，已自动熔断保护", ErrBotDailyBudgetExceeded, b.Name, inTok+outTok, limit)
+	var daily controldb.BotUsageDailyRecord
+	_ = s.gdb.WithContext(ctx).
+		Select("input_tokens, output_tokens").
+		Where("bot_id = ? AND day_key = ?", b.BotID, dk).
+		First(&daily).Error
+	if daily.InputTokens+daily.OutputTokens >= budget.DailyTokenLimit {
+		return fmt.Errorf("%w: %s 今日已消耗 %d tokens，达到设定的单日预算上限 (%d tokens)，已自动熔断保护",
+			ErrBotDailyBudgetExceeded, b.Name, daily.InputTokens+daily.OutputTokens, budget.DailyTokenLimit)
 	}
 	return nil
 }
@@ -416,28 +453,31 @@ func (s *SQLStore) GetBotUsageSummary(ctx context.Context, caller tenant.Princip
 		DayKey:     dk,
 		RecentDays: []BotDailyUsage{},
 	}
-	_ = s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT daily_token_limit FROM bot_budgets WHERE bot_id = ?`),
-		botID,
-	).Scan(&out.DailyTokenLimit)
+	var budget controldb.BotBudgetRecord
+	if err := s.gdb.WithContext(ctx).
+		Select("daily_token_limit").
+		Where("bot_id = ?", botID).
+		First(&budget).Error; err == nil {
+		out.DailyTokenLimit = budget.DailyTokenLimit
+	}
 
-	rows, err := s.db.QueryContext(
-		ctx,
-		s.rebind(`SELECT day_key, input_tokens, output_tokens, turns_count FROM bot_usage_daily WHERE bot_id = ? ORDER BY day_key DESC LIMIT 7`),
-		botID,
-	)
-	if err != nil {
+	var rows []controldb.BotUsageDailyRecord
+	if err := s.gdb.WithContext(ctx).
+		Where("bot_id = ?", botID).
+		Order("day_key DESC").
+		Limit(7).
+		Find(&rows).Error; err != nil {
 		return out, nil
 	}
-	defer rows.Close()
 
-	for rows.Next() {
-		var item BotDailyUsage
-		if err := rows.Scan(&item.DayKey, &item.InputTokens, &item.OutputTokens, &item.TurnsCount); err != nil {
-			continue
+	for _, r := range rows {
+		item := BotDailyUsage{
+			DayKey:       r.DayKey,
+			InputTokens:  r.InputTokens,
+			OutputTokens: r.OutputTokens,
+			TotalTokens:  r.InputTokens + r.OutputTokens,
+			TurnsCount:   r.TurnsCount,
 		}
-		item.TotalTokens = item.InputTokens + item.OutputTokens
 		out.TotalTokens7d += item.TotalTokens
 		if item.DayKey == dk {
 			out.TodayInputTokens = item.InputTokens

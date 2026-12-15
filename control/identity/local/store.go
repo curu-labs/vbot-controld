@@ -1,5 +1,5 @@
 // Package localauth manages local PBKDF2 username/password accounts and
-// platform tenant user admin controls (disable, admin promotion, user cleanup).
+// platform tenant user admin controls (disable, admin promotion, user cleanup) via GORM.
 package localauth
 
 import (
@@ -8,7 +8,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
-	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -17,8 +16,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/curu-labs/vbot-controld/control/storage/migrations"
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/tenant"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const (
@@ -76,39 +77,16 @@ type AdminUserSummary struct {
 	UpdatedAtMs      int64  `json:"updated_at_ms"`
 }
 
-// Store persists local password accounts and tenant-wide admin control flags.
+// Store persists local password accounts and tenant-wide admin control flags via GORM.
 type Store struct {
-	db       *sql.DB
-	postgres bool
+	gdb *gorm.DB
 }
 
-func NewStore(db *sql.DB, postgres bool) (*Store, error) {
-	if db == nil {
-		return nil, errors.New("localauth store requires non-nil *sql.DB")
+func NewStore(gdb *gorm.DB) (*Store, error) {
+	if gdb == nil {
+		return nil, errors.New("localauth store requires non-nil *gorm.DB")
 	}
-	if err := migrations.Apply(db, postgres); err != nil {
-		return nil, err
-	}
-	return &Store{db: db, postgres: postgres}, nil
-}
-
-func (s *Store) rebind(query string) string {
-	if !s.postgres {
-		return query
-	}
-	var b strings.Builder
-	b.Grow(len(query) + 16)
-	idx := 1
-	for i := 0; i < len(query); i++ {
-		if query[i] == '?' {
-			b.WriteByte('$')
-			b.WriteString(strconv.Itoa(idx))
-			idx++
-		} else {
-			b.WriteByte(query[i])
-		}
-	}
-	return b.String()
+	return &Store{gdb: gdb}, nil
 }
 
 func ValidateLocalUsername(username string) error {
@@ -161,7 +139,7 @@ func VerifyLocalPassword(storedHash, password string) bool {
 	return subtle.ConstantTimeCompare(got, want) == 1
 }
 
-// CreateLocalAccount creates a local username/password user in `orgID` and syncs `user_admin_controls`.
+// CreateLocalAccount creates a local username/password user in `orgID` and syncs the `users` directory.
 func (s *Store) CreateLocalAccount(ctx context.Context, orgID, username, password string, isAdmin bool) (LocalAccount, error) {
 	org := strings.TrimSpace(orgID)
 	if org == "" {
@@ -176,16 +154,15 @@ func (s *Store) CreateLocalAccount(ctx context.Context, orgID, username, passwor
 	}
 	lower := strings.ToLower(cleanUser)
 
-	var existing string
-	err := s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT username FROM local_accounts WHERE org_id = ? AND username_lower = ?`),
-		org, lower,
-	).Scan(&existing)
+	var existing controldb.LocalAccountRecord
+	err := s.gdb.WithContext(ctx).
+		Select("username").
+		Where("org_id = ? AND username_lower = ?", org, lower).
+		First(&existing).Error
 	if err == nil {
 		return LocalAccount{}, ErrLocalUserExists
 	}
-	if !errors.Is(err, sql.ErrNoRows) {
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
 		return LocalAccount{}, err
 	}
 
@@ -194,17 +171,25 @@ func (s *Store) CreateLocalAccount(ctx context.Context, orgID, username, passwor
 		return LocalAccount{}, err
 	}
 	nowMs := time.Now().UnixMilli()
-	_, err = s.db.ExecContext(
-		ctx,
-		s.rebind(`INSERT INTO local_accounts (org_id, username_lower, username, pass_hash, created_at_ms, updated_at_ms)
-			VALUES (?, ?, ?, ?, ?, ?)`),
-		org, lower, cleanUser, passHash, nowMs, nowMs,
-	)
-	if err != nil {
-		if strings.Contains(strings.ToUpper(err.Error()), "UNIQUE") || strings.Contains(strings.ToLower(err.Error()), "duplicate") {
-			return LocalAccount{}, ErrLocalUserExists
-		}
-		return LocalAccount{}, err
+	rec := controldb.LocalAccountRecord{
+		OrgID:         org,
+		UsernameLower: lower,
+		Username:      cleanUser,
+		PassHash:      passHash,
+		CreatedAtMs:   nowMs,
+		UpdatedAtMs:   nowMs,
+	}
+	res := s.gdb.WithContext(ctx).
+		Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "org_id"}, {Name: "username_lower"}},
+			DoNothing: true,
+		}).
+		Create(&rec)
+	if res.Error != nil {
+		return LocalAccount{}, res.Error
+	}
+	if res.RowsAffected == 0 {
+		return LocalAccount{}, ErrLocalUserExists
 	}
 
 	dis := false
@@ -233,12 +218,12 @@ func (s *Store) BootstrapLocalAdmin(ctx context.Context, orgID, username, passwo
 	}
 	_, err := s.CreateLocalAccount(ctx, org, cleanUser, password, true)
 	if errors.Is(err, ErrLocalUserExists) {
-		var realUsername string
-		_ = s.db.QueryRowContext(
-			ctx,
-			s.rebind(`SELECT username FROM local_accounts WHERE org_id = ? AND username_lower = ?`),
-			org, strings.ToLower(cleanUser),
-		).Scan(&realUsername)
+		var existing controldb.LocalAccountRecord
+		_ = s.gdb.WithContext(ctx).
+			Select("username").
+			Where("org_id = ? AND username_lower = ?", org, strings.ToLower(cleanUser)).
+			First(&existing).Error
+		realUsername := existing.Username
 		if realUsername == "" {
 			realUsername = cleanUser
 		}
@@ -266,54 +251,53 @@ func (s *Store) AuthenticateLocalAccount(ctx context.Context, orgID, username, p
 	if cleanUser == "" || password == "" {
 		return LocalAccount{}, ErrLocalAuthFailed
 	}
-	var acc LocalAccount
-	var passHash string
-	err := s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT org_id, username, pass_hash, created_at_ms, updated_at_ms
-			FROM local_accounts WHERE org_id = ? AND username_lower = ?`),
-		org, strings.ToLower(cleanUser),
-	).Scan(&acc.OrgID, &acc.Username, &passHash, &acc.CreatedAtMs, &acc.UpdatedAtMs)
+	var rec controldb.LocalAccountRecord
+	err := s.gdb.WithContext(ctx).
+		Where("org_id = ? AND username_lower = ?", org, strings.ToLower(cleanUser)).
+		First(&rec).Error
 	if err != nil {
 		return LocalAccount{}, ErrLocalAuthFailed
 	}
-	if !VerifyLocalPassword(passHash, password) {
+	if !VerifyLocalPassword(rec.PassHash, password) {
 		return LocalAccount{}, ErrLocalAuthFailed
 	}
-	prin := tenant.Principal{OrgID: acc.OrgID, UserID: acc.Username}
+	prin := tenant.Principal{OrgID: rec.OrgID, UserID: rec.Username}
 	if s.IsUserDisabled(ctx, prin) {
 		return LocalAccount{}, ErrLocalAuthFailed
 	}
-	acc.IsAdmin = s.IsUserAdmin(ctx, prin)
-	return acc, nil
+	return LocalAccount{
+		OrgID:       rec.OrgID,
+		Username:    rec.Username,
+		IsAdmin:     s.IsUserAdmin(ctx, prin),
+		CreatedAtMs: rec.CreatedAtMs,
+		UpdatedAtMs: rec.UpdatedAtMs,
+	}, nil
 }
 
 func (s *Store) HasLocalPassword(ctx context.Context, caller tenant.Principal) bool {
-	var hash string
-	err := s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT pass_hash FROM local_accounts WHERE org_id = ? AND username_lower = ?`),
-		caller.OrgID, strings.ToLower(strings.TrimSpace(caller.UserID)),
-	).Scan(&hash)
-	return err == nil && hash != ""
+	var rec controldb.LocalAccountRecord
+	err := s.gdb.WithContext(ctx).
+		Select("pass_hash").
+		Where("org_id = ? AND username_lower = ?", caller.OrgID, strings.ToLower(strings.TrimSpace(caller.UserID))).
+		First(&rec).Error
+	return err == nil && rec.PassHash != ""
 }
 
 // ChangeLocalPassword verifies `oldPassword` and updates to `newPassword` (`>= 6` chars).
 func (s *Store) ChangeLocalPassword(ctx context.Context, caller tenant.Principal, oldPassword, newPassword string) error {
-	var passHash string
 	lower := strings.ToLower(strings.TrimSpace(caller.UserID))
-	err := s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT pass_hash FROM local_accounts WHERE org_id = ? AND username_lower = ?`),
-		caller.OrgID, lower,
-	).Scan(&passHash)
-	if errors.Is(err, sql.ErrNoRows) || passHash == "" {
+	var rec controldb.LocalAccountRecord
+	err := s.gdb.WithContext(ctx).
+		Select("pass_hash").
+		Where("org_id = ? AND username_lower = ?", caller.OrgID, lower).
+		First(&rec).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) || rec.PassHash == "" {
 		return ValidationError{Msg: "该账号为 SSO 账号或未设置本地密码，无法修改本地密码"}
 	}
 	if err != nil {
 		return err
 	}
-	if !VerifyLocalPassword(passHash, oldPassword) {
+	if !VerifyLocalPassword(rec.PassHash, oldPassword) {
 		return ValidationError{Msg: "原密码不正确"}
 	}
 	if verr := ValidateLocalPassword(newPassword); verr != nil {
@@ -323,12 +307,13 @@ func (s *Store) ChangeLocalPassword(ctx context.Context, caller tenant.Principal
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(
-		ctx,
-		s.rebind(`UPDATE local_accounts SET pass_hash = ?, updated_at_ms = ? WHERE org_id = ? AND username_lower = ?`),
-		newHash, time.Now().UnixMilli(), caller.OrgID, lower,
-	)
-	return err
+	return s.gdb.WithContext(ctx).
+		Model(&controldb.LocalAccountRecord{}).
+		Where("org_id = ? AND username_lower = ?", caller.OrgID, lower).
+		Updates(map[string]any{
+			"pass_hash":     newHash,
+			"updated_at_ms": time.Now().UnixMilli(),
+		}).Error
 }
 
 // SetLocalPasswordAdmin allows an admin to set or reset a user's local password (`>= 6` chars).
@@ -350,25 +335,29 @@ func (s *Store) SetLocalPasswordAdmin(ctx context.Context, orgID, userID, newPas
 	}
 	nowMs := time.Now().UnixMilli()
 	lower := strings.ToLower(cleanUser)
-	res, err := s.db.ExecContext(
-		ctx,
-		s.rebind(`UPDATE local_accounts SET pass_hash = ?, updated_at_ms = ? WHERE org_id = ? AND username_lower = ?`),
-		newHash, nowMs, org, lower,
-	)
-	if err != nil {
-		return err
+	res := s.gdb.WithContext(ctx).
+		Model(&controldb.LocalAccountRecord{}).
+		Where("org_id = ? AND username_lower = ?", org, lower).
+		Updates(map[string]any{
+			"pass_hash":     newHash,
+			"updated_at_ms": nowMs,
+		})
+	if res.Error != nil {
+		return res.Error
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	if res.RowsAffected == 0 {
 		if verr := ValidateLocalUsername(cleanUser); verr != nil {
 			return verr
 		}
-		_, err = s.db.ExecContext(
-			ctx,
-			s.rebind(`INSERT INTO local_accounts (org_id, username_lower, username, pass_hash, created_at_ms, updated_at_ms)
-				VALUES (?, ?, ?, ?, ?, ?)`),
-			org, lower, cleanUser, newHash, nowMs, nowMs,
-		)
-		return err
+		rec := controldb.LocalAccountRecord{
+			OrgID:         org,
+			UsernameLower: lower,
+			Username:      cleanUser,
+			PassHash:      newHash,
+			CreatedAtMs:   nowMs,
+			UpdatedAtMs:   nowMs,
+		}
+		return s.gdb.WithContext(ctx).Create(&rec).Error
 	}
 	return nil
 }
@@ -376,51 +365,31 @@ func (s *Store) SetLocalPasswordAdmin(ctx context.Context, orgID, userID, newPas
 // --- Platform Admin User Controls (`0004-admin` parity) ---
 
 func (s *Store) IsUserDisabled(ctx context.Context, caller tenant.Principal) bool {
-	var dis int
-	if err := s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT disabled FROM users WHERE org_id = ? AND user_id = ?`),
-		caller.OrgID, caller.UserID,
-	).Scan(&dis); err == nil {
-		return dis != 0
-	}
-	err := s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT disabled FROM user_admin_controls WHERE org_id = ? AND user_id = ?`),
-		caller.OrgID, caller.UserID,
-	).Scan(&dis)
-	return err == nil && dis != 0
+	var usr controldb.UserRecord
+	err := s.gdb.WithContext(ctx).
+		Select("disabled").
+		Where("org_id = ? AND user_id = ?", caller.OrgID, caller.UserID).
+		First(&usr).Error
+	return err == nil && usr.Disabled != 0
 }
 
 func (s *Store) IsUserAdmin(ctx context.Context, caller tenant.Principal) bool {
-	var adm int
-	if err := s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT is_admin FROM users WHERE org_id = ? AND user_id = ?`),
-		caller.OrgID, caller.UserID,
-	).Scan(&adm); err == nil {
-		return adm != 0
-	}
-	err := s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT is_admin FROM user_admin_controls WHERE org_id = ? AND user_id = ?`),
-		caller.OrgID, caller.UserID,
-	).Scan(&adm)
-	return err == nil && adm != 0
+	var usr controldb.UserRecord
+	err := s.gdb.WithContext(ctx).
+		Select("is_admin").
+		Where("org_id = ? AND user_id = ?", caller.OrgID, caller.UserID).
+		First(&usr).Error
+	return err == nil && usr.IsAdmin != 0
 }
 
 func (s *Store) SetUserAdminControl(ctx context.Context, orgID, userID string, disabled, isAdmin *bool) error {
 	var curDis, curAdm int
-	if err := s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT disabled, is_admin FROM users WHERE org_id = ? AND user_id = ?`),
-		orgID, userID,
-	).Scan(&curDis, &curAdm); err != nil {
-		_ = s.db.QueryRowContext(
-			ctx,
-			s.rebind(`SELECT disabled, is_admin FROM user_admin_controls WHERE org_id = ? AND user_id = ?`),
-			orgID, userID,
-		).Scan(&curDis, &curAdm)
+	var usr controldb.UserRecord
+	if err := s.gdb.WithContext(ctx).
+		Select("disabled, is_admin").
+		Where("org_id = ? AND user_id = ?", orgID, userID).
+		First(&usr).Error; err == nil {
+		curDis, curAdm = usr.Disabled, usr.IsAdmin
 	}
 	if disabled != nil {
 		if *disabled {
@@ -436,19 +405,6 @@ func (s *Store) SetUserAdminControl(ctx context.Context, orgID, userID string, d
 			curAdm = 0
 		}
 	}
-	nowMs := time.Now().UnixMilli()
-	if _, err := s.db.ExecContext(
-		ctx,
-		s.rebind(`INSERT INTO user_admin_controls (org_id, user_id, disabled, is_admin, updated_at_ms)
-			VALUES (?, ?, ?, ?, ?)
-			ON CONFLICT (org_id, user_id) DO UPDATE SET
-				disabled = EXCLUDED.disabled,
-				is_admin = EXCLUDED.is_admin,
-				updated_at_ms = EXCLUDED.updated_at_ms`),
-		orgID, userID, curDis, curAdm, nowMs,
-	); err != nil {
-		return err
-	}
 	if err := s.upsertUserControlSync(ctx, orgID, userID, curDis != 0, curAdm != 0, ""); err != nil {
 		return err
 	}
@@ -462,8 +418,26 @@ func (s *Store) ListTenantUsersAdmin(ctx context.Context) ([]AdminUserSummary, e
 	return s.ListUsersForOrgAdmin(ctx, "")
 }
 
-// ListUsersForOrgAdmin lists users from the authoritative `users` directory
-// (merged with any legacy rows), strictly scoped to `orgID` when non-empty.
+type adminUserRow struct {
+	OrgID            string `gorm:"column:org_id"`
+	UserID           string `gorm:"column:user_id"`
+	DisplayName      string `gorm:"column:display_name"`
+	Email            string `gorm:"column:email"`
+	Department       string `gorm:"column:department"`
+	AuthSource       string `gorm:"column:auth_source"`
+	BotCount         int    `gorm:"column:bot_count"`
+	SessionCount     int    `gorm:"column:session_count"`
+	Disabled         int    `gorm:"column:disabled"`
+	IsAdmin          int    `gorm:"column:is_admin"`
+	HasBYOK          int    `gorm:"column:has_byok"`
+	HasLocalPassword int    `gorm:"column:has_local_password"`
+	DefaultModel     string `gorm:"column:default_model"`
+	LastLoginAtMs    int64  `gorm:"column:last_login_at_ms"`
+	UpdatedAtMs      int64  `gorm:"column:greatest_ts"`
+}
+
+// ListUsersForOrgAdmin lists users from the authoritative `users` directory,
+// strictly scoped to `orgID` when non-empty.
 func (s *Store) ListUsersForOrgAdmin(ctx context.Context, orgID string) ([]AdminUserSummary, error) {
 	orgFilter := strings.TrimSpace(orgID)
 	whereClause := ""
@@ -473,21 +447,21 @@ func (s *Store) ListUsersForOrgAdmin(ctx context.Context, orgID string) ([]Admin
 		args = append(args, orgFilter)
 	}
 	query := `SELECT u.org_id, u.user_id,
-			COALESCE(usr.display_name, ''),
-			COALESCE(usr.email, ''),
-			COALESCE(usr.department, ''),
-			COALESCE(usr.auth_source, ''),
+			COALESCE(usr.display_name, '') AS display_name,
+			COALESCE(usr.email, '') AS email,
+			COALESCE(usr.department, '') AS department,
+			COALESCE(usr.auth_source, '') AS auth_source,
 			COALESCE((SELECT COUNT(*) FROM bots b WHERE b.org_id = u.org_id AND b.user_id = u.user_id), 0) AS bot_count,
 			COALESCE((SELECT COUNT(*) FROM agent_sessions se WHERE se.org_id = u.org_id AND se.user_id = u.user_id), 0) AS session_count,
-			COALESCE(usr.disabled, ac.disabled, 0),
-			COALESCE(usr.is_admin, ac.is_admin, 0),
-			CASE WHEN lc.api_key_cipher IS NOT NULL AND lc.api_key_cipher <> '' AND lc.enabled <> 0 THEN 1 ELSE 0 END,
-			CASE WHEN la.pass_hash IS NOT NULL AND la.pass_hash <> '' THEN 1 ELSE 0 END,
-			COALESCE(lc.default_model, ''),
-			COALESCE(usr.last_login_at_ms, 0),
-			GREATEST_TS
+			COALESCE(usr.disabled, 0) AS disabled,
+			COALESCE(usr.is_admin, 0) AS is_admin,
+			CASE WHEN lc.api_key_cipher IS NOT NULL AND lc.api_key_cipher <> '' AND lc.enabled <> 0 THEN 1 ELSE 0 END AS has_byok,
+			CASE WHEN la.pass_hash IS NOT NULL AND la.pass_hash <> '' THEN 1 ELSE 0 END AS has_local_password,
+			COALESCE(lc.default_model, '') AS default_model,
+			COALESCE(usr.last_login_at_ms, 0) AS last_login_at_ms,
+			u.greatest_ts AS greatest_ts
 		FROM (
-			SELECT org_id, user_id, MAX(updated_at_ms) AS GREATEST_TS FROM (
+			SELECT org_id, user_id, MAX(updated_at_ms) AS greatest_ts FROM (
 				SELECT org_id, user_id, updated_at_ms FROM users
 				UNION ALL
 				SELECT org_id, user_id, updated_at_ms FROM bots
@@ -496,71 +470,64 @@ func (s *Store) ListUsersForOrgAdmin(ctx context.Context, orgID string) ([]Admin
 				UNION ALL
 				SELECT org_id, user_id, updated_at_ms FROM user_llm_configs
 				UNION ALL
-				SELECT org_id, user_id, updated_at_ms FROM user_admin_controls
-				UNION ALL
 				SELECT org_id, username AS user_id, updated_at_ms FROM local_accounts
 			) combined GROUP BY org_id, user_id
 		) u
 		LEFT JOIN users usr ON usr.org_id = u.org_id AND usr.user_id = u.user_id
-		LEFT JOIN user_admin_controls ac ON ac.org_id = u.org_id AND ac.user_id = u.user_id
 		LEFT JOIN user_llm_configs lc ON lc.org_id = u.org_id AND lc.user_id = u.user_id
 		LEFT JOIN local_accounts la ON la.org_id = u.org_id AND la.username_lower = LOWER(u.user_id)
 		` + whereClause + `
-		ORDER BY u.GREATEST_TS DESC`
+		ORDER BY u.greatest_ts DESC`
 
-	rows, err := s.db.QueryContext(ctx, s.rebind(query), args...)
-	if err != nil {
+	var rows []adminUserRow
+	if err := s.gdb.WithContext(ctx).Raw(query, args...).Scan(&rows).Error; err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	out := []AdminUserSummary{}
-	for rows.Next() {
-		var item AdminUserSummary
-		var disInt, admInt, byokInt, localPassInt int
-		if err := rows.Scan(
-			&item.OrgID, &item.UserID, &item.DisplayName, &item.Email, &item.Department, &item.AuthSource,
-			&item.BotCount, &item.SessionCount,
-			&disInt, &admInt, &byokInt, &localPassInt, &item.DefaultModel, &item.LastLoginAtMs, &item.UpdatedAtMs,
-		); err != nil {
-			return nil, err
-		}
-		item.Disabled = disInt != 0
-		item.IsAdmin = admInt != 0
-		item.HasBYOK = byokInt != 0
-		item.HasLocalPassword = localPassInt != 0
-		out = append(out, item)
+	out := make([]AdminUserSummary, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, AdminUserSummary{
+			OrgID:            r.OrgID,
+			UserID:           r.UserID,
+			DisplayName:      r.DisplayName,
+			Email:            r.Email,
+			Department:       r.Department,
+			AuthSource:       r.AuthSource,
+			BotCount:         r.BotCount,
+			SessionCount:     r.SessionCount,
+			Disabled:         r.Disabled != 0,
+			IsAdmin:          r.IsAdmin != 0,
+			HasBYOK:          r.HasBYOK != 0,
+			HasLocalPassword: r.HasLocalPassword != 0,
+			DefaultModel:     r.DefaultModel,
+			LastLoginAtMs:    r.LastLoginAtMs,
+			UpdatedAtMs:      r.UpdatedAtMs,
+		})
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func (s *Store) DeleteTenantUserData(ctx context.Context, orgID, userID string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	for _, q := range []string{
-		`DELETE FROM bot_app_grants WHERE org_id = ? AND user_id = ?`,
-		`DELETE FROM app_connections WHERE org_id = ? AND user_id = ?`,
-		`DELETE FROM user_llm_configs WHERE org_id = ? AND user_id = ?`,
-		`DELETE FROM user_admin_controls WHERE org_id = ? AND user_id = ?`,
-		`DELETE FROM user_identities WHERE org_id = ? AND user_id = ?`,
-		`DELETE FROM auth_sessions WHERE org_id = ? AND user_id = ?`,
-		`DELETE FROM users WHERE org_id = ? AND user_id = ?`,
-		`DELETE FROM cursor_sessions WHERE org_id = ? AND user_id = ?`,
-		`DELETE FROM cursor_pending_logins WHERE org_id = ? AND user_id = ?`,
-		`DELETE FROM oauth_state_tickets WHERE org_id = ? AND user_id = ?`,
-		`DELETE FROM oauth_device_flows WHERE org_id = ? AND user_id = ?`,
-		`DELETE FROM feishu_bind_codes WHERE org_id = ? AND user_id = ?`,
-		`DELETE FROM feishu_qr_scans WHERE org_id = ? AND user_id = ?`,
-	} {
-		if _, err := tx.ExecContext(ctx, s.rebind(q), orgID, userID); err != nil {
-			return err
+	return s.gdb.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		modelsByOwner := []any{
+			&controldb.BotAppGrantRecord{},
+			&controldb.AppConnectionRecord{},
+			&controldb.UserLLMConfigRecord{},
+			&controldb.UserIdentityRecord{},
+			&controldb.AuthSessionRecord{},
+			&controldb.UserRecord{},
+			&controldb.CursorSessionRecord{},
+			&controldb.CursorPendingLoginRecord{},
+			&controldb.OAuthStateTicketRecord{},
+			&controldb.OAuthDeviceFlowRecord{},
+			&controldb.FeishuBindCodeRecord{},
+			&controldb.FeishuQRScanRecord{},
 		}
-	}
-	if _, err := tx.ExecContext(ctx, s.rebind(`DELETE FROM local_accounts WHERE org_id = ? AND username_lower = LOWER(?)`), orgID, userID); err != nil {
-		return err
-	}
-	return tx.Commit()
+		for _, m := range modelsByOwner {
+			if err := tx.Where("org_id = ? AND user_id = ?", orgID, userID).Delete(m).Error; err != nil {
+				return err
+			}
+		}
+		return tx.Where("org_id = ? AND username_lower = ?", orgID, strings.ToLower(userID)).
+			Delete(&controldb.LocalAccountRecord{}).Error
+	})
 }

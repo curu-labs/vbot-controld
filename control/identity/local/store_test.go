@@ -5,22 +5,22 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/curu-labs/vbot-controld/control/storage/sqlite"
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 func TestStore_LocalAccountAuthDisableAndPasswordChange(t *testing.T) {
-	db, err := sqlite.OpenDB(":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-
-	st, err := NewStore(db, false)
-	if err != nil {
-		t.Fatal(err)
-	}
 	ctx := context.Background()
+	gdb, rawDB, _, err := controldb.Open(ctx, controldb.Config{DSN: ":memory:"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawDB.Close()
+
+	st, err := NewStore(gdb)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	acc, err := st.CreateLocalAccount(ctx, "local", "alice", "secret123", false)
 	if err != nil || acc.Username != "alice" || acc.IsAdmin {

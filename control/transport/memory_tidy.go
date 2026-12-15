@@ -5,16 +5,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
+	"strings"
+	"sync"
+	"time"
+
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/storage/jobs"
 	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
-	"log"
-	"strings"
-	"sync"
-	"time"
 )
 
 const (
@@ -50,31 +51,32 @@ type tidyPayload struct {
 // SetAutoTidy enables or disables post-chat automatic memory consolidation and sets the debounce delay
 // (defaults to enabled with 45s delay in production; tests can set e.g. 20ms).
 func (cp *ControlPlane) SetAutoTidy(enabled bool, delay time.Duration) {
-	cp.tidyMu.Lock()
-	defer cp.tidyMu.Unlock()
-	cp.autoTidySet = true
-	cp.autoTidyOn = enabled
-	if delay > 0 {
-		cp.tidyDelay = delay
+	if delay <= 0 {
+		if prev := cp.autoTidy.Load(); prev != nil && prev.delay > 0 {
+			delay = prev.delay
+		}
 	}
+	cp.autoTidy.Store(&autoTidySetting{
+		enabled: enabled,
+		delay:   delay,
+	})
 }
 
 func (cp *ControlPlane) autoTidyConfig() (bool, time.Duration) {
-	cp.tidyMu.Lock()
-	defer cp.tidyMu.Unlock()
-	delay := cp.tidyDelay
+	cfg := cp.autoTidy.Load()
+	if cfg == nil {
+		return true, DefaultAutoTidyDelay
+	}
+	delay := cfg.delay
 	if delay <= 0 {
 		delay = DefaultAutoTidyDelay
 	}
-	if cp.autoTidySet {
-		return cp.autoTidyOn, delay
-	}
-	return true, delay
+	return cfg.enabled, delay
 }
 
 func (cp *ControlPlane) jobQueue() jobs.Queue {
-	db, _ := cp.Agent.Store().DB()
-	return jobs.Queue{DB: db}
+	gdb, _ := cp.gormDatabase()
+	return jobs.Queue{GDB: gdb}
 }
 
 func (cp *ControlPlane) schedulePrivateAutoTidy(ctx context.Context, sessionID string) {
@@ -202,7 +204,7 @@ func (cp *ControlPlane) TidySessionMemories(ctx context.Context, sessionID strin
 }
 
 func (cp *ControlPlane) tidySession(ctx context.Context, sessionID string) (int, error) {
-	st := cp.ensureBotStore()
+	st := cp.Bots
 	if st == nil {
 		return 0, nil
 	}

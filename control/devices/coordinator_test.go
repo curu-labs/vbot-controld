@@ -2,24 +2,25 @@ package devices
 
 import (
 	"context"
-	"database/sql"
 	"testing"
 	"time"
 
-	_ "modernc.org/sqlite"
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 )
 
 func TestTakeoverLeaseLifecycle(t *testing.T) {
-	db, err := sql.Open("sqlite", "file:"+t.Name()+"?mode=memory&cache=shared")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	c, err := NewCoordinator(db, false, time.Minute)
-	if err != nil {
-		t.Fatal(err)
-	}
 	ctx := context.Background()
+	gdb, rawDB, _, err := controldb.Open(ctx, controldb.Config{
+		DSN: "file:" + t.Name() + "?mode=memory&cache=shared",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawDB.Close()
+	c, err := NewCoordinator(gdb, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
 	t0 := time.Now()
 	if _, err := c.Acquire(ctx, "b1", "s1", "win_a", "https://sso", t0); err != nil {
 		t.Fatal(err)

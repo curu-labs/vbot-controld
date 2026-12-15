@@ -29,7 +29,7 @@ Please run the following checks locally before opening a Pull Request:
 ```bash
 gofmt -l .
 go vet ./...
-go test -count=1 -race ./...   # set VCODER_RUNNER_BIN to also run the real-runner e2e tests
+go test -count=1 -race ./...   # set VBOT_RUNNER_BIN to also run the real-runner e2e tests
 git diff --check
 ```
 

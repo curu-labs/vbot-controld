@@ -4,21 +4,21 @@ package models
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/curu-labs/vbot-controld/control/connectors/ssrf"
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/llm"
-	"github.com/curu-labs/vbot-controld/control/storage/migrations"
 	"github.com/curu-labs/vbot-controld/control/vault"
 	"github.com/curu-labs/vbot-controld/tenant"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type UserLLMConfig struct {
@@ -44,67 +44,35 @@ type SaveUserLLMInput struct {
 	Enabled       *bool   `json:"enabled,omitempty"`
 }
 
-// Store persists per-user encrypted BYOK LLM configurations and constructs SSRF-safe providers.
+// Store persists per-user encrypted BYOK LLM configurations via GORM and constructs SSRF-safe providers.
 type Store struct {
-	db           *sql.DB
-	postgres     bool
+	gdb          *gorm.DB
 	vault        *vault.Vault
 	allowPrivate bool
 	httpClient   *http.Client
 }
 
-func NewStore(db *sql.DB, postgres bool, v *vault.Vault, allowPrivate bool) (*Store, error) {
-	if db == nil {
-		return nil, errors.New("models store requires non-nil *sql.DB")
+func NewStore(gdb *gorm.DB, v *vault.Vault, allowPrivate bool) (*Store, error) {
+	if gdb == nil {
+		return nil, errors.New("models store requires non-nil *gorm.DB")
 	}
 	if v == nil {
 		v = vault.New("")
 	}
-	s := &Store{
-		db:           db,
-		postgres:     postgres,
+	return &Store{
+		gdb:          gdb,
 		vault:        v,
 		allowPrivate: allowPrivate,
 		httpClient:   ssrf.NewSafeHTTPClient(45*time.Second, allowPrivate),
-	}
-	if err := migrations.Apply(db, postgres); err != nil {
-		return nil, err
-	}
-	return s, nil
-}
-
-func (s *Store) rebind(query string) string {
-	if !s.postgres {
-		return query
-	}
-	var b strings.Builder
-	b.Grow(len(query) + 16)
-	idx := 1
-	for i := 0; i < len(query); i++ {
-		if query[i] == '?' {
-			b.WriteByte('$')
-			b.WriteString(strconv.Itoa(idx))
-			idx++
-		} else {
-			b.WriteByte(query[i])
-		}
-	}
-	return b.String()
+	}, nil
 }
 
 func (s *Store) GetUserLLMConfig(ctx context.Context, caller tenant.Principal) (UserLLMConfig, error) {
-	var cfg UserLLMConfig
-	var enInt int
-	err := s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT org_id, user_id, provider_kind, base_url, api_key_cipher, key_mask, default_model, enabled, updated_at_ms, context_window
-			FROM user_llm_configs WHERE org_id = ? AND user_id = ?`),
-		caller.OrgID, caller.UserID,
-	).Scan(
-		&cfg.OrgID, &cfg.UserID, &cfg.ProviderKind, &cfg.BaseURL,
-		&cfg.apiKeyCipher, &cfg.KeyMask, &cfg.DefaultModel, &enInt, &cfg.UpdatedAtMs, &cfg.ContextWindow,
-	)
-	if errors.Is(err, sql.ErrNoRows) {
+	var rec controldb.UserLLMConfigRecord
+	err := s.gdb.WithContext(ctx).
+		Where("org_id = ? AND user_id = ?", caller.OrgID, caller.UserID).
+		First(&rec).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return UserLLMConfig{
 			OrgID:        caller.OrgID,
 			UserID:       caller.UserID,
@@ -115,9 +83,19 @@ func (s *Store) GetUserLLMConfig(ctx context.Context, caller tenant.Principal) (
 	if err != nil {
 		return UserLLMConfig{}, err
 	}
-	cfg.HasAPIKey = cfg.apiKeyCipher != ""
-	cfg.Enabled = enInt != 0
-	return cfg, nil
+	return UserLLMConfig{
+		ContextWindow: rec.ContextWindow,
+		OrgID:         rec.OrgID,
+		UserID:        rec.UserID,
+		ProviderKind:  rec.ProviderKind,
+		BaseURL:       rec.BaseURL,
+		HasAPIKey:     rec.APIKeyCipher != "",
+		KeyMask:       rec.KeyMask,
+		DefaultModel:  rec.DefaultModel,
+		Enabled:       rec.Enabled != 0,
+		UpdatedAtMs:   rec.UpdatedAtMs,
+		apiKeyCipher:  rec.APIKeyCipher,
+	}, nil
 }
 
 func (s *Store) SaveUserLLMConfig(ctx context.Context, caller tenant.Principal, in SaveUserLLMInput) (UserLLMConfig, error) {
@@ -167,22 +145,34 @@ func (s *Store) SaveUserLLMConfig(ctx context.Context, caller tenant.Principal, 
 	if enabled {
 		enInt = 1
 	}
-	nowMs := time.Now().UnixMilli()
-	_, err = s.db.ExecContext(
-		ctx,
-		s.rebind(`INSERT INTO user_llm_configs (org_id, user_id, provider_kind, base_url, api_key_cipher, key_mask, default_model, enabled, updated_at_ms, context_window)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT (org_id, user_id) DO UPDATE SET
-				provider_kind = EXCLUDED.provider_kind,
-				base_url = EXCLUDED.base_url,
-				api_key_cipher = EXCLUDED.api_key_cipher,
-				key_mask = EXCLUDED.key_mask,
-				default_model = EXCLUDED.default_model,
-				context_window = EXCLUDED.context_window,
-				enabled = EXCLUDED.enabled,
-				updated_at_ms = EXCLUDED.updated_at_ms`),
-		caller.OrgID, caller.UserID, kind, baseURL, cipher, mask, strings.TrimSpace(in.DefaultModel), enInt, nowMs, cur.ContextWindow,
-	)
+	rec := controldb.UserLLMConfigRecord{
+		OrgID:         caller.OrgID,
+		UserID:        caller.UserID,
+		ProviderKind:  kind,
+		BaseURL:       baseURL,
+		APIKeyCipher:  cipher,
+		KeyMask:       mask,
+		DefaultModel:  strings.TrimSpace(in.DefaultModel),
+		Enabled:       enInt,
+		ContextWindow: cur.ContextWindow,
+		UpdatedAtMs:   time.Now().UnixMilli(),
+	}
+	err = s.gdb.WithContext(ctx).
+		Select("*").
+		Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "org_id"}, {Name: "user_id"}},
+			DoUpdates: clause.Assignments(map[string]any{
+				"provider_kind":  kind,
+				"base_url":       baseURL,
+				"api_key_cipher": cipher,
+				"key_mask":       mask,
+				"default_model":  strings.TrimSpace(in.DefaultModel),
+				"context_window": cur.ContextWindow,
+				"enabled":        enInt,
+				"updated_at_ms":  rec.UpdatedAtMs,
+			}),
+		}).
+		Create(&rec).Error
 	if err != nil {
 		return UserLLMConfig{}, err
 	}

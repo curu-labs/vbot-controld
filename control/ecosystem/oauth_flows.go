@@ -4,17 +4,20 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
+
+	controldb "github.com/curu-labs/vbot-controld/control/db"
+	"github.com/curu-labs/vbot-controld/tenant"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // --- OAuth Authorization Code Flow (`apps.oauth.start` + `/auth/mcp/oauth/callback`) ---
@@ -48,13 +51,21 @@ func (s *AppStore) BeginOAuthFlow(ctx context.Context, caller tenant.Principal, 
 	}
 	nowMs := time.Now().UnixMilli()
 	expiresAtMs := time.Now().Add(15 * time.Minute).UnixMilli()
-	_, _ = s.db.ExecContext(ctx, s.rebind(`DELETE FROM oauth_state_tickets WHERE expires_at_ms <= ?`), nowMs)
-	if _, err := s.db.ExecContext(
-		ctx,
-		s.rebind(`INSERT INTO oauth_state_tickets (state, org_id, user_id, app_slug, client_id, client_secret_cipher, redirect_uri, return_origin, expires_at_ms)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`),
-		state, caller.OrgID, caller.UserID, cat.Slug, clientID, secretCipher, redirectURI, returnOrigin, expiresAtMs,
-	); err != nil {
+	_ = s.gdb.WithContext(ctx).
+		Where("expires_at_ms <= ?", nowMs).
+		Delete(&controldb.OAuthStateTicketRecord{}).Error
+	rec := controldb.OAuthStateTicketRecord{
+		State:              state,
+		OrgID:              caller.OrgID,
+		UserID:             caller.UserID,
+		AppSlug:            cat.Slug,
+		ClientID:           clientID,
+		ClientSecretCipher: secretCipher,
+		RedirectURI:        redirectURI,
+		ReturnOrigin:       returnOrigin,
+		ExpiresAtMs:        expiresAtMs,
+	}
+	if err := s.gdb.WithContext(ctx).Create(&rec).Error; err != nil {
 		return "", err
 	}
 
@@ -81,32 +92,25 @@ func (s *AppStore) CompleteOAuthCallback(ctx context.Context, state, code string
 	if cleanState == "" {
 		return AppConnection{}, "", errors.New("OAuth state invalid or expired")
 	}
-	var (
-		caller       tenant.Principal
-		appSlug      string
-		clientID     string
-		secretCipher string
-		redirectURI  string
-		returnOrigin string
-		expiresAtMs  int64
-	)
-	err := s.db.QueryRowContext(
-		ctx,
-		s.rebind(`DELETE FROM oauth_state_tickets WHERE state = ?
-			RETURNING org_id, user_id, app_slug, client_id, client_secret_cipher, redirect_uri, return_origin, expires_at_ms`),
-		cleanState,
-	).Scan(&caller.OrgID, &caller.UserID, &appSlug, &clientID, &secretCipher, &redirectURI, &returnOrigin, &expiresAtMs)
-	if errors.Is(err, sql.ErrNoRows) || err != nil || time.Now().UnixMilli() > expiresAtMs {
+	var consumed []controldb.OAuthStateTicketRecord
+	res := s.gdb.WithContext(ctx).
+		Clauses(clause.Returning{}).
+		Where("state = ?", cleanState).
+		Delete(&consumed)
+	if res.Error != nil || len(consumed) == 0 || time.Now().UnixMilli() > consumed[0].ExpiresAtMs {
 		return AppConnection{}, "", errors.New("OAuth state invalid or expired")
 	}
+	tkt := consumed[0]
+	caller := tenant.Principal{OrgID: tkt.OrgID, UserID: tkt.UserID}
+	returnOrigin := tkt.ReturnOrigin
 	if strings.TrimSpace(code) == "" {
 		return AppConnection{}, returnOrigin, errors.New("missing authorization code")
 	}
-	clientSecret, err := s.vault.Decrypt(secretCipher)
+	clientSecret, err := s.vault.Decrypt(tkt.ClientSecretCipher)
 	if err != nil {
 		return AppConnection{}, returnOrigin, err
 	}
-	app, err := s.GetCatalogApp(ctx, appSlug)
+	app, err := s.GetCatalogApp(ctx, tkt.AppSlug)
 	if err != nil {
 		return AppConnection{}, returnOrigin, err
 	}
@@ -115,10 +119,10 @@ func (s *AppStore) CompleteOAuthCallback(ctx context.Context, state, code string
 	if app.OAuthTokenBody == "json" {
 		payload, _ := json.Marshal(map[string]string{
 			"grant_type":    "authorization_code",
-			"client_id":     clientID,
+			"client_id":     tkt.ClientID,
 			"client_secret": clientSecret,
 			"code":          code,
-			"redirect_uri":  redirectURI,
+			"redirect_uri":  tkt.RedirectURI,
 		})
 		req, err = http.NewRequestWithContext(ctx, http.MethodPost, app.OAuthTokenURL, bytes.NewReader(payload))
 		if err == nil {
@@ -127,10 +131,10 @@ func (s *AppStore) CompleteOAuthCallback(ctx context.Context, state, code string
 	} else {
 		form := url.Values{
 			"grant_type":    {"authorization_code"},
-			"client_id":     {clientID},
+			"client_id":     {tkt.ClientID},
 			"client_secret": {clientSecret},
 			"code":          {code},
-			"redirect_uri":  {redirectURI},
+			"redirect_uri":  {tkt.RedirectURI},
 		}
 		req, err = http.NewRequestWithContext(ctx, http.MethodPost, app.OAuthTokenURL, strings.NewReader(form.Encode()))
 		if err == nil {
@@ -250,22 +254,34 @@ func (s *AppStore) StartGitHubDeviceFlow(ctx context.Context, caller tenant.Prin
 		ExpiresAtMs:     exp.UnixMilli(),
 	}
 	nowMs := time.Now().UnixMilli()
-	if _, err := s.db.ExecContext(
-		ctx,
-		s.rebind(`INSERT INTO oauth_device_flows (
-			org_id, user_id, app_slug, run_id, state, user_code, verification_uri, expires_at_ms, connection_id, error_msg, updated_at_ms
-		) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, '', '', ?)
-		ON CONFLICT (org_id, user_id, app_slug) DO UPDATE SET
-			run_id = EXCLUDED.run_id,
-			state = 'pending',
-			user_code = EXCLUDED.user_code,
-			verification_uri = EXCLUDED.verification_uri,
-			expires_at_ms = EXCLUDED.expires_at_ms,
-			connection_id = '',
-			error_msg = '',
-			updated_at_ms = EXCLUDED.updated_at_ms`),
-		caller.OrgID, caller.UserID, "github", runID, status.UserCode, status.VerificationURI, status.ExpiresAtMs, nowMs,
-	); err != nil {
+	rec := controldb.OAuthDeviceFlowRecord{
+		OrgID:           caller.OrgID,
+		UserID:          caller.UserID,
+		AppSlug:         "github",
+		RunID:           runID,
+		State:           "pending",
+		UserCode:        status.UserCode,
+		VerificationURI: status.VerificationURI,
+		ExpiresAtMs:     status.ExpiresAtMs,
+		ConnectionID:    "",
+		ErrorMsg:        "",
+		UpdatedAtMs:     nowMs,
+	}
+	if err := s.gdb.WithContext(ctx).
+		Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "org_id"}, {Name: "user_id"}, {Name: "app_slug"}},
+			DoUpdates: clause.AssignmentColumns([]string{
+				"run_id",
+				"state",
+				"user_code",
+				"verification_uri",
+				"expires_at_ms",
+				"connection_id",
+				"error_msg",
+				"updated_at_ms",
+			}),
+		}).
+		Create(&rec).Error; err != nil {
 		return DeviceFlowStatus{}, err
 	}
 
@@ -286,24 +302,25 @@ func (s *AppStore) StartGitHubDeviceFlow(ctx context.Context, caller tenant.Prin
 }
 
 func (s *AppStore) deviceFlowPendingForRun(ctx context.Context, caller tenant.Principal, slug, runID string) bool {
-	var curRun, curState string
-	err := s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT run_id, state FROM oauth_device_flows WHERE org_id = ? AND user_id = ? AND app_slug = ?`),
-		caller.OrgID, caller.UserID, strings.ToLower(strings.TrimSpace(slug)),
-	).Scan(&curRun, &curState)
-	return err == nil && curRun == runID && curState == "pending"
+	var rec controldb.OAuthDeviceFlowRecord
+	err := s.gdb.WithContext(ctx).
+		Select("run_id, state").
+		Where("org_id = ? AND user_id = ? AND app_slug = ?", caller.OrgID, caller.UserID, strings.ToLower(strings.TrimSpace(slug))).
+		First(&rec).Error
+	return err == nil && rec.RunID == runID && rec.State == "pending"
 }
 
 func (s *AppStore) updateDeviceFlowStatus(ctx context.Context, caller tenant.Principal, slug, runID, state, connID, errMsg string) {
-	_, _ = s.db.ExecContext(
-		ctx,
-		s.rebind(`UPDATE oauth_device_flows
-			SET state = ?, connection_id = ?, error_msg = ?, updated_at_ms = ?
-			WHERE org_id = ? AND user_id = ? AND app_slug = ? AND run_id = ? AND state = 'pending'`),
-		state, connID, errMsg, time.Now().UnixMilli(),
-		caller.OrgID, caller.UserID, strings.ToLower(strings.TrimSpace(slug)), runID,
-	)
+	_ = s.gdb.WithContext(ctx).
+		Model(&controldb.OAuthDeviceFlowRecord{}).
+		Where("org_id = ? AND user_id = ? AND app_slug = ? AND run_id = ? AND state = 'pending'",
+			caller.OrgID, caller.UserID, strings.ToLower(strings.TrimSpace(slug)), runID).
+		Updates(map[string]any{
+			"state":         state,
+			"connection_id": connID,
+			"error_msg":     errMsg,
+			"updated_at_ms": time.Now().UnixMilli(),
+		}).Error
 }
 
 func (s *AppStore) pollGitHubDeviceToken(ctx context.Context, caller tenant.Principal, ghBase, clientID, deviceCode string, interval time.Duration, runID string, cancel context.CancelFunc) {
@@ -394,16 +411,21 @@ func (s *AppStore) GetDeviceFlowStatus(caller tenant.Principal, slug string) Dev
 	if slug == "" {
 		slug = "github"
 	}
-	var st DeviceFlowStatus
-	st.AppSlug = slug
-	err := s.db.QueryRowContext(
-		context.Background(),
-		s.rebind(`SELECT state, user_code, verification_uri, expires_at_ms, connection_id, error_msg
-			FROM oauth_device_flows WHERE org_id = ? AND user_id = ? AND app_slug = ?`),
-		caller.OrgID, caller.UserID, slug,
-	).Scan(&st.State, &st.UserCode, &st.VerificationURI, &st.ExpiresAtMs, &st.ConnectionID, &st.Error)
-	if errors.Is(err, sql.ErrNoRows) || err != nil {
+	var rec controldb.OAuthDeviceFlowRecord
+	err := s.gdb.WithContext(context.Background()).
+		Where("org_id = ? AND user_id = ? AND app_slug = ?", caller.OrgID, caller.UserID, slug).
+		First(&rec).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) || err != nil {
 		return DeviceFlowStatus{State: "none", AppSlug: slug}
+	}
+	st := DeviceFlowStatus{
+		State:           rec.State,
+		AppSlug:         slug,
+		UserCode:        rec.UserCode,
+		VerificationURI: rec.VerificationURI,
+		ExpiresAtMs:     rec.ExpiresAtMs,
+		ConnectionID:    rec.ConnectionID,
+		Error:           rec.ErrorMsg,
 	}
 	if st.State == "pending" && st.ExpiresAtMs > 0 && time.Now().UnixMilli() > st.ExpiresAtMs {
 		st.State = "error"
@@ -417,11 +439,9 @@ func (s *AppStore) CancelDeviceFlow(caller tenant.Principal, slug string) {
 	if slug == "" {
 		slug = "github"
 	}
-	_, _ = s.db.ExecContext(
-		context.Background(),
-		s.rebind(`DELETE FROM oauth_device_flows WHERE org_id = ? AND user_id = ? AND app_slug = ?`),
-		caller.OrgID, caller.UserID, slug,
-	)
+	_ = s.gdb.WithContext(context.Background()).
+		Where("org_id = ? AND user_id = ? AND app_slug = ?", caller.OrgID, caller.UserID, slug).
+		Delete(&controldb.OAuthDeviceFlowRecord{}).Error
 	key := deviceUserKey(caller, slug)
 	s.oauth.mu.Lock()
 	entry, ok := s.oauth.deviceCancels[key]

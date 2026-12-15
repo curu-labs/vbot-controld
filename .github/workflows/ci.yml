@@ -37,9 +37,7 @@ jobs:
         run: go vet ./...
 
       - name: Build binaries
-        run: |
-          go build ./cmd/controld ./cmd/provisionerd ./cmd/sandboxd
-          go build -tags devsso ./cmd/controld
+        run: go build ./cmd/controld ./cmd/provisionerd ./cmd/sandboxd
 
       - name: Run Go race test suite
         env:

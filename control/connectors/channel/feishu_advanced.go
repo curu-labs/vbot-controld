@@ -9,7 +9,6 @@ package channel
 import (
 	"context"
 	"crypto/rand"
-	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -21,7 +20,10 @@ import (
 	"sync"
 	"time"
 
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/tenant"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const (
@@ -72,23 +74,26 @@ func (b *FeishuBridge) SetAway(ctx context.Context, caller tenant.Principal, awa
 		awayInt = 1
 	}
 	nowMs := time.Now().UnixMilli()
-	res, err := b.db.ExecContext(
-		ctx,
-		b.rebind(`UPDATE feishu_configs SET away_mode = ?, updated_at_ms = ? WHERE org_id = ? AND user_id = ?`),
-		awayInt, nowMs, caller.OrgID, caller.UserID,
-	)
-	if err != nil {
-		return err
+	rec := controldb.FeishuConfigRecord{
+		OrgID:        caller.OrgID,
+		UserID:       caller.UserID,
+		AppID:        "",
+		APIBaseURL:   defaultFeishuAPIBase,
+		AwayMode:     awayInt,
+		PushEnabled:  1,
+		PushDelaySec: DefaultFeishuPushDelaySec,
+		UpdatedAtMs:  nowMs,
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		// Create stub row if user toggles away before configuring AppID
-		_, err = b.db.ExecContext(
-			ctx,
-			b.rebind(`INSERT INTO feishu_configs (org_id, user_id, app_id, away_mode, updated_at_ms) VALUES (?, ?, '', ?, ?)`),
-			caller.OrgID, caller.UserID, awayInt, nowMs,
-		)
-	}
-	return err
+	return b.gdb.WithContext(ctx).
+		Select("*").
+		Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "org_id"}, {Name: "user_id"}},
+			DoUpdates: clause.Assignments(map[string]any{
+				"away_mode":     awayInt,
+				"updated_at_ms": nowMs,
+			}),
+		}).
+		Create(&rec).Error
 }
 
 // ClearAwayIfActive turns off `away_mode` when the user sends a message from Desktop (`bot-lite` `postMessage` parity).
@@ -125,59 +130,44 @@ func (b *FeishuBridge) SavePushPolicy(ctx context.Context, caller tenant.Princip
 		enabledInt = 1
 	}
 	nowMs := time.Now().UnixMilli()
-	res, err := b.db.ExecContext(
-		ctx,
-		b.rebind(`UPDATE feishu_configs SET push_enabled = ?, push_delay_sec = ?, updated_at_ms = ? WHERE org_id = ? AND user_id = ?`),
-		enabledInt, nextDelay, nowMs, caller.OrgID, caller.UserID,
-	)
-	if err != nil {
-		return FeishuConfig{}, err
+	rec := controldb.FeishuConfigRecord{
+		OrgID:        caller.OrgID,
+		UserID:       caller.UserID,
+		AppID:        "",
+		APIBaseURL:   defaultFeishuAPIBase,
+		PushEnabled:  enabledInt,
+		PushDelaySec: nextDelay,
+		UpdatedAtMs:  nowMs,
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		_, err = b.db.ExecContext(
-			ctx,
-			b.rebind(`INSERT INTO feishu_configs (org_id, user_id, app_id, push_enabled, push_delay_sec, updated_at_ms) VALUES (?, ?, '', ?, ?, ?)`),
-			caller.OrgID, caller.UserID, enabledInt, nextDelay, nowMs,
-		)
-		if err != nil {
-			return FeishuConfig{}, err
-		}
+	if err := b.gdb.WithContext(ctx).
+		Select("*").
+		Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "org_id"}, {Name: "user_id"}},
+			DoUpdates: clause.Assignments(map[string]any{
+				"push_enabled":   enabledInt,
+				"push_delay_sec": nextDelay,
+				"updated_at_ms":  nowMs,
+			}),
+		}).
+		Create(&rec).Error; err != nil {
+		return FeishuConfig{}, err
 	}
 	return b.GetConfig(ctx, caller)
 }
 
 // ListPushEnabledConfigs returns all bound, secret-configured Feishu accounts with push enabled.
 func (b *FeishuBridge) ListPushEnabledConfigs(ctx context.Context) ([]FeishuConfig, error) {
-	rows, err := b.db.QueryContext(
-		ctx,
-		`SELECT org_id, user_id, app_id, app_secret_cipher, secret_mask, verification_token, api_base_url, bound_open_id, away_mode, push_enabled, push_delay_sec, updated_at_ms
-		 FROM feishu_configs
-		 WHERE push_enabled = 1 AND bound_open_id <> '' AND app_secret_cipher <> ''`,
-	)
-	if err != nil {
+	var rows []controldb.FeishuConfigRecord
+	if err := b.gdb.WithContext(ctx).
+		Where("push_enabled = 1 AND bound_open_id <> '' AND app_secret_cipher <> ''").
+		Find(&rows).Error; err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []FeishuConfig
-	for rows.Next() {
-		var cfg FeishuConfig
-		var awayInt, pushEnabledInt int
-		if err := rows.Scan(
-			&cfg.OrgID, &cfg.UserID, &cfg.AppID, &cfg.appSecretCipher, &cfg.SecretMask,
-			&cfg.VerificationToken, &cfg.APIBaseURL, &cfg.BoundOpenID,
-			&awayInt, &pushEnabledInt, &cfg.PushDelaySec, &cfg.UpdatedAtMs,
-		); err != nil {
-			return nil, err
-		}
-		cfg.HasSecret = cfg.appSecretCipher != ""
-		cfg.Away = awayInt != 0
-		cfg.PushEnabled = pushEnabledInt != 0
-		if cfg.PushDelaySec < 0 {
-			cfg.PushDelaySec = 0
-		}
-		out = append(out, cfg)
+	out := make([]FeishuConfig, len(rows))
+	for i := range rows {
+		out[i] = fromDBFeishuConfig(rows[i])
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // ClaimActionPush atomically reserves an action ID so only one pod or tick ever pushes it to Feishu.
@@ -185,18 +175,22 @@ func (b *FeishuBridge) ClaimActionPush(ctx context.Context, caller tenant.Princi
 	if b == nil || strings.TrimSpace(actionID) == "" {
 		return false
 	}
-	res, err := b.db.ExecContext(
-		ctx,
-		b.rebind(`INSERT INTO feishu_approval_cards (approval_id, session_id, org_id, user_id, message_id, status, updated_at_ms)
-			VALUES (?, ?, ?, ?, '', 'claiming', ?)
-			ON CONFLICT (approval_id) DO NOTHING`),
-		strings.TrimSpace(actionID), sessionID, caller.OrgID, caller.UserID, time.Now().UnixMilli(),
-	)
-	if err != nil {
-		return false
+	rec := controldb.FeishuApprovalCardRecord{
+		ApprovalID:  strings.TrimSpace(actionID),
+		SessionID:   sessionID,
+		OrgID:       caller.OrgID,
+		UserID:      caller.UserID,
+		MessageID:   "",
+		Status:      "claiming",
+		UpdatedAtMs: time.Now().UnixMilli(),
 	}
-	n, _ := res.RowsAffected()
-	return n > 0
+	res := b.gdb.WithContext(ctx).
+		Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "approval_id"}},
+			DoNothing: true,
+		}).
+		Create(&rec)
+	return res.Error == nil && res.RowsAffected > 0
 }
 
 // MarkActionNotified updates a claimed Feishu notification record (e.g. for takeover text notices).
@@ -204,11 +198,13 @@ func (b *FeishuBridge) MarkActionNotified(ctx context.Context, actionID, status 
 	if b == nil || strings.TrimSpace(actionID) == "" {
 		return
 	}
-	_, _ = b.db.ExecContext(
-		ctx,
-		b.rebind(`UPDATE feishu_approval_cards SET status = ?, updated_at_ms = ? WHERE approval_id = ?`),
-		status, time.Now().UnixMilli(), strings.TrimSpace(actionID),
-	)
+	_ = b.gdb.WithContext(ctx).
+		Model(&controldb.FeishuApprovalCardRecord{}).
+		Where("approval_id = ?", strings.TrimSpace(actionID)).
+		Updates(map[string]any{
+			"status":        status,
+			"updated_at_ms": time.Now().UnixMilli(),
+		}).Error
 }
 
 // ReleaseActionPush releases an unfinished claim if the outbound Feishu call failed so a future tick can retry.
@@ -216,11 +212,9 @@ func (b *FeishuBridge) ReleaseActionPush(ctx context.Context, actionID string) {
 	if b == nil || strings.TrimSpace(actionID) == "" {
 		return
 	}
-	_, _ = b.db.ExecContext(
-		ctx,
-		b.rebind(`DELETE FROM feishu_approval_cards WHERE approval_id = ? AND status = 'claiming'`),
-		strings.TrimSpace(actionID),
-	)
+	_ = b.gdb.WithContext(ctx).
+		Where("approval_id = ? AND status = 'claiming'", strings.TrimSpace(actionID)).
+		Delete(&controldb.FeishuApprovalCardRecord{}).Error
 }
 
 func (b *FeishuBridge) StartQRScan(ctx context.Context, caller tenant.Principal) (FeishuQRScanStatus, error) {
@@ -296,22 +290,33 @@ func (b *FeishuBridge) StartQRScan(ctx context.Context, caller tenant.Principal)
 	_, _ = rand.Read(runBytes[:])
 	runID := hex.EncodeToString(runBytes[:])
 	nowMs := time.Now().UnixMilli()
-	if _, err := b.db.ExecContext(
-		ctx,
-		b.rebind(`INSERT INTO feishu_qr_scans (
-			org_id, user_id, run_id, status, qr_url, expires_at_ms, app_id, bound_open_id, error_msg, updated_at_ms
-		) VALUES (?, ?, ?, 'pending', ?, ?, '', '', '', ?)
-		ON CONFLICT (org_id, user_id) DO UPDATE SET
-			run_id = EXCLUDED.run_id,
-			status = 'pending',
-			qr_url = EXCLUDED.qr_url,
-			expires_at_ms = EXCLUDED.expires_at_ms,
-			app_id = '',
-			bound_open_id = '',
-			error_msg = '',
-			updated_at_ms = EXCLUDED.updated_at_ms`),
-		caller.OrgID, caller.UserID, runID, qr, exp.UnixMilli(), nowMs,
-	); err != nil {
+	scanRec := controldb.FeishuQRScanRecord{
+		OrgID:       caller.OrgID,
+		UserID:      caller.UserID,
+		RunID:       runID,
+		Status:      "pending",
+		QRURL:       qr,
+		ExpiresAtMs: exp.UnixMilli(),
+		AppID:       "",
+		BoundOpenID: "",
+		ErrorMsg:    "",
+		UpdatedAtMs: nowMs,
+	}
+	if err := b.gdb.WithContext(ctx).
+		Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "org_id"}, {Name: "user_id"}},
+			DoUpdates: clause.AssignmentColumns([]string{
+				"run_id",
+				"status",
+				"qr_url",
+				"expires_at_ms",
+				"app_id",
+				"bound_open_id",
+				"error_msg",
+				"updated_at_ms",
+			}),
+		}).
+		Create(&scanRec).Error; err != nil {
 		return FeishuQRScanStatus{}, err
 	}
 
@@ -336,24 +341,25 @@ func (b *FeishuBridge) StartQRScan(ctx context.Context, caller tenant.Principal)
 }
 
 func (b *FeishuBridge) qrScanPendingForRun(ctx context.Context, caller tenant.Principal, runID string) bool {
-	var curRun, curStatus string
-	err := b.db.QueryRowContext(
-		ctx,
-		b.rebind(`SELECT run_id, status FROM feishu_qr_scans WHERE org_id = ? AND user_id = ?`),
-		caller.OrgID, caller.UserID,
-	).Scan(&curRun, &curStatus)
-	return err == nil && curRun == runID && curStatus == "pending"
+	var rec controldb.FeishuQRScanRecord
+	err := b.gdb.WithContext(ctx).
+		Select("run_id, status").
+		Where("org_id = ? AND user_id = ?", caller.OrgID, caller.UserID).
+		First(&rec).Error
+	return err == nil && rec.RunID == runID && rec.Status == "pending"
 }
 
 func (b *FeishuBridge) updateQRScanStatus(ctx context.Context, caller tenant.Principal, runID, status, appID, openID, errMsg string) {
-	_, _ = b.db.ExecContext(
-		ctx,
-		b.rebind(`UPDATE feishu_qr_scans
-			SET status = ?, app_id = ?, bound_open_id = ?, error_msg = ?, updated_at_ms = ?
-			WHERE org_id = ? AND user_id = ? AND run_id = ? AND status = 'pending'`),
-		status, appID, openID, errMsg, time.Now().UnixMilli(),
-		caller.OrgID, caller.UserID, runID,
-	)
+	_ = b.gdb.WithContext(ctx).
+		Model(&controldb.FeishuQRScanRecord{}).
+		Where("org_id = ? AND user_id = ? AND run_id = ? AND status = 'pending'", caller.OrgID, caller.UserID, runID).
+		Updates(map[string]any{
+			"status":        status,
+			"app_id":        appID,
+			"bound_open_id": openID,
+			"error_msg":     errMsg,
+			"updated_at_ms": time.Now().UnixMilli(),
+		}).Error
 }
 
 func (b *FeishuBridge) pollQRScan(ctx context.Context, caller tenant.Principal, regURL, deviceCode string, interval time.Duration, runID string, cancel context.CancelFunc) {
@@ -448,11 +454,13 @@ func (b *FeishuBridge) pollQRScan(ctx context.Context, caller tenant.Principal, 
 					APIBaseURL: apiBase,
 				})
 				if serr == nil && openID != "" {
-					_, _ = b.db.ExecContext(
-						bg,
-						b.rebind(`UPDATE feishu_configs SET bound_open_id = ?, updated_at_ms = ? WHERE org_id = ? AND user_id = ?`),
-						openID, time.Now().UnixMilli(), caller.OrgID, caller.UserID,
-					)
+					_ = b.gdb.WithContext(bg).
+						Model(&controldb.FeishuConfigRecord{}).
+						Where("org_id = ? AND user_id = ?", caller.OrgID, caller.UserID).
+						Updates(map[string]any{
+							"bound_open_id": openID,
+							"updated_at_ms": time.Now().UnixMilli(),
+						}).Error
 				}
 				if serr != nil {
 					b.updateQRScanStatus(bg, caller, runID, "error", "", "", serr.Error())
@@ -490,25 +498,26 @@ func (b *FeishuBridge) pollQRScan(ctx context.Context, caller tenant.Principal, 
 }
 
 func (b *FeishuBridge) GetQRScanStatus(caller tenant.Principal) FeishuQRScanStatus {
-	var (
-		st        FeishuQRScanStatus
-		expiresMs int64
-	)
-	err := b.db.QueryRowContext(
-		context.Background(),
-		b.rebind(`SELECT status, qr_url, expires_at_ms, app_id, bound_open_id, error_msg
-			FROM feishu_qr_scans WHERE org_id = ? AND user_id = ?`),
-		caller.OrgID, caller.UserID,
-	).Scan(&st.Status, &st.QRURL, &expiresMs, &st.AppID, &st.BoundOpenID, &st.Error)
-	if errors.Is(err, sql.ErrNoRows) || err != nil {
+	var rec controldb.FeishuQRScanRecord
+	err := b.gdb.WithContext(context.Background()).
+		Where("org_id = ? AND user_id = ?", caller.OrgID, caller.UserID).
+		First(&rec).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) || err != nil {
 		return FeishuQRScanStatus{Status: "none"}
 	}
-	rem := int(time.Until(time.UnixMilli(expiresMs)).Seconds())
+	rem := int(time.Until(time.UnixMilli(rec.ExpiresAtMs)).Seconds())
 	if rem < 0 {
 		rem = 0
 	}
-	st.ExpiresIn = rem
-	if st.Status == "pending" && expiresMs > 0 && time.Now().UnixMilli() > expiresMs {
+	st := FeishuQRScanStatus{
+		Status:      rec.Status,
+		QRURL:       rec.QRURL,
+		ExpiresIn:   rem,
+		AppID:       rec.AppID,
+		BoundOpenID: rec.BoundOpenID,
+		Error:       rec.ErrorMsg,
+	}
+	if st.Status == "pending" && rec.ExpiresAtMs > 0 && time.Now().UnixMilli() > rec.ExpiresAtMs {
 		st.Status = "expired"
 		st.Error = "二维码已过期，请重新生成"
 	}

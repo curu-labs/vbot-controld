@@ -7,12 +7,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/curu-labs/vbot-controld/control/llm"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"io"
 	"net/http"
 	"strings"
 	"time"
+
+	controldb "github.com/curu-labs/vbot-controld/control/db"
+	"github.com/curu-labs/vbot-controld/control/llm"
+	"github.com/curu-labs/vbot-controld/tenant"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 func EffectiveMcpToolMode(explicit string, readOnlyHint bool) string {
@@ -46,7 +50,10 @@ func (s *AppStore) DiscoverTools(ctx context.Context, caller tenant.Principal, c
 	tools, err := s.fetchAllTools(ctx, sess, headers, conn.Slug)
 	if err != nil {
 		if errors.Is(err, errMcpUnauthorized) {
-			_, _ = s.db.ExecContext(ctx, s.rebind(`UPDATE app_connections SET status='expired' WHERE connection_id=?`), connID)
+			_ = s.gdb.WithContext(ctx).
+				Model(&controldb.AppConnectionRecord{}).
+				Where("connection_id = ?", connID).
+				Update("status", "expired").Error
 		}
 		return nil, err
 	}
@@ -152,7 +159,10 @@ func (s *AppStore) CallGrantedMcpTool(ctx context.Context, caller tenant.Princip
 	})
 	if err != nil {
 		if errors.Is(err, errMcpUnauthorized) {
-			_, _ = s.db.ExecContext(ctx, s.rebind(`UPDATE app_connections SET status='expired' WHERE connection_id=?`), conn.ConnectionID)
+			_ = s.gdb.WithContext(ctx).
+				Model(&controldb.AppConnectionRecord{}).
+				Where("connection_id = ?", conn.ConnectionID).
+				Update("status", "expired").Error
 			return fmt.Sprintf("MCP connection %q credential is unauthorized or expired; please update it in Connections settings.", conn.Name), true, nil
 		}
 		return "", true, err
@@ -202,24 +212,23 @@ func (s *AppStore) loadMcpSession(ctx context.Context, connID, endpointURL strin
 	if strings.TrimSpace(connID) == "" {
 		return "", false, nil, 0, false
 	}
-	var dbURL, dbSID, toolsRaw string
-	err := s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT endpoint_url, session_id, tools_json, cached_at_ms FROM mcp_sessions WHERE connection_id = ?`),
-		connID,
-	).Scan(&dbURL, &dbSID, &toolsRaw, &cachedAtMs)
-	if err != nil || dbURL != endpointURL {
+	var rec controldb.MCPSessionRecord
+	err := s.gdb.WithContext(ctx).
+		Where("connection_id = ?", connID).
+		First(&rec).Error
+	if err != nil || rec.EndpointURL != endpointURL {
 		return "", false, nil, 0, false
 	}
-	if toolsRaw != "" {
+	cachedAtMs = rec.CachedAtMs
+	if rec.ToolsJSON != "" {
 		var parsed []RemoteMcpTool
-		if json.Unmarshal([]byte(toolsRaw), &parsed) == nil {
+		if json.Unmarshal([]byte(rec.ToolsJSON), &parsed) == nil {
 			tools = parsed
 		} else {
 			cachedAtMs = 0
 		}
 	}
-	return dbSID, true, tools, cachedAtMs, true
+	return rec.SessionID, true, tools, cachedAtMs, true
 }
 
 func (s *AppStore) saveMcpSession(ctx context.Context, connID, endpointURL, sessionID string) {
@@ -227,18 +236,26 @@ func (s *AppStore) saveMcpSession(ctx context.Context, connID, endpointURL, sess
 		return
 	}
 	nowMs := time.Now().UnixMilli()
-	_, _ = s.db.ExecContext(
-		ctx,
-		s.rebind(`INSERT INTO mcp_sessions (connection_id, endpoint_url, session_id, tools_json, cached_at_ms, updated_at_ms)
-			VALUES (?, ?, ?, '', 0, ?)
-			ON CONFLICT (connection_id) DO UPDATE SET
-				endpoint_url = EXCLUDED.endpoint_url,
-				session_id = EXCLUDED.session_id,
-				tools_json = CASE WHEN mcp_sessions.endpoint_url = EXCLUDED.endpoint_url THEN mcp_sessions.tools_json ELSE '' END,
-				cached_at_ms = CASE WHEN mcp_sessions.endpoint_url = EXCLUDED.endpoint_url THEN mcp_sessions.cached_at_ms ELSE 0 END,
-				updated_at_ms = EXCLUDED.updated_at_ms`),
-		connID, endpointURL, sessionID, nowMs,
-	)
+	rec := controldb.MCPSessionRecord{
+		ConnectionID: connID,
+		EndpointURL:  endpointURL,
+		SessionID:    sessionID,
+		ToolsJSON:    "",
+		CachedAtMs:   0,
+		UpdatedAtMs:  nowMs,
+	}
+	_ = s.gdb.WithContext(ctx).
+		Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "connection_id"}},
+			DoUpdates: clause.Assignments(map[string]any{
+				"endpoint_url":  gorm.Expr("excluded.endpoint_url"),
+				"session_id":    gorm.Expr("excluded.session_id"),
+				"tools_json":    gorm.Expr("CASE WHEN mcp_sessions.endpoint_url = excluded.endpoint_url THEN mcp_sessions.tools_json ELSE '' END"),
+				"cached_at_ms":  gorm.Expr("CASE WHEN mcp_sessions.endpoint_url = excluded.endpoint_url THEN mcp_sessions.cached_at_ms ELSE 0 END"),
+				"updated_at_ms": gorm.Expr("excluded.updated_at_ms"),
+			}),
+		}).
+		Create(&rec).Error
 }
 
 func (s *AppStore) saveMcpToolsCache(ctx context.Context, connID, endpointURL, sessionID string, tools []RemoteMcpTool) {
@@ -253,25 +270,35 @@ func (s *AppStore) saveMcpToolsCache(ctx context.Context, connID, endpointURL, s
 		return
 	}
 	nowMs := time.Now().UnixMilli()
-	_, _ = s.db.ExecContext(
-		ctx,
-		s.rebind(`INSERT INTO mcp_sessions (connection_id, endpoint_url, session_id, tools_json, cached_at_ms, updated_at_ms)
-			VALUES (?, ?, ?, ?, ?, ?)
-			ON CONFLICT (connection_id) DO UPDATE SET
-				endpoint_url = EXCLUDED.endpoint_url,
-				session_id = CASE WHEN EXCLUDED.session_id <> '' THEN EXCLUDED.session_id ELSE mcp_sessions.session_id END,
-				tools_json = EXCLUDED.tools_json,
-				cached_at_ms = EXCLUDED.cached_at_ms,
-				updated_at_ms = EXCLUDED.updated_at_ms`),
-		connID, endpointURL, sessionID, string(raw), nowMs, nowMs,
-	)
+	rec := controldb.MCPSessionRecord{
+		ConnectionID: connID,
+		EndpointURL:  endpointURL,
+		SessionID:    sessionID,
+		ToolsJSON:    string(raw),
+		CachedAtMs:   nowMs,
+		UpdatedAtMs:  nowMs,
+	}
+	_ = s.gdb.WithContext(ctx).
+		Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "connection_id"}},
+			DoUpdates: clause.Assignments(map[string]any{
+				"endpoint_url":  gorm.Expr("excluded.endpoint_url"),
+				"session_id":    gorm.Expr("CASE WHEN excluded.session_id <> '' THEN excluded.session_id ELSE mcp_sessions.session_id END"),
+				"tools_json":    gorm.Expr("excluded.tools_json"),
+				"cached_at_ms":  gorm.Expr("excluded.cached_at_ms"),
+				"updated_at_ms": gorm.Expr("excluded.updated_at_ms"),
+			}),
+		}).
+		Create(&rec).Error
 }
 
 func (s *AppStore) invalidateSession(connID string) {
 	if strings.TrimSpace(connID) == "" {
 		return
 	}
-	_, _ = s.db.ExecContext(context.Background(), s.rebind(`DELETE FROM mcp_sessions WHERE connection_id = ?`), connID)
+	_ = s.gdb.WithContext(context.Background()).
+		Where("connection_id = ?", connID).
+		Delete(&controldb.MCPSessionRecord{}).Error
 }
 
 func buildConnectionHeaders(conn AppConnection, secret string) map[string]string {

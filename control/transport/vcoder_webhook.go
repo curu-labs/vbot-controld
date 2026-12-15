@@ -12,7 +12,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/control/transport/response"
 	"github.com/curu-labs/vbot-controld/control/vcoder"
+	"github.com/gin-gonic/gin"
 )
 
 // ConfigureVCoderWebhook is called before serving. Both empty means poll only.
@@ -28,25 +30,26 @@ func (cp *ControlPlane) ConfigureVCoderWebhook(endpoint, secret string) error {
 	return nil
 }
 
-func (cp *ControlPlane) serveVCoderWebhook(w http.ResponseWriter, r *http.Request) {
+func (cp *ControlPlane) serveVCoderWebhook(c *gin.Context) {
+	r := c.Request
 	if cp.vcoderWebhookSecret == "" || cp.Agent == nil {
-		http.NotFound(w, r)
+		response.AbortPlainError(c, http.StatusNotFound, "404 page not found")
 		return
 	}
-	if r.Method != "POST" {
-		w.WriteHeader(405)
+	if r.Method != http.MethodPost {
+		c.Status(http.StatusMethodNotAllowed)
 		return
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	body, err := io.ReadAll(http.MaxBytesReader(c.Writer, r.Body, 1<<20))
 	if err != nil {
-		w.WriteHeader(413)
+		c.Status(http.StatusRequestEntityTooLarge)
 		return
 	}
 	mac := hmac.New(sha256.New, []byte(cp.vcoderWebhookSecret))
 	mac.Write(body)
 	signature := "sha256=" + hex.EncodeToString(mac.Sum(nil))
-	if !hmac.Equal([]byte(signature), []byte(r.Header.Get("X-VCoder-Signature"))) {
-		w.WriteHeader(401)
+	if !hmac.Equal([]byte(signature), []byte(c.GetHeader("X-VCoder-Signature"))) {
+		c.Status(http.StatusUnauthorized)
 		return
 	}
 	var e struct {
@@ -54,18 +57,18 @@ func (cp *ControlPlane) serveVCoderWebhook(w http.ResponseWriter, r *http.Reques
 		Timestamp int64            `json:"timestamp_ms"`
 		Task      vcoder.CloudTask `json:"task"`
 	}
-	if json.Unmarshal(body, &e) != nil || (e.Event != "task.updated" && e.Event != "task.gate") || e.Event != r.Header.Get("X-VCoder-Event") || e.Task.TaskID == "" || e.Task.OrgID == "" || e.Task.UserID == "" {
-		w.WriteHeader(400)
+	if json.Unmarshal(body, &e) != nil || (e.Event != "task.updated" && e.Event != "task.gate") || e.Event != c.GetHeader("X-VCoder-Event") || e.Task.TaskID == "" || e.Task.OrgID == "" || e.Task.UserID == "" {
+		c.Status(http.StatusBadRequest)
 		return
 	}
 	now := time.Now()
 	if e.Timestamp < now.Add(-5*time.Minute).UnixMilli() || e.Timestamp > now.Add(5*time.Minute).UnixMilli() {
-		w.WriteHeader(401)
+		c.Status(http.StatusUnauthorized)
 		return
 	}
 	if err := cp.Agent.RefreshRemoteTask(r.Context(), taskKindVCoder, e.Task.TaskID, e.Task.OrgID, e.Task.UserID); err != nil {
-		w.WriteHeader(503)
+		c.Status(http.StatusServiceUnavailable)
 		return
 	}
-	w.WriteHeader(204)
+	c.Status(http.StatusNoContent)
 }

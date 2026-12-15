@@ -2,19 +2,22 @@ package ecosystem
 
 import (
 	"context"
-	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/curu-labs/vbot-controld/control/connectors/ssrf"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"log"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/curu-labs/vbot-controld/control/connectors/ssrf"
+	controldb "github.com/curu-labs/vbot-controld/control/db"
+	"github.com/curu-labs/vbot-controld/tenant"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type CatalogApp struct {
@@ -149,6 +152,36 @@ func sanitizeCatalogIconDataURI(v string) (string, error) {
 	return v, nil
 }
 
+func fromDBAppCatalog(r controldb.AppCatalogRecord) CatalogApp {
+	a := CatalogApp{
+		AppID:                   r.AppID,
+		Slug:                    r.Slug,
+		Title:                   r.Title,
+		Icon:                    r.Icon,
+		Description:             r.Description,
+		Kind:                    r.Kind,
+		AuthType:                r.AuthType,
+		EndpointURL:             r.EndpointURL,
+		TokenHeader:             r.TokenHeader,
+		TokenPrefix:             r.TokenPrefix,
+		TokenHint:               r.TokenHint,
+		OAuthAuthorizeURL:       r.OAuthAuthorizeURL,
+		OAuthTokenURL:           r.OAuthTokenURL,
+		OAuthTokenBody:          r.OAuthTokenBody,
+		OAuthScopes:             r.OAuthScopes,
+		OAuthClientID:           r.OAuthClientID,
+		Source:                  r.Source,
+		Enabled:                 r.Enabled != 0,
+		UpdatedAtMs:             r.UpdatedAtMs,
+		oauthClientSecretCipher: r.OAuthClientSecretCipher,
+	}
+	a.HasClientSecret = a.oauthClientSecretCipher != ""
+	a.NeedsUserClient = a.AuthType == "oauth" && a.OAuthClientID == ""
+	a.SupportsDeviceFlow = a.Slug == "github"
+	_ = json.Unmarshal([]byte(r.HeadersJSON), &a.Headers)
+	return a
+}
+
 // SyncCatalogFromDir loads declarative `mcp/*.json` definitions (from external `vbot-hub/mcp`)
 // and upserts non-secret metadata into `app_catalog`:
 // - Missing directory is a no-op; malformed files are logged and skipped without blocking startup.
@@ -215,30 +248,27 @@ func (s *AppStore) RemoveHubCatalogApps(ctx context.Context, slugs []string) (in
 		if slug == "" {
 			continue
 		}
-		var src string
-		err := s.db.QueryRowContext(
-			ctx,
-			s.rebind(`SELECT source FROM app_catalog WHERE slug = ?`),
-			slug,
-		).Scan(&src)
-		if errors.Is(err, sql.ErrNoRows) {
+		var rec controldb.AppCatalogRecord
+		err := s.gdb.WithContext(ctx).
+			Select("source").
+			Where("slug = ?", slug).
+			First(&rec).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
 			continue
 		}
 		if err != nil {
 			return removed, err
 		}
-		if !isHubCatalogSource(src) {
+		if !isHubCatalogSource(rec.Source) {
 			continue
 		}
-		res, derr := s.db.ExecContext(
-			ctx,
-			s.rebind(`DELETE FROM app_catalog WHERE slug = ? AND source = ?`),
-			slug, src,
-		)
-		if derr != nil {
-			return removed, derr
+		res := s.gdb.WithContext(ctx).
+			Where("slug = ? AND source = ?", slug, rec.Source).
+			Delete(&controldb.AppCatalogRecord{})
+		if res.Error != nil {
+			return removed, res.Error
 		}
-		if n, _ := res.RowsAffected(); n > 0 {
+		if res.RowsAffected > 0 {
 			s.invalidateCatalogConnections(ctx, slug, "", "", "")
 			removed++
 		}
@@ -278,93 +308,91 @@ func (s *AppStore) upsertHubCatalogApp(ctx context.Context, in SaveCatalogAppInp
 	}
 	src := "hub:" + in.Slug
 
-	var oldSource, oldTitle, oldIcon, oldDesc, oldKind, oldAuth, oldURL, oldTokHdr, oldPrefix, oldHdrs, oldHint, oldAuthURL, oldTokURL, oldTokBody, oldScopes string
-	qerr := s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT source, title, icon, description, kind, auth_type, endpoint_url,
-			token_header, token_prefix, headers_json, token_hint,
-			oauth_authorize_url, oauth_token_url, oauth_token_body, oauth_scopes
-			FROM app_catalog WHERE slug = ?`),
-		in.Slug,
-	).Scan(
-		&oldSource, &oldTitle, &oldIcon, &oldDesc, &oldKind, &oldAuth, &oldURL,
-		&oldTokHdr, &oldPrefix, &oldHdrs, &oldHint,
-		&oldAuthURL, &oldTokURL, &oldTokBody, &oldScopes,
-	)
+	var old controldb.AppCatalogRecord
+	qerr := s.gdb.WithContext(ctx).
+		Where("slug = ?", in.Slug).
+		First(&old).Error
 
 	switch {
-	case errors.Is(qerr, sql.ErrNoRows):
-		_, ierr := s.db.ExecContext(
-			ctx,
-			s.rebind(`INSERT INTO app_catalog (
-				app_id, slug, title, icon, description, kind, auth_type, endpoint_url,
-				token_header, token_prefix, headers_json, token_hint,
-				oauth_authorize_url, oauth_token_url, oauth_token_body, oauth_scopes,
-				oauth_client_id, oauth_client_secret_cipher, source, enabled, updated_at_ms
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?)`),
-			in.AppID, in.Slug, strings.TrimSpace(in.Title), in.Icon, strings.TrimSpace(in.Description), kind, authType, in.EndpointURL,
-			tokHdr, prefix, hdrStr, strings.TrimSpace(in.TokenHint),
-			strings.TrimSpace(in.OAuthAuthorizeURL), strings.TrimSpace(in.OAuthTokenURL), tokBody, strings.TrimSpace(in.OAuthScopes),
-			src, enabledInt, nowMs,
-		)
+	case errors.Is(qerr, gorm.ErrRecordNotFound):
+		rec := controldb.AppCatalogRecord{
+			AppID:                   in.AppID,
+			Slug:                    in.Slug,
+			Title:                   strings.TrimSpace(in.Title),
+			Icon:                    in.Icon,
+			Description:             strings.TrimSpace(in.Description),
+			Kind:                    kind,
+			AuthType:                authType,
+			EndpointURL:             in.EndpointURL,
+			TokenHeader:             tokHdr,
+			TokenPrefix:             prefix,
+			HeadersJSON:             hdrStr,
+			TokenHint:               strings.TrimSpace(in.TokenHint),
+			OAuthAuthorizeURL:       strings.TrimSpace(in.OAuthAuthorizeURL),
+			OAuthTokenURL:           strings.TrimSpace(in.OAuthTokenURL),
+			OAuthTokenBody:          tokBody,
+			OAuthScopes:             strings.TrimSpace(in.OAuthScopes),
+			OAuthClientID:           "",
+			OAuthClientSecretCipher: "",
+			Source:                  src,
+			Enabled:                 enabledInt,
+			UpdatedAtMs:             nowMs,
+		}
+		ierr := s.gdb.WithContext(ctx).Select("*").Create(&rec).Error
 		return ierr == nil, ierr
 
 	case qerr != nil:
 		return false, qerr
 
-	case !isHubCatalogSource(oldSource):
+	case !isHubCatalogSource(old.Source):
 		// Admin customized (`source = 'admin'`) — do not overwrite intranet URLs, headers, or enabled toggle.
 		return false, nil
 	}
 
-	if oldTitle == strings.TrimSpace(in.Title) &&
-		oldIcon == in.Icon &&
-		oldDesc == strings.TrimSpace(in.Description) &&
-		oldKind == kind &&
-		oldAuth == authType &&
-		oldURL == in.EndpointURL &&
-		oldTokHdr == tokHdr &&
-		oldPrefix == prefix &&
-		oldHdrs == hdrStr &&
-		oldHint == strings.TrimSpace(in.TokenHint) &&
-		oldAuthURL == strings.TrimSpace(in.OAuthAuthorizeURL) &&
-		oldTokURL == strings.TrimSpace(in.OAuthTokenURL) &&
-		oldTokBody == tokBody &&
-		oldScopes == strings.TrimSpace(in.OAuthScopes) &&
-		oldSource == src {
+	if old.Title == strings.TrimSpace(in.Title) &&
+		old.Icon == in.Icon &&
+		old.Description == strings.TrimSpace(in.Description) &&
+		old.Kind == kind &&
+		old.AuthType == authType &&
+		old.EndpointURL == in.EndpointURL &&
+		old.TokenHeader == tokHdr &&
+		old.TokenPrefix == prefix &&
+		old.HeadersJSON == hdrStr &&
+		old.TokenHint == strings.TrimSpace(in.TokenHint) &&
+		old.OAuthAuthorizeURL == strings.TrimSpace(in.OAuthAuthorizeURL) &&
+		old.OAuthTokenURL == strings.TrimSpace(in.OAuthTokenURL) &&
+		old.OAuthTokenBody == tokBody &&
+		old.OAuthScopes == strings.TrimSpace(in.OAuthScopes) &&
+		old.Source == src {
 		return false, nil
 	}
 
-	_, uerr := s.db.ExecContext(
-		ctx,
-		s.rebind(`UPDATE app_catalog SET
-			title = ?,
-			icon = ?,
-			description = ?,
-			kind = ?,
-			auth_type = ?,
-			endpoint_url = ?,
-			token_header = ?,
-			token_prefix = ?,
-			headers_json = ?,
-			token_hint = ?,
-			oauth_authorize_url = ?,
-			oauth_token_url = ?,
-			oauth_token_body = ?,
-			oauth_scopes = ?,
-			source = ?,
-			updated_at_ms = ?
-			WHERE slug = ?`),
-		strings.TrimSpace(in.Title), in.Icon, strings.TrimSpace(in.Description), kind, authType, in.EndpointURL,
-		tokHdr, prefix, hdrStr, strings.TrimSpace(in.TokenHint),
-		strings.TrimSpace(in.OAuthAuthorizeURL), strings.TrimSpace(in.OAuthTokenURL), tokBody, strings.TrimSpace(in.OAuthScopes),
-		src, nowMs, in.Slug,
-	)
+	uerr := s.gdb.WithContext(ctx).
+		Model(&controldb.AppCatalogRecord{}).
+		Where("slug = ?", in.Slug).
+		Updates(map[string]any{
+			"title":               strings.TrimSpace(in.Title),
+			"icon":                in.Icon,
+			"description":         strings.TrimSpace(in.Description),
+			"kind":                kind,
+			"auth_type":           authType,
+			"endpoint_url":        in.EndpointURL,
+			"token_header":        tokHdr,
+			"token_prefix":        prefix,
+			"headers_json":        hdrStr,
+			"token_hint":          strings.TrimSpace(in.TokenHint),
+			"oauth_authorize_url": strings.TrimSpace(in.OAuthAuthorizeURL),
+			"oauth_token_url":     strings.TrimSpace(in.OAuthTokenURL),
+			"oauth_token_body":    tokBody,
+			"oauth_scopes":        strings.TrimSpace(in.OAuthScopes),
+			"source":              src,
+			"updated_at_ms":       nowMs,
+		}).Error
 	if uerr != nil {
 		return false, uerr
 	}
-	if oldURL != in.EndpointURL || oldHdrs != hdrStr || oldTokHdr != tokHdr || oldPrefix != prefix {
-		s.invalidateCatalogConnections(ctx, in.Slug, oldURL, in.EndpointURL, hdrStr)
+	if old.EndpointURL != in.EndpointURL || old.HeadersJSON != hdrStr || old.TokenHeader != tokHdr || old.TokenPrefix != prefix {
+		s.invalidateCatalogConnections(ctx, in.Slug, old.EndpointURL, in.EndpointURL, hdrStr)
 	}
 	return true, nil
 }
@@ -372,37 +400,27 @@ func (s *AppStore) upsertHubCatalogApp(ctx context.Context, in SaveCatalogAppInp
 // invalidateCatalogConnections clears cached MCP `tools/list` sessions for `slug` (matching `bot-lite` `InvalidateServer`)
 // and propagates catalog URL/header updates to existing connections that did not use a custom URL override.
 func (s *AppStore) invalidateCatalogConnections(ctx context.Context, slug, oldURL, newURL, newHeadersJSON string) {
-	rows, err := s.db.QueryContext(
-		ctx,
-		s.rebind(`SELECT connection_id, endpoint_url FROM app_connections WHERE LOWER(slug) = LOWER(?)`),
-		slug,
-	)
-	if err != nil {
+	var refs []controldb.AppConnectionRecord
+	if err := s.gdb.WithContext(ctx).
+		Select("connection_id, endpoint_url").
+		Where("LOWER(slug) = LOWER(?)", slug).
+		Find(&refs).Error; err != nil {
 		return
 	}
-	type connRef struct {
-		id  string
-		url string
-	}
-	var refs []connRef
-	for rows.Next() {
-		var r connRef
-		if rows.Scan(&r.id, &r.url) == nil {
-			refs = append(refs, r)
-		}
-	}
-	rows.Close()
 
 	nowMs := time.Now().UnixMilli()
 	for _, r := range refs {
-		if oldURL != "" && newURL != "" && r.url == oldURL {
-			_, _ = s.db.ExecContext(
-				ctx,
-				s.rebind(`UPDATE app_connections SET endpoint_url = ?, headers_json = ?, updated_at_ms = ? WHERE connection_id = ?`),
-				newURL, newHeadersJSON, nowMs, r.id,
-			)
+		if oldURL != "" && newURL != "" && r.EndpointURL == oldURL {
+			_ = s.gdb.WithContext(ctx).
+				Model(&controldb.AppConnectionRecord{}).
+				Where("connection_id = ?", r.ConnectionID).
+				Updates(map[string]any{
+					"endpoint_url":  newURL,
+					"headers_json":  newHeadersJSON,
+					"updated_at_ms": nowMs,
+				}).Error
 		}
-		s.invalidateSession(r.id)
+		s.invalidateSession(r.ConnectionID)
 	}
 }
 
@@ -428,44 +446,34 @@ func (s *AppStore) notifyAppConnected(ctx context.Context, caller tenant.Princip
 }
 
 func (s *AppStore) ListCatalog(ctx context.Context, includeDisabled bool) ([]CatalogApp, error) {
-	q := `SELECT app_id, slug, title, icon, description, kind, auth_type, endpoint_url,
-		token_header, token_prefix, headers_json, token_hint,
-		oauth_authorize_url, oauth_token_url, oauth_token_body, oauth_scopes,
-		oauth_client_id, oauth_client_secret_cipher, source, enabled, updated_at_ms
-		FROM app_catalog`
+	q := s.gdb.WithContext(ctx).Model(&controldb.AppCatalogRecord{})
 	if !includeDisabled {
-		q += ` WHERE enabled = 1`
+		q = q.Where("enabled = 1")
 	}
-	q += ` ORDER BY app_id ASC`
-	rows, err := s.db.QueryContext(ctx, s.rebind(q))
-	if err != nil {
+	var rows []controldb.AppCatalogRecord
+	if err := q.Order("app_id ASC").Find(&rows).Error; err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 
-	out := []CatalogApp{}
-	for rows.Next() {
-		app, err := scanCatalogRow(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, app)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
+	out := make([]CatalogApp, len(rows))
+	for i := range rows {
+		out[i] = fromDBAppCatalog(rows[i])
 	}
 	if includeDisabled && len(out) > 0 {
-		cRows, cerr := s.db.QueryContext(ctx, `SELECT LOWER(slug), COUNT(*) FROM app_connections GROUP BY LOWER(slug)`)
-		if cerr == nil {
-			counts := make(map[string]int)
-			for cRows.Next() {
-				var sl string
-				var cnt int
-				if cRows.Scan(&sl, &cnt) == nil {
-					counts[sl] = cnt
-				}
+		type slugCount struct {
+			Slug  string `gorm:"column:slug"`
+			Count int    `gorm:"column:cnt"`
+		}
+		var cRows []slugCount
+		if cerr := s.gdb.WithContext(ctx).
+			Model(&controldb.AppConnectionRecord{}).
+			Select("LOWER(slug) AS slug, COUNT(*) AS cnt").
+			Group("LOWER(slug)").
+			Scan(&cRows).Error; cerr == nil {
+			counts := make(map[string]int, len(cRows))
+			for _, cr := range cRows {
+				counts[cr.Slug] = cr.Count
 			}
-			cRows.Close()
 			for i := range out {
 				out[i].ConnectionCount = counts[strings.ToLower(out[i].Slug)]
 			}
@@ -476,41 +484,17 @@ func (s *AppStore) ListCatalog(ctx context.Context, includeDisabled bool) ([]Cat
 
 func (s *AppStore) GetCatalogApp(ctx context.Context, idOrSlug string) (CatalogApp, error) {
 	clean := strings.ToLower(strings.TrimSpace(idOrSlug))
-	row := s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT app_id, slug, title, icon, description, kind, auth_type, endpoint_url,
-			token_header, token_prefix, headers_json, token_hint,
-			oauth_authorize_url, oauth_token_url, oauth_token_body, oauth_scopes,
-			oauth_client_id, oauth_client_secret_cipher, source, enabled, updated_at_ms
-			FROM app_catalog WHERE LOWER(app_id) = ? OR LOWER(slug) = ? OR LOWER(title) = ? LIMIT 1`),
-		clean, clean, clean,
-	)
-	app, err := scanCatalogRow(row)
-	if errors.Is(err, sql.ErrNoRows) {
+	var rec controldb.AppCatalogRecord
+	err := s.gdb.WithContext(ctx).
+		Where("LOWER(app_id) = ? OR LOWER(slug) = ? OR LOWER(title) = ?", clean, clean, clean).
+		First(&rec).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return CatalogApp{}, ErrConnectionNotFound
 	}
-	return app, err
-}
-
-func scanCatalogRow(r interface{ Scan(...any) error }) (CatalogApp, error) {
-	var a CatalogApp
-	var hdrRaw string
-	var enInt int
-	err := r.Scan(
-		&a.AppID, &a.Slug, &a.Title, &a.Icon, &a.Description, &a.Kind, &a.AuthType, &a.EndpointURL,
-		&a.TokenHeader, &a.TokenPrefix, &hdrRaw, &a.TokenHint,
-		&a.OAuthAuthorizeURL, &a.OAuthTokenURL, &a.OAuthTokenBody, &a.OAuthScopes,
-		&a.OAuthClientID, &a.oauthClientSecretCipher, &a.Source, &enInt, &a.UpdatedAtMs,
-	)
 	if err != nil {
 		return CatalogApp{}, err
 	}
-	a.Enabled = enInt != 0
-	a.HasClientSecret = a.oauthClientSecretCipher != ""
-	a.NeedsUserClient = a.AuthType == "oauth" && a.OAuthClientID == ""
-	a.SupportsDeviceFlow = a.Slug == "github"
-	_ = json.Unmarshal([]byte(hdrRaw), &a.Headers)
-	return a, nil
+	return fromDBAppCatalog(rec), nil
 }
 
 func (s *AppStore) ListCatalogForUser(ctx context.Context, caller tenant.Principal) ([]CatalogApp, error) {
@@ -631,39 +615,56 @@ func (s *AppStore) SaveCatalogAppAdmin(ctx context.Context, in SaveCatalogAppInp
 		tokBody = "form"
 	}
 	nowMs := time.Now().UnixMilli()
-	_, err := s.db.ExecContext(
-		ctx,
-		s.rebind(`INSERT INTO app_catalog (
-			app_id, slug, title, icon, description, kind, auth_type, endpoint_url,
-			token_header, token_prefix, headers_json, token_hint,
-			oauth_authorize_url, oauth_token_url, oauth_token_body, oauth_scopes,
-			oauth_client_id, oauth_client_secret_cipher, source, enabled, updated_at_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'admin', ?, ?)
-		ON CONFLICT (slug) DO UPDATE SET
-			title = EXCLUDED.title,
-			icon = EXCLUDED.icon,
-			description = EXCLUDED.description,
-			kind = EXCLUDED.kind,
-			auth_type = EXCLUDED.auth_type,
-			endpoint_url = EXCLUDED.endpoint_url,
-			token_header = EXCLUDED.token_header,
-			token_prefix = EXCLUDED.token_prefix,
-			headers_json = EXCLUDED.headers_json,
-			token_hint = EXCLUDED.token_hint,
-			oauth_authorize_url = EXCLUDED.oauth_authorize_url,
-			oauth_token_url = EXCLUDED.oauth_token_url,
-			oauth_token_body = EXCLUDED.oauth_token_body,
-			oauth_scopes = EXCLUDED.oauth_scopes,
-			oauth_client_id = EXCLUDED.oauth_client_id,
-			oauth_client_secret_cipher = EXCLUDED.oauth_client_secret_cipher,
-			source = 'admin',
-			enabled = EXCLUDED.enabled,
-			updated_at_ms = EXCLUDED.updated_at_ms`),
-		appID, slug, title, icon, strings.TrimSpace(in.Description), kind, authType, endpoint,
-		tokHdr, tokPrefix, string(hdrJSON), strings.TrimSpace(in.TokenHint),
-		strings.TrimSpace(in.OAuthAuthorizeURL), strings.TrimSpace(in.OAuthTokenURL), tokBody, strings.TrimSpace(in.OAuthScopes),
-		strings.TrimSpace(in.OAuthClientID), secretCipher, enInt, nowMs,
-	)
+	rec := controldb.AppCatalogRecord{
+		AppID:                   appID,
+		Slug:                    slug,
+		Title:                   title,
+		Icon:                    icon,
+		Description:             strings.TrimSpace(in.Description),
+		Kind:                    kind,
+		AuthType:                authType,
+		EndpointURL:             endpoint,
+		TokenHeader:             tokHdr,
+		TokenPrefix:             tokPrefix,
+		HeadersJSON:             string(hdrJSON),
+		TokenHint:               strings.TrimSpace(in.TokenHint),
+		OAuthAuthorizeURL:       strings.TrimSpace(in.OAuthAuthorizeURL),
+		OAuthTokenURL:           strings.TrimSpace(in.OAuthTokenURL),
+		OAuthTokenBody:          tokBody,
+		OAuthScopes:             strings.TrimSpace(in.OAuthScopes),
+		OAuthClientID:           strings.TrimSpace(in.OAuthClientID),
+		OAuthClientSecretCipher: secretCipher,
+		Source:                  "admin",
+		Enabled:                 enInt,
+		UpdatedAtMs:             nowMs,
+	}
+	err := s.gdb.WithContext(ctx).
+		Select("*").
+		Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "slug"}},
+			DoUpdates: clause.AssignmentColumns([]string{
+				"title",
+				"icon",
+				"description",
+				"kind",
+				"auth_type",
+				"endpoint_url",
+				"token_header",
+				"token_prefix",
+				"headers_json",
+				"token_hint",
+				"oauth_authorize_url",
+				"oauth_token_url",
+				"oauth_token_body",
+				"oauth_scopes",
+				"oauth_client_id",
+				"oauth_client_secret_cipher",
+				"source",
+				"enabled",
+				"updated_at_ms",
+			}),
+		}).
+		Create(&rec).Error
 	if err != nil {
 		return CatalogApp{}, err
 	}
@@ -688,19 +689,22 @@ func (s *AppStore) ToggleCatalogAppAdmin(ctx context.Context, idOrSlug string, e
 	if enabled {
 		enInt = 1
 	}
-	if _, err := s.db.ExecContext(
-		ctx,
-		s.rebind(`UPDATE app_catalog SET enabled = ?, updated_at_ms = ? WHERE app_id = ?`),
-		enInt, time.Now().UnixMilli(), cur.AppID,
-	); err != nil {
+	if err := s.gdb.WithContext(ctx).
+		Model(&controldb.AppCatalogRecord{}).
+		Where("app_id = ?", cur.AppID).
+		Updates(map[string]any{
+			"enabled":       enInt,
+			"updated_at_ms": time.Now().UnixMilli(),
+		}).Error; err != nil {
 		return CatalogApp{}, err
 	}
 	return s.GetCatalogApp(ctx, cur.Slug)
 }
 
 func (s *AppStore) DeleteCatalogAppAdmin(ctx context.Context, idOrSlug string) error {
-	_, err := s.db.ExecContext(ctx, s.rebind(`DELETE FROM app_catalog WHERE app_id = ? OR slug = ?`), idOrSlug, idOrSlug)
-	return err
+	return s.gdb.WithContext(ctx).
+		Where("app_id = ? OR slug = ?", idOrSlug, idOrSlug).
+		Delete(&controldb.AppCatalogRecord{}).Error
 }
 
 // ConnectCatalogApp validates required fields & live connectivity before connecting a user to a catalog app.

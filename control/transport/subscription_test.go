@@ -2,16 +2,15 @@ package transport
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/curu-labs/vbot-controld/control/agent"
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/control/storage/cluster"
 	"github.com/curu-labs/vbot-controld/tenant"
@@ -36,14 +35,15 @@ func (b *subGapBus) LatestSequence(ctx context.Context, sessionID string) (uint6
 func TestLiveOnlySubscriptionUsesRealCursorAndReplaysSetupGap(t *testing.T) {
 	for _, gap := range []bool{false, true} {
 		t.Run(map[bool]string{false: "normal", true: "concurrent_publish"}[gap], func(t *testing.T) {
-			db, err := sql.Open("sqlite", fmt.Sprintf("file:subtest%d?mode=memory&cache=shared", testDBSeq.Add(1)))
+			gdb, rawDB, _, err := controldb.Open(t.Context(), controldb.Config{
+				DSN: fmt.Sprintf("file:subtest%d?mode=memory&cache=shared", testDBSeq.Add(1)),
+			})
 			if err != nil {
 				t.Fatal(err)
 			}
-			db.SetMaxOpenConns(1)
-			t.Cleanup(func() { _ = db.Close() })
+			t.Cleanup(func() { _ = rawDB.Close() })
 			bus := &subGapBus{MemoryEventBus: cluster.NewMemoryEventBus(0)}
-			store, err := agent.NewStore(db, false, bus)
+			store, err := agent.NewStore(gdb, bus)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -67,7 +67,7 @@ func TestLiveOnlySubscriptionUsesRealCursorAndReplaysSetupGap(t *testing.T) {
 				t.Fatal(err)
 			}
 			cp := NewAuthenticatedControlPlane(agent.New(store, nil, nil, agent.Config{}), nil, nil, auth)
-			ln, stop := startInprocServer(t, http.HandlerFunc(cp.serveClientWS))
+			ln, stop := startInprocServer(t, cp.Handler())
 			defer stop()
 			conn := dialInprocWS(t, ln, "/ws/client", token)
 			defer conn.Close()

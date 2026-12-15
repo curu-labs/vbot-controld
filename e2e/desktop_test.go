@@ -17,10 +17,10 @@ import (
 
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/api"
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
-	"github.com/curu-labs/vbot-controld/control/storage/sqlite"
 	"github.com/curu-labs/vbot-controld/control/transport"
 	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
 	"github.com/curu-labs/vbot-controld/tenant"
@@ -35,9 +35,9 @@ func TestOfflineDelegation(t *testing.T) {
 		t.Skip("set VBOT_DESKTOP_BIN to the built vbot-desktop")
 	}
 	bin := requireRunnerBin(t)
-	for _, upgrade := range []bool{false, true} {
-		t.Run(map[bool]string{false: "fresh_default", true: "upgrade_fallback"}[upgrade], func(t *testing.T) {
-			if upgrade {
+	for _, portFallback := range []bool{false, true} {
+		t.Run(map[bool]string{false: "fresh_default", true: "port_fallback"}[portFallback], func(t *testing.T) {
+			if portFallback {
 				busy, err := net.Listen("tcp", "127.0.0.1:18787")
 				if err == nil {
 					defer busy.Close()
@@ -47,37 +47,12 @@ func TestOfflineDelegation(t *testing.T) {
 			machine := providersvc.UserMachineID(user)
 			desk, cloud, state := t.TempDir(), t.TempDir(), t.TempDir()
 			dbFile := filepath.Join(state, "office.db")
-			if upgrade {
-				legacy, err := os.ReadFile("../control/storage/migrations/testdata/legacy.sql")
-				if err != nil {
-					t.Fatal(err)
-				}
-				db, err := sqlite.OpenDB(dbFile)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if _, err = db.Exec(string(legacy)); err != nil {
-					t.Fatal(err)
-				}
-				// The upgraded owner already has an employee and history.
-				for _, table := range []string{"bots", "sessions", "turn_checkpoints", "session_waits"} {
-					if _, err = db.Exec("UPDATE "+table+" SET org_id=?,user_id=? WHERE session_id='s'", user.OrgID, user.UserID); err != nil {
-						t.Fatal(err)
-					}
-				}
-				if _, err = db.Exec("UPDATE sessions SET runner_id=? WHERE session_id='s'", machine); err != nil {
-					t.Fatal(err)
-				}
-				if err = db.Close(); err != nil {
-					t.Fatal(err)
-				}
-			}
 			start := func(provider llm.Provider) (*httptest.Server, *agent.Runtime, *runner.Hub, func()) {
-				db, err := sqlite.OpenDB(dbFile)
+				gdb, rawDB, _, err := controldb.Open(t.Context(), controldb.Config{DSN: dbFile})
 				if err != nil {
 					t.Fatal(err)
 				}
-				store, err := agent.NewStore(db, false, nil)
+				store, err := agent.NewStore(gdb, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -85,7 +60,7 @@ func TestOfflineDelegation(t *testing.T) {
 				rt := agent.New(store, nil, hub, agent.Config{MaxFailures: 1, ForegroundWait: 250 * time.Millisecond})
 				cp := transport.NewAuthenticatedControlPlane(rt, hub, provider, e2eAuthn)
 				srv := httptest.NewServer(cp.Handler())
-				stop := func() { srv.Close(); db.Close() }
+				stop := func() { srv.Close(); _ = rawDB.Close() }
 				return srv, rt, hub, stop
 			}
 			token := e2eToken(t)
@@ -115,7 +90,7 @@ func TestOfflineDelegation(t *testing.T) {
 					}
 					for _, r := range hub.ListRunners(t.Context(), user) {
 						if r.Mode == protocol.RunnerModeDesktopLocal {
-							if upgrade && strings.HasSuffix(found[1], "18787") {
+							if portFallback && strings.HasSuffix(found[1], "18787") {
 								t.Fatal("did not use fallback")
 							}
 							t.Log("Desktop connected from", found[1])
@@ -146,21 +121,7 @@ func TestOfflineDelegation(t *testing.T) {
 			srv, rt, hub, stop := start(llm.NewScriptedProvider())
 			origin, exit := desktop(srv, hub)
 			cli := connect(srv, origin)
-			sid := "s"
-			if !upgrade {
-				sid = cli.createEmployee(t, "报告助理", "")
-			} else {
-				cli.call(t, "session.subscribe", protocol.SessionSubscribeParams{SessionID: sid}, nil)
-			}
-			if upgrade {
-				// A queued prompt from the old runtime has no authenticated
-				// provenance. Review and withdraw it before the new task.
-				old := cli.history(t, sid)
-				if len(old.Queue) != 1 || old.Queue[0].Prompt != "待处理" {
-					t.Fatalf("legacy queue %+v", old.Queue)
-				}
-				cli.call(t, "queue.remove", map[string]string{"session_id": sid, "inbox_id": old.Queue[0].InboxID}, nil)
-			}
+			sid := cli.createEmployee(t, "报告助理", "")
 			input := api.TurnSubmitParams{SessionID: sid, Prompt: "云端整理报告", ClientMessageID: "offline-report-1"}
 			var receipt api.TurnSubmitResult
 			cli.call(t, "turn.submit", input, &receipt)
@@ -216,9 +177,6 @@ func TestOfflineDelegation(t *testing.T) {
 			defer exit()
 			cli = connect(srv, origin)
 			hist := cli.history(t, sid)
-			if upgrade && len(hist.PendingActions) != 2 {
-				t.Fatal("missing upgraded questions")
-			}
 			var replay api.TurnSubmitResult
 			cli.call(t, "turn.submit", input, &replay)
 			if replay != receipt {
@@ -288,9 +246,6 @@ func TestOfflineDelegation(t *testing.T) {
 				if seen[text] != 1 {
 					t.Fatalf("message counts %v", seen)
 				}
-			}
-			if upgrade && seen["请整理报告"] != 1 {
-				t.Fatal("lost legacy history")
 			}
 			cli.call(t, "session.subscribe", protocol.SessionSubscribeParams{SessionID: sid, AfterSeq: final.LastSeq}, nil)
 			cli.call(t, "turn.submit", api.TurnSubmitParams{SessionID: sid, Prompt: "在本机检查报告", ClientMessageID: "local-shell"}, nil)

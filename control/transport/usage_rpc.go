@@ -10,42 +10,43 @@ import (
 
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
+	"github.com/curu-labs/vbot-controld/control/transport/middleware"
+	"github.com/curu-labs/vbot-controld/control/transport/response"
 	"github.com/curu-labs/vbot-controld/tenant"
+	"github.com/gin-gonic/gin"
 )
 
 // serveUserUsageHTTP serves `GET /api/usage?range=24h|7d|30d|custom&from=YYYY-MM-DD&to=YYYY-MM-DD&tz=480` (`bot-lite` `myUsage` parity, VBOT-7).
-func (cp *ControlPlane) serveUserUsageHTTP(w http.ResponseWriter, r *http.Request, caller tenant.Principal) {
-	bots := cp.ensureBotStore()
+func (cp *ControlPlane) serveUserUsageHTTP(c *gin.Context) {
+	caller, _ := middleware.Principal(c)
+	bots := cp.Bots
 	if bots == nil {
-		http.Error(w, "bot store unavailable", http.StatusServiceUnavailable)
+		response.AbortPlainError(c, http.StatusServiceUnavailable, "bot store unavailable")
 		return
 	}
-	q := r.URL.Query()
 	tzMin := 0
-	if rawTZ := q.Get("tz"); rawTZ != "" {
+	if rawTZ := c.Query("tz"); rawTZ != "" {
 		if parsed, terr := strconv.Atoi(rawTZ); terr == nil {
 			tzMin = parsed
 		}
 	}
-	rep, err := bots.QueryUserUsage(r.Context(), caller, q.Get("range"), q.Get("from"), q.Get("to"), tzMin, time.Now())
+	rep, err := bots.QueryUserUsage(c.Request.Context(), caller, c.Query("range"), c.Query("from"), c.Query("to"), tzMin, time.Now())
 	if err != nil {
 		if errors.Is(err, bot.ErrInvalidUsageRange) {
-			w.Header().Set("Content-Type", "application/json; charset=utf-8")
-			w.WriteHeader(http.StatusBadRequest)
-			_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
+			response.AbortErrorJSON(c, http.StatusBadRequest, err.Error())
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		response.AbortPlainError(c, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, rep)
+	c.JSON(http.StatusOK, rep)
 }
 
 func (cp *ControlPlane) handleUserUsageRPC(ctx context.Context, caller tenant.Principal, method string, params json.RawMessage) (any, *protocol.RpcError, bool) {
 	if method != "user.usage.summary" {
 		return nil, nil, false
 	}
-	bots := cp.ensureBotStore()
+	bots := cp.Bots
 	if bots == nil {
 		return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "bot store unavailable"}, true
 	}

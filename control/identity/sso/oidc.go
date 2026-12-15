@@ -10,12 +10,13 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
-	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/tenant"
+	"gorm.io/gorm"
 	"io"
 	"net/http"
 	"net/url"
@@ -50,7 +51,7 @@ type OIDCConfig struct {
 	CACertPath         string
 	InsecureSkipVerify bool
 	// StateSecret seeds the HMAC key for stateless cross-pod OIDC state fallback
-	// when no SQL database is attached. With AttachSQLStore, short DB-backed state
+	// when no database is attached. With AttachStore, short DB-backed state
 	// tickets (`st_...`, 35 chars) are used automatically so enterprise IAMs with
 	// strict state length limits never reject or truncate login requests.
 	StateSecret string
@@ -150,9 +151,8 @@ type OIDCProvider struct {
 	jwksFetchedAt    time.Time
 	detectedPostAuth bool
 
-	dbMu       sync.RWMutex
-	db         *sql.DB
-	dbPostgres bool
+	dbMu sync.RWMutex
+	gdb  *gorm.DB
 }
 
 func NewOIDCProvider(cfg OIDCConfig, authn *tenant.Authenticator) *OIDCProvider {
@@ -233,14 +233,13 @@ func deriveOIDCStateKey(explicitSecret, clientSecret string) [32]byte {
 	return out
 }
 
-// AttachSQLStore wires cluster-wide single-use OIDC state nonce replay protection backed by PostgreSQL or SQLite.
-func (p *OIDCProvider) AttachSQLStore(db *sql.DB, postgres bool) {
-	if p == nil || db == nil {
+// AttachStore wires cluster-wide single-use OIDC state nonce replay protection backed by GORM.
+func (p *OIDCProvider) AttachStore(gdb *gorm.DB) {
+	if p == nil || gdb == nil {
 		return
 	}
 	p.dbMu.Lock()
-	p.db = db
-	p.dbPostgres = postgres
+	p.gdb = gdb
 	p.dbMu.Unlock()
 }
 
@@ -435,37 +434,27 @@ func (p *OIDCProvider) BeginAuthFlowForRequest(ctx context.Context, returnOrigin
 
 func (p *OIDCProvider) issueAuthState(ctx context.Context, st pendingAuthState) (string, error) {
 	p.dbMu.RLock()
-	db := p.db
-	pg := p.dbPostgres
+	gdb := p.gdb
 	p.dbMu.RUnlock()
 
-	if db != nil {
+	if gdb != nil {
 		randID, err := randomBase64URL(24)
 		if err != nil {
 			return "", err
 		}
 		stateID := "st_" + randID // 35 chars, strictly [A-Za-z0-9_-]
 		nowMs := time.Now().UnixMilli()
-		if pg {
-			_, _ = db.ExecContext(ctx, `DELETE FROM oidc_auth_states WHERE expires_at_ms < $1`, nowMs)
-			if _, err := db.ExecContext(
-				ctx,
-				`INSERT INTO oidc_auth_states (state_id, code_verifier, return_origin, redirect_uri, expires_at_ms, consumed_at_ms)
-				 VALUES ($1, $2, $3, $4, $5, 0)`,
-				stateID, st.CodeVerifier, st.ReturnOrigin, st.RedirectURI, st.ExpiresAtMs,
-			); err == nil {
-				return stateID, nil
-			}
-		} else {
-			_, _ = db.ExecContext(ctx, `DELETE FROM oidc_auth_states WHERE expires_at_ms < ?`, nowMs)
-			if _, err := db.ExecContext(
-				ctx,
-				`INSERT INTO oidc_auth_states (state_id, code_verifier, return_origin, redirect_uri, expires_at_ms, consumed_at_ms)
-				 VALUES (?, ?, ?, ?, ?, 0)`,
-				stateID, st.CodeVerifier, st.ReturnOrigin, st.RedirectURI, st.ExpiresAtMs,
-			); err == nil {
-				return stateID, nil
-			}
+		_ = gdb.WithContext(ctx).Where("expires_at_ms < ?", nowMs).Delete(&controldb.OIDCAuthStateRecord{}).Error
+		rec := controldb.OIDCAuthStateRecord{
+			StateID:      stateID,
+			CodeVerifier: st.CodeVerifier,
+			ReturnOrigin: st.ReturnOrigin,
+			RedirectURI:  st.RedirectURI,
+			ExpiresAtMs:  st.ExpiresAtMs,
+			ConsumedAtMs: 0,
+		}
+		if err := gdb.WithContext(ctx).Create(&rec).Error; err == nil {
+			return stateID, nil
 		}
 	}
 	return p.sealStateTicket(st)
@@ -494,42 +483,40 @@ func (p *OIDCProvider) sealStateTicket(st pendingAuthState) (string, error) {
 
 func (p *OIDCProvider) consumeDBState(ctx context.Context, stateID string) (pendingAuthState, error) {
 	p.dbMu.RLock()
-	db := p.db
-	pg := p.dbPostgres
+	gdb := p.gdb
 	p.dbMu.RUnlock()
-	if db == nil {
+	if gdb == nil {
 		return pendingAuthState{}, fmt.Errorf("%w: invalid or expired OIDC state", tenant.ErrUnauthorized)
 	}
 	nowMs := time.Now().UnixMilli()
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return pendingAuthState{}, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
+	invalidErr := fmt.Errorf("%w: invalid or expired OIDC state", tenant.ErrUnauthorized)
 	var st pendingAuthState
-	var consumedAtMs int64
-	sel := `SELECT code_verifier, return_origin, redirect_uri, expires_at_ms, consumed_at_ms FROM oidc_auth_states WHERE state_id = ?`
-	upd := `UPDATE oidc_auth_states SET consumed_at_ms = ? WHERE state_id = ? AND consumed_at_ms = 0 AND expires_at_ms >= ?`
-	if pg {
-		sel = `SELECT code_verifier, return_origin, redirect_uri, expires_at_ms, consumed_at_ms FROM oidc_auth_states WHERE state_id = $1`
-		upd = `UPDATE oidc_auth_states SET consumed_at_ms = $1 WHERE state_id = $2 AND consumed_at_ms = 0 AND expires_at_ms >= $3`
-	}
-	err = tx.QueryRowContext(ctx, sel, stateID).Scan(&st.CodeVerifier, &st.ReturnOrigin, &st.RedirectURI, &st.ExpiresAtMs, &consumedAtMs)
-	if err != nil || consumedAtMs != 0 || nowMs > st.ExpiresAtMs {
-		return pendingAuthState{}, fmt.Errorf("%w: invalid or expired OIDC state", tenant.ErrUnauthorized)
-	}
-	res, err := tx.ExecContext(ctx, upd, nowMs, stateID, nowMs)
+	err := gdb.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var rec controldb.OIDCAuthStateRecord
+		if err := tx.Where("state_id = ?", stateID).First(&rec).Error; err != nil {
+			return invalidErr
+		}
+		if rec.ConsumedAtMs != 0 || nowMs > rec.ExpiresAtMs {
+			return invalidErr
+		}
+		res := tx.Model(&controldb.OIDCAuthStateRecord{}).
+			Where("state_id = ? AND consumed_at_ms = 0 AND expires_at_ms >= ?", stateID, nowMs).
+			Update("consumed_at_ms", nowMs)
+		if res.Error != nil || res.RowsAffected != 1 {
+			return invalidErr
+		}
+		st = pendingAuthState{
+			Nonce:        stateID,
+			CodeVerifier: rec.CodeVerifier,
+			ReturnOrigin: rec.ReturnOrigin,
+			RedirectURI:  rec.RedirectURI,
+			ExpiresAtMs:  rec.ExpiresAtMs,
+		}
+		return nil
+	})
 	if err != nil {
-		return pendingAuthState{}, fmt.Errorf("%w: invalid or expired OIDC state", tenant.ErrUnauthorized)
-	}
-	if n, _ := res.RowsAffected(); n != 1 {
-		return pendingAuthState{}, fmt.Errorf("%w: invalid or expired OIDC state", tenant.ErrUnauthorized)
-	}
-	if err := tx.Commit(); err != nil {
 		return pendingAuthState{}, err
 	}
-	st.Nonce = stateID
 	return st, nil
 }
 
@@ -580,21 +567,17 @@ func (p *OIDCProvider) markStateConsumed(ctx context.Context, nonce string, expi
 	now := time.Now()
 
 	p.dbMu.RLock()
-	db := p.db
-	pg := p.dbPostgres
+	gdb := p.gdb
 	p.dbMu.RUnlock()
 
-	if db != nil {
-		if pg {
-			_, _ = db.ExecContext(ctx, `DELETE FROM oidc_consumed_states WHERE expires_at_ms < $1`, now.UnixMilli())
-			if _, err := db.ExecContext(ctx, `INSERT INTO oidc_consumed_states (nonce, expires_at_ms) VALUES ($1, $2)`, nonce, expiresAt.UnixMilli()); err != nil {
-				return fmt.Errorf("%w: invalid or expired OIDC state", tenant.ErrUnauthorized)
-			}
-		} else {
-			_, _ = db.ExecContext(ctx, `DELETE FROM oidc_consumed_states WHERE expires_at_ms < ?`, now.UnixMilli())
-			if _, err := db.ExecContext(ctx, `INSERT INTO oidc_consumed_states (nonce, expires_at_ms) VALUES (?, ?)`, nonce, expiresAt.UnixMilli()); err != nil {
-				return fmt.Errorf("%w: invalid or expired OIDC state", tenant.ErrUnauthorized)
-			}
+	if gdb != nil {
+		_ = gdb.WithContext(ctx).Where("expires_at_ms < ?", now.UnixMilli()).Delete(&controldb.OIDCConsumedStateRecord{}).Error
+		rec := controldb.OIDCConsumedStateRecord{
+			Nonce:       nonce,
+			ExpiresAtMs: expiresAt.UnixMilli(),
+		}
+		if err := gdb.WithContext(ctx).Create(&rec).Error; err != nil {
+			return fmt.Errorf("%w: invalid or expired OIDC state", tenant.ErrUnauthorized)
 		}
 		return nil
 	}

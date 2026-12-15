@@ -1,14 +1,16 @@
-// Package jobs coordinates debounced background work across replicas.
+// Package jobs coordinates debounced background work across replicas via GORM.
 // A job's revision identifies its input. The lease identifies one attempt.
 package jobs
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"time"
 
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/google/uuid"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const (
@@ -20,7 +22,9 @@ const (
 
 var ErrLost = errors.New("background job lease expired")
 
-type Queue struct{ DB *sql.DB }
+type Queue struct {
+	GDB *gorm.DB
+}
 
 type Job struct {
 	Kind, Target, Revision string
@@ -28,78 +32,137 @@ type Job struct {
 	failures               int
 }
 
+func (q Queue) gormDB() (*gorm.DB, error) {
+	if q.GDB == nil {
+		return nil, errors.New("jobs queue requires non-nil *gorm.DB")
+	}
+	return q.GDB, nil
+}
+
 // Schedule preserves an outstanding lease. Equal revisions are idempotent, so
 // polling a directory cannot postpone a pending retry or rewrite a live job.
 // A manual request brings a job forward only when nobody owns it.
 func (q Queue) Schedule(ctx context.Context, kind, target, revision string, due time.Time, manual bool) error {
+	gdb, err := q.gormDB()
+	if err != nil {
+		return err
+	}
 	force := 0
 	if manual {
 		force = 1
 	}
-	_, err := q.DB.ExecContext(ctx, `INSERT INTO vbot_jobs(kind,target,revision,due_ms) VALUES ($1,$2,$3,$4)
- ON CONFLICT (kind,target) DO UPDATE SET revision=excluded.revision,due_ms=excluded.due_ms,failures=0
- WHERE (vbot_jobs.revision<>excluded.revision AND $5=0) OR ($6=1 AND vbot_jobs.lease_until_ms<=excluded.due_ms)`,
-		kind, target, revision, due.UnixMilli(), force, force)
-	return err
+	rec := controldb.VBotJobRecord{
+		Kind:     kind,
+		Target:   target,
+		Revision: revision,
+		DueMs:    due.UnixMilli(),
+	}
+	return gdb.WithContext(ctx).
+		Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "kind"}, {Name: "target"}},
+			DoUpdates: clause.Assignments(map[string]any{
+				"revision": gorm.Expr("excluded.revision"),
+				"due_ms":   gorm.Expr("excluded.due_ms"),
+				"failures": 0,
+			}),
+			Where: clause.Where{Exprs: []clause.Expression{
+				gorm.Expr("(vbot_jobs.revision <> excluded.revision AND ? = 0) OR (? = 1 AND vbot_jobs.lease_until_ms <= excluded.due_ms)", force, force),
+			}},
+		}).
+		Create(&rec).Error
 }
 
 func (q Queue) Due(ctx context.Context, kind string, now time.Time, limit int) ([]string, error) {
-	rows, err := q.DB.QueryContext(ctx, `SELECT target FROM vbot_jobs WHERE kind=$1 AND due_ms>0 AND due_ms<=$2 AND lease_until_ms<=$3 ORDER BY due_ms,target LIMIT $4`, kind, now.UnixMilli(), now.UnixMilli(), limit)
+	gdb, err := q.gormDB()
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	nowMs := now.UnixMilli()
 	var targets []string
-	for rows.Next() {
-		var key string
-		if err := rows.Scan(&key); err != nil {
-			return nil, err
-		}
-		targets = append(targets, key)
-	}
-	return targets, rows.Err()
+	err = gdb.WithContext(ctx).
+		Model(&controldb.VBotJobRecord{}).
+		Where("kind = ? AND due_ms > 0 AND due_ms <= ? AND lease_until_ms <= ?", kind, nowMs, nowMs).
+		Order("due_ms, target").
+		Limit(limit).
+		Pluck("target", &targets).Error
+	return targets, err
 }
 
 func (q Queue) Claim(ctx context.Context, kind, target string, now time.Time) (Job, bool, error) {
-	j := Job{Kind: kind, Target: target, id: uuid.NewString()}
-	err := q.DB.QueryRowContext(ctx, `UPDATE vbot_jobs SET lease_id=$1,lease_until_ms=$2
- WHERE kind=$3 AND target=$4 AND due_ms>0 AND due_ms<=$5 AND lease_until_ms<=$6 RETURNING revision,failures`,
-		j.id, now.Add(lease).UnixMilli(), kind, target, now.UnixMilli(), now.UnixMilli()).Scan(&j.Revision, &j.failures)
-	if errors.Is(err, sql.ErrNoRows) {
+	gdb, err := q.gormDB()
+	if err != nil {
+		return Job{}, false, err
+	}
+	nowMs := now.UnixMilli()
+	leaseID := uuid.NewString()
+	var claimed []controldb.VBotJobRecord
+	res := gdb.WithContext(ctx).
+		Model(&claimed).
+		Clauses(clause.Returning{Columns: []clause.Column{{Name: "revision"}, {Name: "failures"}}}).
+		Where("kind = ? AND target = ? AND due_ms > 0 AND due_ms <= ? AND lease_until_ms <= ?", kind, target, nowMs, nowMs).
+		Updates(map[string]any{
+			"lease_id":       leaseID,
+			"lease_until_ms": now.Add(lease).UnixMilli(),
+		})
+	if res.Error != nil {
+		return Job{}, false, res.Error
+	}
+	if len(claimed) == 0 {
 		return Job{}, false, nil
 	}
-	return j, err == nil, err
+	return Job{
+		Kind:     kind,
+		Target:   target,
+		Revision: claimed[0].Revision,
+		id:       leaseID,
+		failures: claimed[0].Failures,
+	}, true, nil
 }
 
 // Finish releases only this lease. Preserve a newer debounce deadline if
 // another conversation finished during the model call. A zero due time is idle.
 func (q Queue) Finish(ctx context.Context, j Job, now time.Time, result string, failed bool) error {
+	gdb, err := q.gormDB()
+	if err != nil {
+		return err
+	}
 	failures := 0
 	var due int64
 	if failed {
 		failures = j.failures + 1
 		due = now.Add(min(30*time.Minute, time.Minute<<min(j.failures, 5))).UnixMilli()
 	}
-	r, err := q.DB.ExecContext(ctx, `UPDATE vbot_jobs SET lease_id='',lease_until_ms=0,result_json=$1,
- due_ms=CASE WHEN revision=$2 THEN $3 ELSE due_ms END,
- failures=CASE WHEN revision=$4 THEN $5 ELSE failures END
- WHERE kind=$6 AND target=$7 AND lease_id=$8 AND lease_until_ms>$9`,
-		result, j.Revision, due, j.Revision, failures, j.Kind, j.Target, j.id, now.UnixMilli())
-	if err != nil {
-		return err
+	res := gdb.WithContext(ctx).
+		Model(&controldb.VBotJobRecord{}).
+		Where("kind = ? AND target = ? AND lease_id = ? AND lease_until_ms > ?", j.Kind, j.Target, j.id, now.UnixMilli()).
+		Updates(map[string]any{
+			"lease_id":       "",
+			"lease_until_ms": 0,
+			"result_json":    result,
+			"due_ms":         gorm.Expr("CASE WHEN revision = ? THEN ? ELSE due_ms END", j.Revision, due),
+			"failures":       gorm.Expr("CASE WHEN revision = ? THEN ? ELSE failures END", j.Revision, failures),
+		})
+	if res.Error != nil {
+		return res.Error
 	}
-	n, err := r.RowsAffected()
-	if err == nil && n != 1 {
+	if res.RowsAffected != 1 {
 		return ErrLost
 	}
-	return err
+	return nil
 }
 
 func (q Queue) Result(ctx context.Context, kind, target string) (string, error) {
-	var raw string
-	err := q.DB.QueryRowContext(ctx, `SELECT result_json FROM vbot_jobs WHERE kind=$1 AND target=$2`, kind, target).Scan(&raw)
-	if errors.Is(err, sql.ErrNoRows) {
+	gdb, err := q.gormDB()
+	if err != nil {
+		return "", err
+	}
+	var rec controldb.VBotJobRecord
+	err = gdb.WithContext(ctx).
+		Select("result_json").
+		Where("kind = ? AND target = ?", kind, target).
+		First(&rec).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return "", nil
 	}
-	return raw, err
+	return rec.ResultJSON, err
 }

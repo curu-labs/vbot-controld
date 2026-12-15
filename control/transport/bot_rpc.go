@@ -18,37 +18,6 @@ import (
 	"github.com/curu-labs/vbot-controld/tenant"
 )
 
-func (cp *ControlPlane) ensureBotStore() *bot.SQLStore {
-	cp.botsMu.Lock()
-	if cp.Bots != nil {
-		st := cp.Bots
-		cp.botsMu.Unlock()
-		return st
-	}
-	cp.botsMu.Unlock()
-
-	db, pg, ok := cp.sqlDatabase()
-	if !ok {
-		return nil
-	}
-	st, err := bot.NewSQLStore(db, pg)
-	if err != nil {
-		return nil
-	}
-
-	cp.botsMu.Lock()
-	if cp.Bots == nil {
-		cp.Bots = st
-		if cp.Sandboxes != nil && cp.Agent != nil {
-			cp.Sandboxes.SetActivityGuard(cp.Agent.Store().HasRunningTaskOnRunner)
-		}
-	} else {
-		st = cp.Bots
-	}
-	cp.botsMu.Unlock()
-	return st
-}
-
 // StartScheduler runs the runtime tick (due inbox items, remote tasks, stale
 // actions) and turns due routines into reminders.
 func (cp *ControlPlane) StartScheduler(ctx context.Context, interval time.Duration) {
@@ -78,7 +47,7 @@ func (cp *ControlPlane) TickScheduler(ctx context.Context, now time.Time) int {
 		return 0
 	}
 	fired := 0
-	if st := cp.ensureBotStore(); st != nil {
+	if st := cp.Bots; st != nil {
 		fired = st.DispatchDue(ctx, now, func(tctx context.Context, sessionID, _, name, prompt string) error {
 			sum := sha256.Sum256([]byte(name + "\x00" + prompt))
 			_, err := cp.Agent.Deliver(tctx, agent.InboxItem{
@@ -148,7 +117,7 @@ func (cp *ControlPlane) checkCloudRunner(ctx context.Context, caller tenant.Prin
 }
 
 func (cp *ControlPlane) createBotWithPrimarySession(ctx context.Context, caller tenant.Principal, in bot.CreateBotInput) (bot.Bot, error) {
-	st := cp.ensureBotStore()
+	st := cp.Bots
 	if st == nil {
 		return bot.Bot{}, bot.ErrBotNotFound
 	}
@@ -178,7 +147,7 @@ func (cp *ControlPlane) createBotWithPrimarySession(ctx context.Context, caller 
 }
 
 func (cp *ControlPlane) handleBotRPC(ctx context.Context, caller tenant.Principal, method string, params json.RawMessage) (any, *protocol.RpcError, bool) {
-	st := cp.ensureBotStore()
+	st := cp.Bots
 	switch method {
 	case "bot.templates":
 		if st == nil {

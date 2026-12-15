@@ -172,7 +172,7 @@ func (cp *ControlPlane) buildRPCRegistry() *rpcRegistry {
 
 	// Bot sharing & template market
 	reg.registerSet([]string{
-		"bot.export_draft", "bot.share.get", "bot.share.publish", "bot.share.revoke",
+		"bot.export_draft", "bot.export_draft.get", "bot.share.get", "bot.share.publish", "bot.share.revoke",
 		"bot.share.preview", "bot.share.import",
 		"market.templates.list", "market.templates.import",
 	}, cp.handleMarketShareRPC)
@@ -239,7 +239,7 @@ func (cp *ControlPlane) rpcAuthWhoami(ctx context.Context, caller tenant.Princip
 	name := caller.DisplayName
 	dept := caller.Department
 	authSource := ""
-	if local := cp.ensureLocalAuthStore(); local != nil {
+	if local := cp.LocalAuth; local != nil {
 		hasLocalPass = local.HasLocalPassword(ctx, caller)
 		if rec, ok, err := local.GetUser(ctx, caller.OrgID, caller.UserID); err == nil && ok {
 			if rec.Email != "" {

@@ -375,7 +375,7 @@ func TestM6_AppCatalogOAuthDeviceAndInChatAutoResume(t *testing.T) {
 	}
 
 	// Test GitHub Device Code flow
-	h.cp.ensureAppStore().SetGitHubOAuthBaseURL(oauthSrv.URL)
+	h.cp.Apps.SetGitHubOAuthBaseURL(oauthSrv.URL)
 	devStart := callRPC(t, h.handler, h.aliceTok, "apps.device.start", map[string]any{
 		"client_id": "Iv1.mockgithub",
 	})
@@ -607,7 +607,7 @@ func TestM6_FeishuQRScanAndAwayMode(t *testing.T) {
 	defer feishuSrv.Close()
 	feishuSrvURL = feishuSrv.URL
 
-	fb := h.cp.ensureFeishuBridge()
+	fb := h.cp.Feishu
 	fb.SetRegistrationURL(feishuSrv.URL + "/oauth/v1/app/registration")
 
 	startScan := callRPC(t, h.handler, h.aliceTok, "channel.feishu.scan.start", map[string]any{})
@@ -896,7 +896,7 @@ func TestM6_WorkspaceUploadDeliverablePreviewAndBrowserConfinement(t *testing.T)
 	// Register deliverables for both files
 	alice := tenant.Principal{OrgID: "org_acme", UserID: "user_alice"}
 	ctxAlice := tenant.WithPrincipal(context.Background(), alice)
-	htmlDeliv, err := h.cp.ensureBotStore().UpsertDeliverable(ctxAlice, alice, bot.UpsertDeliverableInput{
+	htmlDeliv, err := h.cp.Bots.UpsertDeliverable(ctxAlice, alice, bot.UpsertDeliverableInput{
 		BotID:     fileBot.BotID,
 		SessionID: fileBot.SessionID,
 		Kind:      "file",
@@ -906,7 +906,7 @@ func TestM6_WorkspaceUploadDeliverablePreviewAndBrowserConfinement(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	mdDeliv, err := h.cp.ensureBotStore().UpsertDeliverable(ctxAlice, alice, bot.UpsertDeliverableInput{
+	mdDeliv, err := h.cp.Bots.UpsertDeliverable(ctxAlice, alice, bot.UpsertDeliverableInput{
 		BotID:     fileBot.BotID,
 		SessionID: fileBot.SessionID,
 		Kind:      "file",

@@ -306,7 +306,7 @@ func (r *Runtime) TrackRemoteTask(ctx context.Context, sessionID, kind, remoteID
 // RefreshRemoteTask treats a signed callback only as a prompt to poll. A
 // concurrent claim or a callback before tracking starts is covered by Tick.
 func (r *Runtime) RefreshRemoteTask(ctx context.Context, kind, remoteID, orgID, userID string) error {
-	tasks, err := r.store.queryTasks(ctx, `SELECT `+taskCols+` FROM agent_tasks WHERE status=? AND kind=? AND remote_id=? AND session_id IN (SELECT session_id FROM agent_sessions WHERE org_id=? AND user_id=?)`, taskRunning, kind, remoteID, orgID, userID)
+	tasks, err := r.store.runningRemoteTasksForUser(ctx, kind, remoteID, orgID, userID)
 	if err != nil {
 		return err
 	}

@@ -27,7 +27,7 @@
 | 1 | **固定运行边界**。controld 在创建、更新、导入和恢复员工时校验主电脑，移除在线 Runner 兜底和临时 `GrantAll`。覆盖 [Runner 选择](../../control/transport/bot_rpc.go) 与 [员工装配](../../control/transport/employee.go) | 仅有本机在线、云电脑唤醒失败或旧会话绑定本机时，云任务明确进入待恢复状态，本机调用为零。主电脑恢复后可继续 | 1～2 |
 | 2 | **打通首条消息**。App、controld 与部署配置统一桌面回环来源、登录和模型可用性判断。由服务端报告平台与 BYOK 的可用状态 | 真实 Tauri 默认端口与备用端口均能登录、订阅和重连，未授权来源被拒。仅平台、仅 BYOK、两者均可用时可发消息，均不可用时给出配置入口 | 1～2 |
 | 3 | **锁定跨仓验证**。App CI 将 C2 样例来源从功能分支改为固定提交。controld 对照 C1 校验操作、参数、权限分类和返回值，增加 C2 真实调用测试 | 人为改动一项共享操作或删掉已交付的 RPC，测试能明确指出差异。设备与入职接口的回归用例随第 5 项启用 | 1～2 |
-| 4 | **保证新装和升级可用**。controld 修复 [管理员统计](../../control/ecosystem/user_llm_admin.go) 对旧表的引用及 [错误处理](../../control/transport/llm_admin_rpc.go)，实现版本化迁移 | SQLite、PostgreSQL 分别验证空库、升级、迁移中断重跑。对账员工与会话映射、历史消息、待办和用户统计。无法安全恢复的旧动作列出并等待重新确认 | 2～3 |
+| 4 | **保证建库与声明式演进可用**。controld 收敛为 [`control/db`](../../control/db/migrate.go) 声明式 GORM Schema 自动迁移与 [`control/identity/local`](../../control/identity/local/store.go) 管理员统计，修复[错误处理](../../control/transport/llm_admin_rpc.go) | SQLite、PostgreSQL 分别验证并发建库与声明式字段演进幂等性 | 2～3 |
 | 5 | **完成 VBOT-44**。controld 与 App 分两批交付设备管理和入职授权。接通 `device.*`、`local__*`、`bot.authorizations.*` 和审批记忆范围 | 设备四档、离线、撤销、跨用户隔离均有用例。授权保存后重新登录仍有效，撤销后下一次操作立即生效。已批准动作执行前重新核对设备、授权和文件状态 | 3～5 |
 | 6 | **岗位联调**。Hub 更新 `send_message`、`handoff`、`no_update` 等旧指令和白名单，App 与 controld 验收首席、巡检岗位 | 首席能委托同事并汇报，巡检无变化时静默。通过下方离线委托验收，保存各仓提交号与测试记录 | 2 |
 
@@ -97,7 +97,7 @@
 - `vbot-controld@49b75dd` 用 `vbot_jobs` 保存记忆整理的版本、到期时间、执行租约及目录同步结果。45 秒内的新消息会推迟自动整理。手动和自动整理共用租约，旧作业完成时保留新版本。验证了重启接管和多实例竞争。进程在写入部分记忆后退出仍可能引发重算。
 - `fd2d3f0` 恢复每用户 5 个并发员工和 25 万 Token/分钟，新增组织默认 250 万 Token/分钟。组织上限是本轮选用的可调初值。使用会话租约统计并发，按 UTC 分钟在 SQL 中预留用量，按模型报告结算。输入估算有误差，不能据此承诺账单上限。参见[配置与限制](../../README.md#多副本调度和配额)。
 - 压测暴露了 PostgreSQL 在两处条件表达式中将毫秒时间推断成 32 位整数的问题。`8423306` 修复后，员工完成工作能正常清除恢复标记。`b2daaaf` 将编程任务的 20 秒执行租约 `poll_until_ms` 与 15 秒定时查询间隔 `next_poll_ms` 分开。各副本错开调度时共用下次查询时间。签名回调和显式取消可立即竞争租约。测试覆盖租约内冲突、提前释放、错峰调度、丢失终态回调和取消确认，跨服务联调再次只生成一条模拟 PR。
-- 最终版本在真实 Runner、桌面宿主和 PostgreSQL 环境通过全量竞态测试。另跑 8 项端到端测试，均通过且无跳过。将[旧库样例](../../control/storage/migrations/testdata/legacy.sql)导入 PostgreSQL 17，使用 `pg_dump` 备份并用 `pg_restore` 恢复到独立库。两库均经 v7 升至 v8，对账一致，保留 5 条原始记录，会话 s 对应员工 b 和用户 u，含 3 条消息、2 个待确认事项、1 条待处理输入。
+- 最终版本在真实 Runner、桌面宿主和 PostgreSQL 环境通过全量竞态测试。另跑 8 项端到端测试，均通过且无跳过。后续重构（`refactor/control`）按全新项目口径移除 `legacy.sql` 与历史版本表，统一由 `control/db` 声明式 GORM `AutoMigrate` 管理。
 
 #### 1000 个在线用户的实测范围
 

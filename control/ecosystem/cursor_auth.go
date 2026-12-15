@@ -5,18 +5,21 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"io"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
 	"time"
+
+	controldb "github.com/curu-labs/vbot-controld/control/db"
+	"github.com/curu-labs/vbot-controld/tenant"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // Cursor PKCE Login & Grok Bot Link Importer (`VBOT-8` parity with `bot-lite/control/internal/cursor` + `api/{cursor,grok}.go`):
@@ -203,67 +206,74 @@ func (s *AppStore) StartCursorSignIn(ctx context.Context, caller tenant.Principa
 	}
 	nowMs := time.Now().UnixMilli()
 	// Opportunistically reap expired pending rows (> 10m)
-	_, _ = s.db.ExecContext(
-		ctx,
-		s.rebind(`DELETE FROM cursor_pending_logins WHERE started_at_ms < ? AND last_error = ''`),
-		time.Now().Add(-CursorSignInWindow).UnixMilli(),
-	)
-	_, err = s.db.ExecContext(
-		ctx,
-		s.rebind(`INSERT INTO cursor_pending_logins (org_id, user_id, login_uuid, verifier_cipher, login_url, started_at_ms, last_error)
-			VALUES (?, ?, ?, ?, ?, ?, '')
-			ON CONFLICT (org_id, user_id) DO UPDATE SET
-				login_uuid = EXCLUDED.login_uuid,
-				verifier_cipher = EXCLUDED.verifier_cipher,
-				login_url = EXCLUDED.login_url,
-				started_at_ms = EXCLUDED.started_at_ms,
-				last_error = ''`),
-		caller.OrgID, caller.UserID, loginUUID, verifierCipher, loginURL, nowMs,
-	)
-	if err != nil {
+	_ = s.gdb.WithContext(ctx).
+		Where("started_at_ms < ? AND last_error = ''", time.Now().Add(-CursorSignInWindow).UnixMilli()).
+		Delete(&controldb.CursorPendingLoginRecord{}).Error
+	rec := controldb.CursorPendingLoginRecord{
+		OrgID:          caller.OrgID,
+		UserID:         caller.UserID,
+		LoginUUID:      loginUUID,
+		VerifierCipher: verifierCipher,
+		LoginURL:       loginURL,
+		StartedAtMs:    nowMs,
+		LastError:      "",
+	}
+	if err := s.gdb.WithContext(ctx).
+		Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "org_id"}, {Name: "user_id"}},
+			DoUpdates: clause.AssignmentColumns([]string{
+				"login_uuid",
+				"verifier_cipher",
+				"login_url",
+				"started_at_ms",
+				"last_error",
+			}),
+		}).
+		Create(&rec).Error; err != nil {
 		return "", err
 	}
 	return loginURL, nil
 }
 
 func (s *AppStore) GetCursorStatus(ctx context.Context, caller tenant.Principal) (CursorStatus, error) {
-	var loginUUID, verifierCipher, loginURL, lastErr string
-	var startedMs int64
-	perr := s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT login_uuid, verifier_cipher, login_url, started_at_ms, last_error
-			FROM cursor_pending_logins WHERE org_id = ? AND user_id = ?`),
-		caller.OrgID, caller.UserID,
-	).Scan(&loginUUID, &verifierCipher, &loginURL, &startedMs, &lastErr)
+	var pending controldb.CursorPendingLoginRecord
+	perr := s.gdb.WithContext(ctx).
+		Where("org_id = ? AND user_id = ?", caller.OrgID, caller.UserID).
+		First(&pending).Error
+	lastErr := pending.LastError
 
 	waiting := false
-	if perr == nil && loginUUID != "" && verifierCipher != "" && lastErr == "" {
-		if time.Since(time.UnixMilli(startedMs)) > CursorSignInWindow {
+	if perr == nil && pending.LoginUUID != "" && pending.VerifierCipher != "" && lastErr == "" {
+		if time.Since(time.UnixMilli(pending.StartedAtMs)) > CursorSignInWindow {
 			lastErr = "Cursor 登录超时，请重新发起连接"
-			_, _ = s.db.ExecContext(
-				ctx,
-				s.rebind(`UPDATE cursor_pending_logins SET login_uuid = '', verifier_cipher = '', last_error = ? WHERE org_id = ? AND user_id = ?`),
-				lastErr, caller.OrgID, caller.UserID,
-			)
-		} else if verifier, derr := s.vault.Decrypt(verifierCipher); derr == nil && verifier != "" {
-			access, refresh, stillWaiting, pollErr := s.pollCursorAuth(ctx, loginUUID, verifier)
+			_ = s.gdb.WithContext(ctx).
+				Model(&controldb.CursorPendingLoginRecord{}).
+				Where("org_id = ? AND user_id = ?", caller.OrgID, caller.UserID).
+				Updates(map[string]any{
+					"login_uuid":      "",
+					"verifier_cipher": "",
+					"last_error":      lastErr,
+				}).Error
+		} else if verifier, derr := s.vault.Decrypt(pending.VerifierCipher); derr == nil && verifier != "" {
+			access, refresh, stillWaiting, pollErr := s.pollCursorAuth(ctx, pending.LoginUUID, verifier)
 			if stillWaiting {
 				waiting = true
 			} else if pollErr != nil {
 				lastErr = pollErr.Error()
-				_, _ = s.db.ExecContext(
-					ctx,
-					s.rebind(`UPDATE cursor_pending_logins SET login_uuid = '', verifier_cipher = '', last_error = ? WHERE org_id = ? AND user_id = ?`),
-					lastErr, caller.OrgID, caller.UserID,
-				)
+				_ = s.gdb.WithContext(ctx).
+					Model(&controldb.CursorPendingLoginRecord{}).
+					Where("org_id = ? AND user_id = ?", caller.OrgID, caller.UserID).
+					Updates(map[string]any{
+						"login_uuid":      "",
+						"verifier_cipher": "",
+						"last_error":      lastErr,
+					}).Error
 			} else if serr := s.saveEncryptedCursorSession(ctx, caller, access, refresh); serr != nil {
 				lastErr = "保存加密登录态失败"
 			} else {
-				_, _ = s.db.ExecContext(
-					ctx,
-					s.rebind(`DELETE FROM cursor_pending_logins WHERE org_id = ? AND user_id = ?`),
-					caller.OrgID, caller.UserID,
-				)
+				_ = s.gdb.WithContext(ctx).
+					Where("org_id = ? AND user_id = ?", caller.OrgID, caller.UserID).
+					Delete(&controldb.CursorPendingLoginRecord{}).Error
 			}
 		}
 	}
@@ -274,7 +284,7 @@ func (s *AppStore) GetCursorStatus(ctx context.Context, caller tenant.Principal)
 		Waiting:  waiting,
 	}
 	if waiting {
-		out.LoginURL = loginURL
+		out.LoginURL = pending.LoginURL
 	}
 	if !signedIn && !waiting && lastErr != "" {
 		out.Error = lastErr
@@ -283,27 +293,21 @@ func (s *AppStore) GetCursorStatus(ctx context.Context, caller tenant.Principal)
 }
 
 func (s *AppStore) SignOutCursor(ctx context.Context, caller tenant.Principal) error {
-	_, _ = s.db.ExecContext(
-		ctx,
-		s.rebind(`DELETE FROM cursor_pending_logins WHERE org_id = ? AND user_id = ?`),
-		caller.OrgID, caller.UserID,
-	)
-	_, err := s.db.ExecContext(
-		ctx,
-		s.rebind(`DELETE FROM cursor_sessions WHERE org_id = ? AND user_id = ?`),
-		caller.OrgID, caller.UserID,
-	)
-	return err
+	_ = s.gdb.WithContext(ctx).
+		Where("org_id = ? AND user_id = ?", caller.OrgID, caller.UserID).
+		Delete(&controldb.CursorPendingLoginRecord{}).Error
+	return s.gdb.WithContext(ctx).
+		Where("org_id = ? AND user_id = ?", caller.OrgID, caller.UserID).
+		Delete(&controldb.CursorSessionRecord{}).Error
 }
 
 func (s *AppStore) hasCursorSession(ctx context.Context, caller tenant.Principal) bool {
-	var cipher string
-	err := s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT access_cipher FROM cursor_sessions WHERE org_id = ? AND user_id = ?`),
-		caller.OrgID, caller.UserID,
-	).Scan(&cipher)
-	return err == nil && cipher != ""
+	var rec controldb.CursorSessionRecord
+	err := s.gdb.WithContext(ctx).
+		Select("access_cipher").
+		Where("org_id = ? AND user_id = ?", caller.OrgID, caller.UserID).
+		First(&rec).Error
+	return err == nil && rec.AccessCipher != ""
 }
 
 func (s *AppStore) saveEncryptedCursorSession(ctx context.Context, caller tenant.Principal, access, refresh string) error {
@@ -318,39 +322,40 @@ func (s *AppStore) saveEncryptedCursorSession(ctx context.Context, caller tenant
 			return err
 		}
 	}
-	_, err = s.db.ExecContext(
-		ctx,
-		s.rebind(`INSERT INTO cursor_sessions (org_id, user_id, access_cipher, refresh_cipher, updated_at_ms)
-			VALUES (?, ?, ?, ?, ?)
-			ON CONFLICT (org_id, user_id) DO UPDATE SET
-				access_cipher = EXCLUDED.access_cipher,
-				refresh_cipher = EXCLUDED.refresh_cipher,
-				updated_at_ms = EXCLUDED.updated_at_ms`),
-		caller.OrgID, caller.UserID, accCipher, refCipher, time.Now().UnixMilli(),
-	)
-	return err
+	rec := controldb.CursorSessionRecord{
+		OrgID:         caller.OrgID,
+		UserID:        caller.UserID,
+		AccessCipher:  accCipher,
+		RefreshCipher: refCipher,
+		UpdatedAtMs:   time.Now().UnixMilli(),
+	}
+	return s.gdb.WithContext(ctx).
+		Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "org_id"}, {Name: "user_id"}},
+			DoUpdates: clause.AssignmentColumns([]string{"access_cipher", "refresh_cipher", "updated_at_ms"}),
+		}).
+		Create(&rec).Error
 }
 
 func (s *AppStore) getDecryptedCursorSession(ctx context.Context, caller tenant.Principal) (string, string, error) {
-	var accCipher, refCipher string
-	err := s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT access_cipher, refresh_cipher FROM cursor_sessions WHERE org_id = ? AND user_id = ?`),
-		caller.OrgID, caller.UserID,
-	).Scan(&accCipher, &refCipher)
-	if errors.Is(err, sql.ErrNoRows) || accCipher == "" {
+	var rec controldb.CursorSessionRecord
+	err := s.gdb.WithContext(ctx).
+		Select("access_cipher, refresh_cipher").
+		Where("org_id = ? AND user_id = ?", caller.OrgID, caller.UserID).
+		First(&rec).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) || rec.AccessCipher == "" {
 		return "", "", ErrCursorNotConnected
 	}
 	if err != nil {
 		return "", "", err
 	}
-	access, err := s.vault.Decrypt(accCipher)
+	access, err := s.vault.Decrypt(rec.AccessCipher)
 	if err != nil {
 		return "", "", ErrCursorUnauthorized
 	}
 	var refresh string
-	if refCipher != "" {
-		refresh, _ = s.vault.Decrypt(refCipher)
+	if rec.RefreshCipher != "" {
+		refresh, _ = s.vault.Decrypt(rec.RefreshCipher)
 	}
 	return access, refresh, nil
 }

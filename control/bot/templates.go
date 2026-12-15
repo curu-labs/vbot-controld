@@ -2,7 +2,6 @@ package bot
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"log"
@@ -11,6 +10,9 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	controldb "github.com/curu-labs/vbot-controld/control/db"
+	"gorm.io/gorm"
 )
 
 // BotTemplate defines a pure declarative `BotSpec` role preset ("Start Lean" templates).
@@ -142,22 +144,27 @@ func (s *SQLStore) SyncTemplatesFromDir(ctx context.Context, dir string) (int, e
 		src := "hub:" + slug
 		tagline := strings.TrimSpace(pkg.Description)
 
-		var oldSource, oldPayload, oldName, oldAvatar, oldRole, oldTagline string
-		qerr := s.db.QueryRowContext(
-			ctx,
-			s.rebind(`SELECT source, payload_json, name, avatar, role, tagline FROM bot_market_templates WHERE template_id = ?`),
-			tplID,
-		).Scan(&oldSource, &oldPayload, &oldName, &oldAvatar, &oldRole, &oldTagline)
+		var cur controldb.BotMarketTemplateRecord
+		qerr := s.gdb.WithContext(ctx).
+			Select("source, payload_json, name, avatar, role, tagline").
+			Where("template_id = ?", tplID).
+			First(&cur).Error
 
 		switch {
-		case errors.Is(qerr, sql.ErrNoRows):
-			_, ierr := s.db.ExecContext(
-				ctx,
-				s.rebind(`INSERT INTO bot_market_templates (template_id, name, avatar, role, tagline, payload_json, source, enabled, created_by, updated_at_ms)
-					VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'system', ?)`),
-				tplID, pkg.Name, pkg.Avatar, pkg.Role, tagline, normalizedRaw, src, nowMs,
-			)
-			if ierr != nil {
+		case errors.Is(qerr, gorm.ErrRecordNotFound):
+			rec := controldb.BotMarketTemplateRecord{
+				TemplateID:  tplID,
+				Name:        pkg.Name,
+				Avatar:      pkg.Avatar,
+				Role:        pkg.Role,
+				Tagline:     tagline,
+				PayloadJSON: normalizedRaw,
+				Source:      src,
+				Enabled:     1,
+				CreatedBy:   "system",
+				UpdatedAtMs: nowMs,
+			}
+			if ierr := s.gdb.WithContext(ctx).Create(&rec).Error; ierr != nil {
 				return synced, ierr
 			}
 			synced++
@@ -165,17 +172,23 @@ func (s *SQLStore) SyncTemplatesFromDir(ctx context.Context, dir string) (int, e
 		case qerr != nil:
 			return synced, qerr
 
-		case !isHubOrSeedSource(oldSource):
+		case !isHubOrSeedSource(cur.Source):
 			// Admin customized (`source = 'admin'`) — never overwrite online edits.
 			continue
 
-		case oldPayload != normalizedRaw || oldName != pkg.Name || oldAvatar != pkg.Avatar || oldRole != pkg.Role || oldTagline != tagline || oldSource != src:
-			_, uerr := s.db.ExecContext(
-				ctx,
-				s.rebind(`UPDATE bot_market_templates SET name = ?, avatar = ?, role = ?, tagline = ?, payload_json = ?, source = ?, updated_at_ms = ?
-					WHERE template_id = ?`),
-				pkg.Name, pkg.Avatar, pkg.Role, tagline, normalizedRaw, src, nowMs, tplID,
-			)
+		case cur.PayloadJSON != normalizedRaw || cur.Name != pkg.Name || cur.Avatar != pkg.Avatar || cur.Role != pkg.Role || cur.Tagline != tagline || cur.Source != src:
+			uerr := s.gdb.WithContext(ctx).
+				Model(&controldb.BotMarketTemplateRecord{}).
+				Where("template_id = ?", tplID).
+				Updates(map[string]any{
+					"name":          pkg.Name,
+					"avatar":        pkg.Avatar,
+					"role":          pkg.Role,
+					"tagline":       tagline,
+					"payload_json":  normalizedRaw,
+					"source":        src,
+					"updated_at_ms": nowMs,
+				}).Error
 			if uerr != nil {
 				return synced, uerr
 			}
@@ -195,30 +208,27 @@ func (s *SQLStore) RemoveHubTemplates(ctx context.Context, slugs []string) (int,
 			continue
 		}
 		tplID := "builtin-" + slug
-		var src string
-		err := s.db.QueryRowContext(
-			ctx,
-			s.rebind(`SELECT source FROM bot_market_templates WHERE template_id = ?`),
-			tplID,
-		).Scan(&src)
-		if errors.Is(err, sql.ErrNoRows) {
+		var cur controldb.BotMarketTemplateRecord
+		err := s.gdb.WithContext(ctx).
+			Select("source").
+			Where("template_id = ?", tplID).
+			First(&cur).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
 			continue
 		}
 		if err != nil {
 			return removed, err
 		}
-		if !isHubOrSeedSource(src) {
+		if !isHubOrSeedSource(cur.Source) {
 			continue
 		}
-		res, derr := s.db.ExecContext(
-			ctx,
-			s.rebind(`DELETE FROM bot_market_templates WHERE template_id = ? AND source = ?`),
-			tplID, src,
-		)
-		if derr != nil {
-			return removed, derr
+		res := s.gdb.WithContext(ctx).
+			Where("template_id = ? AND source = ?", tplID, cur.Source).
+			Delete(&controldb.BotMarketTemplateRecord{})
+		if res.Error != nil {
+			return removed, res.Error
 		}
-		if n, _ := res.RowsAffected(); n > 0 {
+		if res.RowsAffected > 0 {
 			removed++
 		}
 	}

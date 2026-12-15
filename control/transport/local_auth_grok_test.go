@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/control/vault"
@@ -216,7 +217,7 @@ func TestCursorAuthAndGrokImport_VBOT8(t *testing.T) {
 	authn := tenant.NewAuthenticator("test-jwt-secret-key-for-vbot8-cursor-grok-32b")
 	cp := newTestCP(t, nil, nil, nil, authn)
 	cp.SetVault(vault.New("test-vault-secret-for-vbot8"))
-	apps := cp.ensureAppStore()
+	apps := cp.Apps
 
 	const shareID = "AbCdEfGhIjKlMnOpQrSt1"
 	const slug = "senior-go-reviewer"
@@ -357,12 +358,11 @@ func TestCursorAuthAndGrokImport_VBOT8(t *testing.T) {
 	}
 
 	// Verify DB stores Vault-encrypted ciphertext, NEVER plaintext tokens!
-	db := cp.DB
-	var dbAccCipher, dbRefCipher string
-	if err := db.QueryRow(`SELECT access_cipher, refresh_cipher FROM cursor_sessions WHERE org_id = ? AND user_id = ?`, alice.OrgID, alice.UserID).Scan(&dbAccCipher, &dbRefCipher); err != nil {
+	var curRec controldb.CursorSessionRecord
+	if err := cp.GDB.Where("org_id = ? AND user_id = ?", alice.OrgID, alice.UserID).First(&curRec).Error; err != nil {
 		t.Fatalf("query cursor_sessions: %v", err)
 	}
-	if dbAccCipher == rawAccess || strings.Contains(dbAccCipher, rawAccess) || dbRefCipher == rawRefresh || strings.Contains(dbRefCipher, rawRefresh) {
+	if curRec.AccessCipher == rawAccess || strings.Contains(curRec.AccessCipher, rawAccess) || curRec.RefreshCipher == rawRefresh || strings.Contains(curRec.RefreshCipher, rawRefresh) {
 		t.Fatalf("cursor_sessions stored plaintext token instead of AES-256-GCM ciphertext!")
 	}
 
@@ -411,11 +411,11 @@ func TestCursorAuthAndGrokImport_VBOT8(t *testing.T) {
 	if imported.BotID == "" || imported.Name != "Go 架构评审官" || imported.FirstSkill != "getting-started" || !strings.Contains(imported.Instructions, "竞态") {
 		t.Fatalf("unexpected imported bot: %+v", imported)
 	}
-	mems, _ := cp.ensureBotStore().ListBotMemories(ctx, alice, imported.BotID)
+	mems, _ := cp.Bots.ListBotMemories(ctx, alice, imported.BotID)
 	if len(mems) != 1 || !strings.Contains(mems[0].Content, "Go 1.24") {
 		t.Fatalf("expected imported memory, got %+v", mems)
 	}
-	skills, _ := cp.ensureBotStore().ListVisibleSkills(ctx, alice, imported.BotID, false)
+	skills, _ := cp.Bots.ListVisibleSkills(ctx, alice, imported.BotID, false)
 	foundRaceAudit := false
 	for _, sk := range skills {
 		if sk.Name == "race-audit" && sk.UsedByBot {
@@ -428,16 +428,20 @@ func TestCursorAuthAndGrokImport_VBOT8(t *testing.T) {
 
 	// 5. Expired JWT auto-renews via refresh token; if renewal fails, session clears and prompts re-login.
 	expiredJWT := makeMockCursorJWT(time.Now().Add(-5 * time.Minute))
-	expCipher, _ := cp.credentialVault().Encrypt(expiredJWT)
-	refCipher, _ := cp.credentialVault().Encrypt(rawRefresh)
-	_, _ = db.Exec(`UPDATE cursor_sessions SET access_cipher = ?, refresh_cipher = ? WHERE org_id = ? AND user_id = ?`, expCipher, refCipher, alice.OrgID, alice.UserID)
+	expCipher, _ := cp.vault.Encrypt(expiredJWT)
+	refCipher, _ := cp.vault.Encrypt(rawRefresh)
+	_ = cp.GDB.Model(&controldb.CursorSessionRecord{}).
+		Where("org_id = ? AND user_id = ?", alice.OrgID, alice.UserID).
+		Updates(map[string]any{"access_cipher": expCipher, "refresh_cipher": refCipher}).Error
 
 	if _, rerr := callRPC(alice, "grok.preview", map[string]any{"link": "https://x.ai/bot/" + shareID}); rerr != nil {
 		t.Fatalf("expected expired JWT to auto-renew seamlessly, got %+v", rerr)
 	}
 
 	// Now force renewal failure -> session cleared and returns `need_cursor_auth: true` prompt
-	_, _ = db.Exec(`UPDATE cursor_sessions SET access_cipher = ?, refresh_cipher = ? WHERE org_id = ? AND user_id = ?`, expCipher, refCipher, alice.OrgID, alice.UserID)
+	_ = cp.GDB.Model(&controldb.CursorSessionRecord{}).
+		Where("org_id = ? AND user_id = ?", alice.OrgID, alice.UserID).
+		Updates(map[string]any{"access_cipher": expCipher, "refresh_cipher": refCipher}).Error
 	mu.Lock()
 	forceRenewFail = true
 	mu.Unlock()

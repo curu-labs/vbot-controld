@@ -8,15 +8,17 @@ package bot
 import (
 	"context"
 	"crypto/rand"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
 
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const shareCodeAlphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ" // unambiguous 32-char Crockford-like alphabet
@@ -111,11 +113,15 @@ func (s *SQLStore) CreateExportDraft(ctx context.Context, caller tenant.Principa
 	}
 	draftID := "drf_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
 	nowMs := time.Now().UnixMilli()
-	if _, err := s.db.ExecContext(
-		ctx,
-		s.rebind(`INSERT INTO bot_export_drafts (draft_id, bot_id, org_id, user_id, payload_json, created_at_ms) VALUES (?, ?, ?, ?, ?, ?)`),
-		draftID, botID, caller.OrgID, caller.UserID, string(raw), nowMs,
-	); err != nil {
+	rec := controldb.BotExportDraftRecord{
+		DraftID:     draftID,
+		BotID:       botID,
+		OrgID:       caller.OrgID,
+		UserID:      caller.UserID,
+		PayloadJSON: string(raw),
+		CreatedAtMs: nowMs,
+	}
+	if err := s.gdb.WithContext(ctx).Create(&rec).Error; err != nil {
 		return ExportDraft{}, err
 	}
 	code, _ := s.GetBotShareCode(ctx, caller, botID)
@@ -130,30 +136,28 @@ func (s *SQLStore) CreateExportDraft(ctx context.Context, caller tenant.Principa
 
 // GetExportDraft 取回自己生成的导出草稿（对话里的分享预览卡用）；别人的草稿一律按不存在处理。
 func (s *SQLStore) GetExportDraft(ctx context.Context, caller tenant.Principal, draftID string) (ExportDraft, error) {
-	var botID, payloadRaw string
-	var createdMs int64
-	err := s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT bot_id, payload_json, created_at_ms FROM bot_export_drafts WHERE draft_id = ? AND org_id = ? AND user_id = ?`),
-		strings.TrimSpace(draftID), caller.OrgID, caller.UserID,
-	).Scan(&botID, &payloadRaw, &createdMs)
-	if errors.Is(err, sql.ErrNoRows) {
+	var rec controldb.BotExportDraftRecord
+	err := s.gdb.WithContext(ctx).
+		Select("bot_id, payload_json, created_at_ms").
+		Where("draft_id = ? AND org_id = ? AND user_id = ?", strings.TrimSpace(draftID), caller.OrgID, caller.UserID).
+		First(&rec).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return ExportDraft{}, ErrShareNotFound
 	}
 	if err != nil {
 		return ExportDraft{}, err
 	}
 	var pkg BotSpecPackage
-	if err := json.Unmarshal([]byte(payloadRaw), &pkg); err != nil {
+	if err := json.Unmarshal([]byte(rec.PayloadJSON), &pkg); err != nil {
 		return ExportDraft{}, err
 	}
-	code, _ := s.GetBotShareCode(ctx, caller, botID)
+	code, _ := s.GetBotShareCode(ctx, caller, rec.BotID)
 	return ExportDraft{
 		DraftID:     strings.TrimSpace(draftID),
-		BotID:       botID,
+		BotID:       rec.BotID,
 		ShareCode:   FormatShareCode(code),
 		Package:     pkg,
-		CreatedAtMs: createdMs,
+		CreatedAtMs: rec.CreatedAtMs,
 	}, nil
 }
 
@@ -166,17 +170,19 @@ func (s *SQLStore) PublishBotShareWithChats(ctx context.Context, caller tenant.P
 	var payloadRaw string
 	var resolvedBotID string
 	if strings.TrimSpace(draftID) != "" {
-		err := s.db.QueryRowContext(
-			ctx,
-			s.rebind(`SELECT bot_id, payload_json FROM bot_export_drafts WHERE draft_id = ? AND org_id = ? AND user_id = ?`),
-			strings.TrimSpace(draftID), caller.OrgID, caller.UserID,
-		).Scan(&resolvedBotID, &payloadRaw)
-		if errors.Is(err, sql.ErrNoRows) {
+		var draft controldb.BotExportDraftRecord
+		err := s.gdb.WithContext(ctx).
+			Select("bot_id, payload_json").
+			Where("draft_id = ? AND org_id = ? AND user_id = ?", strings.TrimSpace(draftID), caller.OrgID, caller.UserID).
+			First(&draft).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return "", BotSpecPackage{}, 0, 0, ErrShareNotFound
 		}
 		if err != nil {
 			return "", BotSpecPackage{}, 0, 0, err
 		}
+		resolvedBotID = draft.BotID
+		payloadRaw = draft.PayloadJSON
 	} else {
 		resolvedBotID = strings.TrimSpace(botID)
 		pkg, err := s.ExportBotSpec(ctx, caller, resolvedBotID, false)
@@ -211,30 +217,34 @@ func (s *SQLStore) PublishBotShareWithChats(ctx context.Context, caller tenant.P
 	nowMs := time.Now().UnixMilli()
 
 	// Preserve existing share code if already published for this Bot (`bot-lite` parity: code stays stable, payload updates)
-	var existingCode string
-	_ = s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT share_code FROM bot_shares WHERE bot_id = ? AND org_id = ? AND user_id = ?`),
-		resolvedBotID, caller.OrgID, caller.UserID,
-	).Scan(&existingCode)
-
-	if existingCode != "" {
-		_, err := s.db.ExecContext(
-			ctx,
-			s.rebind(`UPDATE bot_shares SET payload_json = ?, chats_json = ?, updated_at_ms = ? WHERE share_code = ?`),
-			payloadRaw, chatsJSON, nowMs, existingCode,
-		)
-		return FormatShareCode(existingCode), pkg, len(cleanedChats), chatMessages, err
+	var existing controldb.BotShareRecord
+	if err := s.gdb.WithContext(ctx).
+		Select("share_code").
+		Where("bot_id = ? AND org_id = ? AND user_id = ?", resolvedBotID, caller.OrgID, caller.UserID).
+		First(&existing).Error; err == nil && existing.ShareCode != "" {
+		err := s.gdb.WithContext(ctx).
+			Model(&controldb.BotShareRecord{}).
+			Where("share_code = ?", existing.ShareCode).
+			Updates(map[string]any{
+				"payload_json":  payloadRaw,
+				"chats_json":    chatsJSON,
+				"updated_at_ms": nowMs,
+			}).Error
+		return FormatShareCode(existing.ShareCode), pkg, len(cleanedChats), chatMessages, err
 	}
 
 	for attempt := 0; attempt < 8; attempt++ {
 		code := generateRawShareCode()
-		_, err := s.db.ExecContext(
-			ctx,
-			s.rebind(`INSERT INTO bot_shares (share_code, bot_id, org_id, user_id, payload_json, chats_json, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)`),
-			code, resolvedBotID, caller.OrgID, caller.UserID, payloadRaw, chatsJSON, nowMs,
-		)
-		if err == nil {
+		rec := controldb.BotShareRecord{
+			ShareCode:   code,
+			BotID:       resolvedBotID,
+			OrgID:       caller.OrgID,
+			UserID:      caller.UserID,
+			PayloadJSON: payloadRaw,
+			ChatsJSON:   chatsJSON,
+			UpdatedAtMs: nowMs,
+		}
+		if err := s.gdb.WithContext(ctx).Create(&rec).Error; err == nil {
 			return FormatShareCode(code), pkg, len(cleanedChats), chatMessages, nil
 		}
 	}
@@ -245,57 +255,55 @@ func (s *SQLStore) GetBotShareStatus(ctx context.Context, caller tenant.Principa
 	if _, err := s.GetBot(ctx, caller, botID); err != nil {
 		return "", 0, 0, err
 	}
-	var code, chatsRaw string
-	err := s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT share_code, COALESCE(chats_json, '') FROM bot_shares WHERE bot_id = ? AND org_id = ? AND user_id = ?`),
-		botID, caller.OrgID, caller.UserID,
-	).Scan(&code, &chatsRaw)
-	if errors.Is(err, sql.ErrNoRows) {
+	var rec controldb.BotShareRecord
+	err := s.gdb.WithContext(ctx).
+		Select("share_code, chats_json").
+		Where("bot_id = ? AND org_id = ? AND user_id = ?", botID, caller.OrgID, caller.UserID).
+		First(&rec).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return "", 0, 0, nil
 	}
 	if err != nil {
 		return "", 0, 0, err
 	}
 	sessCount, msgCount := 0, 0
-	if strings.TrimSpace(chatsRaw) != "" {
+	if strings.TrimSpace(rec.ChatsJSON) != "" {
 		var list []BotSharedChatSession
-		if json.Unmarshal([]byte(chatsRaw), &list) == nil {
+		if json.Unmarshal([]byte(rec.ChatsJSON), &list) == nil {
 			sessCount = len(list)
 			for _, cs := range list {
 				msgCount += len(cs.Messages)
 			}
 		}
 	}
-	return FormatShareCode(code), sessCount, msgCount, nil
+	return FormatShareCode(rec.ShareCode), sessCount, msgCount, nil
 }
 
 func (s *SQLStore) GetBotShareCode(ctx context.Context, caller tenant.Principal, botID string) (string, error) {
 	if _, err := s.GetBot(ctx, caller, botID); err != nil {
 		return "", err
 	}
-	var code string
-	err := s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT share_code FROM bot_shares WHERE bot_id = ? AND org_id = ? AND user_id = ?`),
-		botID, caller.OrgID, caller.UserID,
-	).Scan(&code)
-	if errors.Is(err, sql.ErrNoRows) {
+	var rec controldb.BotShareRecord
+	err := s.gdb.WithContext(ctx).
+		Select("share_code").
+		Where("bot_id = ? AND org_id = ? AND user_id = ?", botID, caller.OrgID, caller.UserID).
+		First(&rec).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return "", nil
 	}
-	return FormatShareCode(code), err
+	if err != nil {
+		return "", err
+	}
+	return FormatShareCode(rec.ShareCode), nil
 }
 
 func (s *SQLStore) RevokeBotShare(ctx context.Context, caller tenant.Principal, botID string) error {
 	if _, err := s.GetBot(ctx, caller, botID); err != nil {
 		return err
 	}
-	_, err := s.db.ExecContext(
-		ctx,
-		s.rebind(`DELETE FROM bot_shares WHERE bot_id = ? AND org_id = ? AND user_id = ?`),
-		botID, caller.OrgID, caller.UserID,
-	)
-	return err
+	return s.gdb.WithContext(ctx).
+		Where("bot_id = ? AND org_id = ? AND user_id = ?", botID, caller.OrgID, caller.UserID).
+		Delete(&controldb.BotShareRecord{}).Error
 }
 
 func (s *SQLStore) ResolveSharePackage(ctx context.Context, rawCode string) (BotSpecPackage, error) {
@@ -303,61 +311,63 @@ func (s *SQLStore) ResolveSharePackage(ctx context.Context, rawCode string) (Bot
 	if len(code) != 8 {
 		return BotSpecPackage{}, ErrShareNotFound
 	}
-	var payload, chatsRaw string
-	err := s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT payload_json, COALESCE(chats_json, '') FROM bot_shares WHERE share_code = ?`),
-		code,
-	).Scan(&payload, &chatsRaw)
-	if errors.Is(err, sql.ErrNoRows) {
+	var rec controldb.BotShareRecord
+	err := s.gdb.WithContext(ctx).
+		Select("payload_json, chats_json").
+		Where("share_code = ?", code).
+		First(&rec).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return BotSpecPackage{}, ErrShareNotFound
 	}
 	if err != nil {
 		return BotSpecPackage{}, err
 	}
-	pkg, err := ParseBotSpecPackage([]byte(payload))
+	pkg, err := ParseBotSpecPackage([]byte(rec.PayloadJSON))
 	if err != nil {
 		return BotSpecPackage{}, err
 	}
-	if strings.TrimSpace(chatsRaw) != "" {
+	if strings.TrimSpace(rec.ChatsJSON) != "" {
 		var chats []BotSharedChatSession
-		if json.Unmarshal([]byte(chatsRaw), &chats) == nil {
+		if json.Unmarshal([]byte(rec.ChatsJSON), &chats) == nil {
 			pkg.Chats = CleanSharedChats(chats)
 		}
 	}
 	return pkg, nil
 }
 
-func (s *SQLStore) ListMarketTemplates(ctx context.Context, includeDisabled bool) ([]MarketTemplate, error) {
-	q := `SELECT template_id, name, avatar, role, tagline, payload_json, source, enabled, created_by, updated_at_ms
-		FROM bot_market_templates`
-	if !includeDisabled {
-		q += ` WHERE enabled = 1`
+func fromDBMarketTemplate(r controldb.BotMarketTemplateRecord) MarketTemplate {
+	item := MarketTemplate{
+		TemplateID:  r.TemplateID,
+		Name:        r.Name,
+		Avatar:      r.Avatar,
+		Role:        r.Role,
+		Tagline:     r.Tagline,
+		Source:      r.Source,
+		Enabled:     r.Enabled != 0,
+		CreatedBy:   r.CreatedBy,
+		UpdatedAtMs: r.UpdatedAtMs,
 	}
-	q += ` ORDER BY CASE WHEN source LIKE 'hub:%' OR source LIKE 'seed:%' THEN 0 ELSE 1 END, template_id ASC, updated_at_ms DESC`
+	_ = json.Unmarshal([]byte(r.PayloadJSON), &item.Package)
+	return item
+}
 
-	rows, err := s.db.QueryContext(ctx, s.rebind(q))
+func (s *SQLStore) ListMarketTemplates(ctx context.Context, includeDisabled bool) ([]MarketTemplate, error) {
+	q := s.gdb.WithContext(ctx).Model(&controldb.BotMarketTemplateRecord{})
+	if !includeDisabled {
+		q = q.Where("enabled = 1")
+	}
+	var rows []controldb.BotMarketTemplateRecord
+	err := q.
+		Order("CASE WHEN source LIKE 'hub:%' OR source LIKE 'seed:%' THEN 0 ELSE 1 END, template_id ASC, updated_at_ms DESC").
+		Find(&rows).Error
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	out := []MarketTemplate{}
-	for rows.Next() {
-		var item MarketTemplate
-		var payload string
-		var enInt int
-		if err := rows.Scan(
-			&item.TemplateID, &item.Name, &item.Avatar, &item.Role, &item.Tagline,
-			&payload, &item.Source, &enInt, &item.CreatedBy, &item.UpdatedAtMs,
-		); err != nil {
-			return nil, err
-		}
-		item.Enabled = enInt != 0
-		_ = json.Unmarshal([]byte(payload), &item.Package)
-		out = append(out, item)
+	out := make([]MarketTemplate, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, fromDBMarketTemplate(r))
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func (s *SQLStore) GetMarketTemplate(ctx context.Context, templateID string) (MarketTemplate, error) {
@@ -370,27 +380,17 @@ func (s *SQLStore) GetMarketTemplate(ctx context.Context, templateID string) (Ma
 }
 
 func (s *SQLStore) getMarketTemplateExact(ctx context.Context, templateID string) (MarketTemplate, error) {
-	var item MarketTemplate
-	var payload string
-	var enInt int
-	err := s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT template_id, name, avatar, role, tagline, payload_json, source, enabled, created_by, updated_at_ms
-			FROM bot_market_templates WHERE template_id = ?`),
-		templateID,
-	).Scan(
-		&item.TemplateID, &item.Name, &item.Avatar, &item.Role, &item.Tagline,
-		&payload, &item.Source, &enInt, &item.CreatedBy, &item.UpdatedAtMs,
-	)
-	if errors.Is(err, sql.ErrNoRows) {
+	var rec controldb.BotMarketTemplateRecord
+	err := s.gdb.WithContext(ctx).
+		Where("template_id = ?", templateID).
+		First(&rec).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return MarketTemplate{}, ErrMarketTemplateNotFound
 	}
 	if err != nil {
 		return MarketTemplate{}, err
 	}
-	item.Enabled = enInt != 0
-	_ = json.Unmarshal([]byte(payload), &item.Package)
-	return item, nil
+	return fromDBMarketTemplate(rec), nil
 }
 
 func (s *SQLStore) SaveMarketTemplateAdmin(ctx context.Context, templateID, tagline string, enabled bool, createdBy string, pkg BotSpecPackage) (MarketTemplate, error) {
@@ -416,21 +416,34 @@ func (s *SQLStore) SaveMarketTemplateAdmin(ctx context.Context, templateID, tagl
 		enInt = 1
 	}
 	nowMs := time.Now().UnixMilli()
-	_, err = s.db.ExecContext(
-		ctx,
-		s.rebind(`INSERT INTO bot_market_templates (template_id, name, avatar, role, tagline, payload_json, source, enabled, created_by, updated_at_ms)
-			VALUES (?, ?, ?, ?, ?, ?, 'admin', ?, ?, ?)
-			ON CONFLICT (template_id) DO UPDATE SET
-				name = EXCLUDED.name,
-				avatar = EXCLUDED.avatar,
-				role = EXCLUDED.role,
-				tagline = EXCLUDED.tagline,
-				payload_json = EXCLUDED.payload_json,
-				source = 'admin',
-				enabled = EXCLUDED.enabled,
-				updated_at_ms = EXCLUDED.updated_at_ms`),
-		id, validPkg.Name, validPkg.Avatar, validPkg.Role, tl, string(normalizedRaw), enInt, createdBy, nowMs,
-	)
+	rec := controldb.BotMarketTemplateRecord{
+		TemplateID:  id,
+		Name:        validPkg.Name,
+		Avatar:      validPkg.Avatar,
+		Role:        validPkg.Role,
+		Tagline:     tl,
+		PayloadJSON: string(normalizedRaw),
+		Source:      "admin",
+		Enabled:     enInt,
+		CreatedBy:   createdBy,
+		UpdatedAtMs: nowMs,
+	}
+	err = s.gdb.WithContext(ctx).
+		Select("*").
+		Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "template_id"}},
+			DoUpdates: clause.Assignments(map[string]any{
+				"name":          rec.Name,
+				"avatar":        rec.Avatar,
+				"role":          rec.Role,
+				"tagline":       rec.Tagline,
+				"payload_json":  rec.PayloadJSON,
+				"source":        "admin",
+				"enabled":       enInt,
+				"updated_at_ms": nowMs,
+			}),
+		}).
+		Create(&rec).Error
 	if err != nil {
 		return MarketTemplate{}, err
 	}
@@ -446,17 +459,20 @@ func (s *SQLStore) ToggleMarketTemplateAdmin(ctx context.Context, templateID str
 	if enabled {
 		enInt = 1
 	}
-	if _, err := s.db.ExecContext(
-		ctx,
-		s.rebind(`UPDATE bot_market_templates SET enabled = ?, updated_at_ms = ? WHERE template_id = ?`),
-		enInt, time.Now().UnixMilli(), cur.TemplateID,
-	); err != nil {
+	if err := s.gdb.WithContext(ctx).
+		Model(&controldb.BotMarketTemplateRecord{}).
+		Where("template_id = ?", cur.TemplateID).
+		Updates(map[string]any{
+			"enabled":       enInt,
+			"updated_at_ms": time.Now().UnixMilli(),
+		}).Error; err != nil {
 		return MarketTemplate{}, err
 	}
 	return s.GetMarketTemplate(ctx, cur.TemplateID)
 }
 
 func (s *SQLStore) DeleteMarketTemplateAdmin(ctx context.Context, templateID string) error {
-	_, err := s.db.ExecContext(ctx, s.rebind(`DELETE FROM bot_market_templates WHERE template_id = ?`), strings.TrimSpace(templateID))
-	return err
+	return s.gdb.WithContext(ctx).
+		Where("template_id = ?", strings.TrimSpace(templateID)).
+		Delete(&controldb.BotMarketTemplateRecord{}).Error
 }

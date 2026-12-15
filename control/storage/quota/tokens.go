@@ -1,14 +1,16 @@
-// Package quota performs model admission under shared SQL transactions.
+// Package quota performs model admission under shared GORM transactions.
 package quota
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"time"
 
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/tenant"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type Limits struct {
@@ -16,7 +18,7 @@ type Limits struct {
 }
 
 type Reservation struct {
-	db       *sql.DB
+	gdb      *gorm.DB
 	owner    tenant.Principal
 	minute   int64
 	reserved int
@@ -25,68 +27,85 @@ type Reservation struct {
 // Reserve locks the organization before the user on every replica, reducing
 // the output cap to the space left after estimated input. A lost process can
 // hold its estimate at most until the next UTC minute.
-func (limits Limits) Reserve(ctx context.Context, db *sql.DB, p tenant.Principal, now time.Time, input, output int) (Reservation, int, error) {
+func (limits Limits) Reserve(ctx context.Context, gdb *gorm.DB, p tenant.Principal, now time.Time, input, output int) (Reservation, int, error) {
 	var empty Reservation
 	if limits.PerOrg == 0 && limits.PerUser == 0 {
 		return empty, output, nil
 	}
-	if p.OrgID == "" || p.UserID == "" || limits.PerOrg <= 0 || limits.PerUser <= 0 || input < 0 || output < 1 {
+	if gdb == nil || p.OrgID == "" || p.UserID == "" || limits.PerOrg <= 0 || limits.PerUser <= 0 || input < 0 || output < 1 {
 		return empty, 0, errors.New("invalid model quota configuration or principal")
 	}
 	minute := now.Unix() / 60
-	tx, err := db.BeginTx(ctx, nil)
+	var outCap int
+	var r Reservation
+	err := gdb.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		capLeft := output
+		for _, bucket := range []struct {
+			user  string
+			limit int
+		}{{"", limits.PerOrg}, {p.UserID, limits.PerUser}} {
+			rec := controldb.VBotTokenLimitRecord{
+				OrgID:    p.OrgID,
+				UserID:   bucket.user,
+				MinuteID: minute,
+				Tokens:   0,
+			}
+			res := tx.Clauses(
+				clause.OnConflict{
+					Columns: []clause.Column{{Name: "org_id"}, {Name: "user_id"}},
+					DoUpdates: clause.Assignments(map[string]any{
+						"tokens":    gorm.Expr("CASE WHEN vbot_token_limits.minute_id = excluded.minute_id THEN vbot_token_limits.tokens ELSE 0 END"),
+						"minute_id": gorm.Expr("excluded.minute_id"),
+					}),
+					Where: clause.Where{Exprs: []clause.Expression{
+						gorm.Expr("vbot_token_limits.minute_id <= excluded.minute_id"),
+					}},
+				},
+				clause.Returning{Columns: []clause.Column{{Name: "tokens"}}},
+			).Create(&rec)
+			if res.Error != nil {
+				return res.Error
+			}
+			if res.RowsAffected == 0 {
+				return tenant.ErrQuotaExceeded
+			}
+			used := int(rec.Tokens)
+			capLeft = min(capLeft, bucket.limit-used-input)
+			if capLeft <= 0 {
+				return fmt.Errorf("%w: 模型请求超过每分钟 Token 额度", tenant.ErrQuotaExceeded)
+			}
+		}
+		reserved := input + capLeft
+		if err := tx.Model(&controldb.VBotTokenLimitRecord{}).
+			Where("org_id = ? AND user_id IN ? AND minute_id = ?", p.OrgID, []string{"", p.UserID}, minute).
+			UpdateColumn("tokens", gorm.Expr("tokens + ?", reserved)).Error; err != nil {
+			return err
+		}
+		outCap = capLeft
+		r = Reservation{gdb: gdb, owner: p, minute: minute, reserved: reserved}
+		return nil
+	})
 	if err != nil {
 		return empty, 0, err
 	}
-	defer tx.Rollback()
-	for _, bucket := range []struct {
-		user  string
-		limit int
-	}{{"", limits.PerOrg}, {p.UserID, limits.PerUser}} {
-		var used int
-		err = tx.QueryRowContext(ctx, `INSERT INTO vbot_token_limits(org_id,user_id,minute_id,tokens) VALUES ($1,$2,$3,0)
-  ON CONFLICT(org_id,user_id) DO UPDATE SET
-   tokens=CASE WHEN vbot_token_limits.minute_id=excluded.minute_id THEN vbot_token_limits.tokens ELSE 0 END,
-   minute_id=excluded.minute_id WHERE vbot_token_limits.minute_id<=excluded.minute_id
-  RETURNING tokens`, p.OrgID, bucket.user, minute).Scan(&used)
-		if errors.Is(err, sql.ErrNoRows) {
-			return empty, 0, tenant.ErrQuotaExceeded
-		}
-		if err != nil {
-			return empty, 0, err
-		}
-		output = min(output, bucket.limit-used-input)
-		if output <= 0 {
-			return empty, 0, fmt.Errorf("%w: 模型请求超过每分钟 Token 额度", tenant.ErrQuotaExceeded)
-		}
-	}
-	r := Reservation{db: db, owner: p, minute: minute, reserved: input + output}
-	if _, err := tx.ExecContext(ctx, adjust, r.reserved, p.OrgID, p.UserID, minute); err != nil {
-		return empty, 0, err
-	}
-	if err := tx.Commit(); err != nil {
-		return empty, 0, err
-	}
-	return r, output, nil
+	return r, outCap, nil
 }
-
-const adjust = `UPDATE vbot_token_limits SET tokens=tokens+$1 WHERE org_id=$2 AND user_id IN ('',$3) AND minute_id=$4`
 
 // Settle replaces the estimate with observed usage. Late results cannot refund
 // a new minute. Lock the org first to preserve the same order as admission.
 func (r Reservation) Settle(ctx context.Context, actual int) error {
-	if r.db == nil || actual == r.reserved {
+	if r.gdb == nil || actual == r.reserved {
 		return nil
 	}
-	tx, err := r.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	for _, user := range []string{"", r.owner.UserID} {
-		if _, err := tx.ExecContext(ctx, `UPDATE vbot_token_limits SET tokens=tokens+$1 WHERE org_id=$2 AND user_id=$3 AND minute_id=$4`, max(0, actual)-r.reserved, r.owner.OrgID, user, r.minute); err != nil {
-			return err
+	delta := max(0, actual) - r.reserved
+	return r.gdb.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		for _, user := range []string{"", r.owner.UserID} {
+			if err := tx.Model(&controldb.VBotTokenLimitRecord{}).
+				Where("org_id = ? AND user_id = ? AND minute_id = ?", r.owner.OrgID, user, r.minute).
+				UpdateColumn("tokens", gorm.Expr("tokens + ?", delta)).Error; err != nil {
+				return err
+			}
 		}
-	}
-	return tx.Commit()
+		return nil
+	})
 }

@@ -37,7 +37,7 @@ func TestUserUsageSummary_CrossBotParityTimezoneAndValidation(t *testing.T) {
 	botB := createBot("工程师B")
 	botC := createBot("临时助手C")
 
-	botsStore := cp.ensureBotStore()
+	botsStore := cp.Bots
 	now := time.Now().UTC().Truncate(time.Hour)
 	// Choose a timestamp that falls on 2026-12-07 18:30 UTC == 2026-12-08 02:30 UTC+8!
 	// This directly tests timezone offset bucketing across calendar days!

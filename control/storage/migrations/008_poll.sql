@@ -1,1 +1,0 @@
-ALTER TABLE agent_tasks ADD COLUMN next_poll_ms BIGINT NOT NULL DEFAULT 0;

@@ -16,7 +16,9 @@ import (
 	"github.com/curu-labs/vbot-controld/control/identity/sso"
 	"github.com/curu-labs/vbot-controld/control/policy"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
+	"github.com/curu-labs/vbot-controld/control/transport/response"
 	"github.com/curu-labs/vbot-controld/tenant"
+	"github.com/gin-gonic/gin"
 )
 
 // autoResolvePendingToolGate approves the user's pending toolName actions for
@@ -29,7 +31,7 @@ func (cp *ControlPlane) autoResolvePendingToolGate(ctx context.Context, caller t
 	if err != nil {
 		return
 	}
-	apps := cp.ensureAppStore()
+	apps := cp.Apps
 	for _, a := range acts {
 		if a.ToolName != toolName {
 			continue
@@ -116,7 +118,7 @@ func (cp *ControlPlane) prepareAppCatalogTool(
 		return true, policy.VerdictAllow, "", nil, nil
 
 	case office.ToolAppConnect:
-		apps := cp.ensureAppStore()
+		apps := cp.Apps
 		if apps == nil {
 			return true, "", "", nil, errors.New("app store unavailable")
 		}
@@ -157,7 +159,7 @@ func (cp *ControlPlane) prepareAppCatalogTool(
 		return true, policy.VerdictAsk, fmt.Sprintf("连接外部应用「%s」（在下方连接卡片中填入凭据或登录后将自动继续）", cat.Title), preview, nil
 
 	case office.ToolAppGrant:
-		apps := cp.ensureAppStore()
+		apps := cp.Apps
 		if apps == nil {
 			return true, "", "", nil, errors.New("app store unavailable")
 		}
@@ -197,7 +199,7 @@ func (cp *ControlPlane) prepareAppCatalogTool(
 		return true, policy.VerdictAsk, fmt.Sprintf("授权同事「%s」使用外部应用「%s」", prof.Name, matched.Name), preview, nil
 
 	case office.ToolPRResolveThread:
-		apps := cp.ensureAppStore()
+		apps := cp.Apps
 		if apps == nil {
 			return true, "", "", nil, errors.New("app store unavailable")
 		}
@@ -241,7 +243,7 @@ func (cp *ControlPlane) executeAppCatalogTool(
 	toolName string,
 	rawArgs json.RawMessage,
 ) (bool, string, bool, bool, error) {
-	apps := cp.ensureAppStore()
+	apps := cp.Apps
 
 	switch toolName {
 	case office.ToolAppConnect:
@@ -339,7 +341,7 @@ func (cp *ControlPlane) executeAppCatalogTool(
 		var msg string
 		err := apps.WithGrantedForgeSecret(ctx, caller, prof.BotID, p.ConnectionID, func(conn ecosystem.AppConnection, secret string) error {
 			var rerr error
-			msg, rerr = cp.ensureForgeClient().ResolveReviewThread(ctx, conn, secret, p.Repo, p.PRNumber, p.ThreadID, p.Note)
+			msg, rerr = cp.Forge.ResolveReviewThread(ctx, conn, secret, p.Repo, p.PRNumber, p.ThreadID, p.Note)
 			return rerr
 		})
 		if err != nil {
@@ -350,31 +352,31 @@ func (cp *ControlPlane) executeAppCatalogTool(
 	return false, "", false, false, nil
 }
 
-func (cp *ControlPlane) serveMcpOAuthCallbackHTTP(w http.ResponseWriter, r *http.Request) {
-	apps := cp.ensureAppStore()
+func (cp *ControlPlane) serveMcpOAuthCallbackHTTP(c *gin.Context) {
+	apps := cp.Apps
 	if apps == nil {
-		http.Error(w, "ecosystem store unavailable", http.StatusServiceUnavailable)
+		response.AbortPlainError(c, http.StatusServiceUnavailable, "ecosystem store unavailable")
 		return
 	}
-	state := r.URL.Query().Get("state")
-	code := r.URL.Query().Get("code")
-	conn, returnOrigin, err := apps.CompleteOAuthCallback(r.Context(), state, code)
+	state := c.Query("state")
+	code := c.Query("code")
+	conn, returnOrigin, err := apps.CompleteOAuthCallback(c.Request.Context(), state, code)
 	if err != nil {
-		http.Error(w, "OAuth 授权失败: "+err.Error(), http.StatusBadRequest)
+		response.AbortPlainError(c, http.StatusBadRequest, "OAuth 授权失败: "+err.Error())
 		return
 	}
 	if strings.TrimSpace(returnOrigin) != "" {
 		if safeOrigin, oerr := sso.SanitizeAllowedReturnOrigin(returnOrigin, cp.AllowedOrigins, len(cp.AllowedOrigins) > 0); oerr == nil && safeOrigin != "" {
-			http.Redirect(w, r, safeOrigin, http.StatusFound)
+			c.Redirect(http.StatusFound, safeOrigin)
 			return
 		}
 	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = fmt.Fprintf(w, "<!doctype html><html><body><h3>✅ 已成功连接外部应用：%s</h3><p>可以关闭此窗口返回 VBot 工作台。</p></body></html>", conn.Name)
+	body := fmt.Sprintf("<!doctype html><html><body><h3>✅ 已成功连接外部应用：%s</h3><p>可以关闭此窗口返回 VBot 工作台。</p></body></html>", conn.Name)
+	c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(body))
 }
 
 func (cp *ControlPlane) handleAppCatalogRPC(ctx context.Context, caller tenant.Principal, method string, params json.RawMessage) (any, *protocol.RpcError, bool) {
-	apps := cp.ensureAppStore()
+	apps := cp.Apps
 
 	switch method {
 	case "apps.catalog.list":

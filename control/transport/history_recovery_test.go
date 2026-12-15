@@ -2,7 +2,6 @@ package transport
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"testing"
@@ -10,6 +9,7 @@ import (
 
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/api"
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/control/storage/cluster"
@@ -45,13 +45,15 @@ func histReadUntilResult(t *testing.T, conn *websocket.Conn, id string) []protoc
 func TestSessionHistoryRecoveryBoundaryAndDedupedSubscribe(t *testing.T) {
 	// A tiny hot ring (capacity 3) proves the history cursor and the subscribe
 	// replay come from persisted events, not only the bus.
-	db, err := sql.Open("sqlite", fmt.Sprintf("file:histtest%d?mode=memory&cache=shared", testDBSeq.Add(1)))
+	gdb, rawDB, _, err := controldb.Open(context.Background(), controldb.Config{
+		DSN:          fmt.Sprintf("file:histtest%d?mode=memory&cache=shared", testDBSeq.Add(1)),
+		MaxOpenConns: 1,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	db.SetMaxOpenConns(1)
-	t.Cleanup(func() { _ = db.Close() })
-	store, err := agent.NewStore(db, false, cluster.NewMemoryEventBus(3))
+	t.Cleanup(func() { _ = rawDB.Close() })
+	store, err := agent.NewStore(gdb, cluster.NewMemoryEventBus(3))
 	if err != nil {
 		t.Fatal(err)
 	}

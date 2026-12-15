@@ -1,4 +1,4 @@
-package main
+package transport
 
 import (
 	"os"
@@ -12,7 +12,7 @@ func TestParseDotEnvAndLayeredGetenvPrecedence(t *testing.T) {
 	envPath := filepath.Join(dir, ".env")
 	raw := `# comment line
 VCODER_JWT_SECRET="dotenv-jwt-secret"
-export VCODER_DEV_SSO=1
+export ADMIN_USERNAME=admin
 VBOT_LLM_BASE_URL=https://gateway.example.com # inline comment
 QUOTED_WITH_HASH="val # keep"
 `
@@ -20,29 +20,20 @@ QUOTED_WITH_HASH="val # keep"
 		t.Fatal(err)
 	}
 
-	parsed, err := parseDotEnvFile(envPath)
+	parsed, err := ParseDotEnvFile(envPath)
 	if err != nil {
-		t.Fatalf("parseDotEnvFile: %v", err)
+		t.Fatalf("ParseDotEnvFile: %v", err)
 	}
 	if parsed["VCODER_JWT_SECRET"] != "dotenv-jwt-secret" ||
-		parsed["VCODER_DEV_SSO"] != "1" ||
+		parsed["ADMIN_USERNAME"] != "admin" ||
 		parsed["VBOT_LLM_BASE_URL"] != "https://gateway.example.com" ||
 		parsed["QUOTED_WITH_HASH"] != "val # keep" {
 		t.Fatalf("unexpected parsed dotenv map: %+v", parsed)
 	}
 
-	vcoderHome := filepath.Join(dir, "vcoder-home")
-	_ = os.MkdirAll(vcoderHome, 0o700)
-	_ = os.WriteFile(
-		filepath.Join(vcoderHome, "settings.json"),
-		[]byte(`{"env":{"VCODER_JWT_SECRET":"settings-jwt","SETTINGS_ONLY":"from-settings"}}`),
-		0o600,
-	)
-
-	t.Setenv("VCODER_HOME", vcoderHome)
 	t.Setenv("VBOT_LLM_BASE_URL", "https://os-env-wins.example.com")
 
-	getenv, loaded := makeLayeredGetenv(envPath)
+	getenv, loaded := MakeLayeredGetenv(envPath)
 	if loaded != envPath {
 		t.Fatalf("expected loaded path %q, got %q", envPath, loaded)
 	}
@@ -50,14 +41,11 @@ QUOTED_WITH_HASH="val # keep"
 		t.Fatalf("OS env must beat .env, got %q", got)
 	}
 	if got := getenv("VCODER_JWT_SECRET"); got != "dotenv-jwt-secret" {
-		t.Fatalf(".env must beat settings.json, got %q", got)
-	}
-	if got := getenv("SETTINGS_ONLY"); got != "from-settings" {
-		t.Fatalf("settings.json fallback failed, got %q", got)
+		t.Fatalf("expected .env value, got %q", got)
 	}
 }
 
-func TestCheckSecretsFailsClosed(t *testing.T) {
+func TestCheckServerSecretsFailsClosed(t *testing.T) {
 	a := strings.Repeat("a", 32)
 	b := strings.Repeat("b", 32)
 	c := strings.Repeat("c", 32)
@@ -75,8 +63,8 @@ func TestCheckSecretsFailsClosed(t *testing.T) {
 		"state equals jwt":   {a, b, a, true, false},
 		"state equals vault": {a, b, b, true, false},
 	} {
-		if err := checkSecrets(tc.jwt, tc.vault, tc.state, tc.oidc); (err == nil) != tc.ok {
-			t.Errorf("%s: checkSecrets err = %v, want ok=%v", name, err, tc.ok)
+		if err := CheckServerSecrets(tc.jwt, tc.vault, tc.state, tc.oidc); (err == nil) != tc.ok {
+			t.Errorf("%s: CheckServerSecrets err = %v, want ok=%v", name, err, tc.ok)
 		}
 	}
 }

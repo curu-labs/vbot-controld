@@ -10,20 +10,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/curu-labs/vbot-controld/control/storage/migrations"
-	"github.com/curu-labs/vbot-controld/control/storage/sqlite"
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 func TestOIDCShortDBState_EnvelopeUnwrapping_JSONToken_AndFixedEnterpriseOrg(t *testing.T) {
-	db, err := sqlite.OpenDB(":memory:")
+	gdb, rawDB, _, err := controldb.Open(context.Background(), controldb.Config{DSN: ":memory:"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
-	if err := migrations.Apply(db, false); err != nil {
-		t.Fatal(err)
-	}
+	defer rawDB.Close()
 
 	const (
 		issuer       = "https://iam.internal.corp"
@@ -99,7 +95,7 @@ func TestOIDCShortDBState_EnvelopeUnwrapping_JSONToken_AndFixedEnterpriseOrg(t *
 		SkipAudienceCheck: true,
 		HTTPClient:        hc,
 	}, authn)
-	prov.AttachSQLStore(db, false)
+	prov.AttachStore(gdb)
 
 	// 1. State must be short (`st_...`, <= 48 chars) so legacy IAMs never truncate it.
 	loginURL, state, err := prov.BeginAuthFlow(context.Background(), "http://127.0.0.1:18787/auth/desktop-callback/abc123")

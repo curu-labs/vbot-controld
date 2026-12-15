@@ -18,6 +18,14 @@ jobs:
   verify:
     name: Verify Go Control Plane (-race)
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: vbot_ci
+        ports:
+          - 5432:5432
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 12
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -26,7 +34,10 @@ jobs:
           cache-dependency-path: go.sum
       - run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       - run: go vet ./...
-      - run: go test -count=1 -race ./...
+      - run: go build ./cmd/controld ./cmd/provisionerd ./cmd/sandboxd
+      - env:
+          VBOT_TEST_POSTGRES_URL: postgres://postgres:vbot_ci@127.0.0.1:5432/postgres?sslmode=disable
+        run: go test -count=1 -race ./...
 
   publish:
     name: Build & Push ${{ matrix.image }}

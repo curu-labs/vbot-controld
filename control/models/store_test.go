@@ -5,23 +5,23 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/curu-labs/vbot-controld/control/storage/sqlite"
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/vault"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 func TestStore_SaveResolveAndBuildProvider(t *testing.T) {
-	db, err := sqlite.OpenDB(":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-
-	st, err := NewStore(db, false, vault.New(strings.Repeat("k", 32)), true)
-	if err != nil {
-		t.Fatal(err)
-	}
 	ctx := context.Background()
+	gdb, rawDB, _, err := controldb.Open(ctx, controldb.Config{DSN: ":memory:"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawDB.Close()
+
+	st, err := NewStore(gdb, vault.New(strings.Repeat("k", 32)), true)
+	if err != nil {
+		t.Fatal(err)
+	}
 	alice := tenant.Principal{OrgID: "org_acme", UserID: "alice"}
 
 	// Empty default state

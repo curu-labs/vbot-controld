@@ -8,9 +8,12 @@ import (
 	"strings"
 	"time"
 
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const (
@@ -101,38 +104,46 @@ func (s *SQLStore) RecordSessionCallUsage(ctx context.Context, in RecordUsageCal
 	nowMs := now.UnixMilli()
 
 	callID := "uc_" + strings.ReplaceAll(uuid.NewString(), "-", "")
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	_, err = tx.ExecContext(ctx, s.rebind(`INSERT INTO bot_usage_calls (
-			call_id, org_id, user_id, bot_id, bot_name, model, purpose,
-			input_tokens, cache_read_tokens, output_tokens, created_at_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
-		callID, b.OrgID, b.UserID, b.BotID, b.Name, model, in.Purpose,
-		inTok, cacheTok, outTok, nowMs,
-	)
-
-	if err != nil {
-		return err
-	}
 	dk := dayKeyFor(now)
-	_, err = tx.ExecContext(
-		ctx,
-		s.rebind(`INSERT INTO bot_usage_daily (bot_id, day_key, org_id, user_id, input_tokens, output_tokens, turns_count, updated_at_ms)
-			VALUES (?, ?, ?, ?, ?, ?, 1, ?)
-			ON CONFLICT (bot_id, day_key) DO UPDATE SET
-				input_tokens = bot_usage_daily.input_tokens + EXCLUDED.input_tokens,
-				output_tokens = bot_usage_daily.output_tokens + EXCLUDED.output_tokens,
-				turns_count = bot_usage_daily.turns_count + 1,
-				updated_at_ms = EXCLUDED.updated_at_ms`),
-		b.BotID, dk, b.OrgID, b.UserID, inTok, outTok, nowMs,
-	)
-	if err != nil {
-		return err
-	}
-	return tx.Commit()
+
+	return s.gdb.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		callRec := controldb.BotUsageCallRecord{
+			CallID:          callID,
+			OrgID:           b.OrgID,
+			UserID:          b.UserID,
+			BotID:           b.BotID,
+			BotName:         b.Name,
+			Model:           model,
+			Purpose:         string(in.Purpose),
+			InputTokens:     inTok,
+			CacheReadTokens: cacheTok,
+			OutputTokens:    outTok,
+			CreatedAtMs:     nowMs,
+		}
+		if err := tx.Create(&callRec).Error; err != nil {
+			return err
+		}
+
+		dailyRec := controldb.BotUsageDailyRecord{
+			BotID:        b.BotID,
+			DayKey:       dk,
+			OrgID:        b.OrgID,
+			UserID:       b.UserID,
+			InputTokens:  inTok,
+			OutputTokens: outTok,
+			TurnsCount:   1,
+			UpdatedAtMs:  nowMs,
+		}
+		return tx.Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "bot_id"}, {Name: "day_key"}},
+			DoUpdates: clause.Assignments(map[string]any{
+				"input_tokens":  gorm.Expr("bot_usage_daily.input_tokens + excluded.input_tokens"),
+				"output_tokens": gorm.Expr("bot_usage_daily.output_tokens + excluded.output_tokens"),
+				"turns_count":   gorm.Expr("bot_usage_daily.turns_count + 1"),
+				"updated_at_ms": nowMs,
+			}),
+		}).Create(&dailyRec).Error
+	})
 }
 
 // ParseUsageWindow validates `range` (`24h` | `7d` | `30d` | `custom`), `from`/`to` (`YYYY-MM-DD`),
@@ -197,22 +208,33 @@ func (s *SQLStore) QueryUserUsage(ctx context.Context, caller tenant.Principal, 
 		rep.UntilMs = until.UnixMilli()
 	}
 
-	q := `SELECT u.bot_id, u.bot_name, COALESCE(b.bot_id, ''), COALESCE(b.name, ''),
-		u.model,u.purpose, u.input_tokens, u.cache_read_tokens, u.output_tokens, u.created_at_ms
-		FROM bot_usage_calls u
-		LEFT JOIN bots b ON b.bot_id = u.bot_id AND b.org_id = u.org_id AND b.user_id = u.user_id
-		WHERE u.org_id = ? AND u.user_id = ? AND u.created_at_ms >= ?`
-	args := []any{caller.OrgID, caller.UserID, since.UnixMilli()}
-	if !until.IsZero() {
-		q += ` AND u.created_at_ms < ?`
-		args = append(args, until.UnixMilli())
+	type joinedUsageRow struct {
+		UBotID          string `gorm:"column:u_bot_id"`
+		UBotName        string `gorm:"column:u_bot_name"`
+		LiveBotID       string `gorm:"column:live_bot_id"`
+		LiveBotName     string `gorm:"column:live_bot_name"`
+		Model           string `gorm:"column:model"`
+		Purpose         string `gorm:"column:purpose"`
+		InputTokens     int64  `gorm:"column:input_tokens"`
+		CacheReadTokens int64  `gorm:"column:cache_read_tokens"`
+		OutputTokens    int64  `gorm:"column:output_tokens"`
+		CreatedAtMs     int64  `gorm:"column:created_at_ms"`
 	}
 
-	rows, err := s.db.QueryContext(ctx, s.rebind(q), args...)
-	if err != nil {
+	q := s.gdb.WithContext(ctx).
+		Table("bot_usage_calls AS u").
+		Select(`u.bot_id AS u_bot_id, u.bot_name AS u_bot_name, COALESCE(b.bot_id, '') AS live_bot_id, COALESCE(b.name, '') AS live_bot_name,
+			u.model, u.purpose, u.input_tokens, u.cache_read_tokens, u.output_tokens, u.created_at_ms`).
+		Joins("LEFT JOIN bots b ON b.bot_id = u.bot_id AND b.org_id = u.org_id AND b.user_id = u.user_id").
+		Where("u.org_id = ? AND u.user_id = ? AND u.created_at_ms >= ?", caller.OrgID, caller.UserID, since.UnixMilli())
+	if !until.IsZero() {
+		q = q.Where("u.created_at_ms < ?", until.UnixMilli())
+	}
+
+	var rows []joinedUsageRow
+	if err := q.Scan(&rows).Error; err != nil {
 		return rep, err
 	}
-	defer rows.Close()
 
 	loc := time.FixedZone("USER_TZ", normTZ*60)
 	layout := "2006-01-02"
@@ -232,33 +254,28 @@ func (s *SQLStore) QueryUserUsage(ctx context.Context, caller tenant.Principal, 
 	}
 	cellMap := make(map[cellKey]*UsageCell)
 
-	for rows.Next() {
-		var uBotID, uBotName, liveBotID, liveBotName, model, purpose string
-		var inTok, cacheTok, outTok, createdMs int64
-		if err := rows.Scan(&uBotID, &uBotName, &liveBotID, &liveBotName, &model, &purpose, &inTok, &cacheTok, &outTok, &createdMs); err != nil {
-			return rep, err
-		}
-		bucket := time.UnixMilli(createdMs).In(loc).Format(layout)
-		cleanModel := strings.TrimSpace(model)
+	for _, r := range rows {
+		bucket := time.UnixMilli(r.CreatedAtMs).In(loc).Format(layout)
+		cleanModel := strings.TrimSpace(r.Model)
 		if cleanModel == "" {
 			cleanModel = "default"
 		}
 
-		bKey := uBotID
-		bName := liveBotName
+		bKey := r.UBotID
+		bName := r.LiveBotName
 		deleted := false
-		if liveBotID == "" {
+		if r.LiveBotID == "" {
 			bKey = DeletedBotKey
 			bName = DeletedBotName
 			deleted = true
 		} else if bName == "" {
-			bName = uBotName
+			bName = r.UBotName
 		}
 
-		tot := inTok + outTok
-		rep.Totals.Input += inTok
-		rep.Totals.CacheRead += cacheTok
-		rep.Totals.Output += outTok
+		tot := r.InputTokens + r.OutputTokens
+		rep.Totals.Input += r.InputTokens
+		rep.Totals.CacheRead += r.CacheReadTokens
+		rep.Totals.Output += r.OutputTokens
 		rep.Totals.Total += tot
 		rep.Totals.Calls++
 
@@ -268,33 +285,30 @@ func (s *SQLStore) QueryUserUsage(ctx context.Context, caller tenant.Principal, 
 				row = &UsageRow{Key: key}
 				group[key] = row
 			}
-			row.Input += inTok
-			row.CacheRead += cacheTok
-			row.Output += outTok
+			row.Input += r.InputTokens
+			row.CacheRead += r.CacheReadTokens
+			row.Output += r.OutputTokens
 			row.Total += tot
 			row.Calls++
 			return row
 		}
 		add(timeMap, bucket)
 		add(modelMap, cleanModel)
-		add(purposeMap, purpose)
+		add(purposeMap, r.Purpose)
 		br := add(botMap, bKey)
 		br.Name, br.Deleted = bName, deleted
 
-		ck := cellKey{purpose: purpose, bucket: bucket, botID: bKey, model: cleanModel}
+		ck := cellKey{purpose: r.Purpose, bucket: bucket, botID: bKey, model: cleanModel}
 		cell := cellMap[ck]
 		if cell == nil {
-			cell = &UsageCell{Purpose: purpose, Bucket: bucket, BotID: bKey, Model: cleanModel}
+			cell = &UsageCell{Purpose: r.Purpose, Bucket: bucket, BotID: bKey, Model: cleanModel}
 			cellMap[ck] = cell
 		}
-		cell.Input += inTok
-		cell.CacheRead += cacheTok
-		cell.Output += outTok
+		cell.Input += r.InputTokens
+		cell.CacheRead += r.CacheReadTokens
+		cell.Output += r.OutputTokens
 		cell.Total += tot
 		cell.Calls++
-	}
-	if err := rows.Err(); err != nil {
-		return rep, err
 	}
 
 	for _, r := range timeMap {

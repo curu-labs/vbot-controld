@@ -262,10 +262,10 @@ func (cp *ControlPlane) handleSessionRPC(ctx context.Context, caller tenant.Prin
 		if strings.TrimSpace(p.Prompt) == "" {
 			return nil, invalidParams("missing prompt")
 		}
-		if fb := cp.ensureFeishuBridge(); fb != nil {
+		if fb := cp.Feishu; fb != nil {
 			fb.ClearAwayIfActive(ctx, caller)
 		}
-		if bots := cp.ensureBotStore(); bots != nil {
+		if bots := cp.Bots; bots != nil {
 			_ = bots.ClearFirstSkillBySession(ctx, id)
 		}
 		it, err := cp.deliverFromUser(ctx, caller, id, p.Prompt, p.Attachments, p.ClientMessageID)

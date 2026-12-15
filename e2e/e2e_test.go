@@ -19,11 +19,11 @@ import (
 
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/api"
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/control/storage/cluster"
-	sessionsqlite "github.com/curu-labs/vbot-controld/control/storage/sqlite"
 	"github.com/curu-labs/vbot-controld/control/transport"
 	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
 	"github.com/curu-labs/vbot-controld/tenant"
@@ -126,12 +126,14 @@ var e2eDBSeq atomic.Int64
 // openE2EStore opens an agent store on a private in-memory SQLite database.
 func openE2EStore(t *testing.T, bus cluster.EventBus) *agent.Store {
 	t.Helper()
-	db, err := sessionsqlite.OpenDB(fmt.Sprintf("file:e2e%d?mode=memory&cache=shared", e2eDBSeq.Add(1)))
+	gdb, rawDB, _, err := controldb.Open(context.Background(), controldb.Config{
+		DSN: fmt.Sprintf("file:e2e%d?mode=memory&cache=shared", e2eDBSeq.Add(1)),
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = db.Close() })
-	st, err := agent.NewStore(db, false, bus)
+	t.Cleanup(func() { _ = rawDB.Close() })
+	st, err := agent.NewStore(gdb, bus)
 	if err != nil {
 		t.Fatal(err)
 	}

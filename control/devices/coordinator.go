@@ -2,13 +2,12 @@ package devices
 
 import (
 	"context"
-	"database/sql"
 	"errors"
-	"strconv"
-	"strings"
 	"time"
 
-	"github.com/curu-labs/vbot-controld/control/storage/migrations"
+	controldb "github.com/curu-labs/vbot-controld/control/db"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const DefaultIdleTimeout = 3 * time.Minute
@@ -27,54 +26,48 @@ type Lease struct {
 	SessionID string `json:"-"`
 }
 
-// Coordinator keeps desktop takeover leases in the database, so every pod
+// Coordinator keeps desktop takeover leases in the database via GORM, so every pod
 // sees them and they survive restarts (design R3). While a lease is active the
 // employee's browser tools yield to the user. A lease left idle lapses
 // (ReapIdle) but its row stays, so the user can still hand the desktop back
 // with the same conn_id and complete the takeover action.
 type Coordinator struct {
-	db          *sql.DB
-	postgres    bool
+	gdb         *gorm.DB
 	idleTimeout time.Duration
 }
 
-// NewCoordinator creates the desktop_takeovers table on db.
-func NewCoordinator(db *sql.DB, postgres bool, idleTimeout time.Duration) (*Coordinator, error) {
+// NewCoordinator creates a Coordinator backed by an existing `*gorm.DB`.
+func NewCoordinator(gdb *gorm.DB, idleTimeout time.Duration) (*Coordinator, error) {
+	if gdb == nil {
+		return nil, errors.New("devices coordinator requires non-nil *gorm.DB")
+	}
 	if idleTimeout <= 0 {
 		idleTimeout = DefaultIdleTimeout
 	}
-	c := &Coordinator{db: db, postgres: postgres, idleTimeout: idleTimeout}
-	err := migrations.Apply(db, postgres)
-	return c, err
-}
-
-func (c *Coordinator) rebind(q string) string {
-	if !c.postgres {
-		return q
-	}
-	var b strings.Builder
-	n := 1
-	for i := 0; i < len(q); i++ {
-		if q[i] == '?' {
-			b.WriteString("$" + strconv.Itoa(n))
-			n++
-			continue
-		}
-		b.WriteByte(q[i])
-	}
-	return b.String()
+	return &Coordinator{gdb: gdb, idleTimeout: idleTimeout}, nil
 }
 
 func (c *Coordinator) get(ctx context.Context, botID string) (Lease, bool, error) {
-	l := Lease{BotID: botID}
-	var active int
-	err := c.db.QueryRowContext(ctx, c.rebind(`SELECT conn_id, target_url, active, taken_at_ms, last_touch_ms, lease_until_ms FROM desktop_takeovers WHERE bot_id = ?`), botID).
-		Scan(&l.ConnID, &l.TargetURL, &active, &l.TakenAtMs, &l.LastTouchMs, &l.LeaseUntilMs)
-	if errors.Is(err, sql.ErrNoRows) {
+	var rec controldb.DesktopTakeoverRecord
+	err := c.gdb.WithContext(ctx).
+		Where("bot_id = ?", botID).
+		First(&rec).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return Lease{BotID: botID}, false, nil
 	}
-	l.Active = active != 0
-	return l, err == nil, err
+	if err != nil {
+		return Lease{}, false, err
+	}
+	return Lease{
+		BotID:        rec.BotID,
+		ConnID:       rec.ConnID,
+		TargetURL:    rec.TargetURL,
+		Active:       rec.Active != 0,
+		TakenAtMs:    rec.TakenAtMs,
+		LastTouchMs:  rec.LastTouchMs,
+		LeaseUntilMs: rec.LeaseUntilMs,
+		SessionID:    rec.SessionID,
+	}, true, nil
 }
 
 // Status is the bot's lease; Active is false when none is held now.
@@ -99,26 +92,57 @@ func (c *Coordinator) IsTakenOver(ctx context.Context, botID string, now time.Ti
 // same user opening it in another window).
 func (c *Coordinator) Acquire(ctx context.Context, botID, sessionID, connID, targetURL string, now time.Time) (Lease, error) {
 	nowMs := now.UnixMilli()
-	l := Lease{BotID: botID, ConnID: connID, TargetURL: targetURL, Active: true, TakenAtMs: nowMs, LastTouchMs: nowMs,
-		LeaseUntilMs: nowMs + c.idleTimeout.Milliseconds(), SessionID: sessionID}
-	_, err := c.db.ExecContext(ctx, c.rebind(`INSERT INTO desktop_takeovers (bot_id, conn_id, session_id, target_url, active, taken_at_ms, last_touch_ms, lease_until_ms)
-		VALUES (?, ?, ?, ?, 1, ?, ?, ?)
-		ON CONFLICT (bot_id) DO UPDATE SET conn_id = EXCLUDED.conn_id, session_id = EXCLUDED.session_id, target_url = EXCLUDED.target_url, active = 1,
-			taken_at_ms = EXCLUDED.taken_at_ms, last_touch_ms = EXCLUDED.last_touch_ms, lease_until_ms = EXCLUDED.lease_until_ms`),
-		botID, connID, sessionID, targetURL, l.TakenAtMs, l.LastTouchMs, l.LeaseUntilMs)
+	l := Lease{
+		BotID:        botID,
+		ConnID:       connID,
+		TargetURL:    targetURL,
+		Active:       true,
+		TakenAtMs:    nowMs,
+		LastTouchMs:  nowMs,
+		LeaseUntilMs: nowMs + c.idleTimeout.Milliseconds(),
+		SessionID:    sessionID,
+	}
+	rec := controldb.DesktopTakeoverRecord{
+		BotID:        botID,
+		ConnID:       connID,
+		SessionID:    sessionID,
+		TargetURL:    targetURL,
+		Active:       1,
+		TakenAtMs:    l.TakenAtMs,
+		LastTouchMs:  l.LastTouchMs,
+		LeaseUntilMs: l.LeaseUntilMs,
+	}
+	err := c.gdb.WithContext(ctx).
+		Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "bot_id"}},
+			DoUpdates: clause.AssignmentColumns([]string{
+				"conn_id",
+				"session_id",
+				"target_url",
+				"active",
+				"taken_at_ms",
+				"last_touch_ms",
+				"lease_until_ms",
+			}),
+		}).
+		Create(&rec).Error
 	return l, err
 }
 
 // Touch extends connID's active lease; false when connID does not hold it.
 func (c *Coordinator) Touch(ctx context.Context, botID, connID string, now time.Time) (Lease, bool, error) {
 	nowMs := now.UnixMilli()
-	res, err := c.db.ExecContext(ctx, c.rebind(`UPDATE desktop_takeovers SET last_touch_ms = ?, lease_until_ms = ?
-		WHERE bot_id = ? AND conn_id = ? AND active = 1 AND lease_until_ms >= ?`), nowMs, nowMs+c.idleTimeout.Milliseconds(), botID, connID, nowMs)
-	if err != nil {
-		return Lease{}, false, err
+	res := c.gdb.WithContext(ctx).
+		Model(&controldb.DesktopTakeoverRecord{}).
+		Where("bot_id = ? AND conn_id = ? AND active = 1 AND lease_until_ms >= ?", botID, connID, nowMs).
+		Updates(map[string]any{
+			"last_touch_ms":  nowMs,
+			"lease_until_ms": nowMs + c.idleTimeout.Milliseconds(),
+		})
+	if res.Error != nil {
+		return Lease{}, false, res.Error
 	}
-	n, _ := res.RowsAffected()
-	return c.Status(ctx, botID, now), n == 1, nil
+	return c.Status(ctx, botID, now), res.RowsAffected == 1, nil
 }
 
 // Release hands the desktop back: it succeeds when connID took the latest
@@ -127,40 +151,41 @@ func (c *Coordinator) Release(ctx context.Context, botID, connID string) (bool, 
 	if connID == "" {
 		return false, nil
 	}
-	res, err := c.db.ExecContext(ctx, c.rebind(`DELETE FROM desktop_takeovers WHERE bot_id = ? AND conn_id = ?`), botID, connID)
-	if err != nil {
-		return false, err
+	res := c.gdb.WithContext(ctx).
+		Where("bot_id = ? AND conn_id = ?", botID, connID).
+		Delete(&controldb.DesktopTakeoverRecord{})
+	if res.Error != nil {
+		return false, res.Error
 	}
-	n, _ := res.RowsAffected()
-	return n == 1, nil
+	return res.RowsAffected == 1, nil
 }
 
 // ReapIdle ends active leases with no touch for the idle timeout and returns
 // them. Their rows stay, inactive, for a late Release.
 func (c *Coordinator) ReapIdle(ctx context.Context, now time.Time) ([]Lease, error) {
 	nowMs := now.UnixMilli()
-	rows, err := c.db.QueryContext(ctx, c.rebind(`SELECT bot_id, conn_id, session_id FROM desktop_takeovers WHERE active = 1 AND lease_until_ms < ?`), nowMs)
-	if err != nil {
+	var idle []controldb.DesktopTakeoverRecord
+	if err := c.gdb.WithContext(ctx).
+		Select("bot_id, conn_id, session_id").
+		Where("active = 1 AND lease_until_ms < ?", nowMs).
+		Find(&idle).Error; err != nil {
 		return nil, err
 	}
-	var idle []Lease
-	for rows.Next() {
-		var l Lease
-		if err := rows.Scan(&l.BotID, &l.ConnID, &l.SessionID); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		idle = append(idle, l)
-	}
-	rows.Close()
 	var out []Lease
-	for _, l := range idle {
-		res, err := c.db.ExecContext(ctx, c.rebind(`UPDATE desktop_takeovers SET active = 0 WHERE bot_id = ? AND conn_id = ? AND active = 1 AND lease_until_ms < ?`), l.BotID, l.ConnID, nowMs)
-		if err != nil {
-			return out, err
+	for _, rec := range idle {
+		res := c.gdb.WithContext(ctx).
+			Model(&controldb.DesktopTakeoverRecord{}).
+			Where("bot_id = ? AND conn_id = ? AND active = 1 AND lease_until_ms < ?", rec.BotID, rec.ConnID, nowMs).
+			Update("active", 0)
+		if res.Error != nil {
+			return out, res.Error
 		}
-		if n, _ := res.RowsAffected(); n == 1 {
-			out = append(out, l)
+		if res.RowsAffected == 1 {
+			out = append(out, Lease{
+				BotID:     rec.BotID,
+				ConnID:    rec.ConnID,
+				SessionID: rec.SessionID,
+			})
 		}
 	}
 	return out, nil

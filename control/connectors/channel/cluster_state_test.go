@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/curu-labs/vbot-controld/control/storage/sqlite"
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/vault"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
@@ -28,13 +28,14 @@ func (m memFeishuTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 
 func openSharedFeishuBridges(t *testing.T, handler http.Handler) (*FeishuBridge, *FeishuBridge) {
 	t.Helper()
+	ctx := context.Background()
 	dsn := "file:" + filepath.Join(t.TempDir(), "cluster_feishu.sqlite") + "?_pragma=busy_timeout(5000)"
-	db1, err := sqlite.OpenDB(dsn)
+	gdb1, db1, _, err := controldb.Open(ctx, controldb.Config{DSN: dsn})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db1.Close() })
-	db2, err := sqlite.OpenDB(dsn)
+	gdb2, db2, _, err := controldb.Open(ctx, controldb.Config{DSN: dsn})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,11 +46,11 @@ func openSharedFeishuBridges(t *testing.T, handler http.Handler) (*FeishuBridge,
 	if handler != nil {
 		hc = &http.Client{Transport: memFeishuTransport{handler: handler}}
 	}
-	podA, err := NewFeishuBridge(db1, false, v, hc)
+	podA, err := NewFeishuBridge(gdb1, v, hc)
 	if err != nil {
 		t.Fatal(err)
 	}
-	podB, err := NewFeishuBridge(db2, false, v, hc)
+	podB, err := NewFeishuBridge(gdb2, v, hc)
 	if err != nil {
 		t.Fatal(err)
 	}

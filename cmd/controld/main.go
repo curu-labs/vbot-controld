@@ -1,18 +1,13 @@
 package main
 
 import (
-	"bufio"
 	"context"
-	"database/sql"
-	"encoding/json"
 	"errors"
 	"flag"
-	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -20,13 +15,12 @@ import (
 
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/agent/websearch"
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/identity/sso"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/storage/cluster"
-	sessionpg "github.com/curu-labs/vbot-controld/control/storage/postgres"
 	clusterredis "github.com/curu-labs/vbot-controld/control/storage/redis"
-	sessionsqlite "github.com/curu-labs/vbot-controld/control/storage/sqlite"
 	"github.com/curu-labs/vbot-controld/control/transport"
 	"github.com/curu-labs/vbot-controld/control/vault"
 	providerclient "github.com/curu-labs/vbot-controld/sandbox-provider/api/http/client"
@@ -52,7 +46,6 @@ func main() {
 	runnerToken := flag.String("runner-token", "", "Static runner token (when jwt-secret is unset)")
 	providerKind := flag.String("provider", "anthropic", "LLM provider: anthropic | openai (env VBOT_LLM_PROVIDER)")
 	baseURL := flag.String("llm-base-url", "", "LLM gateway base URL")
-	webDist := flag.String("web-dist", "", "Optional Web Bot static dist directory to serve at /")
 
 	// Enterprise Single-Org Identity & OIDC / IAM flags
 	enterpriseOrgID := flag.String("org-id", "", "Fixed single-enterprise organization ID for private deployment (env VBOT_ORG_ID, default: default)")
@@ -80,7 +73,6 @@ func main() {
 	oidcCACert := flag.String("oidc-ca-cert", "", "Optional PEM CA certificate path for internal enterprise OIDC TLS")
 	oidcInsecureTLS := flag.Bool("oidc-insecure-skip-verify", false, "Skip TLS certificate verification for internal OIDC endpoints (dev/testing only)")
 	allowedOriginsFlag := flag.String("allowed-origins", "", "Comma-separated allowed return origins for /auth/login redirects")
-	devSSO := flag.Bool("dev-sso", false, "Enable local developer SSO login redirect (/auth/login)")
 	adminUsername := flag.String("admin-username", "", "Bootstrap local admin username (ADMIN_USERNAME)")
 	adminPassword := flag.String("admin-password", "", "Bootstrap local admin password (ADMIN_PASSWORD)")
 
@@ -120,7 +112,7 @@ func main() {
 		explicit[f.Name] = true
 	})
 
-	getenv, loadedEnvPath := makeLayeredGetenv(*envFile)
+	getenv, loadedEnvPath := transport.MakeLayeredGetenv(*envFile)
 	applyEnvString := func(flagName string, dst *string, keys ...string) {
 		if explicit[flagName] {
 			return
@@ -188,7 +180,6 @@ func main() {
 	applyEnvString("llm-base-url", baseURL, "VBOT_LLM_BASE_URL", "VCODER_LLM_BASE_URL")
 	providerChosen := explicit["provider"] || strings.TrimSpace(getenv("VBOT_LLM_PROVIDER")) != ""
 	applyEnvString("provider", providerKind, "VBOT_LLM_PROVIDER")
-	applyEnvString("web-dist", webDist, "VBOT_WEB_DIST", "VCODER_WEB_DIST")
 	applyEnvString("org-id", enterpriseOrgID, "VBOT_ORG_ID", "VBOT_OIDC_DEFAULT_ORG", "VCODER_OIDC_DEFAULT_ORG", "OIDC_DEFAULT_ORG")
 	applyEnvDuration("access-token-ttl", accessTokenTTL, "VBOT_ACCESS_TOKEN_TTL")
 	applyEnvDuration("refresh-token-ttl", refreshTokenTTL, "VBOT_REFRESH_TOKEN_TTL")
@@ -214,13 +205,6 @@ func main() {
 	applyEnvString("oidc-ca-cert", oidcCACert, "VBOT_OIDC_CA_CERT", "VCODER_OIDC_CA_CERT", "OIDC_CA_CERT")
 	applyEnvBool("oidc-insecure-skip-verify", oidcInsecureTLS, "VBOT_OIDC_INSECURE_SKIP_VERIFY", "VCODER_OIDC_INSECURE_SKIP_VERIFY", "OIDC_INSECURE_SKIP_VERIFY")
 	applyEnvString("allowed-origins", allowedOriginsFlag, "VBOT_ALLOWED_ORIGINS", "VCODER_ALLOWED_ORIGINS")
-	applyEnvBool("dev-sso", devSSO, "VBOT_DEV_SSO", "VCODER_DEV_SSO")
-	if *devSSO {
-		if !devSSOBuilt {
-			log.Fatalf("[controld] -dev-sso / VBOT_DEV_SSO needs a build with `-tags devsso`: it signs a JWT for any org/user without authentication")
-		}
-		log.Printf("[controld] WARNING: dev SSO is on — /auth/login issues a token for any org/user; never expose this server")
-	}
 	applyEnvString("admin-username", adminUsername, "ADMIN_USERNAME", "VBOT_ADMIN_USERNAME")
 	applyEnvString("admin-password", adminPassword, "ADMIN_PASSWORD", "VBOT_ADMIN_PASSWORD")
 	applyEnvString("sandbox-driver", sandboxDriverName, "VBOT_SANDBOX_DRIVER", "VCODER_SANDBOX_DRIVER")
@@ -265,21 +249,17 @@ func main() {
 		dir = cluster.NewMemoryRunnerDirectory()
 	}
 
-	var rawDB *sql.DB
-	var isPostgres bool
-	var err error
-	if *pgDSN != "" {
-		rawDB, err = sessionpg.OpenDB(*pgDSN)
-		isPostgres = true
-	} else {
-		rawDB, err = sessionsqlite.OpenDB(*dbPath)
+	dsn := strings.TrimSpace(*pgDSN)
+	if dsn == "" {
+		dsn = *dbPath
 	}
+	gdb, rawDB, _, err := controldb.Open(appCtx, controldb.Config{DSN: dsn})
 	if err != nil {
 		log.Fatalf("open database: %v", err)
 	}
 	defer rawDB.Close()
 
-	store, err := agent.NewStore(rawDB, isPostgres, hotBus)
+	store, err := agent.NewStore(gdb, hotBus)
 	if err != nil {
 		log.Fatalf("init agent store: %v", err)
 	}
@@ -349,12 +329,13 @@ func main() {
 		resolvedOrgID = "default"
 	}
 
-	if err := checkSecrets(*jwtSecret, *vaultMasterKey, *oidcStateSecret, *oidcClientID != ""); err != nil {
+	oidcConfigured := *oidcClientID != "" && (*oidcIssuer != "" || (*oidcAuthURL != "" && *oidcTokenURL != ""))
+	if err := transport.CheckServerSecrets(*jwtSecret, *vaultMasterKey, *oidcStateSecret, oidcConfigured); err != nil {
 		log.Fatalf("[controld] %v", err)
 	}
 	authn := tenant.NewAuthenticator(*jwtSecret)
 	var oidcProv *sso.OIDCProvider
-	if *oidcClientID != "" && (*oidcIssuer != "" || (*oidcAuthURL != "" && *oidcTokenURL != "")) {
+	if oidcConfigured {
 		var parsedScopes []string
 		for _, sc := range strings.FieldsFunc(*oidcScopes, func(r rune) bool {
 			return r == ',' || r == ' ' || r == '\t'
@@ -390,7 +371,7 @@ func main() {
 			StateSecret:        *oidcStateSecret,
 			SessionTTL:         *accessTokenTTL,
 		}, authn)
-		oidcProv.AttachSQLStore(rawDB, isPostgres)
+		oidcProv.AttachStore(gdb)
 	}
 
 	hub := runner.NewClusterHub(*runnerToken, runner.HubOptions{
@@ -433,9 +414,12 @@ func main() {
 			IdleTTL:             *sandboxIdleTTL,
 			WaitForRunnerOnline: true,
 		})
-		if metaSt, merr := providerdb.NewSQLMetadataStore(rawDB, isPostgres); merr == nil {
-			sandboxMgr.AttachMetadataStore(metaSt)
+		metaSt, merr := providerdb.NewFromGORM(appCtx, gdb)
+		if merr != nil {
+			log.Fatalf("[controld] migrate sandbox metadata store: %v", merr)
 		}
+		sandboxMgr.AttachMetadataStore(metaSt)
+		sandboxMgr.SetActivityGuard(store.HasRunningTaskOnRunner)
 		sandboxMgr.StartReaper(appCtx, time.Minute)
 	}
 
@@ -457,7 +441,6 @@ func main() {
 	cp.TokenLimits.PerOrg = *maxOrgTPM
 	cp.TokenLimits.PerUser = *maxUserTPM
 	cp.OIDC = oidcProv
-	cp.DevSSO = *devSSO
 	cp.SingleOrgID = resolvedOrgID
 	cp.DefaultLocalOrg = resolvedOrgID
 	cp.AccessTokenTTL = *accessTokenTTL
@@ -465,7 +448,10 @@ func main() {
 	cp.AdminUsers = adminUsers
 	cp.AllowedOrigins = allowedOrigins
 	cp.Sandboxes = sandboxMgr
-	cp.WebDistDir = *webDist
+	cp.AllowPrivateEndpoints = *allowPrivateMCP
+	cp.VCoderCloudURL = strings.TrimSpace(*vcoderCloudURL)
+	cp.VCoderServiceToken = strings.TrimSpace(*vcoderServiceToken)
+	cp.TrustedCoderURL = strings.TrimSpace(*trustedCoderURL)
 	cp.SetVault(vault.New(strings.TrimSpace(*vaultMasterKey)))
 	if strings.TrimSpace(*adminUsername) != "" && *adminPassword != "" {
 		if created, berr := cp.BootstrapAdminFromEnv(appCtx, *adminUsername, *adminPassword); berr != nil {
@@ -474,13 +460,9 @@ func main() {
 			log.Printf("[controld] bootstrapped initial local admin account %q in org %q", *adminUsername, cp.DefaultLocalOrg)
 		}
 	}
-	cp.AllowPrivateEndpoints = *allowPrivateMCP
-	cp.VCoderCloudURL = strings.TrimSpace(*vcoderCloudURL)
-	cp.VCoderServiceToken = strings.TrimSpace(*vcoderServiceToken)
 	if err := cp.ConfigureVCoderWebhook(getenv("VBOT_VCODER_WEBHOOK_URL"), getenv("VBOT_VCODER_WEBHOOK_SECRET")); err != nil {
 		log.Fatal(err)
 	}
-	cp.TrustedCoderURL = strings.TrimSpace(*trustedCoderURL)
 	cp.HubDir = strings.TrimSpace(*hubDir)
 	cp.HubMCPDir = strings.TrimSpace(*hubMCPDir)
 	cp.StartHubSync(appCtx, *hubSyncInterval)
@@ -492,8 +474,8 @@ func main() {
 	if loadedEnvPath != "" {
 		log.Printf("[controld] loaded defaults from %s", loadedEnvPath)
 	}
-	log.Printf("[controld] listening on %s (provider=%s, pg=%t, redis=%t, auth=%t, oidc=%t, websearch=%t, sandbox=%q, web=%q)",
-		*addr, *providerKind, *pgDSN != "", *redisAddr != "", authn.Enabled(), oidcProv != nil && oidcProv.Enabled(), webSearchMgr.Enabled(), *sandboxDriverName, *webDist)
+	log.Printf("[controld] listening on %s (provider=%s, pg=%t, redis=%t, auth=%t, oidc=%t, websearch=%t, sandbox=%q)",
+		*addr, *providerKind, *pgDSN != "", *redisAddr != "", authn.Enabled(), oidcProv != nil && oidcProv.Enabled(), webSearchMgr.Enabled(), *sandboxDriverName)
 
 	srv := &http.Server{
 		Addr:              *addr,
@@ -510,125 +492,4 @@ func main() {
 		log.Fatalf("server exited: %v", err)
 	}
 	log.Printf("[controld] shutdown complete")
-}
-
-func makeLayeredGetenv(explicitEnvFile string) (func(string) string, string) {
-	dotEnv, loadedPath := loadDefaultDotEnv(explicitEnvFile)
-	var fileEnv map[string]string
-	home := os.Getenv("VCODER_HOME")
-	if home == "" && dotEnv != nil {
-		home = dotEnv["VCODER_HOME"]
-	}
-	if home == "" {
-		if userHome, err := os.UserHomeDir(); err == nil && userHome != "" {
-			home = filepath.Join(userHome, ".vcoder")
-		}
-	}
-	if home != "" {
-		if raw, err := os.ReadFile(filepath.Join(home, "settings.json")); err == nil {
-			var parsed struct {
-				Env map[string]string `json:"env"`
-			}
-			if json.Unmarshal(raw, &parsed) == nil {
-				fileEnv = parsed.Env
-			}
-		}
-	}
-	return func(key string) string {
-		if v := os.Getenv(key); v != "" {
-			return v
-		}
-		if dotEnv != nil {
-			if v := dotEnv[key]; v != "" {
-				return v
-			}
-		}
-		if fileEnv != nil {
-			return fileEnv[key]
-		}
-		return ""
-	}, loadedPath
-}
-
-func loadDefaultDotEnv(explicitPath string) (map[string]string, string) {
-	var candidates []string
-	if strings.TrimSpace(explicitPath) != "" {
-		candidates = []string{strings.TrimSpace(explicitPath)}
-	} else {
-		candidates = []string{".env", filepath.Join("..", ".env")}
-	}
-	for _, cand := range candidates {
-		vals, err := parseDotEnvFile(cand)
-		if err == nil {
-			return vals, cand
-		}
-	}
-	return nil, ""
-}
-
-func parseDotEnvFile(path string) (map[string]string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-
-	out := make(map[string]string)
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		if after, ok := strings.CutPrefix(line, "export "); ok {
-			line = strings.TrimSpace(after)
-		}
-		eq := strings.IndexByte(line, '=')
-		if eq <= 0 {
-			continue
-		}
-		key := strings.TrimSpace(line[:eq])
-		val := strings.TrimSpace(line[eq+1:])
-		if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
-			quote := val[0]
-			val = val[1 : len(val)-1]
-			if quote == '"' {
-				val = strings.NewReplacer(`\"`, `"`, `\n`, "\n", `\\`, `\`).Replace(val)
-			}
-		} else if hash := strings.Index(val, " #"); hash >= 0 {
-			val = strings.TrimSpace(val[:hash])
-		}
-		if key != "" {
-			out[key] = val
-		}
-	}
-	return out, scanner.Err()
-}
-
-// minSecretBytes is the shortest accepted JWT, vault or state secret.
-const minSecretBytes = 32
-
-// checkSecrets fails closed: the server does not start without its secrets,
-// and each secret protects one thing only (JWTs, the credential vault, login
-// state), so one leak does not open the others.
-func checkSecrets(jwtSecret, vaultKey, stateSecret string, oidc bool) error {
-	jwtSecret, vaultKey, stateSecret = strings.TrimSpace(jwtSecret), strings.TrimSpace(vaultKey), strings.TrimSpace(stateSecret)
-	if len(jwtSecret) < minSecretBytes {
-		return fmt.Errorf("-jwt-secret (VBOT_JWT_SECRET) must be at least %d bytes", minSecretBytes)
-	}
-	if len(vaultKey) < minSecretBytes {
-		return fmt.Errorf("-vault-key (VBOT_VAULT_KEY) must be at least %d bytes", minSecretBytes)
-	}
-	if vaultKey == jwtSecret {
-		return errors.New("-vault-key must differ from -jwt-secret")
-	}
-	if oidc {
-		if len(stateSecret) < minSecretBytes {
-			return fmt.Errorf("-oidc-state-secret (VBOT_OIDC_STATE_SECRET) must be at least %d bytes when OIDC is configured", minSecretBytes)
-		}
-		if stateSecret == jwtSecret || stateSecret == vaultKey {
-			return errors.New("-oidc-state-secret must differ from -jwt-secret and -vault-key")
-		}
-	}
-	return nil
 }

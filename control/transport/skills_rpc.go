@@ -73,7 +73,7 @@ func (cp *ControlPlane) executeSkillsTool(
 	toolName string,
 	rawArgs json.RawMessage,
 ) (bool, string, bool, bool, error) {
-	bots := cp.ensureBotStore()
+	bots := cp.Bots
 
 	switch toolName {
 	case office.ToolSkillList:
@@ -159,7 +159,7 @@ func (cp *ControlPlane) executeSkillsTool(
 }
 
 func (cp *ControlPlane) handleSkillsRPC(ctx context.Context, caller tenant.Principal, method string, params json.RawMessage) (any, *protocol.RpcError, bool) {
-	bots := cp.ensureBotStore()
+	bots := cp.Bots
 
 	switch method {
 	case "skills.list":

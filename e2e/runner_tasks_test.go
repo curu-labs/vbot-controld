@@ -13,6 +13,7 @@ import (
 
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/api"
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
@@ -100,8 +101,10 @@ func TestRunnerTaskTakeover(t *testing.T) {
 	cli := dialE2EClient(t, next, "")
 	// Simulate an interrupted launch checkpoint and a changed registration.
 	// The original Rust engine must prove ownership via its cached launch.
-	db, _ := store.DB()
-	if _, err = db.Exec("UPDATE agent_tasks SET runner_lease='previous', remote_id='' WHERE handle=?", handles["bg_1"]); err != nil {
+	if err = store.GORM().Table("agent_tasks").Where("handle = ?", handles["bg_1"]).Updates(map[string]any{
+		"runner_lease": "previous",
+		"remote_id":    "",
+	}).Error; err != nil {
 		t.Fatal(err)
 	}
 	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(25 * time.Millisecond) {
@@ -166,14 +169,14 @@ func TestRunnerTaskTakeover(t *testing.T) {
 		t.Fatalf("replacement task was stopped: %v", err)
 	}
 	for _, handle := range handles {
-		var count int
-		if err = db.QueryRow("SELECT COUNT(*) FROM agent_inbox WHERE dedupe_key=?", "task:"+handle).Scan(&count); err != nil || count != 1 {
+		var count int64
+		if err = store.GORM().Model(&controldb.AgentInboxRecord{}).Where("dedupe_key = ?", "task:"+handle).Count(&count).Error; err != nil || count != 1 {
 			t.Fatalf("inbox count %d: %v", count, err)
 		}
 	}
 	for _, sid := range sids {
-		var n int
-		if err = db.QueryRow("SELECT COUNT(*) FROM agent_events WHERE session_id=? AND kind=?", sid, api.EventTaskFinished).Scan(&n); err != nil || n != 1 {
+		var n int64
+		if err = store.GORM().Model(&controldb.AgentEventRecord{}).Where("session_id = ? AND kind = ?", sid, api.EventTaskFinished).Count(&n).Error; err != nil || n != 1 {
 			t.Fatalf("completion count %d: %v", n, err)
 		}
 		history := dialE2EClient(t, next, "").history(t, sid)

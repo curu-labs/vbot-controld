@@ -12,7 +12,9 @@ import (
 
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
+	"github.com/curu-labs/vbot-controld/control/transport/middleware"
 	"github.com/curu-labs/vbot-controld/tenant"
+	"github.com/gin-gonic/gin"
 )
 
 func TestRPCRegistry_UniqueMethodsAndDuplicatePanics(t *testing.T) {
@@ -105,13 +107,16 @@ func TestHTTPMiddleware_RecoverAndMethodRouting(t *testing.T) {
 			optRec.Code, optRec.Header().Get("Access-Control-Allow-Origin"))
 	}
 
-	// 3. withRecover catches handler panics and returns 500 JSON cleanly.
-	panicking := withRecover(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+	// 3. middleware.Recovery catches handler panics and returns 500 JSON cleanly.
+	gin.SetMode(gin.ReleaseMode)
+	panicking := gin.New()
+	panicking.Use(middleware.RequestID(), middleware.Recovery())
+	panicking.GET("/boom", func(*gin.Context) {
 		panic("boom")
-	}))
+	})
 	pRec := httptest.NewRecorder()
 	panicking.ServeHTTP(pRec, httptest.NewRequest(http.MethodGet, "/boom", nil))
 	if pRec.Code != http.StatusInternalServerError || !strings.Contains(pRec.Body.String(), "internal server error") {
-		t.Fatalf("expected 500 JSON from withRecover, got %d: %s", pRec.Code, pRec.Body.String())
+		t.Fatalf("expected 500 JSON from middleware.Recovery, got %d: %s", pRec.Code, pRec.Body.String())
 	}
 }

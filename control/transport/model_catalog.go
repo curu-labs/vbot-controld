@@ -115,7 +115,7 @@ func (cp *ControlPlane) modelCatalog() ModelCatalogResult {
 }
 
 func (cp *ControlPlane) usesOwnGateway(ctx context.Context, caller tenant.Principal) bool {
-	ms := cp.ensureModelStore()
+	ms := cp.Models
 	if ms == nil {
 		return false
 	}

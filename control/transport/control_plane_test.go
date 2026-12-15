@@ -2,12 +2,10 @@ package transport
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -16,29 +14,33 @@ import (
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/bot"
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/identity/sso"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	providermodel "github.com/curu-labs/vbot-controld/sandbox-provider/model"
 	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
 	"github.com/curu-labs/vbot-controld/tenant"
+	"gorm.io/gorm"
 )
 
 // cpTestSharedDB opens a file-backed SQLite database shared by several pods.
-func cpTestSharedDB(t *testing.T, name string) *sql.DB {
+func cpTestSharedDB(t *testing.T, name string) *gorm.DB {
 	t.Helper()
-	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), name))
+	gdb, rawDB, _, err := controldb.Open(context.Background(), controldb.Config{
+		DSN:          filepath.Join(t.TempDir(), name),
+		MaxOpenConns: 1,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	db.SetMaxOpenConns(1)
-	t.Cleanup(func() { _ = db.Close() })
-	return db
+	t.Cleanup(func() { _ = rawDB.Close() })
+	return gdb
 }
 
 // cpTestPodCP builds one pod's control plane on the shared database.
-func cpTestPodCP(t *testing.T, db *sql.DB, hub *runner.Hub, authn *tenant.Authenticator) *ControlPlane {
+func cpTestPodCP(t *testing.T, gdb *gorm.DB, hub *runner.Hub, authn *tenant.Authenticator) *ControlPlane {
 	t.Helper()
-	st, err := agent.NewStore(db, false, nil)
+	st, err := agent.NewStore(gdb, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,15 +75,9 @@ func TestControlPlaneWebBotEndpointsAndTenantIsolation(t *testing.T) {
 
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
-
-	webDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(webDir, "index.html"), []byte("<!doctype html><title>VCoder Web Bot</title>"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	cp.WebDistDir = webDir
 	handler := cp.Handler()
 
-	// 1. CORS preflight on /rpc and SPA fallback on /.
+	// 1. CORS preflight on /rpc and 404 on unknown routes.
 	// CORS answers allowlisted origins only (C2 §1.1).
 	for origin, allowed := range map[string]bool{
 		"tauri://localhost":       true,
@@ -97,10 +93,10 @@ func TestControlPlaneWebBotEndpointsAndTenantIsolation(t *testing.T) {
 			t.Fatalf("CORS preflight from %s: status %d, allow-origin %q, want allowed=%v", origin, optRec.Code, got, allowed)
 		}
 	}
-	spaRec := httptest.NewRecorder()
-	handler.ServeHTTP(spaRec, httptest.NewRequest(http.MethodGet, "/sessions/sess_123", nil))
-	if spaRec.Code != http.StatusOK || !strings.Contains(spaRec.Body.String(), "VCoder Web Bot") {
-		t.Fatalf("expected SPA index.html fallback, got %d: %s", spaRec.Code, spaRec.Body.String())
+	notFoundRec := httptest.NewRecorder()
+	handler.ServeHTTP(notFoundRec, httptest.NewRequest(http.MethodGet, "/sessions/sess_123", nil))
+	if notFoundRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on unknown non-API route, got %d: %s", notFoundRec.Code, notFoundRec.Body.String())
 	}
 
 	// 2. Alice's and Bob's resident sessions, with a seeded chat exchange for Alice.
@@ -188,15 +184,18 @@ func TestControlPlaneWebBotEndpointsAndTenantIsolation(t *testing.T) {
 	}
 }
 
-func TestControlPlaneSSOLoginAndDynamicSandboxVMProvisioning(t *testing.T) {
+func TestControlPlaneLocalLoginAndDynamicSandboxVMProvisioning(t *testing.T) {
 	authn := tenant.NewAuthenticator("enterprise-sso-jwt-secret")
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
-	cp.DevSSO = true
+	cp.DefaultLocalOrg = "org_acme"
 	cp.Sandboxes = cpTestSandboxes(t, authn, hub)
+	if _, err := cp.BootstrapAdminFromEnv(context.Background(), "chen.li", "StrongPass#2026"); err != nil {
+		t.Fatalf("BootstrapAdminFromEnv: %v", err)
+	}
 	h := cp.Handler()
 
-	// 1. `/auth/config` reports SSO & sandbox pool availability.
+	// 1. `/auth/config` reports local login & sandbox pool availability.
 	cfgRec := httptest.NewRecorder()
 	h.ServeHTTP(cfgRec, httptest.NewRequest(http.MethodGet, "/auth/config", nil))
 	if cfgRec.Code != http.StatusOK {
@@ -204,25 +203,26 @@ func TestControlPlaneSSOLoginAndDynamicSandboxVMProvisioning(t *testing.T) {
 	}
 	var authCfg map[string]any
 	_ = json.Unmarshal(cfgRec.Body.Bytes(), &authCfg)
-	if authCfg["dev_login_enabled"] != true || authCfg["sandbox_pool_ready"] != true {
+	if authCfg["local_login_enabled"] != true || authCfg["sandbox_pool_ready"] != true {
 		t.Fatalf("unexpected auth config: %+v", authCfg)
 	}
 
-	// 2. `/auth/login` redirects with a fragment JWT.
+	// 2. `/auth/local/login` authenticates and issues session JWT.
+	loginBody := strings.NewReader(`{"username":"chen.li","password":"StrongPass#2026"}`)
+	loginReq := httptest.NewRequest(http.MethodPost, "/auth/local/login", loginBody)
+	loginReq.Header.Set("Content-Type", "application/json")
 	loginRec := httptest.NewRecorder()
-	h.ServeHTTP(loginRec, httptest.NewRequest(http.MethodGet, "/auth/login?origin=https://bot.example.com&org=org_acme&user=chen.li@example.com", nil))
-	if loginRec.Code != http.StatusFound {
-		t.Fatalf("expected 302 Found on /auth/login, got %d", loginRec.Code)
+	h.ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK on /auth/local/login, got %d: %s", loginRec.Code, loginRec.Body.String())
 	}
-	loc := loginRec.Header().Get("Location")
-	idx := strings.IndexByte(loc, '#')
-	if idx < 0 {
-		t.Fatalf("expected URL fragment token in Location %q", loc)
+	var loginPayload struct {
+		Token string `json:"token"`
 	}
-	fragVals, _ := url.ParseQuery(loc[idx+1:])
-	ssoJWT := fragVals.Get("vcoder_jwt")
+	_ = json.Unmarshal(loginRec.Body.Bytes(), &loginPayload)
+	ssoJWT := loginPayload.Token
 	if ssoJWT == "" {
-		t.Fatalf("missing vcoder_jwt in redirect fragment %q", loc)
+		t.Fatalf("missing token in login payload: %s", loginRec.Body.String())
 	}
 
 	// 3. `auth.whoami` with the issued SSO JWT.
@@ -232,7 +232,7 @@ func TestControlPlaneSSOLoginAndDynamicSandboxVMProvisioning(t *testing.T) {
 	}
 	var who map[string]any
 	_ = json.Unmarshal(whoResp.Result, &who)
-	if who["user_id"] != "chen.li@example.com" || who["org_id"] != "org_acme" {
+	if who["user_id"] != "chen.li" || who["org_id"] != "org_acme" {
 		t.Fatalf("unexpected whoami: %+v", who)
 	}
 
@@ -273,7 +273,14 @@ func TestControlPlaneDeviceTokenRejectionOriginAllowlistAndVMOwnership(t *testin
 
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
-	cp.DevSSO = true
+	cp.OIDC = sso.NewOIDCProvider(sso.OIDCConfig{
+		ClientID:       "vbot-client",
+		AuthEndpoint:   "https://idp.example.com/oauth/authorize",
+		TokenEndpoint:  "https://idp.example.com/oauth/token",
+		RedirectURL:    "https://bot.example.com/auth/callback",
+		AllowedOrigins: []string{"https://bot.example.com"},
+		StateSecret:    "state-secret-32-bytes-minimum-ok",
+	}, authn)
 	cp.AllowedOrigins = []string{"https://bot.example.com"}
 	cp.Sandboxes = cpTestSandboxes(t, authn, hub)
 	h := cp.Handler()

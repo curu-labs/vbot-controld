@@ -27,6 +27,10 @@ type Server struct {
 	engine *gin.Engine
 }
 
+func init() {
+	gin.SetMode(gin.ReleaseMode)
+}
+
 // NewServer constructs an authenticated `provisionerd` Gin HTTP server. Non-empty Token is mandatory.
 func NewServer(cfg ServerConfig) (*Server, error) {
 	tok := strings.TrimSpace(cfg.Token)
@@ -41,7 +45,6 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		bodyLimit = defaultMaxBodyBytes
 	}
 
-	gin.SetMode(gin.ReleaseMode)
 	engine := gin.New()
 	engine.HandleMethodNotAllowed = true
 	_ = engine.SetTrustedProxies(nil)

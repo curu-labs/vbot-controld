@@ -43,7 +43,7 @@ func TestTaskLeaseExpiryAndAtomicNotification(t *testing.T) {
 	if won, err := s.finishAndNotify(ctx, old, taskFailed, "late", false); err != nil || won {
 		t.Fatal("stale finalizer", err)
 	}
-	if _, err = s.db.Exec("CREATE TRIGGER broken_notification BEFORE INSERT ON agent_inbox BEGIN SELECT RAISE(ABORT,'full'); END"); err != nil {
+	if err = s.gdb.Exec("CREATE TRIGGER broken_notification BEFORE INSERT ON agent_inbox BEGIN SELECT RAISE(ABORT,'full'); END").Error; err != nil {
 		t.Fatal(err)
 	}
 	if won, err := s.finishAndNotify(ctx, fresh, taskCancelled, "done", true); err == nil || won {
@@ -53,7 +53,7 @@ func TestTaskLeaseExpiryAndAtomicNotification(t *testing.T) {
 	if err != nil || current.Status != taskRunning {
 		t.Fatalf("terminal state leaked after rollback: %+v %v", current, err)
 	}
-	if _, err = s.db.Exec("DROP TRIGGER broken_notification"); err != nil {
+	if err = s.gdb.Exec("DROP TRIGGER broken_notification").Error; err != nil {
 		t.Fatal(err)
 	}
 	var group sync.WaitGroup

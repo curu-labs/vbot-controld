@@ -2,7 +2,6 @@ package transport
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +14,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/storage/quota"
 	"github.com/curu-labs/vbot-controld/tenant"
+	"gorm.io/gorm"
 )
 
 // One provider and one immutable routing decision per employee step. A BYOK
@@ -24,19 +24,20 @@ type modelGateway struct {
 	models    map[llm.Purpose]llm.Model
 	usage     *bot.SQLStore
 	sessionID string
-	db        *sql.DB
+	gdb       *gorm.DB
 	limits    quota.Limits
 	owner     tenant.Principal
 }
 
 func (cp *ControlPlane) gateway(ctx context.Context, s agent.Session) (*modelGateway, error) {
-	store := cp.ensureBotStore()
+	store := cp.Bots
 	if store == nil {
 		return nil, errors.New("usage ledger unavailable")
 	}
-	g := &modelGateway{provider: cp.Provider, models: map[llm.Purpose]llm.Model{}, usage: store, sessionID: s.SessionID, db: cp.DB, limits: cp.TokenLimits, owner: s.Principal()}
+	gdb, _ := cp.gormDatabase()
+	g := &modelGateway{provider: cp.Provider, models: map[llm.Purpose]llm.Model{}, usage: store, sessionID: s.SessionID, gdb: gdb, limits: cp.TokenLimits, owner: s.Principal()}
 	catalog, main := cp.effectiveCatalog()
-	if ms := cp.ensureModelStore(); ms != nil {
+	if ms := cp.Models; ms != nil {
 		provider, cfg, err := ms.BuildUserLLMProvider(ctx, s.Principal())
 		if err != nil {
 			return nil, fmt.Errorf("read gateway configuration: %w", err)
@@ -123,7 +124,7 @@ func (g *modelGateway) StreamTurn(ctx context.Context, req llm.StreamRequest, cb
 		if err != nil {
 			return llm.StreamResult{}, err
 		}
-		reservation, req.MaxTokens, err = g.limits.Reserve(ctx, g.db, g.owner, time.Now(), (len(payload)+2)/3, req.MaxTokens)
+		reservation, req.MaxTokens, err = g.limits.Reserve(ctx, g.gdb, g.owner, time.Now(), (len(payload)+2)/3, req.MaxTokens)
 		if err != nil {
 			return llm.StreamResult{}, err
 		}

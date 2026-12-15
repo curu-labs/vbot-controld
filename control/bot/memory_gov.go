@@ -2,7 +2,6 @@ package bot
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,8 +11,11 @@ import (
 	"sync/atomic"
 	"time"
 
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const (
@@ -185,14 +187,14 @@ func normalizeMemoryScope(raw string) (string, error) {
 	}
 }
 
-func scopedMemoryWhere(caller tenant.Principal, scope, botID, groupID string) (string, []any) {
+func scopedMemoryQuery(db *gorm.DB, caller tenant.Principal, scope, botID, groupID string) *gorm.DB {
 	switch scope {
 	case MemoryScopeTeam:
-		return `org_id = ? AND user_id = ? AND scope = 'team'`, []any{caller.OrgID, caller.UserID}
+		return db.Where("org_id = ? AND user_id = ? AND scope = 'team'", caller.OrgID, caller.UserID)
 	case MemoryScopeGroup:
-		return `org_id = ? AND user_id = ? AND scope = 'group' AND group_id = ?`, []any{caller.OrgID, caller.UserID, groupID}
+		return db.Where("org_id = ? AND user_id = ? AND scope = 'group' AND group_id = ?", caller.OrgID, caller.UserID, groupID)
 	default:
-		return `org_id = ? AND user_id = ? AND scope = 'bot' AND bot_id = ?`, []any{caller.OrgID, caller.UserID, botID}
+		return db.Where("org_id = ? AND user_id = ? AND scope = 'bot' AND bot_id = ?", caller.OrgID, caller.UserID, botID)
 	}
 }
 
@@ -215,9 +217,49 @@ func unmarshalMemSnapshot(raw string) *BotMemory {
 	return &m
 }
 
+func fromDBBotMemory(r controldb.BotMemoryRecord) BotMemory {
+	scope := r.Scope
+	if scope == "" {
+		scope = MemoryScopeBot
+	}
+	tier := r.Tier
+	if tier == "" {
+		tier = MemoryTierHot
+	}
+	return BotMemory{
+		MemoryID:    r.MemoryID,
+		BotID:       r.BotID,
+		Scope:       scope,
+		GroupID:     r.GroupID,
+		Content:     r.Content,
+		Tier:        tier,
+		Actor:       r.Actor,
+		CreatedAtMs: r.CreatedAtMs,
+		UpdatedAtMs: r.UpdatedAtMs,
+	}
+}
+
+func fromDBMemoryJournal(r controldb.BotMemoryJournalRecord) MemoryJournal {
+	return MemoryJournal{
+		JournalID:   r.JournalID,
+		OrgID:       r.OrgID,
+		UserID:      r.UserID,
+		Scope:       r.Scope,
+		BotID:       r.BotID,
+		GroupID:     r.GroupID,
+		MemoryID:    r.MemoryID,
+		Op:          r.Op,
+		Actor:       r.Actor,
+		Before:      unmarshalMemSnapshot(r.BeforeJSON),
+		After:       unmarshalMemSnapshot(r.AfterJSON),
+		Undone:      r.Undone != 0,
+		UndoneOf:    r.UndoneOf,
+		CreatedAtMs: r.CreatedAtMs,
+	}
+}
+
 func (s *SQLStore) insertJournalTx(
-	ctx context.Context,
-	tx *sql.Tx,
+	tx *gorm.DB,
 	caller tenant.Principal,
 	op, actor, undoneOf string,
 	undone bool,
@@ -236,18 +278,7 @@ func (s *SQLStore) insertJournalTx(
 	if undone {
 		undoneInt = 1
 	}
-	_, err := tx.ExecContext(
-		ctx,
-		s.rebind(`INSERT INTO bot_memory_journal
-			(journal_id, org_id, user_id, scope, bot_id, group_id, memory_id, op, actor, before_json, after_json, undone, undone_of, created_at_ms)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
-		jid, caller.OrgID, caller.UserID, ref.Scope, ref.BotID, ref.GroupID, ref.MemoryID,
-		op, actor, marshalMemSnapshot(before), marshalMemSnapshot(after), undoneInt, undoneOf, nowMs,
-	)
-	if err != nil {
-		return MemoryJournal{}, err
-	}
-	return MemoryJournal{
+	rec := controldb.BotMemoryJournalRecord{
 		JournalID:   jid,
 		OrgID:       caller.OrgID,
 		UserID:      caller.UserID,
@@ -257,99 +288,77 @@ func (s *SQLStore) insertJournalTx(
 		MemoryID:    ref.MemoryID,
 		Op:          op,
 		Actor:       actor,
-		Before:      before,
-		After:       after,
-		Undone:      undone,
+		BeforeJSON:  marshalMemSnapshot(before),
+		AfterJSON:   marshalMemSnapshot(after),
+		Undone:      undoneInt,
 		UndoneOf:    undoneOf,
 		CreatedAtMs: nowMs,
-	}, nil
+	}
+	if err := tx.Create(&rec).Error; err != nil {
+		return MemoryJournal{}, err
+	}
+	return fromDBMemoryJournal(rec), nil
 }
 
 // demoteOverflowTx scans `hot` memories in descending recency; any older items exceeding `quota.MaxItems`
 // or `quota.MaxBytes` are demoted to `tier = 'cold'` (archived, never deleted!).
 func (s *SQLStore) demoteOverflowTx(
-	ctx context.Context,
-	tx *sql.Tx,
+	tx *gorm.DB,
 	caller tenant.Principal,
 	scope, botID, groupID string,
 	quota MemoryQuota,
 ) (int, error) {
-	where, args := scopedMemoryWhere(caller, scope, botID, groupID)
-	rows, err := tx.QueryContext(
-		ctx,
-		s.rebind(`SELECT memory_id, content FROM bot_memories WHERE `+where+` AND tier = 'hot' ORDER BY created_at_ms DESC, memory_id DESC`),
-		args...,
-	)
+	var rows []controldb.BotMemoryRecord
+	err := scopedMemoryQuery(tx.Model(&controldb.BotMemoryRecord{}), caller, scope, botID, groupID).
+		Select("memory_id, content").
+		Where("tier = 'hot'").
+		Order("created_at_ms DESC, memory_id DESC").
+		Find(&rows).Error
 	if err != nil {
 		return 0, err
 	}
 	var toDemote []string
 	items, totalBytes, full := 0, 0, false
-	for rows.Next() {
-		var id, content string
-		if err := rows.Scan(&id, &content); err != nil {
-			rows.Close()
-			return 0, err
-		}
-		size := len(content)
+	for _, r := range rows {
+		size := len(r.Content)
 		if !full && ((quota.MaxItems > 0 && items+1 > quota.MaxItems) || (quota.MaxBytes > 0 && items > 0 && totalBytes+size > quota.MaxBytes)) {
 			full = true
 		}
 		if full {
-			toDemote = append(toDemote, id)
+			toDemote = append(toDemote, r.MemoryID)
 			continue
 		}
 		items++
 		totalBytes += size
 	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return 0, err
+	if len(toDemote) == 0 {
+		return 0, nil
 	}
 	nowMs := time.Now().UnixMilli()
-	for _, id := range toDemote {
-		if _, err := tx.ExecContext(
-			ctx,
-			s.rebind(`UPDATE bot_memories SET tier = 'cold', updated_at_ms = ? WHERE memory_id = ?`),
-			nowMs, id,
-		); err != nil {
-			return 0, err
-		}
+	if err := tx.Model(&controldb.BotMemoryRecord{}).
+		Where("memory_id IN ?", toDemote).
+		Updates(map[string]any{"tier": MemoryTierCold, "updated_at_ms": nowMs}).Error; err != nil {
+		return 0, err
 	}
 	return len(toDemote), nil
 }
 
-const botMemorySelectCols = `memory_id, bot_id, scope, group_id, content, tier, actor, created_at_ms, updated_at_ms`
-
-func scanBotMemoryRow(r rowScanner) (BotMemory, error) {
-	var m BotMemory
-	err := r.Scan(&m.MemoryID, &m.BotID, &m.Scope, &m.GroupID, &m.Content, &m.Tier, &m.Actor, &m.CreatedAtMs, &m.UpdatedAtMs)
-	if m.Scope == "" {
-		m.Scope = MemoryScopeBot
-	}
-	if m.Tier == "" {
-		m.Tier = MemoryTierHot
-	}
-	return m, err
-}
-
 func (s *SQLStore) getScopedMemoryTx(
-	ctx context.Context,
-	tx *sql.Tx,
+	tx *gorm.DB,
 	caller tenant.Principal,
 	memoryID, scope, botID, groupID string,
 ) (BotMemory, error) {
-	where, args := scopedMemoryWhere(caller, scope, botID, groupID)
-	fullArgs := append([]any{strings.TrimSpace(memoryID)}, args...)
-	m, err := scanBotMemoryRow(tx.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT `+botMemorySelectCols+` FROM bot_memories WHERE memory_id = ? AND `+where),
-		fullArgs...,
-	))
-	if errors.Is(err, sql.ErrNoRows) {
+	var rec controldb.BotMemoryRecord
+	err := scopedMemoryQuery(tx, caller, scope, botID, groupID).
+		Where("memory_id = ?", strings.TrimSpace(memoryID)).
+		First(&rec).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return BotMemory{}, ErrMemoryNotFound
 	}
-	return m, err
+	if err != nil {
+		return BotMemory{}, err
+	}
+	return fromDBBotMemory(rec), nil
 }
 
 // SaveScopedMemory saves a memory into `bot` or `team` scope, intercepts secrets, deduplicates exact content,
@@ -389,60 +398,52 @@ func (s *SQLStore) SaveScopedMemory(ctx context.Context, caller tenant.Principal
 		actor = "user"
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return BotMemory{}, 0, false, err
-	}
-	defer func() { _ = tx.Rollback() }()
+	var outMem BotMemory
+	var demoted int
+	var dup bool
+	err = s.gdb.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var existingRec controldb.BotMemoryRecord
+		derr := scopedMemoryQuery(tx, caller, scope, botID, in.GroupID).
+			Where("LOWER(TRIM(content)) = LOWER(?)", trimmed).
+			First(&existingRec).Error
+		if derr == nil {
+			outMem = fromDBBotMemory(existingRec)
+			dup = true
+			return nil
+		}
+		if !errors.Is(derr, gorm.ErrRecordNotFound) {
+			return derr
+		}
 
-	where, args := scopedMemoryWhere(caller, scope, botID, in.GroupID)
-	dupArgs := append(append([]any(nil), args...), trimmed)
-	existing, derr := scanBotMemoryRow(tx.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT `+botMemorySelectCols+` FROM bot_memories WHERE `+where+` AND LOWER(TRIM(content)) = LOWER(?) LIMIT 1`),
-		dupArgs...,
-	))
-	if derr == nil {
-		return existing, 0, true, nil
-	}
-	if !errors.Is(derr, sql.ErrNoRows) {
-		return BotMemory{}, 0, false, derr
-	}
-
-	nowMs := time.Now().UnixMilli()
-	mem := BotMemory{
-		MemoryID:    nextMemoryID(nowMs),
-		BotID:       botID,
-		Scope:       scope,
-		GroupID:     strings.TrimSpace(in.GroupID),
-		Content:     trimmed,
-		Tier:        MemoryTierHot,
-		Actor:       actor,
-		CreatedAtMs: nowMs,
-		UpdatedAtMs: nowMs,
-	}
-	_, err = tx.ExecContext(
-		ctx,
-		s.rebind(`INSERT INTO bot_memories
-			(memory_id, bot_id, org_id, user_id, scope, group_id, content, tier, actor, created_at_ms, updated_at_ms)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
-		mem.MemoryID, mem.BotID, caller.OrgID, caller.UserID, mem.Scope, mem.GroupID,
-		mem.Content, mem.Tier, mem.Actor, mem.CreatedAtMs, mem.UpdatedAtMs,
-	)
+		nowMs := time.Now().UnixMilli()
+		rec := controldb.BotMemoryRecord{
+			MemoryID:    nextMemoryID(nowMs),
+			BotID:       botID,
+			OrgID:       caller.OrgID,
+			UserID:      caller.UserID,
+			Scope:       scope,
+			GroupID:     strings.TrimSpace(in.GroupID),
+			Content:     trimmed,
+			Tier:        MemoryTierHot,
+			Actor:       actor,
+			CreatedAtMs: nowMs,
+			UpdatedAtMs: nowMs,
+		}
+		if err := tx.Create(&rec).Error; err != nil {
+			return err
+		}
+		outMem = fromDBBotMemory(rec)
+		if _, err := s.insertJournalTx(tx, caller, MemoryOpAdd, actor, "", false, nil, &outMem, nowMs); err != nil {
+			return err
+		}
+		var qerr error
+		demoted, qerr = s.demoteOverflowTx(tx, caller, scope, botID, rec.GroupID, s.QuotaForScope(scope))
+		return qerr
+	})
 	if err != nil {
 		return BotMemory{}, 0, false, err
 	}
-	if _, err := s.insertJournalTx(ctx, tx, caller, MemoryOpAdd, actor, "", false, nil, &mem, nowMs); err != nil {
-		return BotMemory{}, 0, false, err
-	}
-	demoted, err := s.demoteOverflowTx(ctx, tx, caller, scope, botID, mem.GroupID, s.QuotaForScope(scope))
-	if err != nil {
-		return BotMemory{}, 0, false, err
-	}
-	if err := tx.Commit(); err != nil {
-		return BotMemory{}, 0, false, err
-	}
-	return mem, demoted, false, nil
+	return outMem, demoted, dup, nil
 }
 
 // ReplaceScopedMemory rewrites an existing memory in place (`replace_id` / UI edit), logs a `replace` journal entry,
@@ -482,37 +483,36 @@ func (s *SQLStore) ReplaceScopedMemory(ctx context.Context, caller tenant.Princi
 		actor = "user"
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return BotMemory{}, 0, err
-	}
-	defer func() { _ = tx.Rollback() }()
+	var after BotMemory
+	var demoted int
+	err = s.gdb.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		before, err := s.getScopedMemoryTx(tx, caller, in.MemoryID, scope, botID, in.GroupID)
+		if err != nil {
+			return err
+		}
+		nowMs := time.Now().UnixMilli()
+		after = before
+		after.Content = trimmed
+		after.Actor = actor
+		after.UpdatedAtMs = nowMs
 
-	before, err := s.getScopedMemoryTx(ctx, tx, caller, in.MemoryID, scope, botID, in.GroupID)
+		if err := tx.Model(&controldb.BotMemoryRecord{}).
+			Where("memory_id = ?", after.MemoryID).
+			Updates(map[string]any{
+				"content":       after.Content,
+				"actor":         after.Actor,
+				"updated_at_ms": after.UpdatedAtMs,
+			}).Error; err != nil {
+			return err
+		}
+		if _, err := s.insertJournalTx(tx, caller, MemoryOpReplace, actor, "", false, &before, &after, nowMs); err != nil {
+			return err
+		}
+		var qerr error
+		demoted, qerr = s.demoteOverflowTx(tx, caller, scope, botID, before.GroupID, s.QuotaForScope(scope))
+		return qerr
+	})
 	if err != nil {
-		return BotMemory{}, 0, err
-	}
-	nowMs := time.Now().UnixMilli()
-	after := before
-	after.Content = trimmed
-	after.Actor = actor
-	after.UpdatedAtMs = nowMs
-
-	if _, err := tx.ExecContext(
-		ctx,
-		s.rebind(`UPDATE bot_memories SET content = ?, actor = ?, updated_at_ms = ? WHERE memory_id = ?`),
-		after.Content, after.Actor, after.UpdatedAtMs, after.MemoryID,
-	); err != nil {
-		return BotMemory{}, 0, err
-	}
-	if _, err := s.insertJournalTx(ctx, tx, caller, MemoryOpReplace, actor, "", false, &before, &after, nowMs); err != nil {
-		return BotMemory{}, 0, err
-	}
-	demoted, err := s.demoteOverflowTx(ctx, tx, caller, scope, botID, before.GroupID, s.QuotaForScope(scope))
-	if err != nil {
-		return BotMemory{}, 0, err
-	}
-	if err := tx.Commit(); err != nil {
 		return BotMemory{}, 0, err
 	}
 	return after, demoted, nil
@@ -539,28 +539,18 @@ func (s *SQLStore) RemoveScopedMemory(ctx context.Context, caller tenant.Princip
 		actor = "user"
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
+	return s.gdb.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		before, err := s.getScopedMemoryTx(tx, caller, memoryID, cleanScope, cleanBotID, groupID)
+		if err != nil {
+			return err
+		}
+		if err := tx.Where("memory_id = ?", before.MemoryID).Delete(&controldb.BotMemoryRecord{}).Error; err != nil {
+			return err
+		}
+		nowMs := time.Now().UnixMilli()
+		_, err = s.insertJournalTx(tx, caller, MemoryOpRemove, actor, "", false, &before, nil, nowMs)
 		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	before, err := s.getScopedMemoryTx(ctx, tx, caller, memoryID, cleanScope, cleanBotID, groupID)
-	if err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(
-		ctx,
-		s.rebind(`DELETE FROM bot_memories WHERE memory_id = ?`),
-		before.MemoryID,
-	); err != nil {
-		return err
-	}
-	nowMs := time.Now().UnixMilli()
-	if _, err := s.insertJournalTx(ctx, tx, caller, MemoryOpRemove, actor, "", false, &before, nil, nowMs); err != nil {
-		return err
-	}
-	return tx.Commit()
+	})
 }
 
 // ListScopedMemories lists memories in `scope` (`tier == ""` returns both hot and cold; `limit <= 0` means no limit).
@@ -577,31 +567,23 @@ func (s *SQLStore) ListScopedMemories(ctx context.Context, caller tenant.Princip
 	} else {
 		cleanBotID = ""
 	}
-	where, args := scopedMemoryWhere(caller, cleanScope, cleanBotID, groupID)
-	q := `SELECT ` + botMemorySelectCols + ` FROM bot_memories WHERE ` + where
+	q := scopedMemoryQuery(s.gdb.WithContext(ctx).Model(&controldb.BotMemoryRecord{}), caller, cleanScope, cleanBotID, groupID)
 	if strings.TrimSpace(tier) != "" {
-		q += ` AND tier = ?`
-		args = append(args, strings.TrimSpace(tier))
+		q = q.Where("tier = ?", strings.TrimSpace(tier))
 	}
-	q += ` ORDER BY created_at_ms DESC, memory_id DESC`
+	q = q.Order("created_at_ms DESC, memory_id DESC")
 	if limit > 0 {
-		q += ` LIMIT ?`
-		args = append(args, limit)
+		q = q.Limit(limit)
 	}
-	rows, err := s.db.QueryContext(ctx, s.rebind(q), args...)
-	if err != nil {
+	var rows []controldb.BotMemoryRecord
+	if err := q.Find(&rows).Error; err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []BotMemory{}
-	for rows.Next() {
-		m, serr := scanBotMemoryRow(rows)
-		if serr != nil {
-			return nil, serr
-		}
-		out = append(out, m)
+	out := make([]BotMemory, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, fromDBBotMemory(r))
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func (s *SQLStore) CountScopedMemories(ctx context.Context, caller tenant.Principal, scope, botID, groupID, tier string) (int, error) {
@@ -613,15 +595,13 @@ func (s *SQLStore) CountScopedMemories(ctx context.Context, caller tenant.Princi
 	if cleanScope != MemoryScopeBot {
 		cleanBotID = ""
 	}
-	where, args := scopedMemoryWhere(caller, cleanScope, cleanBotID, groupID)
-	q := `SELECT COUNT(1) FROM bot_memories WHERE ` + where
+	q := scopedMemoryQuery(s.gdb.WithContext(ctx).Model(&controldb.BotMemoryRecord{}), caller, cleanScope, cleanBotID, groupID)
 	if strings.TrimSpace(tier) != "" {
-		q += ` AND tier = ?`
-		args = append(args, strings.TrimSpace(tier))
+		q = q.Where("tier = ?", strings.TrimSpace(tier))
 	}
-	var count int
-	err = s.db.QueryRowContext(ctx, s.rebind(q), args...).Scan(&count)
-	return count, err
+	var count int64
+	err = q.Count(&count).Error
+	return int(count), err
 }
 
 func (s *SQLStore) InjectedScopedMemories(ctx context.Context, caller tenant.Principal, scope, botID, groupID string) ([]BotMemory, int, error) {
@@ -635,26 +615,6 @@ func (s *SQLStore) InjectedScopedMemories(ctx context.Context, caller tenant.Pri
 	}
 	return hot, archived, nil
 }
-
-func scanJournalRow(r rowScanner) (MemoryJournal, error) {
-	var j MemoryJournal
-	var beforeJSON, afterJSON string
-	var undoneInt int
-	err := r.Scan(
-		&j.JournalID, &j.OrgID, &j.UserID, &j.Scope, &j.BotID, &j.GroupID,
-		&j.MemoryID, &j.Op, &j.Actor, &beforeJSON, &afterJSON,
-		&undoneInt, &j.UndoneOf, &j.CreatedAtMs,
-	)
-	if err != nil {
-		return MemoryJournal{}, err
-	}
-	j.Before = unmarshalMemSnapshot(beforeJSON)
-	j.After = unmarshalMemSnapshot(afterJSON)
-	j.Undone = undoneInt != 0
-	return j, nil
-}
-
-const memoryJournalSelectCols = `journal_id, org_id, user_id, scope, bot_id, group_id, memory_id, op, actor, before_json, after_json, undone, undone_of, created_at_ms`
 
 func (s *SQLStore) ListMemoryJournal(ctx context.Context, caller tenant.Principal, scope, botID, groupID string, limit int) ([]MemoryJournal, error) {
 	cleanScope, err := normalizeMemoryScope(scope)
@@ -672,26 +632,19 @@ func (s *SQLStore) ListMemoryJournal(ctx context.Context, caller tenant.Principa
 	if limit <= 0 || limit > 200 {
 		limit = 40
 	}
-	where, args := scopedMemoryWhere(caller, cleanScope, cleanBotID, groupID)
-	args = append(args, limit)
-	rows, err := s.db.QueryContext(
-		ctx,
-		s.rebind(`SELECT `+memoryJournalSelectCols+` FROM bot_memory_journal WHERE `+where+` ORDER BY created_at_ms DESC, journal_id DESC LIMIT ?`),
-		args...,
-	)
+	var rows []controldb.BotMemoryJournalRecord
+	err = scopedMemoryQuery(s.gdb.WithContext(ctx).Model(&controldb.BotMemoryJournalRecord{}), caller, cleanScope, cleanBotID, groupID).
+		Order("created_at_ms DESC, journal_id DESC").
+		Limit(limit).
+		Find(&rows).Error
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []MemoryJournal{}
-	for rows.Next() {
-		j, serr := scanJournalRow(rows)
-		if serr != nil {
-			return nil, serr
-		}
-		out = append(out, j)
+	out := make([]MemoryJournal, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, fromDBMemoryJournal(r))
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // UndoMemoryJournal reverts an `add`, `replace`, or `remove` journal record, marks it `undone = true`,
@@ -700,129 +653,129 @@ func (s *SQLStore) UndoMemoryJournal(ctx context.Context, caller tenant.Principa
 	if strings.TrimSpace(actor) == "" {
 		actor = "user"
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return MemoryJournal{}, err
-	}
-	defer func() { _ = tx.Rollback() }()
+	var undoRec MemoryJournal
+	err := s.gdb.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var jRec controldb.BotMemoryJournalRecord
+		err := tx.Where("journal_id = ? AND org_id = ? AND user_id = ?", strings.TrimSpace(journalID), caller.OrgID, caller.UserID).
+			First(&jRec).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ErrMemoryNotFound
+		}
+		if err != nil {
+			return err
+		}
+		j := fromDBMemoryJournal(jRec)
+		if j.Op == MemoryOpUndo {
+			return ErrMemoryUndoNotUndoable
+		}
+		if j.Undone {
+			return ErrMemoryAlreadyUndone
+		}
 
-	j, err := scanJournalRow(tx.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT `+memoryJournalSelectCols+` FROM bot_memory_journal WHERE journal_id = ? AND org_id = ? AND user_id = ?`),
-		strings.TrimSpace(journalID), caller.OrgID, caller.UserID,
-	))
-	if errors.Is(err, sql.ErrNoRows) {
-		return MemoryJournal{}, ErrMemoryNotFound
-	}
-	if err != nil {
-		return MemoryJournal{}, err
-	}
-	if j.Op == MemoryOpUndo {
-		return MemoryJournal{}, ErrMemoryUndoNotUndoable
-	}
-	if j.Undone {
-		return MemoryJournal{}, ErrMemoryAlreadyUndone
-	}
+		nowMs := time.Now().UnixMilli()
+		switch j.Op {
+		case MemoryOpAdd:
+			err = tx.Where("memory_id = ? AND org_id = ? AND user_id = ?", j.MemoryID, caller.OrgID, caller.UserID).
+				Delete(&controldb.BotMemoryRecord{}).Error
+		case MemoryOpRemove:
+			if j.Before == nil {
+				return ErrMemoryNotFound
+			}
+			b := *j.Before
+			if b.Scope == "" {
+				b.Scope = j.Scope
+			}
+			if b.Tier == "" {
+				b.Tier = MemoryTierHot
+			}
+			memRec := controldb.BotMemoryRecord{
+				MemoryID:    b.MemoryID,
+				BotID:       b.BotID,
+				OrgID:       caller.OrgID,
+				UserID:      caller.UserID,
+				Scope:       b.Scope,
+				GroupID:     b.GroupID,
+				Content:     b.Content,
+				Tier:        b.Tier,
+				Actor:       b.Actor,
+				CreatedAtMs: b.CreatedAtMs,
+				UpdatedAtMs: nowMs,
+			}
+			err = tx.Clauses(clause.OnConflict{
+				Columns:   []clause.Column{{Name: "memory_id"}},
+				DoUpdates: clause.AssignmentColumns([]string{"content", "tier", "actor", "updated_at_ms"}),
+			}).Create(&memRec).Error
+			if err == nil {
+				_, err = s.demoteOverflowTx(tx, caller, b.Scope, b.BotID, b.GroupID, s.QuotaForScope(b.Scope))
+			}
+		case MemoryOpReplace:
+			if j.Before == nil {
+				return ErrMemoryNotFound
+			}
+			b := *j.Before
+			err = tx.Model(&controldb.BotMemoryRecord{}).
+				Where("memory_id = ? AND org_id = ? AND user_id = ?", j.MemoryID, caller.OrgID, caller.UserID).
+				Updates(map[string]any{
+					"content":       b.Content,
+					"actor":         b.Actor,
+					"tier":          b.Tier,
+					"updated_at_ms": nowMs,
+				}).Error
+			if err == nil {
+				_, err = s.demoteOverflowTx(tx, caller, j.Scope, j.BotID, j.GroupID, s.QuotaForScope(j.Scope))
+			}
+		default:
+			return fmt.Errorf("unsupported journal op: %s", j.Op)
+		}
+		if err != nil {
+			return err
+		}
 
-	nowMs := time.Now().UnixMilli()
-	switch j.Op {
-	case MemoryOpAdd:
-		_, err = tx.ExecContext(
-			ctx,
-			s.rebind(`DELETE FROM bot_memories WHERE memory_id = ? AND org_id = ? AND user_id = ?`),
-			j.MemoryID, caller.OrgID, caller.UserID,
-		)
-	case MemoryOpRemove:
-		if j.Before == nil {
-			return MemoryJournal{}, ErrMemoryNotFound
+		if err := tx.Model(&controldb.BotMemoryJournalRecord{}).
+			Where("journal_id = ?", j.JournalID).
+			Update("undone", 1).Error; err != nil {
+			return err
 		}
-		b := *j.Before
-		if b.Scope == "" {
-			b.Scope = j.Scope
-		}
-		if b.Tier == "" {
-			b.Tier = MemoryTierHot
-		}
-		_, err = tx.ExecContext(
-			ctx,
-			s.rebind(`INSERT INTO bot_memories
-				(memory_id, bot_id, org_id, user_id, scope, group_id, content, tier, actor, created_at_ms, updated_at_ms)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-				ON CONFLICT (memory_id) DO UPDATE SET
-					content = EXCLUDED.content,
-					tier = EXCLUDED.tier,
-					actor = EXCLUDED.actor,
-					updated_at_ms = EXCLUDED.updated_at_ms`),
-			b.MemoryID, b.BotID, caller.OrgID, caller.UserID, b.Scope, b.GroupID,
-			b.Content, b.Tier, b.Actor, b.CreatedAtMs, nowMs,
-		)
-		if err == nil {
-			_, err = s.demoteOverflowTx(ctx, tx, caller, b.Scope, b.BotID, b.GroupID, s.QuotaForScope(b.Scope))
-		}
-	case MemoryOpReplace:
-		if j.Before == nil {
-			return MemoryJournal{}, ErrMemoryNotFound
-		}
-		b := *j.Before
-		_, err = tx.ExecContext(
-			ctx,
-			s.rebind(`UPDATE bot_memories SET content = ?, actor = ?, tier = ?, updated_at_ms = ?
-				WHERE memory_id = ? AND org_id = ? AND user_id = ?`),
-			b.Content, b.Actor, b.Tier, nowMs, j.MemoryID, caller.OrgID, caller.UserID,
-		)
-		if err == nil {
-			_, err = s.demoteOverflowTx(ctx, tx, caller, j.Scope, j.BotID, j.GroupID, s.QuotaForScope(j.Scope))
-		}
-	default:
-		return MemoryJournal{}, fmt.Errorf("unsupported journal op: %s", j.Op)
-	}
-	if err != nil {
-		return MemoryJournal{}, err
-	}
 
-	if _, err := tx.ExecContext(
-		ctx,
-		s.rebind(`UPDATE bot_memory_journal SET undone = 1 WHERE journal_id = ?`),
-		j.JournalID,
-	); err != nil {
-		return MemoryJournal{}, err
-	}
-
-	undoRec, err := s.insertJournalTx(ctx, tx, caller, MemoryOpUndo, actor, j.JournalID, true, j.After, j.Before, nowMs)
+		undoRec, err = s.insertJournalTx(tx, caller, MemoryOpUndo, actor, j.JournalID, true, j.After, j.Before, nowMs)
+		return err
+	})
 	if err != nil {
-		return MemoryJournal{}, err
-	}
-	if err := tx.Commit(); err != nil {
 		return MemoryJournal{}, err
 	}
 	return undoRec, nil
 }
 
 func (s *SQLStore) GetMemoryReviewCursor(ctx context.Context, targetKey string) (int64, string, error) {
-	var val int64
-	var lastID string
-	err := s.db.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT cursor_val, last_entry_id FROM bot_memory_review_cursors WHERE target_key = ?`),
-		targetKey,
-	).Scan(&val, &lastID)
-	if errors.Is(err, sql.ErrNoRows) {
+	var rec controldb.BotMemoryReviewCursorRecord
+	err := s.gdb.WithContext(ctx).
+		Select("cursor_val, last_entry_id").
+		Where("target_key = ?", targetKey).
+		First(&rec).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return 0, "", nil
 	}
-	return val, lastID, err
+	if err != nil {
+		return 0, "", err
+	}
+	return rec.CursorVal, rec.LastEntryID, nil
 }
 
 func (s *SQLStore) SetMemoryReviewCursor(ctx context.Context, targetKey string, val int64, lastEntryID string) error {
-	nowMs := time.Now().UnixMilli()
-	_, err := s.db.ExecContext(
-		ctx,
-		s.rebind(`INSERT INTO bot_memory_review_cursors (target_key, cursor_val, last_entry_id, updated_at_ms)
-			VALUES (?, ?, ?, ?)
-			ON CONFLICT (target_key) DO UPDATE SET
-				cursor_val = CASE WHEN EXCLUDED.cursor_val >= bot_memory_review_cursors.cursor_val THEN EXCLUDED.cursor_val ELSE bot_memory_review_cursors.cursor_val END,
-				last_entry_id = CASE WHEN EXCLUDED.last_entry_id <> '' THEN EXCLUDED.last_entry_id ELSE bot_memory_review_cursors.last_entry_id END,
-				updated_at_ms = EXCLUDED.updated_at_ms`),
-		targetKey, val, strings.TrimSpace(lastEntryID), nowMs,
-	)
-	return err
+	rec := controldb.BotMemoryReviewCursorRecord{
+		TargetKey:   targetKey,
+		CursorVal:   val,
+		LastEntryID: strings.TrimSpace(lastEntryID),
+		UpdatedAtMs: time.Now().UnixMilli(),
+	}
+	return s.gdb.WithContext(ctx).
+		Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "target_key"}},
+			DoUpdates: clause.Assignments(map[string]any{
+				"cursor_val":    gorm.Expr("CASE WHEN excluded.cursor_val >= bot_memory_review_cursors.cursor_val THEN excluded.cursor_val ELSE bot_memory_review_cursors.cursor_val END"),
+				"last_entry_id": gorm.Expr("CASE WHEN excluded.last_entry_id <> '' THEN excluded.last_entry_id ELSE bot_memory_review_cursors.last_entry_id END"),
+				"updated_at_ms": gorm.Expr("excluded.updated_at_ms"),
+			}),
+		}).
+		Create(&rec).Error
 }

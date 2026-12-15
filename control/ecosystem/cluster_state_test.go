@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/curu-labs/vbot-controld/control/storage/sqlite"
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/vault"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
@@ -29,24 +29,25 @@ func (m memRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
 
 func openSharedAppStores(t *testing.T, handler http.Handler) (*AppStore, *AppStore) {
 	t.Helper()
+	ctx := context.Background()
 	dsn := "file:" + filepath.Join(t.TempDir(), "cluster_eco.sqlite") + "?_pragma=busy_timeout(5000)"
-	db1, err := sqlite.OpenDB(dsn)
+	gdb1, db1, _, err := controldb.Open(ctx, controldb.Config{DSN: dsn})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db1.Close() })
-	db2, err := sqlite.OpenDB(dsn)
+	gdb2, db2, _, err := controldb.Open(ctx, controldb.Config{DSN: dsn})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db2.Close() })
 
 	v := vault.New(strings.Repeat("v", 32))
-	podA, err := NewAppStore(db1, false, v, true)
+	podA, err := NewAppStore(gdb1, v, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	podB, err := NewAppStore(db2, false, v, true)
+	podB, err := NewAppStore(gdb2, v, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,10 +109,11 @@ func TestMultiReplica_OAuthStateCallbackAcrossPods(t *testing.T) {
 	}
 
 	// Verify secret is encrypted at rest in SQL (never plaintext).
-	var storedCipher string
-	if err := podB.db.QueryRow(`SELECT client_secret_cipher FROM oauth_state_tickets WHERE state = ?`, state).Scan(&storedCipher); err != nil {
+	var tkt controldb.OAuthStateTicketRecord
+	if err := podB.gdb.Where("state = ?", state).First(&tkt).Error; err != nil {
 		t.Fatalf("ticket not persisted in SQL: %v", err)
 	}
+	storedCipher := tkt.ClientSecretCipher
 	if strings.Contains(storedCipher, "sec_super_secret") || !strings.HasPrefix(storedCipher, "enc:v1:") {
 		t.Fatalf("expected encrypted client_secret_cipher, got %q", storedCipher)
 	}

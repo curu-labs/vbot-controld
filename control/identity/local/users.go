@@ -2,10 +2,13 @@ package localauth
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"strings"
 	"time"
+
+	controldb "github.com/curu-labs/vbot-controld/control/db"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 var ErrUserDisabled = errors.New("账号已被管理员禁用")
@@ -24,6 +27,47 @@ type UserRecord struct {
 	CreatedAtMs   int64  `json:"created_at_ms"`
 	UpdatedAtMs   int64  `json:"updated_at_ms"`
 	LastLoginAtMs int64  `json:"last_login_at_ms,omitempty"`
+}
+
+func fromDBUserRecord(r controldb.UserRecord) UserRecord {
+	return UserRecord{
+		OrgID:         r.OrgID,
+		UserID:        r.UserID,
+		Username:      r.Username,
+		DisplayName:   r.DisplayName,
+		Email:         r.Email,
+		Department:    r.Department,
+		AuthSource:    r.AuthSource,
+		IsAdmin:       r.IsAdmin != 0,
+		Disabled:      r.Disabled != 0,
+		CreatedAtMs:   r.CreatedAtMs,
+		UpdatedAtMs:   r.UpdatedAtMs,
+		LastLoginAtMs: r.LastLoginAtMs,
+	}
+}
+
+func toDBUserRecord(r UserRecord) controldb.UserRecord {
+	adm, dis := 0, 0
+	if r.IsAdmin {
+		adm = 1
+	}
+	if r.Disabled {
+		dis = 1
+	}
+	return controldb.UserRecord{
+		OrgID:         r.OrgID,
+		UserID:        r.UserID,
+		Username:      r.Username,
+		DisplayName:   r.DisplayName,
+		Email:         r.Email,
+		Department:    r.Department,
+		AuthSource:    r.AuthSource,
+		IsAdmin:       adm,
+		Disabled:      dis,
+		CreatedAtMs:   r.CreatedAtMs,
+		UpdatedAtMs:   r.UpdatedAtMs,
+		LastLoginAtMs: r.LastLoginAtMs,
+	}
 }
 
 // ExternalIdentityInput captures the verified identity returned by an external
@@ -78,48 +122,98 @@ func (s *Store) ResolveOrProvisionExternalUser(ctx context.Context, in ExternalI
 	dept := strings.TrimSpace(in.Department)
 	nowMs := time.Now().UnixMilli()
 
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return UserRecord{}, err
-	}
-	defer func() { _ = tx.Rollback() }()
+	var resolved UserRecord
+	err := s.gdb.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// 1. Check existing immutable external identity binding.
+		var idRec controldb.UserIdentityRecord
+		err := tx.Where("provider = ? AND subject = ?", provider, subject).First(&idRec).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		if err == nil && idRec.OrgID != "" && idRec.UserID != "" {
+			rec, found, gerr := getUserGORM(tx, idRec.OrgID, idRec.UserID)
+			if gerr != nil {
+				return gerr
+			}
+			if found && rec.Disabled {
+				return ErrUserDisabled
+			}
+			if !found {
+				rec = UserRecord{
+					OrgID:         idRec.OrgID,
+					UserID:        idRec.UserID,
+					Username:      username,
+					DisplayName:   displayName,
+					Email:         email,
+					Department:    dept,
+					AuthSource:    "sso",
+					CreatedAtMs:   nowMs,
+					UpdatedAtMs:   nowMs,
+					LastLoginAtMs: nowMs,
+				}
+				dbRec := toDBUserRecord(rec)
+				if err := tx.Create(&dbRec).Error; err != nil {
+					return err
+				}
+			} else {
+				if displayName != "" {
+					rec.DisplayName = displayName
+				}
+				if email != "" {
+					rec.Email = email
+				}
+				if dept != "" {
+					rec.Department = dept
+				}
+				if username != "" {
+					rec.Username = username
+				}
+				rec.UpdatedAtMs = nowMs
+				rec.LastLoginAtMs = nowMs
+				if err := tx.Model(&controldb.UserRecord{}).
+					Where("org_id = ? AND user_id = ?", rec.OrgID, rec.UserID).
+					Updates(map[string]any{
+						"username":         rec.Username,
+						"display_name":     rec.DisplayName,
+						"email":            rec.Email,
+						"department":       rec.Department,
+						"updated_at_ms":    nowMs,
+						"last_login_at_ms": nowMs,
+					}).Error; err != nil {
+					return err
+				}
+			}
+			if err := tx.Model(&controldb.UserIdentityRecord{}).
+				Where("provider = ? AND subject = ?", provider, subject).
+				Updates(map[string]any{
+					"external_username": username,
+					"email":             email,
+					"department":        dept,
+					"updated_at_ms":     nowMs,
+				}).Error; err != nil {
+				return err
+			}
+			resolved = rec
+			return nil
+		}
 
-	// 1. Check existing immutable external identity binding.
-	var boundOrg, boundUser string
-	err = tx.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT org_id, user_id FROM user_identities WHERE provider = ? AND subject = ?`),
-		provider, subject,
-	).Scan(&boundOrg, &boundUser)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return UserRecord{}, err
-	}
-	if err == nil && boundOrg != "" && boundUser != "" {
-		rec, found, gerr := s.getUserTx(ctx, tx, boundOrg, boundUser)
-		if gerr != nil {
-			return UserRecord{}, gerr
+		// 2. First time seeing (provider, subject): check whether the canonical user
+		// already exists in the single enterprise org (e.g. pre-created or local user).
+		existing, found, err := getUserGORM(tx, org, preferred)
+		if err != nil {
+			return err
 		}
-		if found && rec.Disabled {
-			return UserRecord{}, ErrUserDisabled
-		}
-		if !found {
-			// Rehydrate user row if binding existed without users row.
-			rec = UserRecord{
-				OrgID:         boundOrg,
-				UserID:        boundUser,
-				Username:      username,
-				DisplayName:   displayName,
-				Email:         email,
-				Department:    dept,
-				AuthSource:    "sso",
-				CreatedAtMs:   nowMs,
-				UpdatedAtMs:   nowMs,
-				LastLoginAtMs: nowMs,
+		var rec UserRecord
+		if found {
+			if existing.Disabled {
+				return ErrUserDisabled
 			}
-			if err := s.insertUserTx(ctx, tx, rec); err != nil {
-				return UserRecord{}, err
+			rec = existing
+			if rec.AuthSource == "local" {
+				rec.AuthSource = "hybrid"
+			} else if rec.AuthSource == "" {
+				rec.AuthSource = "sso"
 			}
-		} else {
 			if displayName != "" {
 				rec.DisplayName = displayName
 			}
@@ -129,181 +223,83 @@ func (s *Store) ResolveOrProvisionExternalUser(ctx context.Context, in ExternalI
 			if dept != "" {
 				rec.Department = dept
 			}
-			if username != "" {
+			if rec.Username == "" {
 				rec.Username = username
 			}
 			rec.UpdatedAtMs = nowMs
 			rec.LastLoginAtMs = nowMs
-			if _, err := tx.ExecContext(
-				ctx,
-				s.rebind(`UPDATE users
-					SET username = ?, display_name = ?, email = ?, department = ?,
-					    updated_at_ms = ?, last_login_at_ms = ?
-					WHERE org_id = ? AND user_id = ?`),
-				rec.Username, rec.DisplayName, rec.Email, rec.Department,
-				nowMs, nowMs, rec.OrgID, rec.UserID,
-			); err != nil {
-				return UserRecord{}, err
+			if err := tx.Model(&controldb.UserRecord{}).
+				Where("org_id = ? AND user_id = ?", rec.OrgID, rec.UserID).
+				Updates(map[string]any{
+					"username":         rec.Username,
+					"display_name":     rec.DisplayName,
+					"email":            rec.Email,
+					"department":       rec.Department,
+					"auth_source":      rec.AuthSource,
+					"updated_at_ms":    nowMs,
+					"last_login_at_ms": nowMs,
+				}).Error; err != nil {
+				return err
+			}
+		} else {
+			rec = UserRecord{
+				OrgID:         org,
+				UserID:        preferred,
+				Username:      username,
+				DisplayName:   displayName,
+				Email:         email,
+				Department:    dept,
+				AuthSource:    "sso",
+				IsAdmin:       false,
+				Disabled:      false,
+				CreatedAtMs:   nowMs,
+				UpdatedAtMs:   nowMs,
+				LastLoginAtMs: nowMs,
+			}
+			dbRec := toDBUserRecord(rec)
+			if err := tx.Create(&dbRec).Error; err != nil {
+				return err
 			}
 		}
-		if _, err := tx.ExecContext(
-			ctx,
-			s.rebind(`UPDATE user_identities
-				SET external_username = ?, email = ?, department = ?, updated_at_ms = ?
-				WHERE provider = ? AND subject = ?`),
-			username, email, dept, nowMs, provider, subject,
-		); err != nil {
-			return UserRecord{}, err
-		}
-		if err := tx.Commit(); err != nil {
-			return UserRecord{}, err
-		}
-		return rec, nil
-	}
 
-	// 2. First time seeing (provider, subject): check whether the canonical user
-	// already exists in the single enterprise org (e.g. pre-created or local user).
-	existing, found, err := s.getUserTx(ctx, tx, org, preferred)
+		newID := controldb.UserIdentityRecord{
+			Provider:         provider,
+			Subject:          subject,
+			OrgID:            rec.OrgID,
+			UserID:           rec.UserID,
+			ExternalUsername: username,
+			Email:            email,
+			Department:       dept,
+			CreatedAtMs:      nowMs,
+			UpdatedAtMs:      nowMs,
+		}
+		if err := tx.Create(&newID).Error; err != nil {
+			return err
+		}
+		resolved = rec
+		return nil
+	})
 	if err != nil {
 		return UserRecord{}, err
 	}
-	var rec UserRecord
-	if found {
-		if existing.Disabled {
-			return UserRecord{}, ErrUserDisabled
-		}
-		rec = existing
-		if rec.AuthSource == "local" {
-			rec.AuthSource = "hybrid"
-		} else if rec.AuthSource == "" {
-			rec.AuthSource = "sso"
-		}
-		if displayName != "" {
-			rec.DisplayName = displayName
-		}
-		if email != "" {
-			rec.Email = email
-		}
-		if dept != "" {
-			rec.Department = dept
-		}
-		if rec.Username == "" {
-			rec.Username = username
-		}
-		rec.UpdatedAtMs = nowMs
-		rec.LastLoginAtMs = nowMs
-		if _, err := tx.ExecContext(
-			ctx,
-			s.rebind(`UPDATE users
-				SET username = ?, display_name = ?, email = ?, department = ?, auth_source = ?,
-				    updated_at_ms = ?, last_login_at_ms = ?
-				WHERE org_id = ? AND user_id = ?`),
-			rec.Username, rec.DisplayName, rec.Email, rec.Department, rec.AuthSource,
-			nowMs, nowMs, rec.OrgID, rec.UserID,
-		); err != nil {
-			return UserRecord{}, err
-		}
-	} else {
-		// Honor any pre-existing user_admin_controls flag (e.g. pre-disabled or pre-promoted admin).
-		var ctrlDis, ctrlAdm int
-		_ = tx.QueryRowContext(
-			ctx,
-			s.rebind(`SELECT disabled, is_admin FROM user_admin_controls WHERE org_id = ? AND user_id = ?`),
-			org, preferred,
-		).Scan(&ctrlDis, &ctrlAdm)
-		if ctrlDis != 0 {
-			return UserRecord{}, ErrUserDisabled
-		}
-		rec = UserRecord{
-			OrgID:         org,
-			UserID:        preferred,
-			Username:      username,
-			DisplayName:   displayName,
-			Email:         email,
-			Department:    dept,
-			AuthSource:    "sso",
-			IsAdmin:       ctrlAdm != 0,
-			Disabled:      false,
-			CreatedAtMs:   nowMs,
-			UpdatedAtMs:   nowMs,
-			LastLoginAtMs: nowMs,
-		}
-		if err := s.insertUserTx(ctx, tx, rec); err != nil {
-			return UserRecord{}, err
-		}
-	}
-
-	if _, err := tx.ExecContext(
-		ctx,
-		s.rebind(`INSERT INTO user_identities (
-			provider, subject, org_id, user_id, external_username, email, department, created_at_ms, updated_at_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`),
-		provider, subject, rec.OrgID, rec.UserID, username, email, dept, nowMs, nowMs,
-	); err != nil {
-		return UserRecord{}, err
-	}
-
-	if err := tx.Commit(); err != nil {
-		return UserRecord{}, err
-	}
-	return rec, nil
+	return resolved, nil
 }
 
 // GetUser looks up a user from the authoritative `users` table.
 func (s *Store) GetUser(ctx context.Context, orgID, userID string) (UserRecord, bool, error) {
-	return s.getUserQuery(ctx, s.db, orgID, userID)
+	return getUserGORM(s.gdb.WithContext(ctx), orgID, userID)
 }
 
-func (s *Store) getUserTx(ctx context.Context, tx *sql.Tx, orgID, userID string) (UserRecord, bool, error) {
-	return s.getUserQuery(ctx, tx, orgID, userID)
-}
-
-type queryRower interface {
-	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
-}
-
-func (s *Store) getUserQuery(ctx context.Context, qr queryRower, orgID, userID string) (UserRecord, bool, error) {
-	var rec UserRecord
-	var admInt, disInt int
-	err := qr.QueryRowContext(
-		ctx,
-		s.rebind(`SELECT org_id, user_id, username, display_name, email, department, auth_source,
-				is_admin, disabled, created_at_ms, updated_at_ms, last_login_at_ms
-			FROM users WHERE org_id = ? AND user_id = ?`),
-		orgID, userID,
-	).Scan(
-		&rec.OrgID, &rec.UserID, &rec.Username, &rec.DisplayName, &rec.Email, &rec.Department,
-		&rec.AuthSource, &admInt, &disInt, &rec.CreatedAtMs, &rec.UpdatedAtMs, &rec.LastLoginAtMs,
-	)
-	if errors.Is(err, sql.ErrNoRows) {
+func getUserGORM(gdb *gorm.DB, orgID, userID string) (UserRecord, bool, error) {
+	var rec controldb.UserRecord
+	err := gdb.Where("org_id = ? AND user_id = ?", orgID, userID).First(&rec).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return UserRecord{}, false, nil
 	}
 	if err != nil {
 		return UserRecord{}, false, err
 	}
-	rec.IsAdmin = admInt != 0
-	rec.Disabled = disInt != 0
-	return rec, true, nil
-}
-
-func (s *Store) insertUserTx(ctx context.Context, tx *sql.Tx, rec UserRecord) error {
-	admInt, disInt := 0, 0
-	if rec.IsAdmin {
-		admInt = 1
-	}
-	if rec.Disabled {
-		disInt = 1
-	}
-	_, err := tx.ExecContext(
-		ctx,
-		s.rebind(`INSERT INTO users (
-			org_id, user_id, username, display_name, email, department, auth_source,
-			is_admin, disabled, created_at_ms, updated_at_ms, last_login_at_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
-		rec.OrgID, rec.UserID, rec.Username, rec.DisplayName, rec.Email, rec.Department,
-		rec.AuthSource, admInt, disInt, rec.CreatedAtMs, rec.UpdatedAtMs, rec.LastLoginAtMs,
-	)
-	return err
+	return fromDBUserRecord(rec), true, nil
 }
 
 func (s *Store) upsertUserControlSync(ctx context.Context, orgID, userID string, disabled, isAdmin bool, authSource string) error {
@@ -318,19 +314,24 @@ func (s *Store) upsertUserControlSync(ctx context.Context, orgID, userID string,
 	if strings.TrimSpace(authSource) == "" {
 		authSource = "local"
 	}
-	_, err := s.db.ExecContext(
-		ctx,
-		s.rebind(`INSERT INTO users (
-			org_id, user_id, username, display_name, email, department, auth_source,
-			is_admin, disabled, created_at_ms, updated_at_ms, last_login_at_ms
-		) VALUES (?, ?, ?, ?, '', '', ?, ?, ?, ?, ?, 0)
-		ON CONFLICT (org_id, user_id) DO UPDATE SET
-			is_admin = EXCLUDED.is_admin,
-			disabled = EXCLUDED.disabled,
-			updated_at_ms = EXCLUDED.updated_at_ms`),
-		orgID, userID, userID, userID, authSource, admInt, disInt, nowMs, nowMs,
-	)
-	return err
+	rec := controldb.UserRecord{
+		OrgID:         orgID,
+		UserID:        userID,
+		Username:      userID,
+		DisplayName:   userID,
+		AuthSource:    authSource,
+		IsAdmin:       admInt,
+		Disabled:      disInt,
+		CreatedAtMs:   nowMs,
+		UpdatedAtMs:   nowMs,
+		LastLoginAtMs: 0,
+	}
+	return s.gdb.WithContext(ctx).
+		Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "org_id"}, {Name: "user_id"}},
+			DoUpdates: clause.AssignmentColumns([]string{"is_admin", "disabled", "updated_at_ms"}),
+		}).
+		Create(&rec).Error
 }
 
 // TouchLocalLogin updates `last_login_at_ms` and ensures a `users` row exists for a local account.
@@ -340,16 +341,22 @@ func (s *Store) TouchLocalLogin(ctx context.Context, orgID, username string, isA
 	if isAdmin {
 		admInt = 1
 	}
-	_, err := s.db.ExecContext(
-		ctx,
-		s.rebind(`INSERT INTO users (
-			org_id, user_id, username, display_name, email, department, auth_source,
-			is_admin, disabled, created_at_ms, updated_at_ms, last_login_at_ms
-		) VALUES (?, ?, ?, ?, '', '', 'local', ?, 0, ?, ?, ?)
-		ON CONFLICT (org_id, user_id) DO UPDATE SET
-			last_login_at_ms = EXCLUDED.last_login_at_ms,
-			updated_at_ms = EXCLUDED.updated_at_ms`),
-		orgID, username, username, username, admInt, nowMs, nowMs, nowMs,
-	)
-	return err
+	rec := controldb.UserRecord{
+		OrgID:         orgID,
+		UserID:        username,
+		Username:      username,
+		DisplayName:   username,
+		AuthSource:    "local",
+		IsAdmin:       admInt,
+		Disabled:      0,
+		CreatedAtMs:   nowMs,
+		UpdatedAtMs:   nowMs,
+		LastLoginAtMs: nowMs,
+	}
+	return s.gdb.WithContext(ctx).
+		Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "org_id"}, {Name: "user_id"}},
+			DoUpdates: clause.AssignmentColumns([]string{"last_login_at_ms", "updated_at_ms"}),
+		}).
+		Create(&rec).Error
 }
