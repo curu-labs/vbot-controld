@@ -63,4 +63,16 @@ func TestDetectDialectAndMigrateSQLite(t *testing.T) {
 	); err == nil {
 		t.Fatal("expected invalid grant_mode to be rejected by CHECK constraint")
 	}
+
+	// Verify declarative schema evolution runs even when `vbot_schema_versions` is already at `currentSchemaStamp`:
+	// dropping a column on an already-stamped database and re-running `Migrate` must restore the column without bumping any version constant.
+	if _, err := rawDB.Exec(`ALTER TABLE bots DROP COLUMN first_skill`); err != nil {
+		t.Fatalf("drop column on stamped sqlite db: %v", err)
+	}
+	if err := controldb.Migrate(ctx, gdb); err != nil {
+		t.Fatalf("re-Migrate after column drop: %v", err)
+	}
+	if !gdb.Migrator().HasColumn(&controldb.BotRecord{}, "first_skill") {
+		t.Fatal("expected declarative Migrate to re-add dropped column `first_skill` without version bump")
+	}
 }

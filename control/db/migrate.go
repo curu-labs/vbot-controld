@@ -112,9 +112,8 @@ func Migrate(ctx context.Context, gdb *gorm.DB) error {
 		} else {
 			var hasVersions int
 			if err := tx.Raw("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='vbot_schema_versions'").Scan(&hasVersions).Error; err == nil && hasVersions > 0 {
-				var fastStamp int
-				if err := tx.Raw("SELECT COALESCE(MAX(version), 0) FROM vbot_schema_versions").Scan(&fastStamp).Error; err == nil && fastStamp == currentSchemaStamp {
-					return nil
+				if err := tx.Exec("UPDATE vbot_schema_versions SET version = version WHERE 0").Error; err != nil {
+					return fmt.Errorf("acquire sqlite writer lock: %w", err)
 				}
 			}
 		}

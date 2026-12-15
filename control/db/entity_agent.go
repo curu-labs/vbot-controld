@@ -65,7 +65,7 @@ type AgentEventRecord struct {
 func (AgentEventRecord) TableName() string { return "agent_events" }
 
 // AgentInboxRecord is the declarative GORM schema for `agent_inbox`.
-// Note: partial unique index `idx_agent_inbox_dedupe` (`WHERE dedupe_key <> ''`) is ensured in `postMigrateHooks`.
+// Note: partial unique index `idx_agent_inbox_dedupe` (on non-empty `dedupe_key`) is ensured in `postMigrateHooks`.
 type AgentInboxRecord struct {
 	ID           string `gorm:"column:id;type:text;primaryKey"`
 	SessionID    string `gorm:"column:session_id;type:text;not null;index:idx_agent_inbox_session,priority:1"`
@@ -87,7 +87,7 @@ type AgentInboxRecord struct {
 func (AgentInboxRecord) TableName() string { return "agent_inbox" }
 
 // AgentTaskRecord is the declarative GORM schema for `agent_tasks`.
-// Note: partial unique index `idx_active_shell` (`WHERE status='running' AND runner_id<>''`) is ensured in `postMigrateHooks`.
+// Note: partial unique index `idx_active_shell` (on running tasks with non-empty `runner_id`) is ensured in `postMigrateHooks`.
 type AgentTaskRecord struct {
 	Handle          string `gorm:"column:handle;type:text;primaryKey"`
 	SessionID       string `gorm:"column:session_id;type:text;not null"`
