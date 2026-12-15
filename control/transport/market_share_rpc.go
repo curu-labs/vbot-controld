@@ -283,6 +283,22 @@ func (cp *ControlPlane) handleMarketShareRPC(ctx context.Context, caller tenant.
 		}
 		return draft, nil, true
 
+	case "bot.export_draft.get":
+		if bots == nil {
+			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "bot store unavailable"}, true
+		}
+		var p struct {
+			DraftID string `json:"draft_id"`
+		}
+		if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.DraftID) == "" {
+			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "missing draft_id"}, true
+		}
+		draft, err := bots.GetExportDraft(ctx, caller, p.DraftID)
+		if err != nil {
+			return nil, mapDomainError(err), true
+		}
+		return draft, nil, true
+
 	case "bot.share.get":
 		if bots == nil {
 			return map[string]any{"code": "", "published": false, "chat_sessions": 0, "chat_messages": 0}, nil, true

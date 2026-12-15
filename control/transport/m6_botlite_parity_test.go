@@ -481,6 +481,20 @@ func TestM6_BotMarketAnd8CharShareCodes(t *testing.T) {
 	var draft bot.ExportDraft
 	_ = json.Unmarshal(draftResp.Result, &draft)
 
+	// The chat preview card re-reads the draft by id; only its owner may.
+	getResp := callRPC(t, h.handler, h.aliceTok, "bot.export_draft.get", map[string]any{"draft_id": draft.DraftID})
+	if getResp.Error != nil {
+		t.Fatalf("bot.export_draft.get failed: %+v", getResp.Error)
+	}
+	var got bot.ExportDraft
+	_ = json.Unmarshal(getResp.Result, &got)
+	if got.DraftID != draft.DraftID || got.Package.Name != draft.Package.Name || len(got.Package.Memories) != 1 {
+		t.Fatalf("draft round-trip mismatch: %+v", got)
+	}
+	if other := callRPC(t, h.handler, h.bobTok, "bot.export_draft.get", map[string]any{"draft_id": draft.DraftID}); other.Error == nil {
+		t.Fatal("bob must not read alice's export draft")
+	}
+
 	pubResp := callRPC(t, h.handler, h.aliceTok, "bot.share.publish", map[string]any{
 		"bot_id":        guardBot.BotID,
 		"draft_id":      draft.DraftID,
