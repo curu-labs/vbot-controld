@@ -87,6 +87,8 @@ func main() {
 	sandboxDriverName := flag.String("sandbox-driver", "", "Cloud sandbox VM driver: local | provisioner | k8s | none")
 	sandboxK8sNS := flag.String("sandbox-k8s-ns", "", "Kubernetes namespace for sandbox runner Pods")
 	sandboxRuntimeClass := flag.String("sandbox-runtime-class", "", "K8s RuntimeClassName (e.g. kata | gvisor)")
+	sandboxStorageClass := flag.String("sandbox-storage-class", "", "Kubernetes StorageClass for new workspace PVCs (empty uses the cluster default)")
+	sandboxReadyTimeout := flag.Duration("sandbox-ready-timeout", 3*time.Minute, "Kubernetes runner registration timeout including image pull and PVC binding")
 	sandboxRunnerImage := flag.String("sandbox-runner-image", "", "Container image for Cloud VM vbot-runner")
 	sandboxRunnerBin := flag.String("sandbox-runner-bin", "", "Local vbot-runner binary path when -sandbox-driver=local")
 	provisionerURL := flag.String("provisioner-url", "", "HTTP base URL of standalone provisionerd when -sandbox-driver=provisioner")
@@ -225,6 +227,8 @@ func main() {
 	applyEnvString("sandbox-driver", sandboxDriverName, "VBOT_SANDBOX_DRIVER", "VCODER_SANDBOX_DRIVER")
 	applyEnvString("sandbox-k8s-ns", sandboxK8sNS, "VBOT_SANDBOX_K8S_NS", "VCODER_SANDBOX_K8S_NS")
 	applyEnvString("sandbox-runtime-class", sandboxRuntimeClass, "VBOT_SANDBOX_RUNTIME_CLASS", "VCODER_SANDBOX_RUNTIME_CLASS")
+	applyEnvString("sandbox-storage-class", sandboxStorageClass, "VBOT_SANDBOX_STORAGE_CLASS")
+	applyEnvDuration("sandbox-ready-timeout", sandboxReadyTimeout, "VBOT_SANDBOX_READY_TIMEOUT")
 	applyEnvString("sandbox-runner-image", sandboxRunnerImage, "VBOT_SANDBOX_IMAGE", "VCODER_SANDBOX_IMAGE")
 	applyEnvString("sandbox-runner-bin", sandboxRunnerBin, "VBOT_SANDBOX_RUNNER_BIN", "VCODER_SANDBOX_RUNNER_BIN")
 	applyEnvString("provisioner-url", provisionerURL, "VBOT_PROVISIONER_URL", "VCODER_PROVISIONER_URL")
@@ -415,11 +419,17 @@ func main() {
 		wsTarget = "ws://" + hostAddr + "/ws/runner"
 	}
 	var drv sandboxprovider.Driver
+	var readyTimeout time.Duration
 	switch *sandboxDriverName {
 	case "k8s", "kubernetes":
+		if *sandboxReadyTimeout <= 0 {
+			log.Fatal("-sandbox-ready-timeout must be positive")
+		}
+		readyTimeout = *sandboxReadyTimeout
 		drv = kubernetes.NewDriver(kubernetes.Config{
 			Namespace:        *sandboxK8sNS,
 			RuntimeClassName: *sandboxRuntimeClass,
+			StorageClassName: *sandboxStorageClass,
 		})
 	case "local":
 		localDrv = local.NewDriver(*sandboxRunnerBin, "")
@@ -436,7 +446,8 @@ func main() {
 			DefaultRunnerImage:  *sandboxRunnerImage,
 			MaxSandboxesPerUser: *maxSandboxesPerUser,
 			IdleTTL:             *sandboxIdleTTL,
-			WaitForRunnerOnline: *sandboxDriverName == "k8s" || *sandboxDriverName == "provisioner" || *sandboxDriverName == "provisionerd" || *sandboxRunnerBin != "",
+			ReadyTimeout:        readyTimeout,
+			WaitForRunnerOnline: localDrv == nil || *sandboxRunnerBin != "",
 		})
 		sandboxMgr.AttachSQLStore(rawDB, isPostgres)
 		sandboxMgr.StartReaper(appCtx, time.Minute)

@@ -2,11 +2,15 @@ package kubernetes_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -15,16 +19,33 @@ import (
 	sandboxprovider "github.com/curu-labs/vbot-controld/sandbox-provider"
 	"github.com/curu-labs/vbot-controld/sandbox-provider/kubernetes"
 	"github.com/curu-labs/vbot-controld/tenant"
+	_ "modernc.org/sqlite"
 )
 
 type memRoundTripper struct {
 	handler http.Handler
 }
 
+func checkRestricted(t *testing.T, container map[string]any) {
+	t.Helper()
+	sc := container["securityContext"].(map[string]any)
+	drop := sc["capabilities"].(map[string]any)["drop"]
+	if sc["allowPrivilegeEscalation"] != false || sc["runAsNonRoot"] != true || !reflect.DeepEqual(drop, []any{"ALL"}) {
+		t.Fatalf("container %s lacks restricted security context: %+v", container["name"], sc)
+	}
+}
+
 func (rt memRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	rec := httptest.NewRecorder()
 	rt.handler.ServeHTTP(rec, req)
 	return rec.Result(), nil
+}
+
+func existingPVC(w http.ResponseWriter, name string) {
+	w.WriteHeader(http.StatusConflict)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"reason": "AlreadyExists", "details": map[string]string{"name": name},
+	})
 }
 
 func TestKubernetesSandboxPoolProvisionQuotaOwnershipAndIdleReap(t *testing.T) {
@@ -110,6 +131,7 @@ func TestKubernetesSandboxPoolProvisionQuotaOwnershipAndIdleReap(t *testing.T) {
 	if _, hasInit := specObj["initContainers"]; !hasInit {
 		t.Fatalf("expected git-bootstrap initContainer when RepoURL is set")
 	}
+	checkRestricted(t, specObj["initContainers"].([]any)[0].(map[string]any))
 
 	// 2. Calling Provision again with the same repo reuses warm sandbox `sb1`
 	reused, err := mgr.Provision(context.Background(), alice, sandboxprovider.ProvisionRequest{
@@ -186,7 +208,7 @@ func TestKubernetesDriverPersistentOfficePVCHibernationAndEnvAlignment(t *testin
 		}
 		mu.Unlock()
 		if exists {
-			w.WriteHeader(http.StatusConflict)
+			existingPVC(w, name)
 			return
 		}
 		w.WriteHeader(http.StatusCreated)
@@ -212,10 +234,11 @@ func TestKubernetesDriverPersistentOfficePVCHibernationAndEnvAlignment(t *testin
 	})
 
 	driver := kubernetes.NewDriver(kubernetes.Config{
-		APIServerURL: "https://k8s.internal",
-		Namespace:    "vbot-sandboxes",
-		BearerToken:  "sa-token",
-		HTTPClient:   &http.Client{Transport: memRoundTripper{handler: k8sMux}},
+		APIServerURL:     "https://k8s.internal",
+		Namespace:        "vbot-sandboxes",
+		StorageClassName: "longhorn",
+		BearerToken:      "sa-token",
+		HTTPClient:       &http.Client{Transport: memRoundTripper{handler: k8sMux}},
 	})
 	mgr := sandboxprovider.NewManager(driver, tenant.NewAuthenticator("jwt-sec"), nil, sandboxprovider.ManagerConfig{
 		ControlPlaneWSURL: "ws://vbot-controld.vbot-system.svc:8787/ws/runner",
@@ -231,11 +254,28 @@ func TestKubernetesDriverPersistentOfficePVCHibernationAndEnvAlignment(t *testin
 	pvcName := "vcoder-ws-" + inst.SandboxID
 	podName := "vcoder-" + inst.SandboxID
 	mu.Lock()
-	_, hasPVC := pvcs[pvcName]
+	pvcObj, hasPVC := pvcs[pvcName]
 	podObj := pods[podName]
 	mu.Unlock()
 	if !hasPVC || podObj == nil {
 		t.Fatalf("expected office PVC %s and pod %s to exist", pvcName, podName)
+	}
+	pvc := pvcObj["spec"].(map[string]any)
+	if pvc["storageClassName"] != "longhorn" || pvc["resources"].(map[string]any)["requests"].(map[string]any)["storage"] != "5Gi" {
+		t.Fatalf("unexpected workspace volume: %+v", pvc)
+	}
+	spec := podObj["spec"].(map[string]any)
+	if _, ok := spec["runtimeClassName"]; ok || spec["automountServiceAccountToken"] != false {
+		t.Fatal("default-runtime runner must omit runtimeClassName and service account mounts")
+	}
+	sc := spec["securityContext"].(map[string]any)
+	if sc["runAsUser"] != float64(1000) || sc["runAsGroup"] != float64(1000) || sc["fsGroup"] != float64(1000) ||
+		sc["seccompProfile"].(map[string]any)["type"] != "RuntimeDefault" {
+		t.Fatalf("unexpected Pod security context: %+v", sc)
+	}
+	volume := spec["volumes"].([]any)[0].(map[string]any)
+	if volume["persistentVolumeClaim"].(map[string]any)["claimName"] != pvcName {
+		t.Fatal("workspace is not backed by the user's PVC")
 	}
 	podLabels := podObj["metadata"].(map[string]any)["labels"].(map[string]any)
 	if podLabels["app.kubernetes.io/name"] != "vbot-sandbox-vm" || podLabels["app.kubernetes.io/managed-by"] != "vbot-controld" {
@@ -243,11 +283,21 @@ func TestKubernetesDriverPersistentOfficePVCHibernationAndEnvAlignment(t *testin
 	}
 
 	// Verify `machine.Dockerfile`-compatible env vars (`VCODER_CONTROL_WS`, `VCODER_RUNNER_ID`, `VCODER_DEVICE_TOKEN`)
-	containers := podObj["spec"].(map[string]any)["containers"].([]any)
-	envRaw, _ := json.Marshal(containers[0].(map[string]any)["env"])
-	for _, wantEnv := range []string{"VCODER_CONTROL_WS", "VCODER_RUNNER_ID", "VCODER_DEVICE_TOKEN"} {
+	runner := spec["containers"].([]any)[0].(map[string]any)
+	checkRestricted(t, runner)
+	mount := runner["volumeMounts"].([]any)[0].(map[string]any)
+	if mount["name"] != volume["name"] || mount["mountPath"] != "/workspace" || mount["readOnly"] == true {
+		t.Fatalf("unexpected workspace mount: %+v", mount)
+	}
+	args := []any{"--connect", "ws://vbot-controld.vbot-system.svc:8787/ws/runner", "--runner-id", inst.SandboxID,
+		"--workspace", "/workspace", "--mode", "vm", "--token", "$(VCODER_RUNNER_TOKEN)"}
+	if !reflect.DeepEqual(runner["args"], args) {
+		t.Fatal("runner arguments do not match the machine entrypoint")
+	}
+	envRaw, _ := json.Marshal(runner["env"])
+	for _, wantEnv := range []string{"VCODER_CONTROL_WS", "VCODER_RUNNER_ID", "VCODER_DEVICE_TOKEN", "VCODER_RUNNER_TOKEN"} {
 		if !strings.Contains(string(envRaw), wantEnv) {
-			t.Fatalf("expected pod env to include %s, got %s", wantEnv, string(envRaw))
+			t.Fatalf("expected pod env to include %s", wantEnv)
 		}
 	}
 
@@ -268,5 +318,188 @@ func TestKubernetesDriverPersistentOfficePVCHibernationAndEnvAlignment(t *testin
 	woken, err := mgr.EnsureUserMachine(context.Background(), alice)
 	if err != nil || woken.Status != sandboxprovider.StatusReady {
 		t.Fatalf("wake persistent office VM failed: %+v err=%v", woken, err)
+	}
+}
+
+type runnerWaitFunc func(context.Context, string) error
+
+func (f runnerWaitFunc) WaitForRunner(ctx context.Context, id string) error { return f(ctx, id) }
+
+func TestFailedPodCreationKeepsOnlyConfirmedWorkspaces(t *testing.T) {
+	alice := tenant.Principal{OrgID: "org", UserID: "alice"}
+	id := sandboxprovider.UserMachineID(alice)
+	for _, tc := range []struct {
+		name        string
+		pvcResponse func(http.ResponseWriter)
+		keep        bool
+	}{
+		{"created", func(w http.ResponseWriter) { w.WriteHeader(http.StatusCreated) }, true},
+		{"existing", func(w http.ResponseWriter) { existingPVC(w, "vcoder-ws-"+id) }, true},
+		{"quota denied", func(w http.ResponseWriter) { w.WriteHeader(http.StatusForbidden) }, false},
+		{"unknown conflict", func(w http.ResponseWriter) { w.WriteHeader(http.StatusConflict) }, false},
+		{"different claim", func(w http.ResponseWriter) { existingPVC(w, "other") }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := sql.Open("sqlite", ":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			db.SetMaxOpenConns(1)
+			store, err := sandboxprovider.NewSQLMetadataStore(db, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			allowPod := false
+			client := &http.Client{Transport: memRoundTripper{handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + strings.TrimPrefix(r.URL.Path, "/api/v1/namespaces/test/") {
+				case "POST persistentvolumeclaims":
+					if allowPod {
+						existingPVC(w, "vcoder-ws-"+id)
+					} else {
+						tc.pvcResponse(w)
+					}
+				case "POST pods":
+					if !tc.keep {
+						t.Fatal("attempted Pod before confirming the PVC")
+					}
+					if !allowPod {
+						http.Error(w, "pod quota exceeded", http.StatusForbidden)
+						cancel() // A disconnected caller must not cancel metadata persistence.
+						return
+					}
+					w.WriteHeader(http.StatusCreated)
+				default:
+					t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+				}
+			})}}
+			driver := kubernetes.NewDriver(kubernetes.Config{APIServerURL: "https://k8s.test", Namespace: "test", HTTPClient: client})
+			cfg := sandboxprovider.ManagerConfig{MetadataStore: store}
+			mgr := sandboxprovider.NewManager(driver, nil, nil, cfg)
+			_, err = mgr.EnsureUserMachine(ctx, alice)
+			if err == nil || errors.Is(err, sandboxprovider.ErrWorkspaceRetained) != tc.keep {
+				t.Fatalf("unexpected failure: %v", err)
+			}
+			// A fresh manager must see the authoritative state after a restart.
+			mgr = sandboxprovider.NewManager(driver, nil, nil, cfg)
+			items := mgr.ListForUser(alice)
+			if !tc.keep {
+				if len(items) != 0 {
+					t.Fatalf("unconfirmed claim has a machine record: %v", items)
+				}
+				return
+			}
+			if !strings.Contains(err.Error(), "pod quota exceeded") || len(items) != 1 || items[0].Status != sandboxprovider.StatusStopped ||
+				items[0].SandboxID != id || !items[0].Persistent {
+				t.Fatalf("expected the stopped workspace and original error: %v %v", items, err)
+			}
+			allowPod = true
+			if m, err := mgr.EnsureUserMachine(t.Context(), alice); err != nil || m.SandboxID != id || m.Status != sandboxprovider.StatusReady {
+				t.Fatalf("retry: %v %v", m, err)
+			}
+		})
+	}
+}
+
+func TestRegistrationTimeoutPreservesMachineAndVolume(t *testing.T) {
+	ctx := context.Background()
+	alice := tenant.Principal{OrgID: "org", UserID: "alice"}
+	id := sandboxprovider.UserMachineID(alice)
+	var pvcExists, podExists, online, allowDestroy bool
+	var pvcCreates int
+	client := &http.Client{Transport: memRoundTripper{handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + strings.TrimPrefix(r.URL.Path, "/api/v1/namespaces/test/") {
+		case "POST persistentvolumeclaims":
+			if pvcExists {
+				existingPVC(w, "vcoder-ws-"+id)
+				return
+			}
+			pvcExists = true
+			pvcCreates++
+		case "POST pods":
+			podExists = true
+		case "DELETE pods/vcoder-" + id:
+			podExists = false
+		case "DELETE persistentvolumeclaims/vcoder-ws-" + id:
+			if !allowDestroy {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			pvcExists = false
+		default:
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+	})}}
+	driver := kubernetes.NewDriver(kubernetes.Config{APIServerURL: "https://k8s.test", Namespace: "test", HTTPClient: client})
+	waiter := runnerWaitFunc(func(ctx context.Context, runnerID string) error {
+		deadline, ok := ctx.Deadline()
+		if !ok || time.Until(deadline) < 2*time.Minute || runnerID != id {
+			t.Fatal("expected configured cold-start timeout and runner ID")
+		}
+		if !online {
+			return context.DeadlineExceeded
+		}
+		return nil
+	})
+	mgr := sandboxprovider.NewManager(driver, nil, waiter, sandboxprovider.ManagerConfig{
+		WaitForRunnerOnline: true, ReadyTimeout: 3 * time.Minute,
+	})
+	for range 2 { // first start and a failed wake must both retain the workspace
+		_, err := mgr.EnsureUserMachine(ctx, alice)
+		items := mgr.ListForUser(alice)
+		if !errors.Is(err, context.DeadlineExceeded) || podExists || !pvcExists || len(items) != 1 || items[0].Status != sandboxprovider.StatusStopped {
+			t.Fatalf("timeout: err=%v pod=%v pvc=%v machines=%v", err, podExists, pvcExists, items)
+		}
+	}
+	online = true
+	if m, err := mgr.EnsureUserMachine(ctx, alice); err != nil || m.Status != sandboxprovider.StatusReady || !podExists || pvcCreates != 1 {
+		t.Fatalf("wake: err=%v pod=%v PVC creations=%d", err, podExists, pvcCreates)
+	}
+	if err := mgr.Release(ctx, alice, id); err == nil || len(mgr.ListForUser(alice)) != 1 {
+		t.Fatal("failed PVC deletion must leave a retryable machine record")
+	}
+	allowDestroy = true
+	if err := mgr.Release(ctx, alice, id); err != nil || pvcExists || len(mgr.ListForUser(alice)) != 0 {
+		t.Fatalf("explicit release: err=%v PVC=%v", err, pvcExists)
+	}
+}
+
+func TestWakeWaitsForTerminatingPodAndReadsRotatedToken(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(file, []byte("first"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	creates, deletes := 0, 0
+	client := &http.Client{Transport: memRoundTripper{handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/persistentvolumeclaims") {
+			if r.Header.Get("Authorization") != "Bearer first" {
+				t.Fatal("missing initial service account token")
+			}
+			if err := os.WriteFile(file, []byte("second\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			existingPVC(w, "vcoder-ws-vm-test")
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer second" {
+			t.Fatal("did not pick up rotated token")
+		}
+		if r.Method == http.MethodDelete {
+			deletes++
+			return
+		}
+		creates++
+		if creates <= 2 {
+			w.WriteHeader(http.StatusConflict)
+		}
+	})}}
+	driver := kubernetes.NewDriver(kubernetes.Config{
+		APIServerURL: "https://k8s.test", Namespace: "test", BearerTokenFile: file, HTTPClient: client,
+	})
+	_, err := driver.StartSandbox(context.Background(), sandboxprovider.SandboxSpec{SandboxID: "vm-test"})
+	if err != nil || creates != 3 || deletes != 1 {
+		t.Fatalf("wake: err=%v creates=%d deletes=%d", err, creates, deletes)
 	}
 }

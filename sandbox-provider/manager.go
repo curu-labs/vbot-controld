@@ -18,6 +18,9 @@ import (
 var (
 	ErrSandboxNotFound      = errors.New("cloud sandbox vm not found")
 	ErrSandboxQuotaExceeded = errors.New("per-user cloud sandbox vm quota exceeded")
+	// ErrWorkspaceRetained marks a failed start after the driver has confirmed
+	// persistent storage exists. Keep its owner and lifecycle record for retry.
+	ErrWorkspaceRetained = errors.New("persistent workspace retained")
 )
 
 type SandboxStatus string
@@ -593,9 +596,7 @@ func (m *Manager) Release(ctx context.Context, caller tenant.Principal, sandboxI
 			if inst.OrgID != caller.OrgID || inst.OwnerUserID != caller.UserID {
 				return tenant.ErrForbidden
 			}
-			_ = metaStore.DeleteSandbox(ctx, sandboxID)
-			m.removeSandboxRecord(sandboxID)
-			return m.driver.DestroySandbox(ctx, sandboxID)
+			return m.destroyAndForget(ctx, sandboxID)
 		}
 	}
 	m.mu.Lock()
@@ -608,10 +609,17 @@ func (m *Manager) Release(ctx context.Context, caller tenant.Principal, sandboxI
 		m.mu.Unlock()
 		return tenant.ErrForbidden
 	}
-	delete(m.sandboxes, sandboxID)
 	m.mu.Unlock()
+	return m.destroyAndForget(ctx, sandboxID)
+}
 
-	return m.driver.DestroySandbox(ctx, sandboxID)
+func (m *Manager) destroyAndForget(ctx context.Context, sandboxID string) error {
+	// Keep ownership and the ability to retry if Pod or volume deletion fails.
+	if err := m.driver.DestroySandbox(ctx, sandboxID); err != nil {
+		return err
+	}
+	m.removeSandboxRecord(sandboxID)
+	return nil
 }
 
 // SetActivityGuard registers an exemption callback so persistent user Machines with active
@@ -664,6 +672,9 @@ func (m *Manager) EnsureUserMachine(ctx context.Context, caller tenant.Principal
 	}
 
 	if existing != nil {
+		if existing.Status == StatusStopped || m.runnerGone(ctx, *existing) {
+			return m.wakeInstance(ctx, *existing)
+		}
 		if existing.Status == StatusReady {
 			existing.LastActiveMs = nowMs
 			existing.ExpiresAtMs = nowMs + ttlMs
@@ -675,9 +686,6 @@ func (m *Manager) EnsureUserMachine(ctx context.Context, caller tenant.Principal
 			m.sandboxes[machineID] = &cp
 			m.mu.Unlock()
 			return *existing, nil
-		}
-		if existing.Status == StatusStopped {
-			return m.wakeInstance(ctx, *existing)
 		}
 	}
 
@@ -694,12 +702,7 @@ func (m *Manager) EnsureUserMachine(ctx context.Context, caller tenant.Principal
 		LastActiveMs: nowMs,
 		ExpiresAtMs:  nowMs + ttlMs,
 	}
-	m.mu.Lock()
-	m.sandboxes[machineID] = &inst
-	m.mu.Unlock()
-	if metaStore != nil {
-		_ = metaStore.SaveSandbox(ctx, inst)
-	}
+	m.saveMachine(ctx, inst)
 
 	deviceTok, err := m.signMachineToken(caller.OrgID, caller.UserID, machineID)
 	if err != nil {
@@ -718,12 +721,9 @@ func (m *Manager) EnsureUserMachine(ctx context.Context, caller tenant.Principal
 		MemoryLimit:       m.cfg.DefaultMemoryLimit,
 	})
 	if err != nil {
-		m.removeSandboxRecord(machineID)
-		return SandboxInstance{}, fmt.Errorf("create persistent machine: %w", err)
+		return SandboxInstance{}, fmt.Errorf("create persistent machine: %w", m.machineStartFailed(ctx, inst, err))
 	}
-	if err := m.waitIfRequired(ctx, machineID); err != nil {
-		_ = m.driver.DestroySandbox(context.Background(), machineID)
-		m.removeSandboxRecord(machineID)
+	if err := m.waitForMachine(ctx, inst); err != nil {
 		return SandboxInstance{}, err
 	}
 
@@ -731,14 +731,35 @@ func (m *Manager) EnsureUserMachine(ctx context.Context, caller tenant.Principal
 		inst.WorkspaceDir = wsDir
 	}
 	inst.Status = StatusReady
+	m.saveMachine(ctx, inst)
+	return inst, nil
+}
+
+func (m *Manager) machineStartFailed(ctx context.Context, inst SandboxInstance, cause error) error {
+	if inst.Persistent && errors.Is(cause, ErrWorkspaceRetained) {
+		// The initiating HTTP or WebSocket request may already be cancelled.
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		inst.Status = StatusStopped
+		if err := m.saveMachine(cleanup, inst); err != nil {
+			return errors.Join(cause, fmt.Errorf("record stopped machine: %w", err))
+		}
+	} else if inst.Status == StatusProvisioning {
+		m.removeSandboxRecord(inst.SandboxID)
+	}
+	return cause
+}
+
+func (m *Manager) saveMachine(ctx context.Context, inst SandboxInstance) error {
 	m.mu.Lock()
-	cp := inst
-	m.sandboxes[machineID] = &cp
+	snapshot := inst
+	m.sandboxes[inst.SandboxID] = &snapshot
+	metaStore := m.metaStore
 	m.mu.Unlock()
 	if metaStore != nil {
-		_ = metaStore.SaveSandbox(ctx, inst)
+		return metaStore.SaveSandbox(ctx, inst)
 	}
-	return inst, nil
+	return nil
 }
 
 // WakeIfStopped wakes a hibernated (`stopped`) persistent Machine before dispatching a Turn.
@@ -819,9 +840,9 @@ func (m *Manager) wakeInstance(ctx context.Context, inst SandboxInstance) (Sandb
 		wsDir, err = m.driver.CreateSandbox(ctx, spec)
 	}
 	if err != nil {
-		return SandboxInstance{}, fmt.Errorf("wake persistent machine %s: %w", inst.SandboxID, err)
+		return SandboxInstance{}, fmt.Errorf("wake persistent machine %s: %w", inst.SandboxID, m.machineStartFailed(ctx, inst, err))
 	}
-	if err := m.waitIfRequired(ctx, inst.SandboxID); err != nil {
+	if err := m.waitForMachine(ctx, inst); err != nil {
 		return SandboxInstance{}, err
 	}
 
@@ -833,14 +854,7 @@ func (m *Manager) wakeInstance(ctx context.Context, inst SandboxInstance) (Sandb
 	inst.LastActiveMs = nowMs
 	inst.ExpiresAtMs = nowMs + m.cfg.IdleTTL.Milliseconds()
 
-	m.mu.Lock()
-	cp := inst
-	m.sandboxes[inst.SandboxID] = &cp
-	metaStore := m.metaStore
-	m.mu.Unlock()
-	if metaStore != nil {
-		_ = metaStore.SaveSandbox(ctx, inst)
-	}
+	m.saveMachine(ctx, inst)
 	return inst, nil
 }
 
@@ -859,16 +873,29 @@ func (m *Manager) signMachineToken(orgID, userID, sandboxID string) (string, err
 	})
 }
 
-func (m *Manager) waitIfRequired(ctx context.Context, sandboxID string) error {
+func (m *Manager) waitForMachine(ctx context.Context, inst SandboxInstance) error {
 	if !m.cfg.WaitForRunnerOnline || m.waiter == nil {
 		return nil
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, m.cfg.ReadyTimeout)
 	defer cancel()
-	if err := m.waiter.WaitForRunner(waitCtx, sandboxID); err != nil {
-		return fmt.Errorf("sandbox runner %s did not register in time: %w", sandboxID, err)
+	err := m.waiter.WaitForRunner(waitCtx, inst.SandboxID)
+	if err == nil {
+		return nil
 	}
-	return nil
+	waitErr := fmt.Errorf("sandbox runner %s did not register in time: %w", inst.SandboxID, err)
+	// Even on first registration the deterministic PVC may contain existing
+	// work. Stop only compute and retain the machine for a subsequent wake.
+	if hib, ok := m.driver.(HibernatableDriver); ok && inst.Persistent {
+		cleanup, done := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+		defer done()
+		if stopErr := hib.StopSandbox(cleanup, inst.SandboxID); stopErr != nil {
+			return errors.Join(waitErr, fmt.Errorf("stop unregistered runner: %w", stopErr))
+		}
+		inst.Status = StatusStopped
+		m.saveMachine(cleanup, inst)
+	}
+	return waitErr
 }
 
 // Hibernate stops a persistent Machine while preserving its `/workspace` storage (`StatusStopped`).
@@ -911,13 +938,7 @@ func (m *Manager) Hibernate(ctx context.Context, sandboxID string) error {
 	}
 	if found {
 		inst.Status = StatusStopped
-		m.mu.Lock()
-		cp := inst
-		m.sandboxes[sandboxID] = &cp
-		m.mu.Unlock()
-		if metaStore != nil {
-			_ = metaStore.SaveSandbox(ctx, inst)
-		}
+		m.saveMachine(ctx, inst)
 	}
 	return nil
 }
@@ -1012,18 +1033,15 @@ func (m *Manager) ReapExpired(ctx context.Context, now time.Time) int {
 		}
 
 		if canHib {
-			_ = hibDriver.StopSandbox(ctx, current.SandboxID)
+			if err := hibDriver.StopSandbox(ctx, current.SandboxID); err != nil {
+				releaseLock()
+				continue
+			}
 		} else {
 			_ = m.driver.DestroySandbox(ctx, current.SandboxID)
 		}
 		current.Status = StatusStopped
-		m.mu.Lock()
-		cp := current
-		m.sandboxes[current.SandboxID] = &cp
-		m.mu.Unlock()
-		if metaStore != nil {
-			_ = metaStore.SaveSandbox(ctx, current)
-		}
+		m.saveMachine(ctx, current)
 		releaseLock()
 		hibernated++
 	}

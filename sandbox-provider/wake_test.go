@@ -92,4 +92,11 @@ func TestWakeRestartsAReadyMachineWithoutARunner(t *testing.T) {
 	if !woke || err != nil || got.Status != sandboxprovider.StatusReady || drv.starts != 2 {
 		t.Fatalf("machine without a runner: got=%+v woke=%v err=%v starts=%d", got, woke, err, drv.starts)
 	}
+
+	// An explicit machine.wake or an administrator's start uses EnsureUserMachine.
+	p.set(m.SandboxID, false)
+	got, err = mgr.EnsureUserMachine(context.Background(), tenant.Principal{OrgID: "org", UserID: "alice"})
+	if err != nil || got.SandboxID != m.SandboxID || got.Status != sandboxprovider.StatusReady || drv.starts != 3 {
+		t.Fatalf("explicit wake of an offline machine: got=%+v err=%v starts=%d", got, err, drv.starts)
+	}
 }

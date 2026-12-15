@@ -20,6 +20,7 @@ type Config struct {
 	APIServerURL     string
 	Namespace        string
 	BearerToken      string
+	BearerTokenFile  string
 	CACertPath       string
 	RuntimeClassName string // e.g. "kata" or "gvisor" for hardware/kernel VM isolation
 	GitInitImage     string
@@ -37,6 +38,9 @@ type Driver struct {
 
 func NewDriver(cfg Config) *Driver {
 	if cfg.APIServerURL == "" {
+		if cfg.BearerToken == "" && cfg.BearerTokenFile == "" {
+			cfg.BearerTokenFile = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+		}
 		host := os.Getenv("KUBERNETES_SERVICE_HOST")
 		port := os.Getenv("KUBERNETES_SERVICE_PORT")
 		if host != "" && port != "" {
@@ -51,11 +55,6 @@ func NewDriver(cfg Config) *Driver {
 		}
 		if cfg.Namespace == "" {
 			cfg.Namespace = "vbot-sandboxes"
-		}
-	}
-	if cfg.BearerToken == "" {
-		if tokBytes, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/token"); err == nil {
-			cfg.BearerToken = strings.TrimSpace(string(tokBytes))
 		}
 	}
 	if cfg.GitInitImage == "" {
@@ -93,12 +92,34 @@ func (d *Driver) Name() string {
 	return "kubernetes"
 }
 
+// The kubelet rotates the projected service-account token while controld runs.
+func (d *Driver) do(req *http.Request) (*http.Response, error) {
+	token := d.cfg.BearerToken
+	if token == "" && d.cfg.BearerTokenFile != "" {
+		raw, err := os.ReadFile(d.cfg.BearerTokenFile)
+		if err != nil {
+			return nil, fmt.Errorf("read Kubernetes service account token: %w", err)
+		}
+		token = strings.TrimSpace(string(raw))
+		if token == "" {
+			return nil, fmt.Errorf("empty Kubernetes service account token")
+		}
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	return d.hc.Do(req)
+}
+
 // BuildPodManifest constructs a hardened, tenant-labeled K8s Pod object for `vbot-runner --mode vm`.
 func (d *Driver) BuildPodManifest(spec sandboxprovider.SandboxSpec) map[string]any {
 	podName := "vcoder-" + spec.SandboxID
-	nonRoot := true
-	allowPrivEsc := false
 	uid := int64(1000)
+	containerSecurity := map[string]any{
+		"runAsNonRoot":             true,
+		"allowPrivilegeEscalation": false,
+		"capabilities":             map[string]any{"drop": []string{"ALL"}},
+	}
 
 	args := []string{
 		"--connect", spec.ControlPlaneWSURL,
@@ -126,10 +147,11 @@ func (d *Driver) BuildPodManifest(spec sandboxprovider.SandboxSpec) map[string]a
 		}
 		cloneArgs = append(cloneArgs, "--", spec.RepoURL, "/workspace")
 		initContainers = append(initContainers, map[string]any{
-			"name":         "git-bootstrap",
-			"image":        d.cfg.GitInitImage,
-			"args":         cloneArgs,
-			"volumeMounts": []map[string]any{{"name": "workspace", "mountPath": "/workspace"}},
+			"name":            "git-bootstrap",
+			"image":           d.cfg.GitInitImage,
+			"args":            cloneArgs,
+			"securityContext": containerSecurity,
+			"volumeMounts":    []map[string]any{{"name": "workspace", "mountPath": "/workspace"}},
 		})
 	}
 
@@ -154,6 +176,7 @@ func (d *Driver) BuildPodManifest(spec sandboxprovider.SandboxSpec) map[string]a
 		"securityContext": map[string]any{
 			"runAsNonRoot": true,
 			"runAsUser":    uid,
+			"runAsGroup":   uid,
 			"fsGroup":      uid,
 			"seccompProfile": map[string]any{
 				"type": "RuntimeDefault",
@@ -171,13 +194,7 @@ func (d *Driver) BuildPodManifest(spec sandboxprovider.SandboxSpec) map[string]a
 				"volumeMounts": []map[string]any{
 					{"name": "workspace", "mountPath": "/workspace"},
 				},
-				"securityContext": map[string]any{
-					"runAsNonRoot":             nonRoot,
-					"allowPrivilegeEscalation": allowPrivEsc,
-					"capabilities": map[string]any{
-						"drop": []string{"ALL"},
-					},
-				},
+				"securityContext": containerSecurity,
 				"resources": map[string]any{
 					"requests": map[string]string{
 						"cpu":    "250m",
@@ -192,8 +209,8 @@ func (d *Driver) BuildPodManifest(spec sandboxprovider.SandboxSpec) map[string]a
 			},
 		},
 	}
-	if d.cfg.RuntimeClassName != "" {
-		podSpec["runtimeClassName"] = d.cfg.RuntimeClassName
+	if runtimeClass := strings.TrimSpace(d.cfg.RuntimeClassName); runtimeClass != "" {
+		podSpec["runtimeClassName"] = runtimeClass
 	}
 	if len(initContainers) > 0 {
 		podSpec["initContainers"] = initContainers
@@ -259,18 +276,26 @@ func (d *Driver) ensureOfficePVC(ctx context.Context, spec sandboxprovider.Sandb
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if d.cfg.BearerToken != "" {
-		req.Header.Set("Authorization", "Bearer "+d.cfg.BearerToken)
-	}
-	resp, err := d.hc.Do(req)
+	resp, err := d.do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusConflict || resp.StatusCode < 300 {
+	if resp.StatusCode == http.StatusCreated || resp.StatusCode == http.StatusOK {
 		return nil
 	}
 	errBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	// A generic conflict is not proof that this user's claim exists.
+	if resp.StatusCode == http.StatusConflict {
+		var status struct {
+			Reason  string
+			Details struct{ Name string }
+		}
+		if json.Unmarshal(errBytes, &status) == nil && status.Reason == "AlreadyExists" &&
+			(status.Details.Name == "" || status.Details.Name == officePVCName(spec.SandboxID)) {
+			return nil
+		}
+	}
 	return fmt.Errorf("k8s create office pvc failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(errBytes)))
 }
 
@@ -283,6 +308,14 @@ func (d *Driver) CreateSandbox(ctx context.Context, spec sandboxprovider.Sandbox
 			return "", err
 		}
 	}
+	dir, err := d.createPod(ctx, spec)
+	if err != nil && spec.Persistent {
+		return "", fmt.Errorf("%w: %w", sandboxprovider.ErrWorkspaceRetained, err)
+	}
+	return dir, err
+}
+
+func (d *Driver) createPod(ctx context.Context, spec sandboxprovider.SandboxSpec) (string, error) {
 	manifest := d.BuildPodManifest(spec)
 	rawBody, err := json.Marshal(manifest)
 	if err != nil {
@@ -290,47 +323,45 @@ func (d *Driver) CreateSandbox(ctx context.Context, spec sandboxprovider.Sandbox
 	}
 
 	endpoint := fmt.Sprintf("%s/api/v1/namespaces/%s/pods", strings.TrimRight(d.cfg.APIServerURL, "/"), d.cfg.Namespace)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(rawBody))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if d.cfg.BearerToken != "" {
-		req.Header.Set("Authorization", "Bearer "+d.cfg.BearerToken)
-	}
-
-	resp, err := d.hc.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusConflict {
-		// Replace exited pod when waking persistent Office VM
-		_ = d.StopSandbox(ctx, spec.SandboxID)
-		req2, rerr := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(rawBody))
-		if rerr != nil {
-			return "", rerr
+	// A stopped Pod can still be terminating when a user immediately wakes it.
+	// Stop the previous compute instance once, then wait for the name to be free.
+	createCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequestWithContext(createCtx, http.MethodPost, endpoint, bytes.NewReader(rawBody))
+		if err != nil {
+			return "", err
 		}
-		req2.Header.Set("Content-Type", "application/json")
-		if d.cfg.BearerToken != "" {
-			req2.Header.Set("Authorization", "Bearer "+d.cfg.BearerToken)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := d.do(req)
+		if err != nil {
+			return "", err
 		}
-		resp2, derr := d.hc.Do(req2)
-		if derr != nil {
-			return "", derr
+		if resp.StatusCode < 300 {
+			resp.Body.Close()
+			return "/workspace", nil
 		}
-		defer resp2.Body.Close()
-		if resp2.StatusCode >= 300 {
-			errBytes, _ := io.ReadAll(io.LimitReader(resp2.Body, 4096))
-			return "", fmt.Errorf("k8s recreate pod failed (%d): %s", resp2.StatusCode, strings.TrimSpace(string(errBytes)))
+		if !spec.Persistent || resp.StatusCode != http.StatusConflict {
+			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+			message := strings.TrimSpace(string(raw))
+			if spec.DeviceToken != "" {
+				message = strings.ReplaceAll(message, spec.DeviceToken, "[redacted]")
+			}
+			return "", fmt.Errorf("k8s create pod failed (%d): %s", resp.StatusCode, message)
 		}
-		return "/workspace", nil
+		resp.Body.Close()
+		if attempt == 0 {
+			if err := d.StopSandbox(createCtx, spec.SandboxID); err != nil {
+				return "", err
+			}
+		}
+		select {
+		case <-createCtx.Done():
+			return "", fmt.Errorf("waiting for old runner pod to terminate: %w", createCtx.Err())
+		case <-time.After(250 * time.Millisecond << min(attempt, 3)):
+		}
 	}
-	if resp.StatusCode >= 300 {
-		errBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return "", fmt.Errorf("k8s create pod failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(errBytes)))
-	}
-	return "/workspace", nil
 }
 
 // StopSandbox implements `sandboxprovider.HibernatableDriver` by deleting only the compute Pod while keeping
@@ -358,10 +389,7 @@ func (d *Driver) deletePodOnly(ctx context.Context, sandboxID string) error {
 	if err != nil {
 		return err
 	}
-	if d.cfg.BearerToken != "" {
-		req.Header.Set("Authorization", "Bearer "+d.cfg.BearerToken)
-	}
-	resp, err := d.hc.Do(req)
+	resp, err := d.do(req)
 	if err != nil {
 		return err
 	}
@@ -382,13 +410,17 @@ func (d *Driver) DestroySandbox(ctx context.Context, sandboxID string) error {
 		d.cfg.Namespace,
 		officePVCName(sandboxID),
 	)
-	if req, err := http.NewRequestWithContext(ctx, http.MethodDelete, pvcEndpoint, nil); err == nil {
-		if d.cfg.BearerToken != "" {
-			req.Header.Set("Authorization", "Bearer "+d.cfg.BearerToken)
-		}
-		if resp, derr := d.hc.Do(req); derr == nil {
-			_ = resp.Body.Close()
-		}
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, pvcEndpoint, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := d.do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 && resp.StatusCode != http.StatusNotFound {
+		return fmt.Errorf("k8s delete workspace PVC returned %d", resp.StatusCode)
 	}
 	return nil
 }
