@@ -3,79 +3,87 @@ package transport
 import (
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/tenant"
-	"github.com/gorilla/websocket"
 )
 
-// The client WebSocket authenticates by subprotocol or header, never by URL,
-// and only from allowed browser origins (C2 §1.1).
-func TestClientWSAuthentication(t *testing.T) {
+// Client REST and SSE endpoints authenticate strictly via Authorization: Bearer <jwt>,
+// never via URL query parameters, and emit allowlisted CORS headers for desktop origins.
+func TestClientRESTAndSSEAuthentication(t *testing.T) {
 	authn := tenant.NewAuthenticator(testJWTSecret)
 	cp := NewAuthenticatedControlPlane(newTestRuntime(t, nil), runner.NewHub(""), noopProvider{}, authn)
-	srv := httptest.NewServer(cp.Handler())
-	defer srv.Close()
-	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/client"
+	h := cp.Handler()
+
 	tok, err := authn.SignToken(tenant.Principal{OrgID: "acme", UserID: "alice", ExpUnix: time.Now().Add(time.Hour).Unix()})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	dial := func(url string, protocols []string, hdr http.Header) (*http.Response, error) {
-		d := websocket.Dialer{Subprotocols: protocols, HandshakeTimeout: 5 * time.Second}
-		conn, resp, err := d.Dial(url, hdr)
-		if conn != nil {
-			_ = conn.Close()
+	// Valid Bearer token on REST endpoint with allowed desktop origins.
+	for _, origin := range []string{"tauri://localhost", "http://127.0.0.1:18787", "http://127.0.0.1:18788", "http://127.0.0.1:18789"} {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Origin", origin)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("origin %s: expected 200, got %d (%s)", origin, rec.Code, rec.Body.String())
 		}
-		return resp, err
-	}
-	status := func(resp *http.Response) int {
-		if resp == nil {
-			return 0
+		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != origin {
+			t.Fatalf("origin %s: expected ACAO=%q, got %q", origin, origin, got)
 		}
-		return resp.StatusCode
 	}
 
-	resp, err := dial(wsURL, []string{"vbot.v2", "vbot.jwt." + tok}, http.Header{"Origin": {"tauri://localhost"}})
-	if err != nil || resp.Header.Get("Sec-WebSocket-Protocol") != "vbot.v2" {
-		t.Fatalf("subprotocol JWT from the desktop app: err=%v status=%d protocol=%q", err, status(resp), resp.Header.Get("Sec-WebSocket-Protocol"))
-	}
-	for _, origin := range []string{"http://127.0.0.1:18787", "http://127.0.0.1:18788", "http://127.0.0.1:18789"} {
-		if resp, err := dial(wsURL, []string{"vbot.v2", "vbot.jwt." + tok}, http.Header{"Origin": {origin}}); err != nil || status(resp) != http.StatusSwitchingProtocols {
-			t.Fatalf("desktop origin %s: %v (%d)", origin, err, status(resp))
+	// Disallowed origins do not receive Access-Control-Allow-Origin.
+	for _, origin := range []string{"http://127.0.0.1:18790", "https://evil.example"} {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Origin", origin)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+			t.Fatalf("foreign origin %s unexpectedly received ACAO=%q", origin, got)
 		}
 	}
-	if _, err := dial(wsURL, nil, http.Header{"Authorization": {"Bearer " + tok}}); err != nil {
-		t.Fatalf("Authorization header from a non-browser client: %v", err)
-	}
+
+	// Unauthenticated / invalid tokens / URL ?token= are rejected on both REST and SSE.
 	for name, tc := range map[string]struct {
-		url       string
-		protocols []string
-		hdr       http.Header
-		want      int
+		path string
+		auth string
 	}{
-		"token in url":        {wsURL + "?token=" + tok, nil, nil, http.StatusUnauthorized},
-		"no credentials":      {wsURL, []string{"vbot.v2"}, nil, http.StatusUnauthorized},
-		"forged jwt":          {wsURL, []string{"vbot.v2", "vbot.jwt." + tok + "x"}, nil, http.StatusUnauthorized},
-		"plain org:user":      {wsURL, nil, http.Header{"Authorization": {"Bearer acme:alice"}}, http.StatusUnauthorized},
-		"other loopback port": {wsURL, []string{"vbot.v2", "vbot.jwt." + tok}, http.Header{"Origin": {"http://127.0.0.1:18790"}}, http.StatusForbidden},
-		"foreign origin":      {wsURL, []string{"vbot.v2", "vbot.jwt." + tok}, http.Header{"Origin": {"https://evil.example"}}, http.StatusForbidden},
-		"unknown protocol":    {wsURL, []string{"vbot.v1", "vbot.jwt." + tok}, nil, http.StatusBadRequest},
+		"rest token in url":   {"/api/v1/auth/me?token=" + tok, ""},
+		"rest no credentials": {"/api/v1/auth/me", ""},
+		"rest forged jwt":     {"/api/v1/auth/me", "Bearer " + tok + "x"},
+		"rest plain org:user": {"/api/v1/auth/me", "Bearer acme:alice"},
+		"sse token in url":    {"/api/v1/sessions/sess_1/events?token=" + tok, ""},
+		"sse no credentials":  {"/api/v1/sessions/sess_1/events", ""},
 	} {
-		resp, err := dial(tc.url, tc.protocols, tc.hdr)
-		if err == nil || status(resp) != tc.want {
-			t.Errorf("%s: err=%v status=%d, want %d", name, err, status(resp), tc.want)
+		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+		if tc.auth != "" {
+			req.Header.Set("Authorization", tc.auth)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s: got status %d (%s), want 401", name, rec.Code, rec.Body.String())
 		}
 	}
 
-	// HTTP RPC ignores ?token= as well.
-	rec := httptest.NewRecorder()
-	cp.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/rpc?token="+tok, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"auth.whoami"}`)))
-	if !strings.Contains(rec.Body.String(), "-32001") && rec.Code != http.StatusUnauthorized {
-		t.Fatalf("expected /rpc?token= to be unauthorized, got %d %s", rec.Code, rec.Body.String())
+	// Legacy /rpc and /ws/client routes are removed.
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/rpc"},
+		{http.MethodGet, "/ws/client"},
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("expected legacy %s %s to return 404, got %d", tc.method, tc.path, rec.Code)
+		}
 	}
 }

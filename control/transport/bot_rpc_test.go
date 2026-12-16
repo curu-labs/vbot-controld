@@ -1,10 +1,8 @@
 package transport
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
@@ -103,36 +101,23 @@ func TestBotFirstRPC_AutoBootstrap_PendingInbox_AndAllowWithPatch(t *testing.T) 
 		nil,
 		providersvc.ManagerConfig{IdleTTL: 10 * time.Minute},
 	)
-	srv := httptest.NewServer(cp.Handler())
+	handler := cp.Handler()
+	srv := httptest.NewServer(handler)
 	defer srv.Close()
 
 	rpcCall := func(method string, params any) map[string]any {
 		t.Helper()
-		rawParams, _ := json.Marshal(params)
-		body, _ := json.Marshal(map[string]any{
-			"jsonrpc": "2.0",
-			"id":      "1",
-			"method":  method,
-			"params":  json.RawMessage(rawParams),
-		})
-		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/rpc", bytes.NewReader(body))
-		req.Header.Set("Authorization", "Bearer org_acme:alice")
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatalf("rpc %s http err: %v", method, err)
-		}
-		defer resp.Body.Close()
-		var frame struct {
-			Result map[string]any     `json:"result"`
-			Error  *protocol.RpcError `json:"error"`
-		}
-		if err := json.NewDecoder(resp.Body).Decode(&frame); err != nil {
-			t.Fatalf("decode %s: %v", method, err)
-		}
+		frame := callRPC(t, handler, "org_acme:alice", method, params)
 		if frame.Error != nil {
 			t.Fatalf("rpc %s error: %+v", method, frame.Error)
 		}
-		return frame.Result
+		var out map[string]any
+		if len(frame.Result) > 0 {
+			if err := json.Unmarshal(frame.Result, &out); err != nil {
+				t.Fatalf("decode %s: %v", method, err)
+			}
+		}
+		return out
 	}
 
 	// 1. Auto-bootstrap Chief Bot + Persistent Machine on first `bot.list`

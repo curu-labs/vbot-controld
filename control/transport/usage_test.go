@@ -145,13 +145,13 @@ func TestUserUsageSummary_CrossBotParityTimezoneAndValidation(t *testing.T) {
 			repUTC.Totals.Calls, repCST.Totals.Calls)
 	}
 
-	// 3. Criterion 4: Invalid dates or ranges MUST return HTTP 400 on GET /api/usage (and CodeInvalidParams on RPC)!
+	// 3. Criterion 4: Invalid dates or ranges MUST return HTTP 400 on GET /api/v1/user/usage!
 	for _, badQuery := range []string{
-		"/api/usage?range=custom&from=2026-02-30&to=2026-03-01",
-		"/api/usage?range=custom&from=2026-12-10&to=2026-12-08",
-		"/api/usage?range=custom&from=2024-01-01&to=2026-12-08",
-		"/api/usage?range=invalid_range",
-		"/api/usage?range=custom&from=not-a-date&to=2026-12-08",
+		"/api/v1/user/usage?range=custom&from=2026-02-30&to=2026-03-01",
+		"/api/v1/user/usage?range=custom&from=2026-12-10&to=2026-12-08",
+		"/api/v1/user/usage?range=custom&from=2024-01-01&to=2026-12-08",
+		"/api/v1/user/usage?range=invalid_range",
+		"/api/v1/user/usage?range=custom&from=not-a-date&to=2026-12-08",
 	} {
 		req := httptest.NewRequest(http.MethodGet, badQuery, nil)
 		req.Header.Set("Authorization", "Bearer "+aliceTok)
@@ -162,8 +162,8 @@ func TestUserUsageSummary_CrossBotParityTimezoneAndValidation(t *testing.T) {
 		}
 	}
 
-	// Valid HTTP GET /api/usage?range=7d&tz=480 returns 200
-	okReq := httptest.NewRequest(http.MethodGet, "/api/usage?range=7d&tz=480", nil)
+	// Valid HTTP GET /api/v1/user/usage?range=7d&tz=480 returns 200
+	okReq := httptest.NewRequest(http.MethodGet, "/api/v1/user/usage?range=7d&tz=480", nil)
 	okReq.Header.Set("Authorization", "Bearer "+aliceTok)
 	okRec := httptest.NewRecorder()
 	handler.ServeHTTP(okRec, okReq)

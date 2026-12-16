@@ -1,7 +1,6 @@
 package transport
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -117,24 +116,11 @@ func TestM5_ColleagueDeliverables_UsageAccounting_BotSpec_AndActionExpiry(t *tes
 	cp.SetVault(vault.New("m5-test-vault-key"))
 	cp.HubDir = resolveTestHubDir(t)
 
-	srv := httptest.NewServer(cp.Handler())
-	defer srv.Close()
+	handler := cp.Handler()
 
 	rpcCall := func(method string, params any) (json.RawMessage, *protocol.RpcError) {
-		body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": "1", "method": method, "params": params})
-		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/rpc", bytes.NewReader(body))
-		req.Header.Set("Authorization", "Bearer acme:m5-user")
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatalf("rpc %s http err: %v", method, err)
-		}
-		defer resp.Body.Close()
-		var env struct {
-			Result json.RawMessage    `json:"result"`
-			Error  *protocol.RpcError `json:"error"`
-		}
-		_ = json.NewDecoder(resp.Body).Decode(&env)
-		return env.Result, env.Error
+		frame := callRPC(t, handler, "acme:m5-user", method, params)
+		return frame.Result, frame.Error
 	}
 	mustRPC := func(method string, params any) json.RawMessage {
 		t.Helper()

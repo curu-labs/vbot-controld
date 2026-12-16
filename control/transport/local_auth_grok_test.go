@@ -91,16 +91,21 @@ func TestLocalAuthAndAdminUsers_VBOT9(t *testing.T) {
 		"username": "nobody",
 		"password": "wrongpassword",
 	})
-	badPassRec := doJSON(http.MethodPost, "/api/auth/login", "", map[string]any{
+	badPassRec := doJSON(http.MethodPost, "/auth/local/login", "", map[string]any{
 		"username": "root.admin",
 		"password": "wrongpassword",
 	})
 	if badUserRec.Code != http.StatusUnauthorized || badPassRec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 on login failures, got %d / %d", badUserRec.Code, badPassRec.Code)
 	}
-	if strings.TrimSpace(badUserRec.Body.String()) != strings.TrimSpace(badPassRec.Body.String()) ||
-		!strings.Contains(badUserRec.Body.String(), "用户名或密码错误") {
-		t.Fatalf("expected identical error message '用户名或密码错误', got %q vs %q", badUserRec.Body.String(), badPassRec.Body.String())
+	var badUserErr, badPassErr struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+	_ = json.Unmarshal(badUserRec.Body.Bytes(), &badUserErr)
+	_ = json.Unmarshal(badPassRec.Body.Bytes(), &badPassErr)
+	if badUserErr.Code != badPassErr.Code || badUserErr.Message != badPassErr.Message || badUserErr.Message != "用户名或密码错误" {
+		t.Fatalf("expected identical error message '用户名或密码错误', got %+v vs %+v", badUserErr, badPassErr)
 	}
 
 	// 4. Valid admin login returns signed JWT.
@@ -123,21 +128,21 @@ func TestLocalAuthAndAdminUsers_VBOT9(t *testing.T) {
 	}
 
 	// 5. Admin creates users: validate username rules (`400`), short password (`400`), duplicate username (`409`), and valid creation (`201`).
-	shortNameRec := doJSON(http.MethodPost, "/api/admin/users", adminLogin.Token, map[string]any{
+	shortNameRec := doJSON(http.MethodPost, "/api/v1/admin/users", adminLogin.Token, map[string]any{
 		"username": "a",
 		"password": "password123",
 	})
 	if shortNameRec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for 1-char username, got %d", shortNameRec.Code)
 	}
-	badCharRec := doJSON(http.MethodPost, "/api/admin/users", adminLogin.Token, map[string]any{
+	badCharRec := doJSON(http.MethodPost, "/api/v1/admin/users", adminLogin.Token, map[string]any{
 		"username": "alice@corp",
 		"password": "password123",
 	})
 	if badCharRec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for invalid char in username, got %d", badCharRec.Code)
 	}
-	shortPassRec := doJSON(http.MethodPost, "/api/admin/users", adminLogin.Token, map[string]any{
+	shortPassRec := doJSON(http.MethodPost, "/api/v1/admin/users", adminLogin.Token, map[string]any{
 		"username": "alice_01",
 		"password": "12345",
 	})
@@ -145,7 +150,7 @@ func TestLocalAuthAndAdminUsers_VBOT9(t *testing.T) {
 		t.Fatalf("expected 400 for <6 char password, got %d", shortPassRec.Code)
 	}
 
-	createAliceRec := doJSON(http.MethodPost, "/api/admin/users", adminLogin.Token, map[string]any{
+	createAliceRec := doJSON(http.MethodPost, "/api/v1/admin/users", adminLogin.Token, map[string]any{
 		"username": "alice_01",
 		"password": "aliceInitPass",
 		"is_admin": false,
@@ -154,7 +159,7 @@ func TestLocalAuthAndAdminUsers_VBOT9(t *testing.T) {
 		t.Fatalf("expected 201 creating alice_01, got %d %s", createAliceRec.Code, createAliceRec.Body.String())
 	}
 
-	dupAliceRec := doJSON(http.MethodPost, "/api/admin/users", adminLogin.Token, map[string]any{
+	dupAliceRec := doJSON(http.MethodPost, "/api/v1/admin/users", adminLogin.Token, map[string]any{
 		"username": "ALICE_01",
 		"password": "anotherPassword",
 	})
@@ -163,7 +168,7 @@ func TestLocalAuthAndAdminUsers_VBOT9(t *testing.T) {
 	}
 
 	// 6. Non-admin Alice logs in, cannot create users (`403`), and can change her own password after verifying old password.
-	aliceLoginRec := doJSON(http.MethodPost, "/api/auth/login", "", map[string]any{
+	aliceLoginRec := doJSON(http.MethodPost, "/auth/local/login", "", map[string]any{
 		"username": "alice_01",
 		"password": "aliceInitPass",
 	})
@@ -179,7 +184,7 @@ func TestLocalAuthAndAdminUsers_VBOT9(t *testing.T) {
 		t.Fatalf("expected alice_01 is_admin=false")
 	}
 
-	forbidCreateRec := doJSON(http.MethodPost, "/api/admin/users", aliceLogin.Token, map[string]any{
+	forbidCreateRec := doJSON(http.MethodPost, "/api/v1/admin/users", aliceLogin.Token, map[string]any{
 		"username": "bob_02",
 		"password": "bobPassword",
 	})
@@ -187,7 +192,7 @@ func TestLocalAuthAndAdminUsers_VBOT9(t *testing.T) {
 		t.Fatalf("expected 403 when non-admin creates user, got %d", forbidCreateRec.Code)
 	}
 
-	wrongOldRec := doJSON(http.MethodPost, "/api/auth/password", aliceLogin.Token, map[string]any{
+	wrongOldRec := doJSON(http.MethodPost, "/api/v1/auth/password", aliceLogin.Token, map[string]any{
 		"old": "wrongOldPass",
 		"new": "newAlicePass99",
 	})
@@ -195,7 +200,7 @@ func TestLocalAuthAndAdminUsers_VBOT9(t *testing.T) {
 		t.Fatalf("expected 400 when old password is wrong, got %d", wrongOldRec.Code)
 	}
 
-	changePassRec := doJSON(http.MethodPost, "/api/auth/password", aliceLogin.Token, map[string]any{
+	changePassRec := doJSON(http.MethodPost, "/api/v1/auth/password", aliceLogin.Token, map[string]any{
 		"old": "aliceInitPass",
 		"new": "newAlicePass99",
 	})

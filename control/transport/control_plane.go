@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"os"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -32,7 +31,6 @@ import (
 	providerdb "github.com/curu-labs/vbot-controld/sandbox-provider/db"
 	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
 	"github.com/curu-labs/vbot-controld/tenant"
-	"github.com/gorilla/websocket"
 	"gorm.io/gorm"
 )
 
@@ -49,8 +47,8 @@ type autoTidySetting struct {
 	delay   time.Duration
 }
 
-// ControlPlane exposes `/ws/runner`, `/ws/client`, `/rpc`, `/internal/runner-rpc`, `/auth/*`, `/healthz`,
-// and dynamic Cloud Sandbox VM provisioning.
+// ControlPlane exposes `/api/v1/*` (HTTP REST + SSE), `/ws/runner`, `/internal/runner-rpc`,
+// `/auth/*`, `/webhooks/*`, `/healthz`, and dynamic Cloud Sandbox VM provisioning.
 type ControlPlane struct {
 	// Agent runs every employee (docs/design/digital-employee.md).
 	Agent   *agent.Runtime
@@ -98,9 +96,6 @@ type ControlPlane struct {
 	RefreshTokenTTL       time.Duration
 	AdminUsers            []string
 	AllowedOrigins        []string
-	upgrader              websocket.Upgrader
-	rpcOnce               sync.Once
-	rpcReg                *rpcRegistry
 }
 
 // NewAuthenticatedControlPlane wires the control plane as the runtime's host.
@@ -121,10 +116,6 @@ func NewAuthenticatedControlPlane(rt *agent.Runtime, runners *runner.Hub, provid
 		CompactModel: strings.TrimSpace(os.Getenv("VBOT_COMPACT_MODEL")),
 		MemoryModel:  strings.TrimSpace(os.Getenv("VBOT_MEMORY_MODEL")),
 		vault:        vault.New(""),
-	}
-	cp.upgrader = websocket.Upgrader{
-		CheckOrigin:  func(r *http.Request) bool { return cp.originAllowed(r, r.Header.Get("Origin")) },
-		Subprotocols: []string{clientSubprotocol},
 	}
 	if rt != nil {
 		rt.SetHost(cp)

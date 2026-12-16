@@ -1,13 +1,11 @@
 package transport
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,7 +16,6 @@ import (
 	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
-	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/gorilla/websocket"
 )
@@ -154,32 +151,6 @@ type noopProvider struct{}
 
 func (noopProvider) StreamTurn(_ context.Context, _ llm.StreamRequest, _ llm.StreamCallbacks) (llm.StreamResult, error) {
 	return llm.StreamResult{Text: "ok"}, nil
-}
-
-func callRPC(t *testing.T, h http.Handler, token, method string, params any) protocol.RawFrame {
-	t.Helper()
-	rawParams, _ := json.Marshal(params)
-	body, _ := json.Marshal(protocol.RawFrame{
-		JSONRPC: "2.0",
-		ID:      json.RawMessage(`"req_1"`),
-		Method:  method,
-		Params:  rawParams,
-	})
-	req := httptest.NewRequest(http.MethodPost, "/rpc", bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("unexpected status %d: %s", rec.Code, rec.Body.String())
-	}
-	var out protocol.RawFrame
-	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
-		t.Fatalf("decode rpc frame: %v", err)
-	}
-	return out
 }
 
 type roundTripperFunc func(*http.Request) (*http.Response, error)

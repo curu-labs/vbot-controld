@@ -1,10 +1,13 @@
 package transport
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -29,7 +32,6 @@ import (
 	redisstore "github.com/curu-labs/vbot-controld/control/storage/redis"
 	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
-	"github.com/gorilla/websocket"
 )
 
 // Run only against disposable, isolated test services. Each replica owns a SQL
@@ -41,7 +43,10 @@ type loadReplica struct {
 type loadClient struct {
 	sid       string
 	principal tenant.Principal
-	conn      *websocket.Conn
+	token     string
+	baseURL   string
+	resp      *http.Response
+	scanner   *bufio.Scanner
 }
 
 type loadModel struct{ calls atomic.Int64 }
@@ -94,23 +99,19 @@ func loadPhase(t *testing.T, name string, count, workers int, work func(int) err
 }
 
 func (c *loadClient) read(kind string) error {
-	c.conn.SetReadDeadline(time.Now().Add(100 * time.Second))
 	for {
-		var frame protocol.RawFrame
-		if err := c.conn.ReadJSON(&frame); err != nil {
-			return err
+		evName, _, data, ok := readSSEEvent(c.scanner)
+		if !ok {
+			if err := c.scanner.Err(); err != nil {
+				return err
+			}
+			return io.EOF
 		}
-		if frame.Error != nil {
-			return errors.New(frame.Error.Message)
-		}
-		if kind == "" && frame.IsResponse() {
-			return nil
-		}
-		if frame.Method != "session.event" {
+		if evName != "session.event" {
 			continue
 		}
 		var e protocol.SessionEventParams
-		if err := json.Unmarshal(frame.Params, &e); err != nil {
+		if err := json.Unmarshal([]byte(data), &e); err != nil {
 			return err
 		}
 		if e.SessionID != c.sid {
@@ -184,14 +185,14 @@ func TestReplicaCapacity(t *testing.T) {
 		srv.Config.Handler = cp.Handler()
 		srv.Start()
 		t.Cleanup(srv.Close)
-		pods[i] = loadReplica{cp, "ws" + strings.TrimPrefix(srv.URL, "http")}
+		pods[i] = loadReplica{cp, srv.URL}
 	}
 	active := min(users-1, 100)
 	clients := make([]loadClient, users)
 	t.Cleanup(func() {
 		for _, c := range clients {
-			if c.conn != nil {
-				c.conn.Close()
+			if c.resp != nil && c.resp.Body != nil {
+				_ = c.resp.Body.Close()
 			}
 		}
 	})
@@ -219,14 +220,24 @@ func TestReplicaCapacity(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		c.conn, _, err = websocket.DefaultDialer.Dial(pods[i%3].url+"/ws/client", http.Header{"Authorization": {"Bearer " + tok}})
+		c.token = tok
+		c.baseURL = pods[i%3].url
+		req, err := http.NewRequest(http.MethodGet, c.baseURL+"/api/v1/sessions/"+c.sid+"/events", nil)
 		if err != nil {
 			return err
 		}
-		if err := c.conn.WriteJSON(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "session.subscribe", "params": map[string]any{"session_id": c.sid}}); err != nil {
+		req.Header.Set("Authorization", "Bearer "+tok)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
 			return err
 		}
-		return c.read("")
+		if resp.StatusCode != http.StatusOK {
+			_ = resp.Body.Close()
+			return fmt.Errorf("sse status %d", resp.StatusCode)
+		}
+		c.resp = resp
+		c.scanner = bufio.NewScanner(resp.Body)
+		return nil
 	})
 	loadPhase(t, "cross-replica live event", users, min(64, users), func(i int) error {
 		c := &clients[i]
@@ -267,8 +278,20 @@ func TestReplicaCapacity(t *testing.T) {
 		defer func() { close(stop); <-exited }()
 		loadPhase(t, "turn.submit to turn_completed", active, active, func(i int) error {
 			c := &clients[i]
-			if err := c.conn.WriteJSON(map[string]any{"jsonrpc": "2.0", "id": 2, "method": "turn.submit", "params": map[string]any{"session_id": c.sid, "prompt": "report", "client_message_id": "load"}}); err != nil {
+			body, _ := json.Marshal(map[string]any{"prompt": "report", "client_message_id": "load"})
+			req, err := http.NewRequest(http.MethodPost, c.baseURL+"/api/v1/sessions/"+c.sid+"/turns", bytes.NewReader(body))
+			if err != nil {
 				return err
+			}
+			req.Header.Set("Authorization", "Bearer "+c.token)
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				return err
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				return fmt.Errorf("turn submit status %d", resp.StatusCode)
 			}
 			return c.read(api.EventTurnCompleted)
 		})

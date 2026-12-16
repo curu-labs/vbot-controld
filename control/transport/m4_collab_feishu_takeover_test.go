@@ -19,7 +19,6 @@ import (
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
-	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/control/vault"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
@@ -134,33 +133,17 @@ func TestM4_CrossBotDelegation_FeishuDualSync_AndDesktopTakeoverResume(t *testin
 	cp.SetVault(vault.New("m4-test-vault-key"))
 	cp.HubDir = resolveTestHubDir(t)
 
-	srv := httptest.NewServer(cp.Handler())
+	handler := cp.Handler()
+	srv := httptest.NewServer(handler)
 	defer srv.Close()
 
 	rpcCall := func(method string, params any) json.RawMessage {
 		t.Helper()
-		body, _ := json.Marshal(map[string]any{
-			"jsonrpc": "2.0",
-			"id":      "1",
-			"method":  method,
-			"params":  params,
-		})
-		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/rpc", bytes.NewReader(body))
-		req.Header.Set("Authorization", "Bearer acme:m4-user")
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatalf("rpc %s err: %v", method, err)
+		frame := callRPC(t, handler, "acme:m4-user", method, params)
+		if frame.Error != nil {
+			t.Fatalf("rpc %s failed: [%d] %s", method, frame.Error.Code, frame.Error.Message)
 		}
-		defer resp.Body.Close()
-		var env struct {
-			Result json.RawMessage    `json:"result"`
-			Error  *protocol.RpcError `json:"error"`
-		}
-		_ = json.NewDecoder(resp.Body).Decode(&env)
-		if env.Error != nil {
-			t.Fatalf("rpc %s failed: [%d] %s", method, env.Error.Code, env.Error.Message)
-		}
-		return env.Result
+		return frame.Result
 	}
 
 	// 2. Seed Chief, PR Reviewer, and SWE Engineer

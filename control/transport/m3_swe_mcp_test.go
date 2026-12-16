@@ -20,7 +20,6 @@ import (
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/policy"
 	"github.com/curu-labs/vbot-controld/control/runner"
-	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/control/vault"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
@@ -162,35 +161,15 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndSWEReview(t *testing.T) {
 	cp.SetVault(vault.New("unit-test-master-secret-2026"))
 	cp.HubDir = resolveTestHubDir(t)
 
-	httpSrv := httptest.NewServer(cp.Handler())
-	defer httpSrv.Close()
+	handler := cp.Handler()
 
 	rpcCall := func(method string, params any) json.RawMessage {
 		t.Helper()
-		body, _ := json.Marshal(map[string]any{
-			"jsonrpc": "2.0",
-			"id":      "1",
-			"method":  method,
-			"params":  params,
-		})
-		req, _ := http.NewRequest(http.MethodPost, httpSrv.URL+"/rpc", bytes.NewReader(body))
-		req.Header.Set("Authorization", "Bearer acme:swe-tester")
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatalf("rpc %s http err: %v", method, err)
+		frame := callRPC(t, handler, "acme:swe-tester", method, params)
+		if frame.Error != nil {
+			t.Fatalf("rpc %s failed: [%d] %s", method, frame.Error.Code, frame.Error.Message)
 		}
-		defer resp.Body.Close()
-		var env struct {
-			Result json.RawMessage    `json:"result"`
-			Error  *protocol.RpcError `json:"error"`
-		}
-		if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
-			t.Fatalf("decode %s: %v", method, err)
-		}
-		if env.Error != nil {
-			t.Fatalf("rpc %s failed: [%d] %s", method, env.Error.Code, env.Error.Message)
-		}
-		return env.Result
+		return frame.Result
 	}
 
 	// 5. Save encrypted GitHub connection & Streamable HTTP MCP connection; verify secret is masked!

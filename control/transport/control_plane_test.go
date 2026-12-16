@@ -77,14 +77,14 @@ func TestControlPlaneWebBotEndpointsAndTenantIsolation(t *testing.T) {
 	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
 	handler := cp.Handler()
 
-	// 1. CORS preflight on /rpc and 404 on unknown routes.
+	// 1. CORS preflight on /api/v1/bots and 404 on unknown routes.
 	// CORS answers allowlisted origins only (C2 §1.1).
 	for origin, allowed := range map[string]bool{
 		"tauri://localhost":       true,
 		"https://tauri.localhost": true,
 		"https://evil.example":    false,
 	} {
-		optReq := httptest.NewRequest(http.MethodOptions, "/rpc", nil)
+		optReq := httptest.NewRequest(http.MethodOptions, "/api/v1/bots", nil)
 		optReq.Header.Set("Origin", origin)
 		optRec := httptest.NewRecorder()
 		handler.ServeHTTP(optRec, optReq)
@@ -161,11 +161,11 @@ func TestControlPlaneWebBotEndpointsAndTenantIsolation(t *testing.T) {
 	}
 
 	// 6. The resident session's lifecycle and model are not client-controlled:
-	// the removed RPCs answer method-not-found and change nothing.
+	// removed endpoints return 404 (CodeNotFound) and change nothing.
 	for _, method := range []string{"session.set_model", "session.delete", "session.create", "session.fork", "session.rewind", "session.set_mode", "queue.steer"} {
 		resp := callRPC(t, handler, aliceTok, method, map[string]any{"session_id": aliceSess.SessionID, "model": "claude-opus-5.5"})
-		if resp.Error == nil || resp.Error.Code != api.CodeMethodNotFound {
-			t.Fatalf("expected %s to be removed (-32601), got %+v", method, resp.Error)
+		if resp.Error == nil || resp.Error.Code != CodeNotFound {
+			t.Fatalf("expected %s to be removed (404), got %+v", method, resp.Error)
 		}
 	}
 	var got api.SessionView
@@ -285,17 +285,17 @@ func TestControlPlaneDeviceTokenRejectionOriginAllowlistAndVMOwnership(t *testin
 	cp.Sandboxes = cpTestSandboxes(t, authn, hub)
 	h := cp.Handler()
 
-	// 1. Runner device JWTs MUST be rejected on client `/rpc` and `/ws/client`.
+	// 1. Runner device JWTs MUST be rejected on client REST and SSE endpoints.
 	devRPC := callRPC(t, h, deviceTok, "session.list", map[string]any{})
-	if devRPC.Error == nil || devRPC.Error.Code != CodeUnauthorized {
-		t.Fatalf("expected runner device token rejected on /rpc, got %+v", devRPC.Error)
+	if devRPC.Error == nil || (devRPC.Error.Code != CodeUnauthorized && devRPC.Error.Code != CodeForbidden) {
+		t.Fatalf("expected runner device token rejected on REST, got %+v", devRPC.Error)
 	}
-	wsReq := httptest.NewRequest(http.MethodGet, "/ws/client", nil)
-	wsReq.Header.Set("Authorization", "Bearer "+deviceTok)
-	wsRec := httptest.NewRecorder()
-	h.ServeHTTP(wsRec, wsReq)
-	if wsRec.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 on /ws/client with runner device token, got %d", wsRec.Code)
+	sseReq := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/sess_1/events", nil)
+	sseReq.Header.Set("Authorization", "Bearer "+deviceTok)
+	sseRec := httptest.NewRecorder()
+	h.ServeHTTP(sseRec, sseReq)
+	if sseRec.Code != http.StatusUnauthorized && sseRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 401/403 on SSE with runner device token, got %d", sseRec.Code)
 	}
 
 	// 2. `/auth/login` enforces `AllowedOrigins`.
@@ -451,16 +451,16 @@ func TestCrossPodOIDCAndLegacyBotLiteCallbackCompatibility(t *testing.T) {
 		return cp.Handler()
 	}
 
-	// Case 1: Reuse legacy `bot-lite` RedirectURL (`/api/auth/oidc/callback`) across Pod A -> Pod B!
+	// Case 1: Custom RedirectURL (`/api/auth/oidc/callback`) across Pod A -> Pod B via /auth/oidc/login!
 	legacyRedirect := "https://bot.corp.internal/api/auth/oidc/callback"
 	podA := buildPod("pod_a", legacyRedirect)
 	podB := buildPod("pod_b", legacyRedirect)
 
-	loginReq := httptest.NewRequest(http.MethodGet, "https://bot.corp.internal/api/auth/oidc/login?origin=http://127.0.0.1:19888/auth/desktop-callback/nonce1", nil)
+	loginReq := httptest.NewRequest(http.MethodGet, "https://bot.corp.internal/auth/oidc/login?origin=http://127.0.0.1:19888/auth/desktop-callback/nonce1", nil)
 	loginRec := httptest.NewRecorder()
 	podA.ServeHTTP(loginRec, loginReq)
 	if loginRec.Code != http.StatusFound {
-		t.Fatalf("expected 302 from /api/auth/oidc/login on Pod A, got %d (%s)", loginRec.Code, loginRec.Body.String())
+		t.Fatalf("expected 302 from /auth/oidc/login on Pod A, got %d (%s)", loginRec.Code, loginRec.Body.String())
 	}
 	idpRedirect, _ := url.Parse(loginRec.Header().Get("Location"))
 	state := idpRedirect.Query().Get("state")

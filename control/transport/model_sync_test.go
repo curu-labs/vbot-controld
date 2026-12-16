@@ -125,8 +125,8 @@ func TestAccountModelIgnoresLegacySessionAndBotOverrides(t *testing.T) {
 
 	// 3. The chat cannot pick a model any more (session.set_model is removed);
 	// stale values in upgraded databases cannot override the account route.
-	if resp := callRPC(t, handler, aliceTok, "session.set_model", map[string]any{"session_id": primary.SessionID, "model": "claude-opus-5.5"}); resp.Error == nil || resp.Error.Code != api.CodeMethodNotFound {
-		t.Fatalf("expected session.set_model to be removed (-32601), got %+v", resp.Error)
+	if resp := callRPC(t, handler, aliceTok, "session.set_model", map[string]any{"session_id": primary.SessionID, "model": "claude-opus-5.5"}); resp.Error == nil || resp.Error.Code != CodeNotFound {
+		t.Fatalf("expected session.set_model to be removed (404), got %+v", resp.Error)
 	}
 	if resp := callRPC(t, handler, aliceTok, "bot.update", map[string]any{"bot_id": primary.BotID, "model": "claude-opus-5.5"}); resp.Error == nil || resp.Error.Code != api.CodeInvalidParams {
 		t.Fatalf("bot model override accepted: %+v", resp)

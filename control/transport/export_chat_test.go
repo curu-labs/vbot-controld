@@ -77,8 +77,8 @@ func TestSessionExportMarkdown_AndBotShareWithChatTranscripts(t *testing.T) {
 	}
 	a2 := appendMsg("out", "核心依赖无环，建议将 hub 与 controld 保持解耦。", base+2000)
 
-	// --- VBOT-6: HTTP GET /api/sessions/{id}/export.md ---
-	req := httptest.NewRequest(http.MethodGet, "/api/sessions/"+aliceBot.SessionID+"/export.md", nil)
+	// --- VBOT-6: HTTP GET /api/v1/sessions/{id}/export ---
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/"+aliceBot.SessionID+"/export", nil)
 	req.Header.Set("Authorization", "Bearer "+aliceTok)
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
@@ -128,7 +128,7 @@ func TestSessionExportMarkdown_AndBotShareWithChatTranscripts(t *testing.T) {
 	}
 
 	// Exporting another user's session MUST return HTTP 404!
-	bobReq := httptest.NewRequest(http.MethodGet, "/api/sessions/"+aliceBot.SessionID+"/export.md", nil)
+	bobReq := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/"+aliceBot.SessionID+"/export", nil)
 	bobReq.Header.Set("Authorization", "Bearer "+bobTok)
 	bobRec := httptest.NewRecorder()
 	handler.ServeHTTP(bobRec, bobReq)

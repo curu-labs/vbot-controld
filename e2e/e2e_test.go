@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -8,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,9 +27,9 @@ import (
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/control/storage/cluster"
 	"github.com/curu-labs/vbot-controld/control/transport"
+	"github.com/curu-labs/vbot-controld/control/transport/response"
 	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
 	"github.com/curu-labs/vbot-controld/tenant"
-	"github.com/gorilla/websocket"
 )
 
 // chanListener feeds both OS pipe connections (from child `vbot-runner`) and `net.Pipe()`
@@ -188,12 +190,17 @@ func waitRunner(t *testing.T, hub *runner.Hub, runnerID string, stderr *syncBuff
 	}
 }
 
-// e2eClient is a /ws/client connection that records session events.
+// e2eClient is a C2 v3 HTTP REST + SSE client that records session events.
 type e2eClient struct {
-	peer   *protocol.Peer
-	events chan protocol.SessionEventParams
-	mu     sync.Mutex
-	all    []protocol.SessionEventParams
+	httpClient *http.Client
+	baseURL    string
+	bearer     string
+	origin     string
+	events     chan protocol.SessionEventParams
+	mu         sync.Mutex
+	all        []protocol.SessionEventParams
+	sseCancel  context.CancelFunc
+	sseResp    *http.Response
 }
 
 // e2eAuthn signs the tokens of the single-pod e2e control planes.
@@ -211,49 +218,126 @@ func e2eToken(t *testing.T) string {
 
 func dialE2EClient(t *testing.T, ln *chanListener, bearer string) *e2eClient {
 	t.Helper()
-	d := websocket.Dialer{
-		NetDialContext: func(context.Context, string, string) (net.Conn, error) {
-			srvSide, cliSide := net.Pipe()
-			ln.conns <- srvSide
-			return cliSide, nil
-		},
-	}
 	if bearer == "" {
 		bearer = e2eToken(t)
 	}
-	// Browsers cannot set headers: the JWT travels as a subprotocol (C2 §1.1).
-	d.Subprotocols = []string{"vbot.v2", "vbot.jwt." + bearer}
-	conn, resp, err := d.Dial("ws://localhost/ws/client", nil)
-	if err == nil && resp.Header.Get("Sec-WebSocket-Protocol") != "vbot.v2" {
-		t.Fatalf("server accepted /ws/client without selecting vbot.v2: %q", resp.Header.Get("Sec-WebSocket-Protocol"))
+	hc := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				srvSide, cliSide := net.Pipe()
+				ln.conns <- srvSide
+				return cliSide, nil
+			},
+		},
 	}
-	if err != nil {
-		t.Fatalf("dial /ws/client: %v", err)
+	c := &e2eClient{
+		httpClient: hc,
+		baseURL:    "http://localhost",
+		bearer:     bearer,
+		events:     make(chan protocol.SessionEventParams, 4096),
 	}
-	return startE2EClient(t, conn)
+	t.Cleanup(c.Close)
+	return c
 }
 
-func startE2EClient(t *testing.T, conn *websocket.Conn) *e2eClient {
-	c := &e2eClient{events: make(chan protocol.SessionEventParams, 4096)}
-	c.peer = protocol.NewPeer(conn, nil, func(method string, params json.RawMessage) {
-		if method != "session.event" {
-			return
-		}
-		var evt protocol.SessionEventParams
-		if json.Unmarshal(params, &evt) != nil {
-			return
-		}
-		c.mu.Lock()
-		c.all = append(c.all, evt)
-		c.mu.Unlock()
-		select {
-		case c.events <- evt:
-		default:
-		}
-	})
-	go func() { _ = c.peer.Serve(context.Background()) }()
-	t.Cleanup(c.peer.Close)
+func newHTTPE2EClient(t *testing.T, baseURL, bearer, origin string) *e2eClient {
+	t.Helper()
+	c := &e2eClient{
+		httpClient: &http.Client{},
+		baseURL:    strings.TrimRight(baseURL, "/"),
+		bearer:     bearer,
+		origin:     origin,
+		events:     make(chan protocol.SessionEventParams, 4096),
+	}
+	t.Cleanup(c.Close)
 	return c
+}
+
+func (c *e2eClient) Close() {
+	c.mu.Lock()
+	cancel := c.sseCancel
+	resp := c.sseResp
+	c.sseCancel = nil
+	c.sseResp = nil
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+}
+
+func (c *e2eClient) subscribeSSE(sessionID string, afterSeq uint64) error {
+	c.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	u := fmt.Sprintf("%s/api/v1/sessions/%s/events", c.baseURL, url.PathEscape(sessionID))
+	if afterSeq > 0 {
+		u += fmt.Sprintf("?after_seq=%d", afterSeq)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		cancel()
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.bearer)
+	if c.origin != "" {
+		req.Header.Set("Origin", c.origin)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		cancel()
+		return err
+	}
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		cancel()
+		return fmt.Errorf("sse status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	c.mu.Lock()
+	c.sseCancel = cancel
+	c.sseResp = resp
+	c.mu.Unlock()
+	go func() {
+		defer resp.Body.Close()
+		scanner := bufio.NewScanner(resp.Body)
+		scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+		var evName, data string
+		for scanner.Scan() {
+			line := scanner.Text()
+			if line == "" {
+				if evName == "session.event" && data != "" {
+					var evt protocol.SessionEventParams
+					if json.Unmarshal([]byte(data), &evt) == nil {
+						c.mu.Lock()
+						c.all = append(c.all, evt)
+						c.mu.Unlock()
+						select {
+						case c.events <- evt:
+						default:
+						}
+					}
+				}
+				evName, data = "", ""
+				continue
+			}
+			if strings.HasPrefix(line, ":") {
+				continue
+			}
+			if strings.HasPrefix(line, "event:") {
+				evName = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+			} else if strings.HasPrefix(line, "data:") {
+				part := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+				if data == "" {
+					data = part
+				} else {
+					data += "\n" + part
+				}
+			}
+		}
+	}()
+	return nil
 }
 
 func (c *e2eClient) call(t *testing.T, method string, params, out any) {
@@ -264,12 +348,102 @@ func (c *e2eClient) call(t *testing.T, method string, params, out any) {
 }
 
 func (c *e2eClient) try(method string, params, out any) error {
+	var m map[string]any
+	if params != nil {
+		raw, _ := json.Marshal(params)
+		_ = json.Unmarshal(raw, &m)
+	}
+	if m == nil {
+		m = map[string]any{}
+	}
+	str := func(k string) string {
+		if v, ok := m[k]; ok && v != nil {
+			return fmt.Sprint(v)
+		}
+		return ""
+	}
+	esc := func(k string) string { return url.PathEscape(str(k)) }
+
+	if method == "session.subscribe" {
+		var afterSeq uint64
+		if v, ok := m["after_seq"].(float64); ok && v > 0 {
+			afterSeq = uint64(v)
+		}
+		return c.subscribeSSE(str("session_id"), afterSeq)
+	}
+
+	var httpMethod, path string
+	var sendBody bool
+	switch method {
+	case "bot.create":
+		httpMethod, path, sendBody = http.MethodPost, "/api/v1/bots", true
+	case "bot.deliverables.list":
+		httpMethod, path = http.MethodGet, "/api/v1/bots/"+esc("bot_id")+"/deliverables"
+	case "session.history":
+		httpMethod, path = http.MethodGet, "/api/v1/sessions/"+esc("session_id")+"/history"
+	case "turn.submit":
+		httpMethod, path, sendBody = http.MethodPost, "/api/v1/sessions/"+esc("session_id")+"/turns", true
+	case "turn.cancel":
+		httpMethod, path = http.MethodPost, "/api/v1/sessions/"+esc("session_id")+"/turns/cancel"
+	case "tasks.cancel":
+		httpMethod, path = http.MethodPost, "/api/v1/sessions/"+esc("session_id")+"/tasks/"+esc("handle")+"/cancel"
+	case "approval.respond":
+		httpMethod, path, sendBody = http.MethodPost, "/api/v1/actions/"+esc("action_id")+"/approve", true
+	case "device.list":
+		httpMethod, path = http.MethodGet, "/api/v1/devices"
+	case "device.set_grant":
+		httpMethod, path, sendBody = http.MethodPut, "/api/v1/devices/"+esc("runner_id")+"/grant", true
+	case "device.delete":
+		httpMethod, path = http.MethodDelete, "/api/v1/devices/"+esc("runner_id")
+	case "device.rules.delete":
+		q := url.Values{}
+		if r := str("rule"); r != "" {
+			q.Set("rule", r)
+		}
+		httpMethod, path = http.MethodDelete, "/api/v1/devices/"+esc("runner_id")+"/rules?"+q.Encode()
+	default:
+		return fmt.Errorf("unsupported e2e method %q", method)
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if out == nil {
-		out = &map[string]any{}
+	var bodyReader io.Reader
+	if sendBody && params != nil {
+		raw, _ := json.Marshal(params)
+		bodyReader = bytes.NewReader(raw)
 	}
-	return c.peer.Call(ctx, method, params, out)
+	req, err := http.NewRequestWithContext(ctx, httpMethod, c.baseURL+path, bodyReader)
+	if err != nil {
+		return err
+	}
+	if sendBody && params != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("Authorization", "Bearer "+c.bearer)
+	if c.origin != "" {
+		req.Header.Set("Origin", c.origin)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var eb response.ErrorBody
+		_ = json.Unmarshal(body, &eb)
+		if eb.Message != "" {
+			return fmt.Errorf("%s: %s", eb.Code, eb.Message)
+		}
+		return fmt.Errorf("http %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	if out != nil && len(bytes.TrimSpace(body)) > 0 {
+		return json.Unmarshal(body, out)
+	}
+	return nil
 }
 
 // waitEvent consumes events until one of the given kind arrives.
@@ -813,7 +987,7 @@ func TestCrossPodEmployeeApprovalAndReadBeforeEditE2E(t *testing.T) {
 	}
 
 	// 3. Pod-2 goes away; the employee sleeps with nothing in memory to lose.
-	alice2.peer.Close()
+	alice2.Close()
 	_ = srv2.Close()
 
 	alice1 := dialE2EClient(t, pod1Ln, aliceToken)

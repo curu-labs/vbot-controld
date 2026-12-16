@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
-	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -24,7 +23,6 @@ import (
 	"github.com/curu-labs/vbot-controld/control/transport"
 	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
 	"github.com/curu-labs/vbot-controld/tenant"
-	"github.com/gorilla/websocket"
 )
 
 // Use the real desktop host and embedded runner without opening a window.
@@ -102,12 +100,7 @@ func TestOfflineDelegation(t *testing.T) {
 				return "", nil
 			}
 			connect := func(srv *httptest.Server, origin string) *e2eClient {
-				d := websocket.Dialer{Subprotocols: []string{"vbot.v2", "vbot.jwt." + token}}
-				conn, _, err := d.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/ws/client", http.Header{"Origin": []string{origin}})
-				if err != nil {
-					t.Fatal(err)
-				}
-				return startE2EClient(t, conn)
+				return newHTTPE2EClient(t, srv.URL, token, origin)
 			}
 			wait := func(label string, fn func() bool) {
 				t.Helper()
@@ -126,7 +119,7 @@ func TestOfflineDelegation(t *testing.T) {
 			var receipt api.TurnSubmitResult
 			cli.call(t, "turn.submit", input, &receipt)
 			cli.waitEvent(t, api.EventTurnFailed, &syncBuffer{})
-			cli.peer.Close()
+			cli.Close()
 			exit()
 			wait("first process quiescent", func() bool { return !rt.Running(sid) })
 			stop()
@@ -206,7 +199,7 @@ func TestOfflineDelegation(t *testing.T) {
 						t.Fatal("denied write succeeded")
 					}
 				} else {
-					cli.peer.Close()
+					cli.Close()
 					cli = connect(srv, origin)
 					if cli.try("approval.respond", response, nil) == nil {
 						t.Fatal("replayed action accepted")
@@ -275,7 +268,7 @@ func TestOfflineDelegation(t *testing.T) {
 				t.Fatalf("missing desktop taint: %+v %v", item, err)
 			}
 			wait("task notification consumed", func() bool { return !rt.Running(sid) })
-			cli.peer.Close()
+			cli.Close()
 		})
 	}
 }

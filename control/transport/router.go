@@ -30,7 +30,6 @@ func (cp *ControlPlane) Engine() *gin.Engine {
 		middleware.CORS(cp.originAllowed),
 	)
 
-	reqAuth := middleware.RequireAuth(cp.authenticateRequest)
 	reqAuthJSON := middleware.RequireAuthJSON(cp.authenticateRequest)
 	reqAdminJSON := middleware.RequireAdminJSON(cp.authenticateRequest, cp.verifyHTTPAdmin)
 
@@ -43,29 +42,20 @@ func (cp *ControlPlane) Engine() *gin.Engine {
 		engine.Any("/internal/runner-rpc", gin.WrapF(cp.Runners.ServeInternalForward))
 	}
 
-	// Authentication & Enterprise Identity endpoints
+	// Authentication & Enterprise Identity endpoints (consolidated under /auth/*)
 	engine.GET("/auth/config", cp.serveAuthConfig)
 	engine.GET("/auth/login", cp.serveAuthLogin)
 	engine.GET("/auth/oidc/login", cp.serveAuthLogin)
-	engine.GET("/api/auth/oidc/login", cp.serveAuthLogin)
 	engine.POST("/auth/local/login", cp.serveLocalLoginHTTP)
-	engine.POST("/api/auth/login", cp.serveLocalLoginHTTP)
 	engine.POST("/auth/refresh", cp.serveAuthRefresh)
-	engine.POST("/api/auth/refresh", cp.serveAuthRefresh)
 	engine.POST("/auth/logout", cp.serveAuthLogout)
-	engine.POST("/api/auth/logout", cp.serveAuthLogout)
 	engine.POST("/auth/logout-all", reqAuthJSON, cp.serveAuthLogoutAll)
-	engine.POST("/api/auth/logout-all", reqAuthJSON, cp.serveAuthLogoutAll)
-	engine.POST("/api/auth/password", reqAuthJSON, cp.serveLocalPasswordHTTP)
-	engine.POST("/api/admin/users", reqAdminJSON, cp.serveAdminUsersHTTP)
 
 	callbackPaths := map[string]bool{
-		"/auth/callback":          true,
-		"/auth/oidc/callback":     true,
-		"/api/auth/callback":      true,
-		"/api/auth/oidc/callback": true,
+		"/auth/callback":      true,
+		"/auth/oidc/callback": true,
 	}
-	for _, p := range []string{"/auth/callback", "/auth/oidc/callback", "/api/auth/callback", "/api/auth/oidc/callback"} {
+	for _, p := range []string{"/auth/callback", "/auth/oidc/callback"} {
 		engine.GET(p, cp.serveAuthCallback)
 	}
 	if cp.OIDC != nil {
@@ -77,36 +67,8 @@ func (cp *ControlPlane) Engine() *gin.Engine {
 	engine.POST("/auth/token/exchange", cp.serveAuthTokenExchange)
 	engine.GET("/auth/mcp/oauth/callback", cp.serveMcpOAuthCallbackHTTP)
 
-	// Authenticated REST APIs
-	apiGroup := engine.Group("/api")
-	{
-		apiGroup.GET("/usage", reqAuth, cp.serveUserUsageHTTP)
-
-		teamMems := apiGroup.Group("/team-memories", reqAuthJSON)
-		teamMems.GET("", cp.serveListTeamMemoriesHTTP)
-		teamMems.POST("", cp.serveCreateTeamMemoryHTTP)
-		teamMems.GET("/journal", cp.serveListTeamMemoryJournalHTTP)
-		teamMems.PATCH("/:memoryID", cp.servePatchTeamMemoryHTTP)
-		teamMems.DELETE("/:memoryID", cp.serveDeleteTeamMemoryHTTP)
-
-		apiGroup.POST("/memory-journal/:id/undo", reqAuthJSON, cp.serveMemoryJournalHTTP)
-
-		botUpload := apiGroup.Group("/bots/:botID/upload", reqAuth)
-		botUpload.PUT("", cp.serveBotUploadHTTP)
-		botUpload.POST("", cp.serveBotUploadHTTP)
-
-		botMems := apiGroup.Group("/bots/:botID/memories", reqAuthJSON)
-		botMems.GET("", cp.serveListBotMemoriesHTTP)
-		botMems.POST("", cp.serveCreateBotMemoryHTTP)
-		botMems.GET("/journal", cp.serveListBotMemoryJournalHTTP)
-		botMems.POST("/tidy", cp.serveTidyBotMemoriesHTTP)
-		botMems.PATCH("/:memoryID", cp.servePatchBotMemoryHTTP)
-		botMems.DELETE("/:memoryID", cp.serveDeleteBotMemoryHTTP)
-
-		apiGroup.GET("/sessions/:id/export.md", reqAuth, cp.serveSessionExportHTTP)
-		apiGroup.GET("/sessions/:id/export", reqAuth, cp.serveSessionExportHTTP)
-		apiGroup.GET("/deliverables/:id/content", reqAuth, cp.serveDeliverableContentHTTP)
-	}
+	// C2 v3 Client HTTP REST + SSE API (`/api/v1/...`)
+	cp.registerV1Routes(engine, reqAuthJSON, reqAdminJSON)
 
 	// Webhooks
 	webhooks := engine.Group("/webhooks")
@@ -116,16 +78,12 @@ func (cp *ControlPlane) Engine() *gin.Engine {
 		webhooks.POST("/feishu/card", cp.serveFeishuCardAction)
 	}
 
-	// Client WebSocket & JSON-RPC
-	engine.Any("/ws/client", cp.serveClientWS)
-	engine.POST("/rpc", cp.serveHTTPRPC)
-
 	engine.NoMethod(func(c *gin.Context) {
-		response.AbortPlainError(c, http.StatusMethodNotAllowed, http.StatusText(http.StatusMethodNotAllowed))
+		response.AbortCodeJSON(c, http.StatusMethodNotAllowed, response.CodeNotFound, http.StatusText(http.StatusMethodNotAllowed))
 	})
 
 	engine.NoRoute(func(c *gin.Context) {
-		response.AbortPlainError(c, http.StatusNotFound, "404 page not found")
+		response.AbortCodeJSON(c, http.StatusNotFound, response.CodeNotFound, "not found")
 	})
 
 	return engine
@@ -137,12 +95,11 @@ func (cp *ControlPlane) Handler() http.Handler {
 }
 
 func (cp *ControlPlane) verifyHTTPAdmin(r *http.Request, caller tenant.Principal) (int, string) {
-	local := cp.LocalAuth
-	if local == nil {
-		return http.StatusInternalServerError, "认证存储不可用"
+	if local := cp.LocalAuth; local != nil && local.IsUserDisabled(r.Context(), caller) {
+		return http.StatusForbidden, "账号已被管理员禁用"
 	}
-	if local.IsUserDisabled(r.Context(), caller) || !cp.isAdminPrincipal(r.Context(), caller) {
-		return http.StatusForbidden, "需要管理员权限"
+	if !cp.isAdminPrincipal(r.Context(), caller) {
+		return http.StatusForbidden, "admin privilege required"
 	}
 	return 0, ""
 }
@@ -153,24 +110,16 @@ func isSafeCustomCallbackPath(customCb string) bool {
 	}
 	reserved := map[string]bool{
 		"/": true, "/healthz": true, "/ws/runner": true, "/internal/runner-rpc": true,
-		"/auth/config": true, "/auth/login": true, "/auth/oidc/login": true, "/api/auth/oidc/login": true,
-		"/auth/local/login": true, "/api/auth/login": true,
-		"/auth/refresh": true, "/api/auth/refresh": true,
-		"/auth/logout": true, "/api/auth/logout": true,
-		"/auth/logout-all": true, "/api/auth/logout-all": true,
-		"/api/auth/password": true, "/api/admin/users": true,
-		"/auth/token/exchange": true, "/auth/mcp/oauth/callback": true, "/ws/client": true, "/rpc": true,
-		"/api/usage": true, "/api/team-memories": true,
+		"/auth/config": true, "/auth/login": true, "/auth/oidc/login": true,
+		"/auth/local/login": true, "/auth/refresh": true,
+		"/auth/logout": true, "/auth/logout-all": true,
+		"/auth/token/exchange": true, "/auth/mcp/oauth/callback": true,
 	}
 	if reserved[customCb] {
 		return false
 	}
 	for _, prefix := range []string{
-		"/api/team-memories/",
-		"/api/memory-journal/",
-		"/api/bots/",
-		"/api/sessions/",
-		"/api/deliverables/",
+		"/api/v1/",
 		"/webhooks/",
 	} {
 		if strings.HasPrefix(customCb, prefix) {

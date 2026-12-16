@@ -15,7 +15,6 @@ import (
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
-	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/control/vault"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
@@ -76,28 +75,17 @@ func TestFeishuQuestionFormCard(t *testing.T) {
 	cp.FeishuHTTPClient = feishuAPI.Client()
 	cp.SetVault(vault.New("feishu-question-key"))
 	cp.HubDir = resolveTestHubDir(t)
-	srv := httptest.NewServer(cp.Handler())
+	handler := cp.Handler()
+	srv := httptest.NewServer(handler)
 	defer srv.Close()
 
 	rpc := func(method string, params any) json.RawMessage {
 		t.Helper()
-		body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": "1", "method": method, "params": params})
-		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/rpc", bytes.NewReader(body))
-		req.Header.Set("Authorization", "Bearer acme:fq-user")
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
+		frame := callRPC(t, handler, "acme:fq-user", method, params)
+		if frame.Error != nil {
+			t.Fatalf("%s: %+v", method, frame.Error)
 		}
-		defer resp.Body.Close()
-		var env struct {
-			Result json.RawMessage    `json:"result"`
-			Error  *protocol.RpcError `json:"error"`
-		}
-		_ = json.NewDecoder(resp.Body).Decode(&env)
-		if env.Error != nil {
-			t.Fatalf("%s: %+v", method, env.Error)
-		}
-		return env.Result
+		return frame.Result
 	}
 	post := func(path string, v any) map[string]any {
 		t.Helper()

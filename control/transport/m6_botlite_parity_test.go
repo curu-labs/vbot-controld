@@ -874,8 +874,8 @@ func TestM6_WorkspaceUploadDeliverablePreviewAndBrowserConfinement(t *testing.T)
 	var fileBot bot.Bot
 	_ = json.Unmarshal(bResp.Result, &fileBot)
 
-	// Upload HTML file via `PUT /api/bots/{id}/upload?name=evil.html`
-	upReq := httptest.NewRequest(http.MethodPut, "/api/bots/"+fileBot.BotID+"/upload?name=evil.html", bytes.NewReader([]byte("<script>alert(1)</script>")))
+	// Upload HTML file via `POST /api/v1/bots/{id}/upload?name=evil.html`
+	upReq := httptest.NewRequest(http.MethodPost, "/api/v1/bots/"+fileBot.BotID+"/upload?name=evil.html", bytes.NewReader([]byte("<script>alert(1)</script>")))
 	upReq.Header.Set("Authorization", "Bearer "+h.aliceTok)
 	upRec := httptest.NewRecorder()
 	h.handler.ServeHTTP(upRec, upReq)
@@ -918,7 +918,7 @@ func TestM6_WorkspaceUploadDeliverablePreviewAndBrowserConfinement(t *testing.T)
 	}
 
 	// `.html` MUST be forced to `attachment` + `nosniff` to prevent stored XSS!
-	htmlReq := httptest.NewRequest(http.MethodGet, "/api/deliverables/"+htmlDeliv.DeliverableID+"/content", nil)
+	htmlReq := httptest.NewRequest(http.MethodGet, "/api/v1/deliverables/"+htmlDeliv.DeliverableID+"/content", nil)
 	htmlReq.Header.Set("Authorization", "Bearer "+h.aliceTok)
 	htmlRec := httptest.NewRecorder()
 	h.handler.ServeHTTP(htmlRec, htmlReq)
@@ -930,14 +930,14 @@ func TestM6_WorkspaceUploadDeliverablePreviewAndBrowserConfinement(t *testing.T)
 	}
 
 	// `.md` is `inlineSafe` and Bob cannot read Alice's deliverable!
-	mdReq := httptest.NewRequest(http.MethodGet, "/api/deliverables/"+mdDeliv.DeliverableID+"/content", nil)
+	mdReq := httptest.NewRequest(http.MethodGet, "/api/v1/deliverables/"+mdDeliv.DeliverableID+"/content", nil)
 	mdReq.Header.Set("Authorization", "Bearer "+h.aliceTok)
 	mdRec := httptest.NewRecorder()
 	h.handler.ServeHTTP(mdRec, mdReq)
 	if mdRec.Code != http.StatusOK || !strings.Contains(mdRec.Body.String(), "周报摘要") {
 		t.Fatalf("expected inline markdown preview, got %d %q", mdRec.Code, mdRec.Body.String())
 	}
-	bobDelivReq := httptest.NewRequest(http.MethodGet, "/api/deliverables/"+mdDeliv.DeliverableID+"/content", nil)
+	bobDelivReq := httptest.NewRequest(http.MethodGet, "/api/v1/deliverables/"+mdDeliv.DeliverableID+"/content", nil)
 	bobDelivReq.Header.Set("Authorization", "Bearer "+h.bobTok)
 	bobDelivRec := httptest.NewRecorder()
 	h.handler.ServeHTTP(bobDelivRec, bobDelivReq)

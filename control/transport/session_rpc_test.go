@@ -178,7 +178,7 @@ func TestSessionRPC_QueueByInboxID(t *testing.T) {
 	}
 	a, b, c := enqueue(agent.KindMessage, "first"), enqueue(agent.KindMessage, "second"), enqueue(agent.KindMessage, "third")
 
-	h.fails(h.alice, api.CodeInvalidParams, "queue.update", map[string]any{"session_id": h.sid, "prompt": "x"})
+	h.fails(h.alice, CodeNotFound, "queue.update", map[string]any{"session_id": h.sid, "prompt": "x"})
 	h.fails(h.bob, api.CodeForbidden, "queue.update", map[string]any{"session_id": h.sid, "inbox_id": a.ID, "prompt": "hijack"})
 
 	var upd struct {
@@ -324,7 +324,7 @@ func TestSessionRPC_RemovedMethods(t *testing.T) {
 	h := newSessionRPCHarness(t)
 	for _, method := range []string{"session.create", "session.delete", "session.fork", "session.rewind", "session.set_mode",
 		"session.set_model", "queue.steer", "bot.handoff_fork", "bot.wakeups.cancel"} {
-		h.fails(h.alice, api.CodeMethodNotFound, method, map[string]any{"session_id": h.sid, "bot_id": "b", "model": "m"})
+		h.fails(h.alice, CodeNotFound, method, map[string]any{"session_id": h.sid, "bot_id": "b", "model": "m"})
 	}
 	if _, err := h.st.GetSession(context.Background(), h.sid); err != nil {
 		t.Fatalf("the session must survive the removed RPCs: %v", err)

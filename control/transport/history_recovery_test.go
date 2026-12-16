@@ -1,9 +1,12 @@
 package transport
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -14,33 +17,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/control/storage/cluster"
 	"github.com/curu-labs/vbot-controld/tenant"
-	"github.com/gorilla/websocket"
 )
-
-// histReadUntilResult reads notifications until the response to id arrives and
-// returns the replayed session events.
-func histReadUntilResult(t *testing.T, conn *websocket.Conn, id string) []protocol.SessionEventParams {
-	t.Helper()
-	var events []protocol.SessionEventParams
-	for {
-		var f protocol.RawFrame
-		if err := conn.ReadJSON(&f); err != nil {
-			t.Fatal(err)
-		}
-		if f.Method == "session.event" {
-			var ev protocol.SessionEventParams
-			_ = json.Unmarshal(f.Params, &ev)
-			events = append(events, ev)
-			continue
-		}
-		if f.Error != nil {
-			t.Fatalf("%s failed: %+v", id, f.Error)
-		}
-		if string(f.ID) == `"`+id+`"` {
-			return events
-		}
-	}
-}
 
 func TestSessionHistoryRecoveryBoundaryAndDedupedSubscribe(t *testing.T) {
 	// A tiny hot ring (capacity 3) proves the history cursor and the subscribe
@@ -69,8 +46,8 @@ func TestSessionHistoryRecoveryBoundaryAndDedupedSubscribe(t *testing.T) {
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := NewAuthenticatedControlPlane(agent.New(store, nil, hub, agent.Config{}), hub, noopProvider{}, authn)
 	handler := cp.Handler()
-	ln, cleanup := startInprocServer(t, handler)
-	defer cleanup()
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
 
 	meta, err := store.CreateSession(ctx, agent.Session{OrgID: owner.OrgID, UserID: owner.UserID, RunnerID: "runner-alice"})
 	if err != nil {
@@ -171,32 +148,46 @@ func TestSessionHistoryRecoveryBoundaryAndDedupedSubscribe(t *testing.T) {
 		t.Fatalf("expected no inflight turn and empty tasks, got %+v / %+v", snap.Inflight, snap.Tasks)
 	}
 
-	// An event published between session.history and session.subscribe is replayed exactly once.
+	// An event published between session.history and SSE subscribe is replayed exactly once.
 	gapEvt, err := store.AppendEvent(ctx, sid, "run-1", api.EventApprovalResolved, api.ApprovalResolved{ActionID: act.ActionID, ToolCallID: act.ToolCallID, Decision: api.DecisionAllowOnce, Via: api.ViaDesktop})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	wsConn := dialInprocWS(t, ln, "/ws/client", token)
-	defer wsConn.Close()
-	_ = wsConn.SetReadDeadline(time.Now().Add(3 * time.Second))
-
-	if err := wsConn.WriteJSON(map[string]any{"jsonrpc": "2.0", "id": "sub_1", "method": "session.subscribe",
-		"params": map[string]any{"session_id": sid, "after_seq": snap.LastSeq}}); err != nil {
+	sseCtx1, cancel1 := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel1()
+	sseReq1, _ := http.NewRequestWithContext(sseCtx1, http.MethodGet, fmt.Sprintf("%s/api/v1/sessions/%s/events?after_seq=%d", srv.URL, sid, snap.LastSeq), nil)
+	sseReq1.Header.Set("Authorization", "Bearer "+token)
+	sseResp1, err := http.DefaultClient.Do(sseReq1)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if replayed := histReadUntilResult(t, wsConn, "sub_1"); len(replayed) != 1 || replayed[0].Seq != gapEvt.Seq {
-		t.Fatalf("expected exactly the gap event (seq %d), got %+v", gapEvt.Seq, replayed)
+	scanner1 := bufio.NewScanner(sseResp1.Body)
+	evName, evID, data, ok := readSSEEvent(scanner1)
+	if !ok || evName != "session.event" {
+		t.Fatalf("expected gap SSE event, got ok=%v event=%q", ok, evName)
 	}
-
-	// Re-subscribing on the same peer replaces the prior forwarder: live events arrive once.
-	if err := wsConn.WriteJSON(map[string]any{"jsonrpc": "2.0", "id": "sub_2", "method": "session.subscribe",
-		"params": map[string]any{"session_id": sid, "after_seq": gapEvt.Seq}}); err != nil {
+	var replayedEvt protocol.SessionEventParams
+	if err := json.Unmarshal([]byte(data), &replayedEvt); err != nil {
 		t.Fatal(err)
 	}
-	if replayed := histReadUntilResult(t, wsConn, "sub_2"); len(replayed) != 0 {
-		t.Fatalf("expected nothing to replay after the gap, got %+v", replayed)
+	if replayedEvt.Seq != gapEvt.Seq || evID != fmt.Sprint(gapEvt.Seq) {
+		t.Fatalf("expected exactly the gap event (seq %d), got seq=%d id=%q", gapEvt.Seq, replayedEvt.Seq, evID)
 	}
+	_ = sseResp1.Body.Close()
+
+	// Reconnecting with Last-Event-ID resumes strictly after gapEvt.Seq with no duplicates.
+	sseCtx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel2()
+	sseReq2, _ := http.NewRequestWithContext(sseCtx2, http.MethodGet, fmt.Sprintf("%s/api/v1/sessions/%s/events", srv.URL, sid), nil)
+	sseReq2.Header.Set("Authorization", "Bearer "+token)
+	sseReq2.Header.Set("Last-Event-ID", fmt.Sprint(gapEvt.Seq))
+	sseResp2, err := http.DefaultClient.Do(sseReq2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sseResp2.Body.Close()
+	scanner2 := bufio.NewScanner(sseResp2.Body)
 
 	var want []uint64
 	for _, d := range []string{"hello", " world", "!"} {
@@ -208,13 +199,13 @@ func TestSessionHistoryRecoveryBoundaryAndDedupedSubscribe(t *testing.T) {
 	}
 	var got []uint64
 	for len(got) < len(want) {
-		var f protocol.RawFrame
-		if err := wsConn.ReadJSON(&f); err != nil {
-			t.Fatal(err)
+		name, _, payload, ok := readSSEEvent(scanner2)
+		if !ok {
+			t.Fatalf("SSE stream ended early after %v", got)
 		}
-		if f.Method == "session.event" {
+		if name == "session.event" {
 			var ev protocol.SessionEventParams
-			_ = json.Unmarshal(f.Params, &ev)
+			_ = json.Unmarshal([]byte(payload), &ev)
 			got = append(got, ev.Seq)
 		}
 	}

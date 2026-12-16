@@ -50,7 +50,7 @@ func (cp *ControlPlane) listScopedMemoriesHTTP(c *gin.Context, scope, botID stri
 		"archived_count": archivedCount,
 		"quota":          st.QuotaForScope(scope),
 	}
-	if c.Query("tier") == "all" {
+	if c.Query("tier") == "all" || queryBool(c, "include_archived") {
 		cold, cerr := st.ListScopedMemories(ctx, caller, scope, botID, "", bot.MemoryTierCold, 0)
 		if cerr != nil {
 			writeMemoryHTTPErr(c, cerr)
@@ -107,7 +107,10 @@ func (cp *ControlPlane) listScopedMemoryJournalHTTP(c *gin.Context, scope, botID
 		writeMemoryHTTPErr(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, list)
+	if list == nil {
+		list = []bot.MemoryJournal{}
+	}
+	c.JSON(http.StatusOK, gin.H{"journal": list})
 }
 
 func (cp *ControlPlane) replaceScopedMemoryHTTP(c *gin.Context, scope, botID string) {

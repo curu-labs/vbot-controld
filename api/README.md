@@ -1,9 +1,9 @@
 # VBot 客户端 API 与事件流契约（契约 C2）
 
-- **版本**：`v2.0.2`（2026-12-11 锁定 v2.0.0；v2.0.1 补丁：补全 `session.stream` 返回所用的 `StreamEntryView` / `ContentBlockView` 定义，并写明 `message_delta` 草稿在轮次结束未收口时丢弃；线上形状不变；v2.0.2 补丁：补全 `TakeoverLeaseView`，写明接管 `conn_id` 校验与闲置回收语义）
-- **唯一权威源**：`vbot-controld/api/`（对应 [`ARCHITECTURE.md`](../../ARCHITECTURE.md) §1.3 C2 与 [`docs/design/digital-employee.md`](../docs/design/digital-employee.md) §7）
-- **服务端实现**：`vbot-controld`（Go）
-- **客户端消费**：`vbot-app`（TypeScript / React 19 工作台，生成或对齐 TS 类型并跑 `golden_vectors.json` 校验）
+- **版本**：`v3.0.0`（2026-12-16 升级为纯 HTTP REST `/api/v1/...` + SSE 事件流，完整映射见 [`docs/design/c2-rest-sse.md`](../docs/design/c2-rest-sse.md)；移除 `POST /rpc`、`/ws/client` 以及 `/api/*`、`/api/auth/*` 旧重复路由）
+- **唯一权威源**：`vbot-controld/api/`（对应 [`ARCHITECTURE.md`](../../ARCHITECTURE.md) §1.3 C2、[`docs/design/c2-rest-sse.md`](../docs/design/c2-rest-sse.md) 与 [`docs/design/digital-employee.md`](../docs/design/digital-employee.md) §7）
+- **服务端实现**：`vbot-controld`（Go / Gin）
+- **客户端消费**：`vbot-app`（TypeScript / React 19 工作台，通过 `fetch` + `Authorization: Bearer <jwt>` 消费 REST 与 SSE，并跑 `golden_vectors.json` 校验）
 
 ---
 
@@ -13,26 +13,36 @@
 
 | 通道 | 路径 | 用途 | 鉴权方式 |
 | :--- | :--- | :--- | :--- |
-| HTTP JSON-RPC 2.0 | `POST /rpc` | 单次请求/响应调用 | `Authorization: Bearer <jwt>` |
-| WebSocket JSON-RPC 2.0 | `GET /ws/client` | 双向 RPC + `session.subscribe` → `session.event` 实时事件推送 | `Sec-WebSocket-Protocol: vbot.v2, vbot.jwt.<jwt>` 或 `POST /auth/ws-ticket` 换取 30 秒单次有效 `?ticket=<id>`（**废除 URL `?token=<jwt>`**） |
-| 文件上传 / 预览 / 导出 | `PUT /api/bots/{bot_id}/upload`<br>`GET /api/deliverables/{id}/content`<br>`GET /api/sessions/{id}/export.md` | 工作区文件上传（≤10MB）、防 XSS 交付物预览下载、聊天记录导出 | `Authorization: Bearer <jwt>` |
+| HTTP REST API | `/api/v1/...` | 全量客户端业务查询与写操作（2xx 直接返回业务 JSON，无外层 Envelope） | `Authorization: Bearer <jwt>`（**废除 URL `?token=<jwt>`**） |
+| SSE 事件流 | `GET /api/v1/sessions/:id/events` | 替代原 `/ws/client` `session.subscribe` → `session.event` 实时推送；支持 `Last-Event-ID`、`?after_seq=<n>`、`?mode=live`（或 `?after_seq=latest`）；仅持久事件写 `id: <seq>`，每 18 秒发 `: ping\n\n` 心跳 | `Authorization: Bearer <jwt>` |
+| 身份与登录 | `/auth/*`（`config`、`login`、`oidc/login`、`local/login`、`refresh`、`logout`、`logout-all`、`callback`、`oidc/callback`、`token/exchange`、`mcp/oauth/callback`） | 平台认证、OIDC/SSO 回调、Token 刷新与登出 | 公开或 Bearer（`/auth/logout-all`） |
+| 文件上传 / 预览 / 导出 | `POST /api/v1/bots/:id/upload`<br>`GET /api/v1/deliverables/:id/content`<br>`GET /api/v1/sessions/:id/export` | 工作区文件上传（≤10MB，支持 raw/multipart/JSON base64）、防 XSS 交付物预览下载（`?format=json` 返回 JSON）、聊天记录导出（`?format=json` 返回 JSON） | `Authorization: Bearer <jwt>` |
 
-- **Origin / CORS 强制白名单**：`CheckOrigin` 与 `Access-Control-Allow-Origin` 仅放行配置的 `VBOT_ALLOWED_ORIGINS`（默认含 Tauri 桌面端来源 `tauri://localhost`、`http://tauri.localhost`、`https://tauri.localhost`；桌面回环服务使用 `http://127.0.0.1` 的 18787、18788、18789 端口。自定义地址和本地开发端口通过 `VBOT_ALLOWED_ORIGINS` 显式配置）。
+- **Origin / CORS 强制白名单**：`Access-Control-Allow-Origin` 仅放行配置的 `VBOT_ALLOWED_ORIGINS`（默认含 Tauri 桌面端来源 `tauri://localhost`、`http://tauri.localhost`、`https://tauri.localhost` 及桌面回环端口 `18787`/`18788`/`18789`）；`Access-Control-Allow-Headers` 允许 `Authorization, Content-Type, Last-Event-ID`，`Access-Control-Expose-Headers` 暴露 `X-Request-ID, X-Trace-ID`。
 
-### 1.2 标准 JSON-RPC 错误码
+### 1.2 统一 HTTP 错误体（4xx / 5xx）
 
-| 错误码 | 常量 | 含义 |
+所有非 2xx 响应统一返回 JSON：
+
+```json
+{
+  "code": "INVALID_ARGUMENT",
+  "message": "human readable error message",
+  "request_id": "req_..."
+}
+```
+
+| HTTP 状态码 | `code` | 含义 |
 | ---: | :--- | :--- |
-| `-32700` | `CodeParseError` | JSON 解析失败 |
-| `-32600` | `CodeInvalidRequest` | 非法 JSON-RPC 2.0 帧 |
-| `-32601` | `CodeMethodNotFound` | 方法不存在（含已正式移除的旧会话树/模式接口） |
-| `-32602` | `CodeInvalidParams` | 参数缺失、格式不合法或跨门禁类型误调（如对 `takeover` 调 `approval.respond`） |
-| `-32603` | `CodeInternalError` | 服务端内部错误 |
-| `-32001` | `CodeUnauthorized` | 未登录或令牌失效 |
-| `-32003` | `CodeForbidden` | 跨租户/跨用户越权、账号禁用或污点态下请求永久免审 |
-| `-32004` | `CodeNotFound` | 会话、员工、待办动作或设备不存在 |
-| `-32009` | `CodeConflict` | 状态冲突（如待办动作已被其他渠道处理、乐观锁版本冲突、审批前置文件快照已漂移） |
-| `-32029` | `CodeQuotaExceeded` | 超出单员工日 Token 预算、单用户并发上限或 TPM 速率限制 |
+| `400` | `INVALID_ARGUMENT` | 参数缺失、格式不合法或跨门禁类型误调（如对 `takeover` 调审批接口） |
+| `401` | `UNAUTHORIZED` | 未登录或令牌失效 |
+| `403` | `FORBIDDEN` | 跨租户/跨用户越权、账号禁用、非管理员调用管理接口或污点态下请求永久免审 |
+| `404` | `NOT_FOUND` | 路由、会话、员工、待办动作或设备不存在 |
+| `409` | `CONFLICT` | 状态冲突（待办已处理、乐观锁冲突、前置文件快照漂移、重复用户名等） |
+| `429` | `QUOTA_EXCEEDED` | 超出单员工日 Token 预算、单用户并发上限或 TPM 速率限制 |
+| `500` | `INTERNAL_ERROR` | 服务端内部错误 |
+
+> **v3.0.0 路由总表**：原 v2 全部 138 个 RPC / WS 方法已完整映射至 `/api/v1/...` REST 与 SSE 端点，完整对照清单见 [`docs/design/c2-rest-sse.md`](../docs/design/c2-rest-sse.md) §3。下方 §2 保留按业务域的载荷语义说明。
 
 ---
 
@@ -332,23 +342,15 @@ export interface DeviceView {
 
 ---
 
-## 4. `session.event` 事件流目录（单调递增 `seq`）
+## 4. `session.event` SSE 事件流目录（单调递增 `seq`）
 
-所有服务端推送帧遵循统一外层信封：
+`GET /api/v1/sessions/:id/events` 按标准 Server-Sent Events 格式推送事件（持久事件附带 `id: <seq>`，瞬态事件不写 `id:`）：
 
-```json
-{
-  "jsonrpc": "2.0",
-  "method": "session.event",
-  "params": {
-    "session_id": "sess_01",
-    "turn_id": "run_01",
-    "seq": 18,
-    "timestamp_ms": 1765435200000,
-    "kind": "<event_kind>",
-    "payload": {}
-  }
-}
+```text
+id: 18
+event: session.event
+data: {"session_id":"sess_01","turn_id":"run_01","seq":18,"timestamp_ms":1765435200000,"kind":"<event_kind>","payload":{}}
+
 ```
 
 | `kind` | 持久化 | 主视图消费方 | `payload` 契约 |

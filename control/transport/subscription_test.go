@@ -1,9 +1,13 @@
 package transport
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -30,6 +34,34 @@ func (b *subGapBus) LatestSequence(ctx context.Context, sessionID string) (uint6
 		b.once.Do(func() { _, err = b.Publish(ctx, sessionID, "run", "text_delta", map[string]string{"text": "gap"}) })
 	}
 	return seq, err
+}
+
+func readSSEEvent(scanner *bufio.Scanner) (eventName string, id string, data string, ok bool) {
+	for scanner.Scan() {
+		line := scanner.Text()
+		if line == "" {
+			if eventName != "" || data != "" {
+				return eventName, id, data, true
+			}
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		if strings.HasPrefix(line, "event:") {
+			eventName = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+		} else if strings.HasPrefix(line, "id:") {
+			id = strings.TrimSpace(strings.TrimPrefix(line, "id:"))
+		} else if strings.HasPrefix(line, "data:") {
+			part := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			if data == "" {
+				data = part
+			} else {
+				data += "\n" + part
+			}
+		}
+	}
+	return "", "", "", false
 }
 
 func TestLiveOnlySubscriptionUsesRealCursorAndReplaysSetupGap(t *testing.T) {
@@ -67,64 +99,56 @@ func TestLiveOnlySubscriptionUsesRealCursorAndReplaysSetupGap(t *testing.T) {
 				t.Fatal(err)
 			}
 			cp := NewAuthenticatedControlPlane(agent.New(store, nil, nil, agent.Config{}), nil, nil, auth)
-			ln, stop := startInprocServer(t, cp.Handler())
-			defer stop()
-			conn := dialInprocWS(t, ln, "/ws/client", token)
-			defer conn.Close()
-			_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+			srv := httptest.NewServer(cp.Handler())
+			defer srv.Close()
 
-			if err = conn.WriteJSON(map[string]any{"jsonrpc": "2.0", "id": "sub", "method": "session.subscribe", "params": map[string]any{"session_id": meta.SessionID, "after_seq": uint64(9007199254740991)}}); err != nil {
+			reqCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, srv.URL+"/api/v1/sessions/"+meta.SessionID+"/events?mode=live", nil)
+			if err != nil {
 				t.Fatal(err)
 			}
-			var result struct {
-				Replayed int    `json:"replayed"`
-				LastSeq  uint64 `json:"last_seq"`
+			req.Header.Set("Authorization", "Bearer "+token)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
 			}
-			var replay []protocol.SessionEventParams
-			for {
-				var frame protocol.RawFrame
-				if err = conn.ReadJSON(&frame); err != nil {
-					t.Fatal(err)
-				}
-				if frame.Error != nil {
-					t.Fatalf("subscribe error: %+v", frame.Error)
-				}
-				if frame.Method == "session.event" {
-					var event protocol.SessionEventParams
-					_ = json.Unmarshal(frame.Params, &event)
-					replay = append(replay, event)
-					continue
-				}
-				if err = json.Unmarshal(frame.Result, &result); err != nil {
-					t.Fatal(err)
-				}
-				break
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("expected 200 SSE, got %d", resp.StatusCode)
 			}
-			wantReplayed, wantSeq := 0, uint64(2)
+
+			scanner := bufio.NewScanner(resp.Body)
+			wantSeq := uint64(2)
 			if gap {
-				wantReplayed, wantSeq = 1, 3
-			}
-			if result.Replayed != wantReplayed || result.LastSeq != wantSeq || len(replay) != wantReplayed {
-				t.Fatalf("result=%+v replay=%+v", result, replay)
-			}
-			if gap && replay[0].Seq != 3 {
-				t.Fatalf("wrong gap event: %+v", replay)
+				evName, _, data, ok := readSSEEvent(scanner)
+				if !ok || evName != "session.event" {
+					t.Fatalf("expected gap event, got ok=%v event=%q data=%q", ok, evName, data)
+				}
+				var replayEvt protocol.SessionEventParams
+				if err := json.Unmarshal([]byte(data), &replayEvt); err != nil {
+					t.Fatal(err)
+				}
+				if replayEvt.Seq != 3 {
+					t.Fatalf("wrong gap event seq: %+v", replayEvt)
+				}
+				wantSeq = 3
 			}
 
 			published, err := store.AppendEvent(ctx, meta.SessionID, "run", "text_delta", map[string]string{"text": "live"})
 			if err != nil {
 				t.Fatal(err)
 			}
-			var frame protocol.RawFrame
-			if err = conn.ReadJSON(&frame); err != nil {
-				t.Fatal("live events stopped after MAX_SAFE_INTEGER subscribe: ", err)
+			evName, _, data, ok := readSSEEvent(scanner)
+			if !ok || evName != "session.event" {
+				t.Fatalf("expected live SSE event, got ok=%v event=%q", ok, evName)
 			}
 			var live protocol.SessionEventParams
-			if err = json.Unmarshal(frame.Params, &live); err != nil {
+			if err := json.Unmarshal([]byte(data), &live); err != nil {
 				t.Fatal(err)
 			}
 			if live.Seq != published.Seq || live.Seq != wantSeq+1 {
-				t.Fatalf("live=%+v, published=%+v", live, published)
+				t.Fatalf("live=%+v, published=%+v, wantSeq=%d", live, published, wantSeq+1)
 			}
 		})
 	}

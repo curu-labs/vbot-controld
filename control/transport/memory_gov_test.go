@@ -270,13 +270,13 @@ func TestScopedMemoryArchival_UndoJournal_AndTeamMemory_VBOT1_2_4(t *testing.T) 
 		t.Fatalf("expected undo actions themselves to be recorded in journal, got top 2: %+v, %+v", jRes.Journal[0], jRes.Journal[1])
 	}
 
-	// Also verify HTTP REST `/api/team-memories` endpoint returns the team memory cleanly.
-	req := httptest.NewRequest(http.MethodGet, "/api/team-memories?tier=all", nil)
+	// Also verify HTTP REST `/api/v1/team-memories` endpoint returns the team memory cleanly.
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/team-memories?tier=all", nil)
 	req.Header.Set("Authorization", "Bearer acme:alice")
 	rec := httptest.NewRecorder()
 	cp.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "TEAM_CONVENTION_99") {
-		t.Fatalf("GET /api/team-memories failed: %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("GET /api/v1/team-memories failed: %d %s", rec.Code, rec.Body.String())
 	}
 }
 
@@ -423,7 +423,7 @@ func TestPostChatAutoTidyAndManualTidy_VBOT3(t *testing.T) {
 		t.Fatalf("manual bot.memories.tidy RPC failed: %+v", rpcErr)
 	}
 	resMap, _ := res.(map[string]any)
-	if resMap["applied"] != 1 {
+	if fmt.Sprint(resMap["applied"]) != "1" {
 		t.Fatalf("expected manual tidy applied=1, got %+v", res)
 	}
 	_, inputs = mockLLM.tidySnapshot()

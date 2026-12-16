@@ -88,7 +88,7 @@ func TestRunnerTaskTakeover(t *testing.T) {
 		}
 		handles[jobs[0].RemoteID] = jobs[0].Handle
 	}
-	client.peer.Close()
+	client.Close()
 	_ = srv.Close()
 	if _, err = os.Stat(filepath.Join(root, "conflict")); !os.IsNotExist(err) {
 		t.Fatal("conflicting write was allowed")

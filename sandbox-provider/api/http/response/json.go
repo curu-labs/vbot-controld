@@ -9,7 +9,6 @@ import (
 )
 
 const (
-	CodeOK               = "ok"
 	CodeInvalidArgument  = "invalid_argument"
 	CodeUnauthorized     = "unauthorized"
 	CodeNotFound         = "not_found"
@@ -22,11 +21,10 @@ const (
 	ContextRequestID = "request_id"
 )
 
-// Envelope is the standard JSON envelope returned by all `provisionerd` HTTP endpoints.
-type Envelope[T any] struct {
+// ErrorBody is the standard error JSON returned by `provisionerd` HTTP endpoints on 4xx/5xx responses.
+type ErrorBody struct {
 	Code      string `json:"code"`
 	Message   string `json:"message"`
-	Data      T      `json:"data,omitempty"`
 	RequestID string `json:"request_id,omitempty"`
 }
 
@@ -46,19 +44,14 @@ func RequestID(c *gin.Context) string {
 	return ""
 }
 
-// OK writes a 200 JSON envelope carrying `data`.
+// OK writes a 200 JSON response carrying `data` directly without an outer envelope.
 func OK[T any](c *gin.Context, data T) {
-	c.JSON(http.StatusOK, Envelope[T]{
-		Code:      CodeOK,
-		Message:   "ok",
-		Data:      data,
-		RequestID: RequestID(c),
-	})
+	c.JSON(http.StatusOK, data)
 }
 
-// Fail writes an error JSON envelope and aborts the Gin middleware chain.
+// Fail writes a standard error JSON response and aborts the Gin middleware chain.
 func Fail(c *gin.Context, status int, code, message string) {
-	c.AbortWithStatusJSON(status, Envelope[any]{
+	c.AbortWithStatusJSON(status, ErrorBody{
 		Code:      code,
 		Message:   message,
 		RequestID: RequestID(c),

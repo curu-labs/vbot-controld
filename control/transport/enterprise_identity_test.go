@@ -205,14 +205,14 @@ func TestEnterpriseSingleOrg_IAMBinding_RefreshLogout_DisableAndOrgScopedAdmin(t
 	if cbDisabled.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for disabled user on /auth/callback, got %d %s", cbDisabled.Code, cbDisabled.Body.String())
 	}
-	// Disabled user without sid (legacy JWT) is ALSO rejected at /ws/client handshake with 403!
+	// Disabled user without sid (legacy JWT) is ALSO rejected on client SSE / business REST with 403!
 	legacyAliceJWT, _ := authn.SignToken(tenant.Principal{OrgID: "corp_hq", UserID: "alice.li", ExpUnix: time.Now().Add(time.Hour).Unix()})
-	wsReq := httptest.NewRequest(http.MethodGet, "/ws/client", nil)
-	wsReq.Header.Set("Authorization", "Bearer "+legacyAliceJWT)
-	wsRec := httptest.NewRecorder()
-	h.ServeHTTP(wsRec, wsReq)
-	if wsRec.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 on /ws/client for disabled user, got %d %s", wsRec.Code, wsRec.Body.String())
+	sseReq := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/sess_1/events", nil)
+	sseReq.Header.Set("Authorization", "Bearer "+legacyAliceJWT)
+	sseRec := httptest.NewRecorder()
+	h.ServeHTTP(sseRec, sseReq)
+	if sseRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on SSE for disabled user, got %d %s", sseRec.Code, sseRec.Body.String())
 	}
 
 	// 8. Single-org admin guard & cross-org admin isolation.

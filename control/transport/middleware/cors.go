@@ -22,7 +22,8 @@ func CORS(allowed OriginChecker) gin.HandlerFunc {
 		if origin != "" && allowed != nil && allowed(c.Request, origin) {
 			c.Header("Access-Control-Allow-Origin", origin)
 			c.Writer.Header().Add("Vary", "Origin")
-			c.Header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+			c.Header("Access-Control-Allow-Headers", "Authorization, Content-Type, Last-Event-ID")
+			c.Header("Access-Control-Expose-Headers", "X-Request-ID, X-Trace-ID")
 			c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 		}
 		if c.Request.Method == http.MethodOptions {

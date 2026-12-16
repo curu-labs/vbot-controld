@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
@@ -84,8 +83,8 @@ func TestPlatformModelCatalogue(t *testing.T) {
 	_ = json.Unmarshal(call("bot.list", map[string]any{"auto_bootstrap": true}).Result, &list)
 	primary := list.Bots[0]
 
-	if resp := call("session.set_model", map[string]any{"session_id": primary.SessionID, "model": "claude-haiku-5.5"}); resp.Error == nil || resp.Error.Code != api.CodeMethodNotFound {
-		t.Fatalf("session.set_model: want -32601, got %+v", resp.Error)
+	if resp := call("session.set_model", map[string]any{"session_id": primary.SessionID, "model": "claude-haiku-5.5"}); resp.Error == nil || resp.Error.Code != CodeNotFound {
+		t.Fatalf("session.set_model: want 404 (CodeNotFound), got %+v", resp.Error)
 	}
 	refused("bot.create", call("bot.create", map[string]any{"name": "B", "model": "default"}))
 	refused("bot.update", call("bot.update", map[string]any{"bot_id": primary.BotID, "model": "gpt-4.1"}))
