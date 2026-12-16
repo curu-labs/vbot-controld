@@ -16,12 +16,13 @@ import (
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/agent/websearch"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
+	controlhttp "github.com/curu-labs/vbot-controld/control/http"
 	"github.com/curu-labs/vbot-controld/control/identity/sso"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
+	"github.com/curu-labs/vbot-controld/control/service"
 	"github.com/curu-labs/vbot-controld/control/storage/cluster"
 	clusterredis "github.com/curu-labs/vbot-controld/control/storage/redis"
-	"github.com/curu-labs/vbot-controld/control/transport"
 	"github.com/curu-labs/vbot-controld/control/vault"
 	providerclient "github.com/curu-labs/vbot-controld/sandbox-provider/api/http/client"
 	providerdb "github.com/curu-labs/vbot-controld/sandbox-provider/db"
@@ -112,7 +113,7 @@ func main() {
 		explicit[f.Name] = true
 	})
 
-	getenv, loadedEnvPath := transport.MakeLayeredGetenv(*envFile)
+	getenv, loadedEnvPath := service.MakeLayeredGetenv(*envFile)
 	applyEnvString := func(flagName string, dst *string, keys ...string) {
 		if explicit[flagName] {
 			return
@@ -330,7 +331,7 @@ func main() {
 	}
 
 	oidcConfigured := *oidcClientID != "" && (*oidcIssuer != "" || (*oidcAuthURL != "" && *oidcTokenURL != ""))
-	if err := transport.CheckServerSecrets(*jwtSecret, *vaultMasterKey, *oidcStateSecret, oidcConfigured); err != nil {
+	if err := service.CheckServerSecrets(*jwtSecret, *vaultMasterKey, *oidcStateSecret, oidcConfigured); err != nil {
 		log.Fatalf("[controld] %v", err)
 	}
 	authn := tenant.NewAuthenticator(*jwtSecret)
@@ -430,9 +431,9 @@ func main() {
 		MaxResults: *webSearchMaxResults,
 	})
 
-	catalog, defaultModel := transport.LoadPlatformCatalogFromEnv(getenv)
+	catalog, defaultModel := service.LoadPlatformCatalogFromEnv(getenv)
 	rt := agent.New(store, nil, hub, agent.Config{Owner: *podID, MaxTurnsPerUser: *maxTurns})
-	cp := transport.NewAuthenticatedControlPlane(rt, hub, modelProvider, authn)
+	cp := service.NewAuthenticatedControlPlane(rt, hub, modelProvider, authn)
 	cp.WebSearch = webSearchMgr
 	cp.Catalog = catalog
 	cp.DefaultModel = defaultModel
@@ -479,7 +480,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              *addr,
-		Handler:           cp.Handler(),
+		Handler:           controlhttp.NewServer(cp).Handler(),
 		ReadHeaderTimeout: 15 * time.Second,
 	}
 	go func() {

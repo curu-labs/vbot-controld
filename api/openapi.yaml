@@ -1,0 +1,6507 @@
+openapi: 3.1.0
+info:
+  title: VBot Control Plane Client API (C2)
+  version: 3.0.0
+  description: |
+    VBot 控制面客户端契约（C2 v3.0.0），覆盖 `/api/v1/*` REST API、`/api/v1/sessions/{id}/events` SSE 实时事件流、
+    `/auth/*` 认证与 OIDC 端点以及 `/healthz` 健康探针。
+
+    - 所有 2xx 响应直接返回业务 JSON（无外层 Envelope）。
+    - 所有 4xx / 5xx 错误响应统一返回 `ErrorBody`（`{code, message, request_id}`）。
+    - 不包含内部节点通道（`/ws/runner`、`/internal/runner-rpc`）及第三方回调（`/webhooks/*`）。
+servers:
+  - url: http://127.0.0.1:8080
+    description: Local development server
+
+security:
+  - bearerAuth: []
+
+tags:
+  - name: Health
+    description: 服务健康检查
+  - name: Auth
+    description: 身份认证、OIDC/SSO、本地登录与令牌管理
+  - name: User
+    description: 用户画像、个人 LLM 网关、平台模型目录与用量统计
+  - name: Sessions
+    description: 常驻会话、SSE 事件流、轮次提交、排队管理、后台任务与三态门禁
+  - name: Bots
+    description: 员工花名册、规格导入导出、授权、例行任务、交付物、分享与集市
+  - name: Memory
+    description: 员工记忆、团队共享记忆与可撤销变更日志
+  - name: Infrastructure
+    description: 云端办公电脑、沙箱实例、Runner、工作区文件、远程桌面接管与本机设备授权
+  - name: Ecosystem
+    description: 连接器、应用目录、技能、飞书渠道、Cursor/Grok 导入与 VCoder/Coder 集成
+  - name: Admin
+    description: 平台管理后台（需管理员权限）
+
+paths:
+  /healthz:
+    get:
+      tags: [Health]
+      operationId: getHealthz
+      summary: 服务健康检查
+      security: []
+      responses:
+        "200":
+          description: 服务健康
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status:
+                    type: string
+                    const: ok
+        default:
+          $ref: "#/components/responses/Error"
+
+  # ---------------------------------------------------------------------------
+  # Auth (/auth/*)
+  # ---------------------------------------------------------------------------
+  /auth/config:
+    get:
+      tags: [Auth]
+      operationId: getAuthConfig
+      summary: 获取认证配置（OIDC / 本地登录开关）
+      security: []
+      responses:
+        "200":
+          description: 认证配置
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthConfigResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /auth/login:
+    get:
+      tags: [Auth]
+      operationId: startAuthLogin
+      summary: 发起 OIDC / SSO 登录重定向
+      security: []
+      parameters:
+        - name: origin
+          in: query
+          required: false
+          description: 登录完成后回跳的前端来源（默认 `/`）
+          schema:
+            type: string
+      responses:
+        "302":
+          description: 重定向至身份提供商登录页
+        default:
+          $ref: "#/components/responses/Error"
+
+  /auth/oidc/login:
+    get:
+      tags: [Auth]
+      operationId: startOidcLogin
+      summary: 发起 OIDC 登录重定向（别名）
+      security: []
+      parameters:
+        - name: origin
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "302":
+          description: 重定向至 OIDC 登录页
+        default:
+          $ref: "#/components/responses/Error"
+
+  /auth/local/login:
+    post:
+      tags: [Auth]
+      operationId: localLogin
+      summary: 本地用户名密码登录
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LocalLoginRequest"
+      responses:
+        "200":
+          description: 登录成功，返回访问令牌与刷新令牌
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LocalLoginResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /auth/refresh:
+    post:
+      tags: [Auth]
+      operationId: refreshAuthToken
+      summary: 刷新访问令牌
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AuthRefreshRequest"
+      responses:
+        "200":
+          description: 刷新成功，返回新令牌对
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthRefreshResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /auth/logout:
+    post:
+      tags: [Auth]
+      operationId: logoutAuth
+      summary: 登出当前会话
+      security: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                refresh_token:
+                  type: string
+      responses:
+        "200":
+          description: 登出成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OkResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /auth/logout-all:
+    post:
+      tags: [Auth]
+      operationId: logoutAllSessions
+      summary: 吊销当前用户全部登录会话
+      responses:
+        "200":
+          description: 已吊销全部会话
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RevokeSessionsResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /auth/callback:
+    get:
+      tags: [Auth]
+      operationId: authCallback
+      summary: OIDC 登录回调
+      security: []
+      parameters:
+        - name: state
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: code
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: error
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "302":
+          description: 重定向回客户端并在 fragment 中携带令牌
+        default:
+          $ref: "#/components/responses/Error"
+
+  /auth/oidc/callback:
+    get:
+      tags: [Auth]
+      operationId: oidcCallback
+      summary: OIDC 登录回调（别名）
+      security: []
+      parameters:
+        - name: state
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: code
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: error
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "302":
+          description: 重定向回客户端并在 fragment 中携带令牌
+        default:
+          $ref: "#/components/responses/Error"
+
+  /auth/token/exchange:
+    post:
+      tags: [Auth]
+      operationId: exchangeAuthToken
+      summary: 使用外部 OIDC id_token 换取平台 JWT 令牌
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id_token]
+              properties:
+                id_token:
+                  type: string
+      responses:
+        "200":
+          description: 换取成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TokenExchangeResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /auth/mcp/oauth/callback:
+    get:
+      tags: [Auth]
+      operationId: mcpOAuthCallback
+      summary: MCP 应用 OAuth 授权回调
+      security: []
+      parameters:
+        - name: state
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: code
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 授权完成 HTML 页面
+          content:
+            text/html:
+              schema:
+                type: string
+        "302":
+          description: 重定向回前端来源
+        default:
+          $ref: "#/components/responses/Error"
+
+  # ---------------------------------------------------------------------------
+  # 3.1 Auth, user profile, LLM & usage
+  # ---------------------------------------------------------------------------
+  /api/v1/auth/me:
+    get:
+      tags: [User]
+      operationId: getAuthMe
+      summary: 获取当前登录用户信息（账号被禁用时仍可查询状态）
+      responses:
+        "200":
+          description: 当前登录用户信息
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthMeResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/auth/password:
+    post:
+      tags: [User]
+      operationId: changePassword
+      summary: 修改本地登录密码
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [old, new]
+              properties:
+                old:
+                  type: string
+                new:
+                  type: string
+      responses:
+        "200":
+          description: 修改成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OkResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/user/facts:
+    get:
+      tags: [User]
+      operationId: listUserFacts
+      summary: 获取用户档案事实
+      responses:
+        "200":
+          description: 用户事实列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [facts]
+                properties:
+                  facts:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/UserFact"
+        default:
+          $ref: "#/components/responses/Error"
+    put:
+      tags: [User]
+      operationId: setUserFacts
+      summary: 更新用户档案事实
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [key]
+              properties:
+                key:
+                  type: string
+                value:
+                  type: string
+      responses:
+        "200":
+          description: 保存成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OkResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/user/usage:
+    get:
+      tags: [User]
+      operationId: getUserUsage
+      summary: 查询用户用量汇总（按 purpose 分类）
+      parameters:
+        - name: range
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [24h, 7d, 30d, custom]
+        - name: from
+          in: query
+          required: false
+          description: 自定义起始日期（YYYY-MM-DD）
+          schema:
+            type: string
+        - name: to
+          in: query
+          required: false
+          description: 自定义结束日期（YYYY-MM-DD）
+          schema:
+            type: string
+        - name: tz
+          in: query
+          required: false
+          description: 时区偏移（分钟）
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: 用户用量汇总报表
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserUsageReport"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/user/llm:
+    get:
+      tags: [User]
+      operationId: getUserLLM
+      summary: 获取用户个人 LLM 网关配置与就绪状态
+      responses:
+        "200":
+          description: 个人 LLM 配置与就绪状态
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserLLMView"
+        default:
+          $ref: "#/components/responses/Error"
+    put:
+      tags: [User]
+      operationId: saveUserLLM
+      summary: 保存用户个人 LLM 网关配置
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SaveUserLLMInput"
+      responses:
+        "200":
+          description: 保存后的个人 LLM 配置与就绪状态
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserLLMView"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/user/llm/probe:
+    post:
+      tags: [User]
+      operationId: probeUserLLMModels
+      summary: 探测个人 LLM 网关可用模型列表
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                provider_kind:
+                  type: string
+                  enum: [anthropic, openai]
+                base_url:
+                  type: string
+                api_key:
+                  type: string
+      responses:
+        "200":
+          description: 探测到的模型 ID 列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [models]
+                properties:
+                  models:
+                    type: array
+                    items:
+                      type: string
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/llm/models:
+    get:
+      tags: [User]
+      operationId: listLLMModels
+      summary: 获取平台模型目录与默认模型
+      responses:
+        "200":
+          description: 平台模型目录
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ModelCatalogResult"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/pending:
+    get:
+      tags: [Sessions]
+      operationId: listPendingActions
+      summary: 聚合当前用户全部员工的待处理待办（approval / question / takeover）
+      responses:
+        "200":
+          description: 待处理待办列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/PendingActionItem"
+        default:
+          $ref: "#/components/responses/Error"
+
+  # ---------------------------------------------------------------------------
+  # 3.2 Sessions, SSE events, turns, queue, tasks & gates
+  # ---------------------------------------------------------------------------
+  /api/v1/sessions:
+    get:
+      tags: [Sessions]
+      operationId: listSessions
+      summary: 列出当前用户所有员工常驻会话
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+      responses:
+        "200":
+          description: 会话列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sessions]
+                properties:
+                  sessions:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/SessionView"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/sessions/{id}:
+    get:
+      tags: [Sessions]
+      operationId: getSession
+      summary: 获取单个常驻会话摘要
+      parameters:
+        - $ref: "#/components/parameters/SessionID"
+      responses:
+        "200":
+          description: 会话摘要
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionView"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/sessions/{id}/events:
+    get:
+      tags: [Sessions]
+      operationId: streamSessionEvents
+      summary: 订阅会话 SSE 实时事件流
+      description: |
+        按标准 Server-Sent Events（`text/event-stream`）格式推送 `event: session.event`。
+        - 持久事件附带 `id: <seq>`，瞬态事件（如 `message_delta`、`activity`）不写 `id:`。
+        - 每 18 秒发送 `: ping\n\n` 保活心跳。
+        - 断线重连优先读取 `Last-Event-ID` 请求头，其次读取 `?after_seq=`；传 `?mode=live` 或 `?after_seq=latest` 仅订阅实时流。
+      parameters:
+        - $ref: "#/components/parameters/SessionID"
+        - name: Last-Event-ID
+          in: header
+          required: false
+          description: 断线重连游标（优先级高于 after_seq）
+          schema:
+            type: string
+        - name: after_seq
+          in: query
+          required: false
+          description: 回放起点序号或 `latest`
+          schema:
+            type: string
+        - name: mode
+          in: query
+          required: false
+          description: 设为 `live` 时跳过历史回放，仅订阅实时事件
+          schema:
+            type: string
+            enum: [live]
+      responses:
+        "200":
+          description: SSE 事件流（每条 `data:` 为 `SessionEvent` JSON）
+          content:
+            text/event-stream:
+              schema:
+                $ref: "#/components/schemas/SessionEvent"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/sessions/{id}/history:
+    get:
+      tags: [Sessions]
+      operationId: getSessionHistory
+      summary: 获取主聊天视图初始化快照
+      parameters:
+        - $ref: "#/components/parameters/SessionID"
+      responses:
+        "200":
+          description: 会话历史快照
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionHistoryResult"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/sessions/{id}/notes:
+    get:
+      tags: [Sessions]
+      operationId: getSessionNotes
+      summary: 获取员工当前工作笔记
+      parameters:
+        - $ref: "#/components/parameters/SessionID"
+      responses:
+        "200":
+          description: 工作笔记与版本号
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [notes, notes_version]
+                properties:
+                  notes:
+                    type: string
+                  notes_version:
+                    type: integer
+                    format: int64
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/sessions/{id}/stream:
+    get:
+      tags: [Sessions]
+      operationId: getSessionStream
+      summary: 按需展开查看完整消息流（含模型思考、工具调用明细与后台任务）
+      parameters:
+        - $ref: "#/components/parameters/SessionID"
+        - name: before_seq
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+        - name: run_id
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+      responses:
+        "200":
+          description: 展开消息流
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionStreamResult"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/sessions/{id}/export:
+    get:
+      tags: [Sessions]
+      operationId: exportSession
+      summary: 导出会话聊天记录（Markdown 下载或 JSON）
+      parameters:
+        - $ref: "#/components/parameters/SessionID"
+        - name: format
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [json, markdown]
+      responses:
+        "200":
+          description: Markdown 文件或 JSON 导出结果
+          content:
+            text/markdown:
+              schema:
+                type: string
+            application/json:
+              schema:
+                type: object
+                required: [filename, markdown]
+                properties:
+                  filename:
+                    type: string
+                  markdown:
+                    type: string
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/sessions/{id}/turns:
+    post:
+      tags: [Sessions]
+      operationId: submitTurn
+      summary: 投递用户消息至员工收件箱并唤醒 Loop
+      parameters:
+        - $ref: "#/components/parameters/SessionID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TurnSubmitRequest"
+      responses:
+        "200":
+          description: 入队回执
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TurnSubmitResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/sessions/{id}/turns/cancel:
+    post:
+      tags: [Sessions]
+      operationId: cancelTurn
+      summary: 取消当前运行步（跨 Pod 生效）
+      parameters:
+        - $ref: "#/components/parameters/SessionID"
+      responses:
+        "200":
+          description: 取消结果
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CancelledResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/sessions/{id}/queue/{inboxID}:
+    patch:
+      tags: [Sessions]
+      operationId: updateQueuedMessage
+      summary: 修改未认领的排队消息文本
+      parameters:
+        - $ref: "#/components/parameters/SessionID"
+        - name: inboxID
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [prompt]
+              properties:
+                prompt:
+                  type: string
+      responses:
+        "200":
+          description: 修改结果
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [updated]
+                properties:
+                  updated:
+                    type: boolean
+        default:
+          $ref: "#/components/responses/Error"
+    delete:
+      tags: [Sessions]
+      operationId: removeQueuedMessage
+      summary: 取消尚未认领的排队消息或未来提醒
+      parameters:
+        - $ref: "#/components/parameters/SessionID"
+        - name: inboxID
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 移除结果
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [removed]
+                properties:
+                  removed:
+                    type: boolean
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/sessions/{id}/queue:
+    delete:
+      tags: [Sessions]
+      operationId: clearSessionQueue
+      summary: 清空待消费的用户排队消息
+      parameters:
+        - $ref: "#/components/parameters/SessionID"
+      responses:
+        "200":
+          description: 已清空的收件箱条目 ID 列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [removed_ids]
+                properties:
+                  removed_ids:
+                    type: array
+                    items:
+                      type: string
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/sessions/{id}/tasks:
+    get:
+      tags: [Sessions]
+      operationId: listSessionTasks
+      summary: 查询会话最近 50 条后台任务
+      parameters:
+        - $ref: "#/components/parameters/SessionID"
+      responses:
+        "200":
+          description: 后台任务列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [tasks]
+                properties:
+                  tasks:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/BackgroundTaskView"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/sessions/{id}/tasks/{handle}/cancel:
+    post:
+      tags: [Sessions]
+      operationId: cancelSessionTask
+      summary: 取消指定后台任务
+      parameters:
+        - $ref: "#/components/parameters/SessionID"
+        - name: handle
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 取消结果与最新任务状态
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [cancelled, task]
+                properties:
+                  cancelled:
+                    type: boolean
+                  task:
+                    $ref: "#/components/schemas/BackgroundTaskView"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/actions/{actionID}/approve:
+    post:
+      tags: [Sessions]
+      operationId: approveAction
+      summary: 审批 `approval` 类型待办动作
+      parameters:
+        - $ref: "#/components/parameters/ActionID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ApprovalRespondRequest"
+      responses:
+        "200":
+          description: 审批结果
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ActionRespondResult"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/actions/{actionID}/answer:
+    post:
+      tags: [Sessions]
+      operationId: answerQuestionAction
+      summary: 回答 `question` 类型结构化提问待办
+      parameters:
+        - $ref: "#/components/parameters/ActionID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/QuestionRespondRequest"
+      responses:
+        "200":
+          description: 回答结果
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ActionRespondResult"
+        default:
+          $ref: "#/components/responses/Error"
+
+  # ---------------------------------------------------------------------------
+  # 3.3 Bots, schedules, deliverables, authorizations, grants, sharing & market
+  # ---------------------------------------------------------------------------
+  /api/v1/bots/templates:
+    get:
+      tags: [Bots]
+      operationId: listBotTemplates
+      summary: 获取内置员工模板列表
+      responses:
+        "200":
+          description: 内置员工模板列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [templates]
+                properties:
+                  templates:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/BotTemplate"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/bots/import-spec:
+    post:
+      tags: [Bots]
+      operationId: importBotSpec
+      summary: 从规格 JSON 导入创建员工
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [raw_json]
+              properties:
+                raw_json:
+                  type: string
+                runner_id:
+                  type: string
+                include_chats:
+                  type: boolean
+      responses:
+        "200":
+          description: 导入创建的员工
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Bot"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/bots:
+    get:
+      tags: [Bots]
+      operationId: listBots
+      summary: 列出当前用户员工花名册
+      parameters:
+        - name: auto_bootstrap
+          in: query
+          required: false
+          schema:
+            type: boolean
+      responses:
+        "200":
+          description: 员工列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [bots]
+                properties:
+                  bots:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Bot"
+        default:
+          $ref: "#/components/responses/Error"
+    post:
+      tags: [Bots]
+      operationId: createBot
+      summary: 创建员工并自动初始化 1:1 常驻会话
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateBotInput"
+      responses:
+        "200":
+          description: 已创建的员工
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Bot"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/bots/{botID}:
+    patch:
+      tags: [Bots]
+      operationId: updateBot
+      summary: 更新员工配置
+      parameters:
+        - $ref: "#/components/parameters/BotID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateBotInput"
+      responses:
+        "200":
+          description: 更新后的员工
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Bot"
+        default:
+          $ref: "#/components/responses/Error"
+    delete:
+      tags: [Bots]
+      operationId: deleteBot
+      summary: 删除员工并级联清理常驻会话
+      parameters:
+        - $ref: "#/components/parameters/BotID"
+        - name: force
+          in: query
+          required: false
+          schema:
+            type: boolean
+      responses:
+        "200":
+          description: 删除结果
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [deleted, session_id]
+                properties:
+                  deleted:
+                    type: boolean
+                  session_id:
+                    type: string
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/bots/{botID}/onboarding:
+    post:
+      tags: [Bots]
+      operationId: startBotOnboarding
+      summary: 触发员工入职引导
+      parameters:
+        - $ref: "#/components/parameters/BotID"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                skill:
+                  type: string
+      responses:
+        "200":
+          description: 入职引导启动结果
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [started, turn_id, bot]
+                properties:
+                  started:
+                    type: boolean
+                  turn_id:
+                    type: string
+                  bot:
+                    $ref: "#/components/schemas/Bot"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/bots/{botID}/chats:
+    get:
+      tags: [Bots]
+      operationId: listBotChats
+      summary: 列出员工可导出对话消息摘要
+      parameters:
+        - $ref: "#/components/parameters/BotID"
+      responses:
+        "200":
+          description: 可导出对话会话列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sessions]
+                properties:
+                  sessions:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/BotSharedChatSession"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/bots/{botID}/spec:
+    get:
+      tags: [Bots]
+      operationId: exportBotSpec
+      summary: 导出员工规格定义
+      parameters:
+        - $ref: "#/components/parameters/BotID"
+        - name: include_memories
+          in: query
+          required: false
+          schema:
+            type: boolean
+        - name: include_chats
+          in: query
+          required: false
+          schema:
+            type: boolean
+        - name: message_ids
+          in: query
+          required: false
+          description: 逗号分隔的消息 ID 列表
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 员工规格包与原始 JSON
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [spec, raw_json]
+                properties:
+                  spec:
+                    $ref: "#/components/schemas/BotSpecPackage"
+                  raw_json:
+                    type: string
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/bots/{botID}/authorizations:
+    get:
+      tags: [Bots]
+      operationId: listBotAuthorizations
+      summary: 查询员工入职免审授权及可授权范围
+      parameters:
+        - $ref: "#/components/parameters/BotID"
+      responses:
+        "200":
+          description: 已授权限与可授权范围清单
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [authorizations, available_scopes]
+                properties:
+                  authorizations:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/BotAuthorizationItem"
+                  available_scopes:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/AvailableAuthorizationScope"
+        default:
+          $ref: "#/components/responses/Error"
+    put:
+      tags: [Bots]
+      operationId: saveBotAuthorizations
+      summary: 保存员工入职免审授权（全量替换）
+      parameters:
+        - $ref: "#/components/parameters/BotID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [authorizations]
+              properties:
+                authorizations:
+                  type: array
+                  items:
+                    $ref: "#/components/schemas/BotAuthorizationItem"
+      responses:
+        "200":
+          description: 保存后的授权列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [authorizations]
+                properties:
+                  authorizations:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/BotAuthorizationItem"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/bots/{botID}/grants:
+    get:
+      tags: [Bots]
+      operationId: listBotGrants
+      summary: 查询员工可使用的连接器授权
+      parameters:
+        - $ref: "#/components/parameters/BotID"
+      responses:
+        "200":
+          description: 员工连接器授权列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [grants]
+                properties:
+                  grants:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/BotGrantView"
+        default:
+          $ref: "#/components/responses/Error"
+    put:
+      tags: [Bots]
+      operationId: saveBotGrants
+      summary: 保存员工连接器授权
+      parameters:
+        - $ref: "#/components/parameters/BotID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SaveBotGrantInput"
+      responses:
+        "200":
+          description: 保存成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OkResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/bots/{botID}/usage:
+    get:
+      tags: [Bots]
+      operationId: getBotUsage
+      summary: 查询员工 Token 用量与预算
+      parameters:
+        - $ref: "#/components/parameters/BotID"
+      responses:
+        "200":
+          description: 员工用量与预算汇总
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BotUsageSummary"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/bots/{botID}/usage/limit:
+    put:
+      tags: [Bots]
+      operationId: setBotUsageLimit
+      summary: 设置员工日 Token 预算上限
+      parameters:
+        - $ref: "#/components/parameters/BotID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [daily_token_limit]
+              properties:
+                daily_token_limit:
+                  type: integer
+                  format: int64
+                  minimum: 0
+      responses:
+        "200":
+          description: 更新后的员工用量与预算汇总
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BotUsageSummary"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/bots/{botID}/schedules:
+    get:
+      tags: [Bots]
+      operationId: listBotSchedules
+      summary: 查询员工例行任务与未来提醒
+      parameters:
+        - $ref: "#/components/parameters/BotID"
+      responses:
+        "200":
+          description: 例行任务与未来提醒列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [schedules, reminders]
+                properties:
+                  schedules:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Schedule"
+                  reminders:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ReminderView"
+        default:
+          $ref: "#/components/responses/Error"
+    put:
+      tags: [Bots]
+      operationId: saveBotSchedule
+      summary: 创建或更新员工例行任务
+      parameters:
+        - $ref: "#/components/parameters/BotID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SaveScheduleInput"
+      responses:
+        "200":
+          description: 保存后的例行任务
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Schedule"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/bots/{botID}/schedules/{scheduleID}:
+    delete:
+      tags: [Bots]
+      operationId: deleteBotSchedule
+      summary: 删除员工例行任务
+      parameters:
+        - $ref: "#/components/parameters/BotID"
+        - name: scheduleID
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 删除成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeletedResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/bots/{botID}/schedules/{scheduleID}/run:
+    post:
+      tags: [Bots]
+      operationId: runBotScheduleNow
+      summary: 立即触发执行一次例行任务
+      parameters:
+        - $ref: "#/components/parameters/BotID"
+        - name: scheduleID
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 立即触发入队回执
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [turn_id, queued, message_id, session_id]
+                properties:
+                  turn_id:
+                    type: string
+                  queued:
+                    type: boolean
+                  message_id:
+                    type: string
+                  session_id:
+                    type: string
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/bots/{botID}/deliverables:
+    get:
+      tags: [Bots]
+      operationId: listBotDeliverables
+      summary: 列出员工交付物
+      parameters:
+        - $ref: "#/components/parameters/BotID"
+      responses:
+        "200":
+          description: 交付物列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [deliverables]
+                properties:
+                  deliverables:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Deliverable"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/deliverables/{id}/content:
+    get:
+      tags: [Bots]
+      operationId: getDeliverableContent
+      summary: 预览或下载交付物内容（支持 `?format=json` 或二进制流）
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: format
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [json]
+        - name: download
+          in: query
+          required: false
+          schema:
+            type: boolean
+      responses:
+        "200":
+          description: 交付物原始内容或 JSON 包装
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeliverableContentJSON"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/deliverables/{id}:
+    delete:
+      tags: [Bots]
+      operationId: deleteDeliverable
+      summary: 删除交付物
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: bot_id
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 删除成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeletedResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/bots/{botID}/export-draft:
+    post:
+      tags: [Bots]
+      operationId: createBotExportDraft
+      summary: 创建员工导出/分享草稿
+      parameters:
+        - $ref: "#/components/parameters/BotID"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                memories:
+                  type: array
+                  items:
+                    type: string
+                skills:
+                  type: array
+                  items:
+                    type: string
+                getting_started:
+                  type: string
+      responses:
+        "200":
+          description: 导出草稿
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ExportDraft"
+        default:
+          $ref: "#/components/responses/Error"
+    get:
+      tags: [Bots]
+      operationId: getBotExportDraft
+      summary: 查询员工导出草稿
+      parameters:
+        - $ref: "#/components/parameters/BotID"
+        - name: draft_id
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 导出草稿
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ExportDraft"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/bots/{botID}/share:
+    get:
+      tags: [Bots]
+      operationId: getBotShare
+      summary: 查询员工当前分享状态
+      parameters:
+        - $ref: "#/components/parameters/BotID"
+      responses:
+        "200":
+          description: 分享状态
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BotShareStatus"
+        default:
+          $ref: "#/components/responses/Error"
+    post:
+      tags: [Bots]
+      operationId: publishBotShare
+      summary: 发布员工分享链接/卡片
+      parameters:
+        - $ref: "#/components/parameters/BotID"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                draft_id:
+                  type: string
+                include_chats:
+                  type: boolean
+                message_ids:
+                  type: array
+                  items:
+                    type: string
+      responses:
+        "200":
+          description: 发布后的分享信息与规格包
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BotSharePublishResponse"
+        default:
+          $ref: "#/components/responses/Error"
+    delete:
+      tags: [Bots]
+      operationId: revokeBotShare
+      summary: 撤销员工分享
+      parameters:
+        - $ref: "#/components/parameters/BotID"
+      responses:
+        "200":
+          description: 撤销结果
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [revoked]
+                properties:
+                  revoked:
+                    type: boolean
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/shares/{token}:
+    get:
+      tags: [Bots]
+      operationId: previewBotShare
+      summary: 预览员工分享内容
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 分享预览内容
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BotSharePreviewResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/shares/{token}/import:
+    post:
+      tags: [Bots]
+      operationId: importBotShare
+      summary: 从分享码导入创建员工
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                runner_id:
+                  type: string
+                include_chats:
+                  type: boolean
+      responses:
+        "200":
+          description: 导入创建的员工
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Bot"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/market/templates:
+    get:
+      tags: [Bots]
+      operationId: listMarketTemplates
+      summary: 列出集市员工模板
+      responses:
+        "200":
+          description: 集市模板列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [templates]
+                properties:
+                  templates:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/MarketTemplate"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/market/templates/{id}/import:
+    post:
+      tags: [Bots]
+      operationId: importMarketTemplate
+      summary: 从集市模板导入创建员工
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                runner_id:
+                  type: string
+      responses:
+        "200":
+          description: 导入创建的员工
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Bot"
+        default:
+          $ref: "#/components/responses/Error"
+
+  # ---------------------------------------------------------------------------
+  # 3.4 Memory governance (bot + team)
+  # ---------------------------------------------------------------------------
+  /api/v1/bots/{botID}/memories:
+    get:
+      tags: [Memory]
+      operationId: listBotMemories
+      summary: 列出员工个人记忆（支持包含已归档冷记忆）
+      parameters:
+        - $ref: "#/components/parameters/BotID"
+        - name: tier
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [all, hot, cold]
+        - name: include_archived
+          in: query
+          required: false
+          schema:
+            type: boolean
+      responses:
+        "200":
+          description: 员工记忆列表与配额
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScopedMemoryListResponse"
+        default:
+          $ref: "#/components/responses/Error"
+    post:
+      tags: [Memory]
+      operationId: createBotMemory
+      summary: 新增员工个人记忆
+      parameters:
+        - $ref: "#/components/parameters/BotID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MemoryContentRequest"
+      responses:
+        "201":
+          description: 创建后的记忆条目
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SaveMemoryResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/bots/{botID}/memories/journal:
+    get:
+      tags: [Memory]
+      operationId: listBotMemoryJournal
+      summary: 查询员工记忆变更日志
+      parameters:
+        - $ref: "#/components/parameters/BotID"
+      responses:
+        "200":
+          description: 记忆变更日志列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [journal]
+                properties:
+                  journal:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/MemoryJournal"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/bots/{botID}/memories/tidy:
+    post:
+      tags: [Memory]
+      operationId: tidyBotMemories
+      summary: 手动触发员工记忆整理
+      parameters:
+        - $ref: "#/components/parameters/BotID"
+      responses:
+        "200":
+          description: 整理应用的变更条数
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [applied]
+                properties:
+                  applied:
+                    type: integer
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/bots/{botID}/memories/{memoryID}:
+    patch:
+      tags: [Memory]
+      operationId: replaceBotMemory
+      summary: 改写员工单条个人记忆
+      parameters:
+        - $ref: "#/components/parameters/BotID"
+        - name: memoryID
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MemoryContentRequest"
+      responses:
+        "200":
+          description: 改写后的记忆条目
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReplaceMemoryResponse"
+        default:
+          $ref: "#/components/responses/Error"
+    delete:
+      tags: [Memory]
+      operationId: deleteBotMemory
+      summary: 删除员工单条个人记忆
+      parameters:
+        - $ref: "#/components/parameters/BotID"
+        - name: memoryID
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 删除成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatusOkResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/team-memories:
+    get:
+      tags: [Memory]
+      operationId: listTeamMemories
+      summary: 列出团队共享记忆
+      parameters:
+        - name: tier
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [all, hot, cold]
+        - name: include_archived
+          in: query
+          required: false
+          schema:
+            type: boolean
+      responses:
+        "200":
+          description: 团队记忆列表与配额
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScopedMemoryListResponse"
+        default:
+          $ref: "#/components/responses/Error"
+    post:
+      tags: [Memory]
+      operationId: createTeamMemory
+      summary: 新增团队共享记忆
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MemoryContentRequest"
+      responses:
+        "201":
+          description: 创建后的团队记忆条目
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SaveMemoryResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/team-memories/journal:
+    get:
+      tags: [Memory]
+      operationId: listTeamMemoryJournal
+      summary: 查询团队共享记忆变更日志
+      responses:
+        "200":
+          description: 团队记忆变更日志列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [journal]
+                properties:
+                  journal:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/MemoryJournal"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/team-memories/{memoryID}:
+    patch:
+      tags: [Memory]
+      operationId: replaceTeamMemory
+      summary: 改写单条团队共享记忆
+      parameters:
+        - name: memoryID
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MemoryContentRequest"
+      responses:
+        "200":
+          description: 改写后的团队记忆条目
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReplaceMemoryResponse"
+        default:
+          $ref: "#/components/responses/Error"
+    delete:
+      tags: [Memory]
+      operationId: deleteTeamMemory
+      summary: 删除单条团队共享记忆
+      parameters:
+        - name: memoryID
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 删除成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatusOkResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/memory-journal/{id}/undo:
+    post:
+      tags: [Memory]
+      operationId: undoMemoryJournal
+      summary: 撤销单条记忆变更日志记录
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 撤销结果与新增的 undo 日志记录
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, undo_entry]
+                properties:
+                  status:
+                    type: string
+                    const: ok
+                  undo_entry:
+                    $ref: "#/components/schemas/MemoryJournal"
+        default:
+          $ref: "#/components/responses/Error"
+
+  # ---------------------------------------------------------------------------
+  # 3.5 Cloud machine, sandboxes, runners, workspaces, takeover & devices
+  # ---------------------------------------------------------------------------
+  /api/v1/machine:
+    get:
+      tags: [Infrastructure]
+      operationId: getMachineStatus
+      summary: 查询云端办公电脑状态
+      responses:
+        "200":
+          description: 云端办公电脑与本机 Runner 状态
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MachineStatusResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/machine/wake:
+    post:
+      tags: [Infrastructure]
+      operationId: wakeMachine
+      summary: 唤醒云端办公电脑
+      responses:
+        "200":
+          description: 唤醒后的沙箱实例状态
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SandboxInstance"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/sandboxes:
+    get:
+      tags: [Infrastructure]
+      operationId: listSandboxes
+      summary: 列出当前用户的沙箱实例
+      responses:
+        "200":
+          description: 沙箱实例列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sandboxes]
+                properties:
+                  sandboxes:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/SandboxInstance"
+        default:
+          $ref: "#/components/responses/Error"
+    post:
+      tags: [Infrastructure]
+      operationId: provisionSandbox
+      summary: 申请分配云端沙箱实例
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProvisionSandboxRequest"
+      responses:
+        "200":
+          description: 新分配或复用的沙箱实例
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SandboxInstance"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/sandboxes/{sandboxID}:
+    delete:
+      tags: [Infrastructure]
+      operationId: releaseSandbox
+      summary: 释放沙箱实例
+      parameters:
+        - name: sandboxID
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 释放成功
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [released]
+                properties:
+                  released:
+                    type: boolean
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/runners:
+    get:
+      tags: [Infrastructure]
+      operationId: listRunners
+      summary: 列出当前用户可见的在线 Runner
+      responses:
+        "200":
+          description: 在线 Runner 列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [runners]
+                properties:
+                  runners:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/RunnerSummary"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/workspaces/files:
+    get:
+      tags: [Infrastructure]
+      operationId: listWorkspaceFiles
+      summary: 获取指定 Runner 的工作区文件树快照
+      parameters:
+        - name: runner_id
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: max_files
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
+      responses:
+        "200":
+          description: 工作区快照
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkspaceSnapshotResult"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/workspaces/file:
+    get:
+      tags: [Infrastructure]
+      operationId: readWorkspaceFile
+      summary: 读取指定 Runner 工作区内的文件内容
+      parameters:
+        - name: runner_id
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: path
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 文件内容
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [path, content]
+                properties:
+                  path:
+                    type: string
+                  content:
+                    type: string
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/bots/{botID}/upload:
+    post:
+      tags: [Infrastructure]
+      operationId: uploadBotWorkspaceFilePost
+      summary: 上传文件至员工工作区（支持 raw、multipart 或 JSON base64，≤10MB）
+      parameters:
+        - $ref: "#/components/parameters/BotID"
+        - name: name
+          in: query
+          required: false
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UploadFileBase64Request"
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file:
+                  type: string
+                  format: binary
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "200":
+          description: 上传成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UploadFileResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/bots/{botID}/takeover:
+    get:
+      tags: [Infrastructure]
+      operationId: getTakeoverStatus
+      summary: 查询远程桌面接管租约状态
+      parameters:
+        - $ref: "#/components/parameters/BotID"
+      responses:
+        "200":
+          description: 接管租约状态
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TakeoverLeaseView"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/bots/{botID}/takeover/acquire:
+    post:
+      tags: [Infrastructure]
+      operationId: acquireTakeover
+      summary: 获取远程桌面接管租约
+      parameters:
+        - $ref: "#/components/parameters/BotID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [conn_id]
+              properties:
+                conn_id:
+                  type: string
+                target_url:
+                  type: string
+      responses:
+        "200":
+          description: 已获取的接管租约
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TakeoverLeaseView"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/bots/{botID}/takeover/touch:
+    post:
+      tags: [Infrastructure]
+      operationId: touchTakeover
+      summary: 续期远程桌面接管租约
+      parameters:
+        - $ref: "#/components/parameters/BotID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [conn_id]
+              properties:
+                conn_id:
+                  type: string
+      responses:
+        "200":
+          description: 续期结果
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, lease_until_ms]
+                properties:
+                  ok:
+                    type: boolean
+                  lease_until_ms:
+                    type: integer
+                    format: int64
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/bots/{botID}/takeover/release:
+    post:
+      tags: [Infrastructure]
+      operationId: releaseTakeover
+      summary: 交还远程桌面控制权并完成 `takeover` 待办
+      parameters:
+        - $ref: "#/components/parameters/BotID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [conn_id]
+              properties:
+                conn_id:
+                  type: string
+                note:
+                  type: string
+      responses:
+        "200":
+          description: 交还结果
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [released, resolved_action_ids]
+                properties:
+                  released:
+                    type: boolean
+                  resolved_action_ids:
+                    type: array
+                    items:
+                      type: string
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/devices:
+    get:
+      tags: [Infrastructure]
+      operationId: listDevices
+      summary: 列出用户名下的桌面端 `desktop_local` 设备及授权档位
+      responses:
+        "200":
+          description: 设备列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [devices]
+                properties:
+                  devices:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/DeviceView"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/devices/{runnerID}/grant:
+    put:
+      tags: [Infrastructure]
+      operationId: setDeviceGrant
+      summary: 修改本机设备 4 档授权档位或显示名
+      parameters:
+        - $ref: "#/components/parameters/RunnerID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [grant]
+              properties:
+                grant:
+                  $ref: "#/components/schemas/DeviceGrant"
+                name:
+                  type: string
+      responses:
+        "200":
+          description: 更新后的设备视图
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [device]
+                properties:
+                  device:
+                    $ref: "#/components/schemas/DeviceView"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/devices/{runnerID}:
+    delete:
+      tags: [Infrastructure]
+      operationId: deleteDevice
+      summary: 解绑离线旧设备记录
+      parameters:
+        - $ref: "#/components/parameters/RunnerID"
+      responses:
+        "200":
+          description: 删除结果
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeletedResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/devices/{runnerID}/rules:
+    delete:
+      tags: [Infrastructure]
+      operationId: deleteDeviceRule
+      summary: 删除设备级单条“始终允许”放行规则
+      parameters:
+        - $ref: "#/components/parameters/RunnerID"
+        - name: rule
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 剩余规则列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [runner_id, allow_rules]
+                properties:
+                  runner_id:
+                    type: string
+                  allow_rules:
+                    type: array
+                    items:
+                      type: string
+        default:
+          $ref: "#/components/responses/Error"
+
+  # ---------------------------------------------------------------------------
+  # 3.6 Ecosystem connections, apps catalog, skills, Feishu, Cursor/Grok & VCoder/Coder
+  # ---------------------------------------------------------------------------
+  /api/v1/ecosystem/connections:
+    get:
+      tags: [Ecosystem]
+      operationId: listEcosystemConnections
+      summary: 列出已配置的生态连接器
+      responses:
+        "200":
+          description: 连接器列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [connections]
+                properties:
+                  connections:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/AppConnection"
+        default:
+          $ref: "#/components/responses/Error"
+    put:
+      tags: [Ecosystem]
+      operationId: saveEcosystemConnection
+      summary: 创建或更新生态连接器
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SaveConnectionInput"
+      responses:
+        "200":
+          description: 保存后的连接器
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppConnection"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/ecosystem/connections/{id}/test:
+    post:
+      tags: [Ecosystem]
+      operationId: testEcosystemConnectionByID
+      summary: 测试已保存连接器的连通性
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SaveConnectionInput"
+      responses:
+        "200":
+          description: 探测结果
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProbeResult"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/ecosystem/connections/test:
+    post:
+      tags: [Ecosystem]
+      operationId: testEcosystemConnectionDraft
+      summary: 测试未保存连接器参数的连通性
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SaveConnectionInput"
+      responses:
+        "200":
+          description: 探测结果
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProbeResult"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/ecosystem/connections/{id}:
+    delete:
+      tags: [Ecosystem]
+      operationId: deleteEcosystemConnection
+      summary: 删除生态连接器
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 删除成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeletedResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/ecosystem/connections/{id}/tools:
+    get:
+      tags: [Ecosystem]
+      operationId: listEcosystemConnectionTools
+      summary: 列出连接器暴露的工具清单
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: refresh
+          in: query
+          required: false
+          schema:
+            type: boolean
+      responses:
+        "200":
+          description: 远程 MCP 工具列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [tools]
+                properties:
+                  tools:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/RemoteMcpTool"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/apps/catalog:
+    get:
+      tags: [Ecosystem]
+      operationId: listAppsCatalog
+      summary: 列出应用市场目录
+      responses:
+        "200":
+          description: 应用目录列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [apps]
+                properties:
+                  apps:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/CatalogApp"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/apps/catalog/{appID}/connect:
+    post:
+      tags: [Ecosystem]
+      operationId: connectCatalogApp
+      summary: 连接应用目录中的指定应用
+      parameters:
+        - name: appID
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                token:
+                  type: string
+                endpoint_url:
+                  type: string
+                bot_id:
+                  type: string
+      responses:
+        "200":
+          description: 创建或更新的连接器
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppConnection"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/apps/oauth/start:
+    post:
+      tags: [Ecosystem]
+      operationId: startAppOAuth
+      summary: 发起应用 OAuth 授权流程
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [slug]
+              properties:
+                slug:
+                  type: string
+                client_id:
+                  type: string
+                client_secret:
+                  type: string
+                redirect_uri:
+                  type: string
+                return_origin:
+                  type: string
+      responses:
+        "200":
+          description: OAuth 授权地址
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [authorize_url]
+                properties:
+                  authorize_url:
+                    type: string
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/apps/device/start:
+    post:
+      tags: [Ecosystem]
+      operationId: startAppDeviceFlow
+      summary: 发起应用 Device Code 授权流程
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                client_id:
+                  type: string
+      responses:
+        "200":
+          description: Device Flow 状态
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeviceFlowStatus"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/apps/device/{flowID}:
+    get:
+      tags: [Ecosystem]
+      operationId: getAppDeviceFlowStatus
+      summary: 轮询应用 Device Code 授权状态
+      parameters:
+        - name: flowID
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Device Flow 当前状态
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeviceFlowStatus"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/apps/device/{flowID}/cancel:
+    post:
+      tags: [Ecosystem]
+      operationId: cancelAppDeviceFlow
+      summary: 取消应用 Device Code 授权流程
+      parameters:
+        - name: flowID
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 取消成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CancelledResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/skills:
+    get:
+      tags: [Ecosystem]
+      operationId: listSkills
+      summary: 列出技能清单
+      parameters:
+        - name: bot_id
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: include_body
+          in: query
+          required: false
+          schema:
+            type: boolean
+      responses:
+        "200":
+          description: 技能列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [skills]
+                properties:
+                  skills:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Skill"
+        default:
+          $ref: "#/components/responses/Error"
+    put:
+      tags: [Ecosystem]
+      operationId: saveSkill
+      summary: 创建或更新技能
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SaveSkillInput"
+      responses:
+        "200":
+          description: 保存后的技能
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Skill"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/skills/by-name/{name}:
+    get:
+      tags: [Ecosystem]
+      operationId: getSkillByName
+      summary: 按名称获取技能详情
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 技能详情
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Skill"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/skills/{id}:
+    get:
+      tags: [Ecosystem]
+      operationId: getSkill
+      summary: 按 ID 获取技能详情
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 技能详情
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Skill"
+        default:
+          $ref: "#/components/responses/Error"
+    delete:
+      tags: [Ecosystem]
+      operationId: deleteSkill
+      summary: 删除技能
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 删除成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeletedResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/skills/{id}/undo:
+    post:
+      tags: [Ecosystem]
+      operationId: undoSkill
+      summary: 回滚技能至上一版本
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                expect_sha256:
+                  type: string
+      responses:
+        "200":
+          description: 回滚后的技能
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Skill"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/channels/feishu:
+    get:
+      tags: [Ecosystem]
+      operationId: getFeishuChannelStatus
+      summary: 查询飞书渠道绑定与在线状态
+      responses:
+        "200":
+          description: 飞书渠道配置与状态
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FeishuConfig"
+        default:
+          $ref: "#/components/responses/Error"
+    put:
+      tags: [Ecosystem]
+      operationId: configureFeishuChannel
+      summary: 配置飞书渠道凭据
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SaveFeishuConfigInput"
+      responses:
+        "200":
+          description: 保存后的飞书配置
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FeishuConfig"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/channels/feishu/bind-code:
+    post:
+      tags: [Ecosystem]
+      operationId: generateFeishuBindCode
+      summary: 生成飞书账号绑定码
+      responses:
+        "200":
+          description: 绑定码与指引
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code, instruction]
+                properties:
+                  code:
+                    type: string
+                  instruction:
+                    type: string
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/channels/feishu/away:
+    put:
+      tags: [Ecosystem]
+      operationId: setFeishuAwayMode
+      summary: 设置飞书离开/自动推送开关
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [away]
+              properties:
+                away:
+                  type: boolean
+      responses:
+        "200":
+          description: 更新后的飞书配置
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FeishuConfig"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/channels/feishu/push-policy:
+    put:
+      tags: [Ecosystem]
+      operationId: setFeishuPushPolicy
+      summary: 设置飞书延迟推送策略
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                push_enabled:
+                  type: boolean
+                push_delay_sec:
+                  type: integer
+      responses:
+        "200":
+          description: 更新后的飞书配置
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FeishuConfig"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/channels/feishu/scan:
+    post:
+      tags: [Ecosystem]
+      operationId: startFeishuScan
+      summary: 发起飞书扫码快速注册流程
+      responses:
+        "200":
+          description: 扫码流程状态
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FeishuQRScanStatus"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/channels/feishu/scan/{flowID}:
+    get:
+      tags: [Ecosystem]
+      operationId: getFeishuScanStatus
+      summary: 查询飞书扫码注册进度
+      parameters:
+        - name: flowID
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 扫码进度状态
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FeishuQRScanStatus"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/integrations/cursor:
+    get:
+      tags: [Ecosystem]
+      operationId: getCursorIntegrationStatus
+      summary: 查询 Cursor 集成状态
+      responses:
+        "200":
+          description: Cursor 登录状态
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CursorStatus"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/integrations/cursor/signin:
+    post:
+      tags: [Ecosystem]
+      operationId: signInCursorIntegration
+      summary: 登录 Cursor 集成
+      responses:
+        "200":
+          description: 登录地址
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [url]
+                properties:
+                  url:
+                    type: string
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/integrations/cursor/signout:
+    post:
+      tags: [Ecosystem]
+      operationId: signOutCursorIntegration
+      summary: 退出 Cursor 集成
+      responses:
+        "200":
+          description: 退出结果
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [signed_out]
+                properties:
+                  signed_out:
+                    type: boolean
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/imports/grok/preview:
+    post:
+      tags: [Ecosystem]
+      operationId: previewGrokImport
+      summary: 预览 Grok 导出包内容
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [link]
+              properties:
+                link:
+                  type: string
+      responses:
+        "200":
+          description: 预览结果或需登录 Cursor 提示
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GrokPreviewResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/imports/grok/import:
+    post:
+      tags: [Ecosystem]
+      operationId: executeGrokImport
+      summary: 执行 Grok 导出包导入
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [link]
+              properties:
+                link:
+                  type: string
+                runner_id:
+                  type: string
+      responses:
+        "200":
+          description: 导入创建的员工
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Bot"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/coder/workspaces:
+    get:
+      tags: [Ecosystem]
+      operationId: listCoderWorkspaces
+      summary: 列出 Coder 开发工作区
+      parameters:
+        - name: bot_id
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Coder 工作区列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [workspaces, vcoder_cloud_ready]
+                properties:
+                  workspaces:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/CoderWorkspaceSummary"
+                  vcoder_cloud_ready:
+                    type: boolean
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/coder/workspaces/{id}/wake:
+    post:
+      tags: [Ecosystem]
+      operationId: wakeCoderWorkspace
+      summary: 唤醒 Coder 开发工作区
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                bot_id:
+                  type: string
+                workspace_owner:
+                  type: string
+      responses:
+        "200":
+          description: 唤醒后的工作区状态
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WakeWorkspaceResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/vcoder/tasks:
+    get:
+      tags: [Ecosystem]
+      operationId: listVCoderTasks
+      summary: 列出 VCoder 派单任务
+      responses:
+        "200":
+          description: VCoder 任务列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [tasks, vcoder_cloud_ready]
+                properties:
+                  tasks:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/CloudTask"
+                  vcoder_cloud_ready:
+                    type: boolean
+        default:
+          $ref: "#/components/responses/Error"
+    post:
+      tags: [Ecosystem]
+      operationId: dispatchVCoderTask
+      summary: 派发新的 VCoder 研发任务
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DispatchVCoderTaskRequest"
+      responses:
+        "200":
+          description: 已派发的任务详情
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VCoderTaskDetail"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/vcoder/tasks/{id}:
+    get:
+      tags: [Ecosystem]
+      operationId: getVCoderTask
+      summary: 查询单个 VCoder 任务详情
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 任务详情与待审批门禁
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VCoderTaskDetail"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/vcoder/tasks/{id}/steer:
+    post:
+      tags: [Ecosystem]
+      operationId: steerVCoderTask
+      summary: 向运行中的 VCoder 任务追加引导指令（透传 vcoder-cloud）
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [prompt]
+              properties:
+                prompt:
+                  type: string
+                priority:
+                  type: string
+      responses:
+        "200":
+          description: vcoder-cloud 透传响应
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JSONObject"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/vcoder/tasks/{id}/approve:
+    post:
+      tags: [Ecosystem]
+      operationId: approveVCoderTask
+      summary: 审批 VCoder 任务等待中的操作（透传 vcoder-cloud）
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/JSONObject"
+      responses:
+        "200":
+          description: vcoder-cloud 透传响应
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JSONObject"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/vcoder/tasks/{id}/cancel:
+    post:
+      tags: [Ecosystem]
+      operationId: cancelVCoderTask
+      summary: 取消 VCoder 任务（透传 vcoder-cloud）
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: vcoder-cloud 透传响应
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JSONObject"
+        default:
+          $ref: "#/components/responses/Error"
+
+  # ---------------------------------------------------------------------------
+  # 3.7 Platform Admin (/api/v1/admin/*)
+  # ---------------------------------------------------------------------------
+  /api/v1/admin/overview:
+    get:
+      tags: [Admin]
+      operationId: getAdminOverview
+      summary: 获取平台管理概览
+      responses:
+        "200":
+          description: 平台管理概览
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminOverviewResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/admin/hub:
+    get:
+      tags: [Admin]
+      operationId: getAdminHubStatus
+      summary: 获取 Hub 目录同步状态
+      responses:
+        "200":
+          description: Hub 同步状态
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HubSyncStatus"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/admin/hub/sync:
+    post:
+      tags: [Admin]
+      operationId: syncAdminHub
+      summary: 触发 Hub 目录同步
+      responses:
+        "200":
+          description: 同步后的 Hub 状态
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HubSyncStatus"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/admin/users:
+    post:
+      tags: [Admin]
+      operationId: createAdminUser
+      summary: 创建本地用户账号
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminCreateUserRequest"
+      responses:
+        "201":
+          description: 已创建的本地账号
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LocalAccount"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/admin/users/{userID}:
+    patch:
+      tags: [Admin]
+      operationId: updateAdminUser
+      summary: 更新用户账号属性（禁用/启用/角色/重置密码等）
+      parameters:
+        - name: userID
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                org_id:
+                  type: string
+                disabled:
+                  type: boolean
+                is_admin:
+                  type: boolean
+                password:
+                  type: string
+      responses:
+        "200":
+          description: 更新成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OkResponse"
+        default:
+          $ref: "#/components/responses/Error"
+    delete:
+      tags: [Admin]
+      operationId: deleteAdminUser
+      summary: 删除本地用户账号
+      parameters:
+        - name: userID
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 删除成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeletedResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/admin/users/{userID}/revoke-sessions:
+    post:
+      tags: [Admin]
+      operationId: revokeAdminUserSessions
+      summary: 强制吊销指定用户全部会话
+      parameters:
+        - name: userID
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 吊销结果
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RevokeSessionsResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/admin/machines/{id}/control:
+    post:
+      tags: [Admin]
+      operationId: controlAdminMachine
+      summary: 管理操作指定云电脑（启动或停止）
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action]
+              properties:
+                org_id:
+                  type: string
+                user_id:
+                  type: string
+                action:
+                  type: string
+                  enum: [start, stop]
+      responses:
+        "200":
+          description: 启动返回沙箱实例，停止返回停止状态
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/SandboxInstance"
+                  - type: object
+                    required: [machine_id, status]
+                    properties:
+                      machine_id:
+                        type: string
+                      status:
+                        type: string
+                        const: stopped
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/admin/skills:
+    get:
+      tags: [Admin]
+      operationId: listAdminSkills
+      summary: 列出平台全局技能
+      responses:
+        "200":
+          description: 平台技能列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [skills]
+                properties:
+                  skills:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Skill"
+        default:
+          $ref: "#/components/responses/Error"
+    put:
+      tags: [Admin]
+      operationId: saveAdminSkill
+      summary: 创建或更新平台全局技能
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SaveSkillInput"
+      responses:
+        "200":
+          description: 保存后的技能
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Skill"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/admin/skills/{id}/toggle:
+    post:
+      tags: [Admin]
+      operationId: toggleAdminSkill
+      summary: 启用或停用平台全局技能
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ToggleEnabledRequest"
+      responses:
+        "200":
+          description: 更新后的技能
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Skill"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/admin/skills/{id}:
+    delete:
+      tags: [Admin]
+      operationId: deleteAdminSkill
+      summary: 删除平台全局技能
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 删除成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeletedResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/admin/mcp-catalog:
+    get:
+      tags: [Admin]
+      operationId: listAdminMCPCatalog
+      summary: 列出平台 MCP 应用目录
+      responses:
+        "200":
+          description: 平台应用目录列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [apps]
+                properties:
+                  apps:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/CatalogApp"
+        default:
+          $ref: "#/components/responses/Error"
+    put:
+      tags: [Admin]
+      operationId: saveAdminMCPCatalogItem
+      summary: 创建或更新平台 MCP 应用目录项
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SaveCatalogAppInput"
+      responses:
+        "200":
+          description: 保存后的应用目录项
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CatalogApp"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/admin/mcp-catalog/{id}/toggle:
+    post:
+      tags: [Admin]
+      operationId: toggleAdminMCPCatalogItem
+      summary: 启用或停用平台 MCP 应用目录项
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ToggleEnabledRequest"
+      responses:
+        "200":
+          description: 更新后的应用目录项
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CatalogApp"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/admin/mcp-catalog/{id}:
+    delete:
+      tags: [Admin]
+      operationId: deleteAdminMCPCatalogItem
+      summary: 删除平台 MCP 应用目录项
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 删除成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeletedResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/admin/market:
+    get:
+      tags: [Admin]
+      operationId: listAdminMarketTemplates
+      summary: 列出平台集市模板
+      responses:
+        "200":
+          description: 集市模板列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [templates]
+                properties:
+                  templates:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/MarketTemplate"
+        default:
+          $ref: "#/components/responses/Error"
+    put:
+      tags: [Admin]
+      operationId: saveAdminMarketTemplate
+      summary: 创建或更新平台集市模板
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminSaveMarketTemplateRequest"
+      responses:
+        "200":
+          description: 保存后的集市模板
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MarketTemplate"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/admin/market/{id}/toggle:
+    post:
+      tags: [Admin]
+      operationId: toggleAdminMarketTemplate
+      summary: 启用或停用平台集市模板
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ToggleEnabledRequest"
+      responses:
+        "200":
+          description: 更新后的集市模板
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MarketTemplate"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/admin/market/import-batch:
+    post:
+      tags: [Admin]
+      operationId: importAdminMarketBatch
+      summary: 批量导入平台集市模板
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminImportMarketBatchRequest"
+      responses:
+        "200":
+          description: 批量导入结果
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminImportMarketBatchResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/admin/market/{id}:
+    delete:
+      tags: [Admin]
+      operationId: deleteAdminMarketTemplate
+      summary: 删除平台集市模板
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 删除成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeletedResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+# -----------------------------------------------------------------------------
+# Components
+# -----------------------------------------------------------------------------
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  parameters:
+    SessionID:
+      name: id
+      in: path
+      required: true
+      description: 常驻会话 ID
+      schema:
+        type: string
+    BotID:
+      name: botID
+      in: path
+      required: true
+      description: 员工 ID
+      schema:
+        type: string
+    ActionID:
+      name: actionID
+      in: path
+      required: true
+      description: 待办动作 ID
+      schema:
+        type: string
+    RunnerID:
+      name: runnerID
+      in: path
+      required: true
+      description: Runner / 设备 ID
+      schema:
+        type: string
+
+  responses:
+    Error:
+      description: 统一错误响应体（4xx / 5xx）
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorBody"
+
+  schemas:
+    JSONObject:
+      type: object
+      additionalProperties: true
+
+    OkResponse:
+      type: object
+      required: [ok]
+      properties:
+        ok:
+          type: boolean
+
+    StatusOkResponse:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          const: ok
+
+    DeletedResponse:
+      type: object
+      required: [deleted]
+      properties:
+        deleted:
+          type: boolean
+
+    CancelledResponse:
+      type: object
+      required: [cancelled]
+      properties:
+        cancelled:
+          type: boolean
+
+    ToggleEnabledRequest:
+      type: object
+      properties:
+        enabled:
+          type: boolean
+
+    ErrorBody:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          enum:
+            - invalid_argument
+            - unauthorized
+            - forbidden
+            - not_found
+            - conflict
+            - quota_exceeded
+            - internal_error
+        message:
+          type: string
+        request_id:
+          type: string
+
+    # --- Auth & User ---
+    AuthConfigResponse:
+      type: object
+      required:
+        - sso_enabled
+        - local_login_enabled
+        - refresh_enabled
+        - default_local_org
+        - enterprise_org_id
+        - single_org_mode
+        - provider_name
+        - auth_required
+        - sandbox_pool_ready
+      properties:
+        sso_enabled:
+          type: boolean
+        local_login_enabled:
+          type: boolean
+        refresh_enabled:
+          type: boolean
+        default_local_org:
+          type: string
+        enterprise_org_id:
+          type: string
+        single_org_mode:
+          type: boolean
+        provider_name:
+          type: string
+        auth_required:
+          type: boolean
+        sandbox_pool_ready:
+          type: boolean
+
+    LocalLoginRequest:
+      type: object
+      required: [username, password]
+      properties:
+        org_id:
+          type: string
+        username:
+          type: string
+        password:
+          type: string
+
+    LocalLoginResponse:
+      type: object
+      required: [token, refresh_token, expires_at, org_id, user_id, username, is_admin]
+      properties:
+        token:
+          type: string
+        refresh_token:
+          type: string
+        expires_at:
+          type: integer
+          format: int64
+        org_id:
+          type: string
+        user_id:
+          type: string
+        username:
+          type: string
+        is_admin:
+          type: boolean
+
+    AuthRefreshRequest:
+      type: object
+      required: [refresh_token]
+      properties:
+        refresh_token:
+          type: string
+
+    AuthRefreshResponse:
+      type: object
+      required: [token, refresh_token, expires_at, org_id, user_id, is_admin]
+      properties:
+        token:
+          type: string
+        refresh_token:
+          type: string
+        expires_at:
+          type: integer
+          format: int64
+        org_id:
+          type: string
+        user_id:
+          type: string
+        is_admin:
+          type: boolean
+
+    RevokeSessionsResponse:
+      type: object
+      required: [ok, revoked_sessions]
+      properties:
+        ok:
+          type: boolean
+        revoked_sessions:
+          type: integer
+          format: int64
+
+    Principal:
+      type: object
+      required: [org_id, user_id]
+      properties:
+        org_id:
+          type: string
+        user_id:
+          type: string
+        email:
+          type: string
+        name:
+          type: string
+        dept:
+          type: string
+        sid:
+          type: string
+        runner_id:
+          type: string
+        exp:
+          type: integer
+          format: int64
+
+    TokenExchangeResponse:
+      type: object
+      required: [token, principal]
+      properties:
+        token:
+          type: string
+        refresh_token:
+          type: string
+        expires_at:
+          type: integer
+          format: int64
+        principal:
+          $ref: "#/components/schemas/Principal"
+
+    AuthMeResponse:
+      type: object
+      required:
+        - org_id
+        - user_id
+        - email
+        - name
+        - is_admin
+        - has_local_password
+        - auth_enabled
+        - sandbox_pool_ready
+      properties:
+        org_id:
+          type: string
+        user_id:
+          type: string
+        email:
+          type: string
+        name:
+          type: string
+        is_admin:
+          type: boolean
+        has_local_password:
+          type: boolean
+        auth_enabled:
+          type: boolean
+        sandbox_pool_ready:
+          type: boolean
+        department:
+          type: string
+        auth_source:
+          type: string
+
+    UserFact:
+      type: object
+      required: [key, value, updated_at_ms]
+      properties:
+        key:
+          type: string
+        value:
+          type: string
+        updated_at_ms:
+          type: integer
+          format: int64
+
+    UserLLMView:
+      type: object
+      required:
+        - context_window
+        - org_id
+        - user_id
+        - provider_kind
+        - base_url
+        - has_api_key
+        - default_model
+        - enabled
+        - updated_at_ms
+        - llm_ready
+      properties:
+        context_window:
+          type: integer
+        org_id:
+          type: string
+        user_id:
+          type: string
+        provider_kind:
+          type: string
+          enum: [anthropic, openai]
+        base_url:
+          type: string
+        has_api_key:
+          type: boolean
+        key_mask:
+          type: string
+        default_model:
+          type: string
+        enabled:
+          type: boolean
+        updated_at_ms:
+          type: integer
+          format: int64
+        llm_ready:
+          type: boolean
+
+    SaveUserLLMInput:
+      type: object
+      required: [provider_kind]
+      properties:
+        context_window:
+          type: integer
+          minimum: 0
+        provider_kind:
+          type: string
+          enum: [anthropic, openai]
+        base_url:
+          type: string
+        api_key:
+          type: string
+        default_model:
+          type: string
+        enabled:
+          type: boolean
+
+    CatalogModel:
+      type: object
+      required: [id, name, tier, context_window, max_output_tokens]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        tier:
+          type: string
+        context_window:
+          type: integer
+        max_output_tokens:
+          type: integer
+
+    ModelCatalogResult:
+      type: object
+      required: [default_model, models]
+      properties:
+        default_model:
+          type: string
+        models:
+          type: array
+          items:
+            $ref: "#/components/schemas/CatalogModel"
+
+    UsageRow:
+      type: object
+      required: [key, name, input, cache_read, output, total, calls]
+      properties:
+        key:
+          type: string
+        name:
+          type: string
+        deleted:
+          type: boolean
+        input:
+          type: integer
+          format: int64
+        cache_read:
+          type: integer
+          format: int64
+        output:
+          type: integer
+          format: int64
+        total:
+          type: integer
+          format: int64
+        calls:
+          type: integer
+          format: int64
+
+    UsageCell:
+      type: object
+      required: [purpose, bucket, bot_id, model, input, cache_read, output, total, calls]
+      properties:
+        purpose:
+          type: string
+        bucket:
+          type: string
+        bot_id:
+          type: string
+        model:
+          type: string
+        input:
+          type: integer
+          format: int64
+        cache_read:
+          type: integer
+          format: int64
+        output:
+          type: integer
+          format: int64
+        total:
+          type: integer
+          format: int64
+        calls:
+          type: integer
+          format: int64
+
+    UserUsageReport:
+      type: object
+      required: [range, tz_offset_minutes, by_hour, since_ms, totals, by_time, by_model, by_purpose, by_bot, cells]
+      properties:
+        range:
+          type: string
+        tz_offset_minutes:
+          type: integer
+        by_hour:
+          type: boolean
+        since_ms:
+          type: integer
+          format: int64
+        until_ms:
+          type: integer
+          format: int64
+        totals:
+          $ref: "#/components/schemas/UsageRow"
+        by_time:
+          type: array
+          items:
+            $ref: "#/components/schemas/UsageRow"
+        by_model:
+          type: array
+          items:
+            $ref: "#/components/schemas/UsageRow"
+        by_purpose:
+          type: array
+          items:
+            $ref: "#/components/schemas/UsageRow"
+        by_bot:
+          type: array
+          items:
+            $ref: "#/components/schemas/UsageRow"
+        cells:
+          type: array
+          items:
+            $ref: "#/components/schemas/UsageCell"
+
+    # --- Sessions & Events ---
+    SessionTurnStatus:
+      type: string
+      enum: [idle, running, awaiting_action]
+
+    ActivityPhase:
+      type: string
+      enum: [working, waiting_approval, waiting_question, waiting_takeover, idle]
+
+    SessionView:
+      type: object
+      required:
+        - session_id
+        - bot_id
+        - runner_id
+        - turn_status
+        - notes_version
+        - created_at_ms
+        - updated_at_ms
+      properties:
+        session_id:
+          type: string
+        bot_id:
+          type: string
+        runner_id:
+          type: string
+        turn_status:
+          $ref: "#/components/schemas/SessionTurnStatus"
+        active_turn_id:
+          type: string
+        notes_version:
+          type: integer
+          format: int64
+        created_at_ms:
+          type: integer
+          format: int64
+        updated_at_ms:
+          type: integer
+          format: int64
+
+    AttachmentView:
+      type: object
+      required: [kind, name]
+      properties:
+        kind:
+          type: string
+          enum: [file, deliverable, link]
+        name:
+          type: string
+        path:
+          type: string
+        deliverable_id:
+          type: string
+        url:
+          type: string
+        mime_type:
+          type: string
+        size_bytes:
+          type: integer
+          format: int64
+
+    ChatMessageView:
+      type: object
+      required: [id, session_id, direction, peer, text, created_at_ms]
+      properties:
+        id:
+          type: string
+        session_id:
+          type: string
+        direction:
+          type: string
+          enum: [in, out]
+        peer:
+          type: string
+        peer_name:
+          type: string
+        text:
+          type: string
+        attachments:
+          type: array
+          items:
+            $ref: "#/components/schemas/AttachmentView"
+        created_at_ms:
+          type: integer
+          format: int64
+
+    QuestionOptionSpec:
+      type: object
+      required: [label]
+      properties:
+        label:
+          type: string
+        value:
+          type: string
+        description:
+          type: string
+        recommended:
+          type: boolean
+
+    QuestionSpec:
+      type: object
+      required: [id, question]
+      properties:
+        id:
+          type: string
+        question:
+          type: string
+        input_type:
+          type: string
+          enum: [single_select, multi_select, text, date, datetime]
+        options:
+          type: array
+          items:
+            $ref: "#/components/schemas/QuestionOptionSpec"
+        placeholder:
+          type: string
+        required:
+          type: boolean
+
+    ActionPreview:
+      type: object
+      properties:
+        kind:
+          type: string
+          enum:
+            - mcp_call
+            - app_connect
+            - app_grant
+            - feishu_connect
+            - feishu_pair
+            - schedule_create
+            - schedule_update
+            - schedule_delete
+            - skill_save
+            - skill_delete
+            - web_search
+            - device_call
+            - questions
+            - takeover
+        server_name:
+          type: string
+        tool_name:
+          type: string
+        description:
+          type: string
+        app_id:
+          type: string
+        slug:
+          type: string
+        title:
+          type: string
+        auth_type:
+          type: string
+        endpoint_url:
+          type: string
+        token_hint:
+          type: string
+        needs_user_client:
+          type: boolean
+        bot_id:
+          type: string
+        code:
+          type: string
+        instruction:
+          type: string
+        expires_in_min:
+          type: integer
+        device_runner_id:
+          type: string
+        can_remember:
+          type: boolean
+        device_revision:
+          type: string
+        device_name:
+          type: string
+        questions:
+          type: array
+          items:
+            $ref: "#/components/schemas/QuestionSpec"
+        target_url:
+          type: string
+
+    PendingActionView:
+      type: object
+      required: [action_id, kind, session_id, tool_call_id, tool_name, created_at_ms]
+      properties:
+        action_id:
+          type: string
+        kind:
+          type: string
+          enum: [approval, question, takeover]
+        session_id:
+          type: string
+        turn_id:
+          type: string
+        tool_call_id:
+          type: string
+        tool_name:
+          type: string
+        arguments:
+          $ref: "#/components/schemas/JSONObject"
+        reason:
+          type: string
+        tainted:
+          type: boolean
+        preview:
+          $ref: "#/components/schemas/ActionPreview"
+        created_at_ms:
+          type: integer
+          format: int64
+
+    PendingActionItem:
+      allOf:
+        - $ref: "#/components/schemas/PendingActionView"
+        - type: object
+          required: [bot_id, bot_name]
+          properties:
+            bot_id:
+              type: string
+            bot_name:
+              type: string
+            bot_avatar:
+              type: string
+
+    ActionRespondResult:
+      type: object
+      required: [ok, action_id, status]
+      properties:
+        ok:
+          type: boolean
+        action_id:
+          type: string
+        status:
+          type: string
+          enum: [approved, denied, answered]
+
+    QueuedInboxView:
+      type: object
+      required: [inbox_id, prompt, created_at_ms]
+      properties:
+        inbox_id:
+          type: string
+        prompt:
+          type: string
+        created_at_ms:
+          type: integer
+          format: int64
+
+    ReminderView:
+      type: object
+      required: [inbox_id, note, deliver_at_ms, created_at_ms]
+      properties:
+        inbox_id:
+          type: string
+        note:
+          type: string
+        deliver_at_ms:
+          type: integer
+          format: int64
+        promise_to:
+          type: string
+        created_at_ms:
+          type: integer
+          format: int64
+
+    BackgroundTaskView:
+      type: object
+      required: [handle, session_id, kind, title, status, started_at_ms]
+      properties:
+        cancel_requested:
+          type: boolean
+        handle:
+          type: string
+        session_id:
+          type: string
+        kind:
+          type: string
+          enum: [runner_tool, vcoder]
+        title:
+          type: string
+        remote_id:
+          type: string
+        status:
+          type: string
+          enum: [running, done, failed, unknown, cancelled]
+        result:
+          type: string
+        started_at_ms:
+          type: integer
+          format: int64
+        ended_at_ms:
+          type: integer
+          format: int64
+
+    InflightActivity:
+      type: object
+      required: [turn_id, phase]
+      properties:
+        turn_id:
+          type: string
+        step:
+          type: string
+        phase:
+          $ref: "#/components/schemas/ActivityPhase"
+
+    StreamingMessage:
+      type: object
+      required: [message_id, text]
+      properties:
+        message_id:
+          type: string
+        text:
+          type: string
+
+    Inflight:
+      type: object
+      required: [turn_id]
+      properties:
+        turn_id:
+          type: string
+        activity:
+          $ref: "#/components/schemas/InflightActivity"
+        streaming_message:
+          $ref: "#/components/schemas/StreamingMessage"
+
+    SessionHistoryResult:
+      type: object
+      required:
+        - session
+        - messages
+        - last_seq
+        - pending_actions
+        - queue
+        - reminders
+        - notes
+        - notes_version
+        - tasks
+      properties:
+        session:
+          $ref: "#/components/schemas/SessionView"
+        messages:
+          type: array
+          items:
+            $ref: "#/components/schemas/ChatMessageView"
+        last_seq:
+          type: integer
+          format: int64
+        pending_actions:
+          type: array
+          items:
+            $ref: "#/components/schemas/PendingActionView"
+        queue:
+          type: array
+          items:
+            $ref: "#/components/schemas/QueuedInboxView"
+        reminders:
+          type: array
+          items:
+            $ref: "#/components/schemas/ReminderView"
+        notes:
+          type: string
+        notes_version:
+          type: integer
+          format: int64
+        tasks:
+          type: array
+          items:
+            $ref: "#/components/schemas/BackgroundTaskView"
+        inflight:
+          $ref: "#/components/schemas/Inflight"
+
+    ContentBlockView:
+      type: object
+      required: [type]
+      properties:
+        type:
+          type: string
+          enum: [text, tool_use, tool_result]
+        text:
+          type: string
+        tool_call_id:
+          type: string
+        tool_name:
+          type: string
+        input: {}
+        content:
+          type: string
+        is_error:
+          type: boolean
+
+    StreamEntryView:
+      type: object
+      required: [seq, role, kind, blocks, created_at_ms]
+      properties:
+        seq:
+          type: integer
+          format: int64
+        turn_id:
+          type: string
+        role:
+          type: string
+          enum: [user, assistant, system]
+        kind:
+          type: string
+          enum: [inbox, assistant, tool_result, system]
+        blocks:
+          type: array
+          items:
+            $ref: "#/components/schemas/ContentBlockView"
+        thinking:
+          type: string
+        created_at_ms:
+          type: integer
+          format: int64
+
+    SessionStreamResult:
+      type: object
+      required: [entries, tasks, window_start_seq]
+      properties:
+        entries:
+          type: array
+          items:
+            $ref: "#/components/schemas/StreamEntryView"
+        tasks:
+          type: array
+          items:
+            $ref: "#/components/schemas/BackgroundTaskView"
+        window_start_seq:
+          type: integer
+          format: int64
+
+    SessionEventKind:
+      type: string
+      enum:
+        - message_delta
+        - message
+        - activity
+        - turn_started
+        - turn_completed
+        - turn_cancelled
+        - turn_failed
+        - approval_requested
+        - approval_resolved
+        - question_requested
+        - question_answered
+        - takeover_requested
+        - takeover_resolved
+        - desktop_taken
+        - desktop_released
+        - inbox_updated
+        - messages_cancelled
+        - reminder_set
+        - notes_updated
+        - task_started
+        - task_finished
+        - deliverable_added
+        - machine_woken
+        - memory_changed
+        - thinking_delta
+        - thought
+        - tool_started
+        - tool_stream
+        - tool_finished
+        - model_retry
+
+    SessionEvent:
+      type: object
+      required: [session_id, seq, timestamp_ms, kind]
+      properties:
+        session_id:
+          type: string
+        turn_id:
+          type: string
+        seq:
+          type: integer
+          format: int64
+        timestamp_ms:
+          type: integer
+          format: int64
+        kind:
+          $ref: "#/components/schemas/SessionEventKind"
+        payload:
+          $ref: "#/components/schemas/JSONObject"
+
+    TurnSubmitRequest:
+      type: object
+      required: [prompt]
+      properties:
+        prompt:
+          type: string
+        attachments:
+          type: array
+          items:
+            $ref: "#/components/schemas/AttachmentView"
+        client_message_id:
+          type: string
+
+    TurnSubmitResponse:
+      type: object
+      required: [inbox_id, message_id, queued]
+      properties:
+        inbox_id:
+          type: string
+        message_id:
+          type: string
+        queued:
+          type: boolean
+
+    ApprovalRespondRequest:
+      type: object
+      required: [decision]
+      properties:
+        decision:
+          type: string
+          enum: [allow_once, allow_with_patch, allow_always, deny]
+        modified_arguments:
+          $ref: "#/components/schemas/JSONObject"
+        feedback:
+          type: string
+        remember_scope:
+          type: string
+          enum: [bot_authorization, device_rule]
+
+    QuestionRespondRequest:
+      type: object
+      required: [answers]
+      properties:
+        answers:
+          type: object
+          additionalProperties:
+            type: string
+        feedback:
+          type: string
+
+    # --- Bots, Schedules, Deliverables, Authorizations, Sharing, Market ---
+    Bot:
+      type: object
+      required:
+        - bot_id
+        - org_id
+        - user_id
+        - session_id
+        - name
+        - avatar
+        - role
+        - instructions
+        - runner_id
+        - tools_allowlist
+        - require_rules
+        - allow_rules
+        - is_primary
+        - last_finished_seq
+        - last_quiet_seq
+        - created_at_ms
+        - updated_at_ms
+      properties:
+        bot_id:
+          type: string
+        org_id:
+          type: string
+        user_id:
+          type: string
+        session_id:
+          type: string
+        name:
+          type: string
+        avatar:
+          type: string
+        role:
+          type: string
+        first_skill:
+          type: string
+        instructions:
+          type: string
+        runner_id:
+          type: string
+        tools_allowlist:
+          type: array
+          items:
+            type: string
+        require_rules:
+          type: array
+          items:
+            type: string
+        allow_rules:
+          type: array
+          items:
+            type: string
+        is_primary:
+          type: boolean
+        last_finished_seq:
+          type: integer
+          format: int64
+        last_quiet_seq:
+          type: integer
+          format: int64
+        created_at_ms:
+          type: integer
+          format: int64
+        updated_at_ms:
+          type: integer
+          format: int64
+        turn_status:
+          $ref: "#/components/schemas/SessionTurnStatus"
+        active_turn_id:
+          type: string
+        preview:
+          type: string
+        has_pending:
+          type: boolean
+        has_unread:
+          type: boolean
+
+    CreateBotInput:
+      type: object
+      properties:
+        template_id:
+          type: string
+        name:
+          type: string
+        avatar:
+          type: string
+        role:
+          type: string
+        first_skill:
+          type: string
+        instructions:
+          type: string
+        runner_id:
+          type: string
+        tools_allowlist:
+          type: array
+          items:
+            type: string
+        require_rules:
+          type: array
+          items:
+            type: string
+        allow_rules:
+          type: array
+          items:
+            type: string
+        is_primary:
+          type: boolean
+
+    UpdateBotInput:
+      type: object
+      properties:
+        name:
+          type: string
+        avatar:
+          type: string
+        instructions:
+          type: string
+        runner_id:
+          type: string
+        tools_allowlist:
+          type: array
+          items:
+            type: string
+        require_rules:
+          type: array
+          items:
+            type: string
+        allow_rules:
+          type: array
+          items:
+            type: string
+        is_primary:
+          type: boolean
+
+    BotTemplate:
+      type: object
+      required:
+        - template_id
+        - name
+        - avatar
+        - role
+        - tagline
+        - instructions
+        - tools_allowlist
+        - require_rules
+        - allow_rules
+        - default_primary
+      properties:
+        template_id:
+          type: string
+        name:
+          type: string
+        avatar:
+          type: string
+        role:
+          type: string
+        tagline:
+          type: string
+        instructions:
+          type: string
+        tools_allowlist:
+          type: array
+          items:
+            type: string
+        require_rules:
+          type: array
+          items:
+            type: string
+        allow_rules:
+          type: array
+          items:
+            type: string
+        default_primary:
+          type: boolean
+        getting_started:
+          type: string
+        suggested_schedule:
+          type: string
+
+    BotAuthorizationItem:
+      type: object
+      required: [action_kind, scope]
+      properties:
+        action_kind:
+          type: string
+        scope:
+          type: string
+
+    AvailableAuthorizationScope:
+      type: object
+      required: [action_kind, scope, label]
+      properties:
+        action_kind:
+          type: string
+        scope:
+          type: string
+        label:
+          type: string
+
+    BotGrantView:
+      type: object
+      required: [connection, enabled]
+      properties:
+        connection:
+          $ref: "#/components/schemas/AppConnection"
+        enabled:
+          type: boolean
+        tool_perms:
+          type: object
+          additionalProperties:
+            type: string
+            enum: [allow, ask, deny]
+
+    SaveBotGrantInput:
+      type: object
+      required: [connection_id, enabled]
+      properties:
+        connection_id:
+          type: string
+        enabled:
+          type: boolean
+        tool_perms:
+          type: object
+          additionalProperties:
+            type: string
+            enum: [allow, ask, deny]
+
+    BotDailyUsage:
+      type: object
+      required: [day_key, input_tokens, output_tokens, total_tokens, turns_count]
+      properties:
+        day_key:
+          type: string
+        input_tokens:
+          type: integer
+          format: int64
+        output_tokens:
+          type: integer
+          format: int64
+        total_tokens:
+          type: integer
+          format: int64
+        turns_count:
+          type: integer
+          format: int64
+
+    BotUsageSummary:
+      type: object
+      required:
+        - bot_id
+        - day_key
+        - today_input_tokens
+        - today_output_tokens
+        - today_total_tokens
+        - today_turns
+        - total_tokens_7d
+        - daily_token_limit
+        - budget_exceeded
+        - recent_days
+      properties:
+        bot_id:
+          type: string
+        day_key:
+          type: string
+        today_input_tokens:
+          type: integer
+          format: int64
+        today_output_tokens:
+          type: integer
+          format: int64
+        today_total_tokens:
+          type: integer
+          format: int64
+        today_turns:
+          type: integer
+          format: int64
+        total_tokens_7d:
+          type: integer
+          format: int64
+        daily_token_limit:
+          type: integer
+          format: int64
+        budget_exceeded:
+          type: boolean
+        recent_days:
+          type: array
+          items:
+            $ref: "#/components/schemas/BotDailyUsage"
+
+    Schedule:
+      type: object
+      required: [schedule_id, bot_id, org_id, user_id, name, prompt, enabled, next_run_ms, last_run_ms, last_status, created_at_ms]
+      properties:
+        schedule_id:
+          type: string
+        bot_id:
+          type: string
+        org_id:
+          type: string
+        user_id:
+          type: string
+        name:
+          type: string
+        cron_expr:
+          type: string
+        interval_minutes:
+          type: integer
+        once_at_ms:
+          type: integer
+          format: int64
+        prompt:
+          type: string
+        enabled:
+          type: boolean
+        next_run_ms:
+          type: integer
+          format: int64
+        last_run_ms:
+          type: integer
+          format: int64
+        last_status:
+          type: string
+        created_at_ms:
+          type: integer
+          format: int64
+
+    SaveScheduleInput:
+      type: object
+      required: [prompt]
+      properties:
+        schedule_id:
+          type: string
+        name:
+          type: string
+        cron_expr:
+          type: string
+        interval_minutes:
+          type: integer
+        once_at_ms:
+          type: integer
+          format: int64
+        prompt:
+          type: string
+        enabled:
+          type: boolean
+
+    Deliverable:
+      type: object
+      required: [deliverable_id, bot_id, session_id, kind, name, target_ref, note, updated_at_ms]
+      properties:
+        deliverable_id:
+          type: string
+        bot_id:
+          type: string
+        session_id:
+          type: string
+        kind:
+          type: string
+          enum: [file, pr, link]
+        name:
+          type: string
+        target_ref:
+          type: string
+        note:
+          type: string
+        updated_at_ms:
+          type: integer
+          format: int64
+
+    DeliverableContentJSON:
+      type: object
+      required: [deliverable_id, name, content_type, size, inline_safe, content_base64]
+      properties:
+        deliverable_id:
+          type: string
+        name:
+          type: string
+        content_type:
+          type: string
+        size:
+          type: integer
+        inline_safe:
+          type: boolean
+        content_base64:
+          type: string
+        text:
+          type: string
+
+    BotSharedChatMsg:
+      type: object
+      required: [role, content]
+      properties:
+        id:
+          type: string
+        role:
+          type: string
+        content:
+          type: string
+
+    BotSharedChatSession:
+      type: object
+      required: [title, messages]
+      properties:
+        id:
+          type: string
+        title:
+          type: string
+        created_at_ms:
+          type: integer
+          format: int64
+        messages:
+          type: array
+          items:
+            $ref: "#/components/schemas/BotSharedChatMsg"
+
+    BotSpecSkill:
+      type: object
+      required: [name, description, body]
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+        body:
+          type: string
+
+    BotSpecRoutine:
+      type: object
+      required: [name, prompt]
+      properties:
+        name:
+          type: string
+        cron_expr:
+          type: string
+        interval_minutes:
+          type: integer
+        prompt:
+          type: string
+
+    BotSpecPackage:
+      type: object
+      required: [format, name, description, instructions, skills, routines, plugins, memories]
+      properties:
+        format:
+          type: string
+        name:
+          type: string
+        avatar:
+          type: string
+        role:
+          type: string
+        default_primary:
+          type: boolean
+        description:
+          type: string
+        instructions:
+          type: string
+        getting_started:
+          type: string
+        tools_allowlist:
+          type: array
+          items:
+            type: string
+        require_rules:
+          type: array
+          items:
+            type: string
+        allow_rules:
+          type: array
+          items:
+            type: string
+        skills:
+          type: array
+          items:
+            $ref: "#/components/schemas/BotSpecSkill"
+        routines:
+          type: array
+          items:
+            $ref: "#/components/schemas/BotSpecRoutine"
+        plugins:
+          type: array
+          items: {}
+        memories:
+          type: array
+          items:
+            type: string
+        vcoder_chats:
+          type: array
+          items:
+            $ref: "#/components/schemas/BotSharedChatSession"
+
+    ExportDraft:
+      type: object
+      required: [draft_id, bot_id, package, created_at_ms]
+      properties:
+        draft_id:
+          type: string
+        bot_id:
+          type: string
+        share_code:
+          type: string
+        package:
+          $ref: "#/components/schemas/BotSpecPackage"
+        created_at_ms:
+          type: integer
+          format: int64
+
+    BotShareStatus:
+      type: object
+      required: [code, published, chat_sessions, chat_messages]
+      properties:
+        code:
+          type: string
+        published:
+          type: boolean
+        chat_sessions:
+          type: integer
+        chat_messages:
+          type: integer
+
+    BotSharePublishResponse:
+      type: object
+      required: [code, published, package, chat_sessions, chat_messages]
+      properties:
+        code:
+          type: string
+        published:
+          type: boolean
+        package:
+          $ref: "#/components/schemas/BotSpecPackage"
+        chat_sessions:
+          type: integer
+        chat_messages:
+          type: integer
+
+    BotSharePreviewResponse:
+      type: object
+      required: [code, package, chat_sessions, chat_messages]
+      properties:
+        code:
+          type: string
+        package:
+          $ref: "#/components/schemas/BotSpecPackage"
+        chat_sessions:
+          type: integer
+        chat_messages:
+          type: integer
+
+    MarketTemplate:
+      type: object
+      required: [template_id, name, avatar, role, tagline, source, enabled, updated_at_ms, package]
+      properties:
+        template_id:
+          type: string
+        name:
+          type: string
+        avatar:
+          type: string
+        role:
+          type: string
+        tagline:
+          type: string
+        source:
+          type: string
+        enabled:
+          type: boolean
+        created_by:
+          type: string
+        updated_at_ms:
+          type: integer
+          format: int64
+        package:
+          $ref: "#/components/schemas/BotSpecPackage"
+
+    # --- Memory ---
+    MemoryContentRequest:
+      type: object
+      required: [content]
+      properties:
+        content:
+          type: string
+
+    BotMemory:
+      type: object
+      required: [memory_id, content, created_at_ms]
+      properties:
+        memory_id:
+          type: string
+        bot_id:
+          type: string
+        scope:
+          type: string
+          enum: [bot, group, team]
+        group_id:
+          type: string
+        content:
+          type: string
+        tier:
+          type: string
+          enum: [hot, cold]
+        actor:
+          type: string
+        created_at_ms:
+          type: integer
+          format: int64
+        updated_at_ms:
+          type: integer
+          format: int64
+
+    MemoryQuota:
+      type: object
+      required: [max_items, max_bytes]
+      properties:
+        max_items:
+          type: integer
+        max_bytes:
+          type: integer
+
+    MemoryJournal:
+      type: object
+      required: [journal_id, scope, memory_id, op, actor, undone, created_at_ms]
+      properties:
+        journal_id:
+          type: string
+        scope:
+          type: string
+          enum: [bot, group, team]
+        bot_id:
+          type: string
+        group_id:
+          type: string
+        memory_id:
+          type: string
+        op:
+          type: string
+          enum: [add, replace, remove, undo]
+        actor:
+          type: string
+        before:
+          $ref: "#/components/schemas/BotMemory"
+        after:
+          $ref: "#/components/schemas/BotMemory"
+        undone:
+          type: boolean
+        undone_of:
+          type: string
+        created_at_ms:
+          type: integer
+          format: int64
+
+    ScopedMemoryListResponse:
+      type: object
+      required: [items, memories, hidden, archived_count, quota]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/BotMemory"
+        memories:
+          type: array
+          items:
+            $ref: "#/components/schemas/BotMemory"
+        hidden:
+          type: integer
+        archived_count:
+          type: integer
+        quota:
+          $ref: "#/components/schemas/MemoryQuota"
+        cold:
+          type: array
+          items:
+            $ref: "#/components/schemas/BotMemory"
+        archived:
+          type: array
+          items:
+            $ref: "#/components/schemas/BotMemory"
+
+    SaveMemoryResponse:
+      type: object
+      required: [memory, memory_id, content, demoted, duplicate]
+      properties:
+        memory:
+          $ref: "#/components/schemas/BotMemory"
+        memory_id:
+          type: string
+        content:
+          type: string
+        demoted:
+          type: integer
+        duplicate:
+          type: boolean
+
+    ReplaceMemoryResponse:
+      type: object
+      required: [memory, demoted]
+      properties:
+        memory:
+          $ref: "#/components/schemas/BotMemory"
+        demoted:
+          type: integer
+
+    # --- Infrastructure ---
+    ProvisionSandboxRequest:
+      type: object
+      properties:
+        repo_url:
+          type: string
+        git_branch:
+          type: string
+        force_new:
+          type: boolean
+        persistent:
+          type: boolean
+
+    SandboxInstance:
+      type: object
+      required: [sandbox_id, org_id, owner_user_id, driver, status, persistent, workspace_dir, created_at_ms, last_active_ms, expires_at_ms]
+      properties:
+        sandbox_id:
+          type: string
+        org_id:
+          type: string
+        owner_user_id:
+          type: string
+        driver:
+          type: string
+        status:
+          type: string
+          enum: [provisioning, ready, stopped, terminated]
+        persistent:
+          type: boolean
+        repo_url:
+          type: string
+        git_branch:
+          type: string
+        workspace_dir:
+          type: string
+        created_at_ms:
+          type: integer
+          format: int64
+        last_active_ms:
+          type: integer
+          format: int64
+        expires_at_ms:
+          type: integer
+          format: int64
+
+    RunnerSummary:
+      type: object
+      required: [runner_id, mode, hostname, os, arch, workspace_root, capabilities, protocol_version, sandboxed, last_seen_ms]
+      properties:
+        runner_id:
+          type: string
+        mode:
+          type: string
+          enum: [desktop_local, cloud_vm]
+        hostname:
+          type: string
+        os:
+          type: string
+        arch:
+          type: string
+        workspace_root:
+          type: string
+        capabilities:
+          type: array
+          items:
+            type: string
+        protocol_version:
+          type: string
+        runner_version:
+          type: string
+        sandboxed:
+          type: boolean
+        last_seen_ms:
+          type: integer
+          format: int64
+
+    MachineStatusResponse:
+      type: object
+      required: [machine_id, pool_enabled, machine, local_runners]
+      properties:
+        machine_id:
+          type: string
+        pool_enabled:
+          type: boolean
+        machine:
+          oneOf:
+            - $ref: "#/components/schemas/SandboxInstance"
+            - type: "null"
+        local_runners:
+          type: array
+          items:
+            $ref: "#/components/schemas/RunnerSummary"
+
+    WorkspaceSnapshotResult:
+      type: object
+      required: [workspace_root, skills, top_files]
+      properties:
+        workspace_root:
+          type: string
+        vcoder_md:
+          type: string
+        git_branch:
+          type: string
+        git_status_short:
+          type: string
+        skills:
+          type: array
+          items:
+            type: object
+            required: [name, description, relative_path]
+            properties:
+              name:
+                type: string
+              description:
+                type: string
+              relative_path:
+                type: string
+        top_files:
+          type: array
+          items:
+            type: string
+
+    UploadFileBase64Request:
+      type: object
+      required: [file_name, content_base64]
+      properties:
+        file_name:
+          type: string
+        content_base64:
+          type: string
+
+    UploadFileResponse:
+      type: object
+      required: [path, size]
+      properties:
+        path:
+          type: string
+        size:
+          type: integer
+
+    TakeoverLeaseView:
+      type: object
+      required: [bot_id, conn_id, active, taken_at_ms, last_touch_ms, lease_until_ms]
+      properties:
+        bot_id:
+          type: string
+        conn_id:
+          type: string
+        target_url:
+          type: string
+        active:
+          type: boolean
+        taken_at_ms:
+          type: integer
+          format: int64
+        last_touch_ms:
+          type: integer
+          format: int64
+        lease_until_ms:
+          type: integer
+          format: int64
+
+    DeviceGrant:
+      type: string
+      enum: [never, ask, edit, all]
+
+    DeviceView:
+      type: object
+      required: [runner_id, name, hostname, os, arch, online, grant, allow_rules, last_seen_ms]
+      properties:
+        runner_id:
+          type: string
+        name:
+          type: string
+        hostname:
+          type: string
+        os:
+          type: string
+        arch:
+          type: string
+        online:
+          type: boolean
+        grant:
+          $ref: "#/components/schemas/DeviceGrant"
+        allow_rules:
+          type: array
+          items:
+            type: string
+        last_seen_ms:
+          type: integer
+          format: int64
+
+    # --- Ecosystem, Skills, Feishu, Cursor/Grok, VCoder/Coder ---
+    AppConnection:
+      type: object
+      required: [connection_id, org_id, user_id, name, slug, kind, endpoint_url, auth_header, auth_prefix, has_secret, status, created_at_ms, updated_at_ms]
+      properties:
+        connection_id:
+          type: string
+        org_id:
+          type: string
+        user_id:
+          type: string
+        name:
+          type: string
+        slug:
+          type: string
+        kind:
+          type: string
+          enum: [mcp_http, github, gitea, coder]
+        endpoint_url:
+          type: string
+        auth_header:
+          type: string
+        auth_prefix:
+          type: string
+        headers:
+          type: object
+          additionalProperties:
+            type: string
+        has_secret:
+          type: boolean
+        secret_mask:
+          type: string
+        status:
+          type: string
+        created_at_ms:
+          type: integer
+          format: int64
+        updated_at_ms:
+          type: integer
+          format: int64
+
+    SaveConnectionInput:
+      type: object
+      properties:
+        connection_id:
+          type: string
+        name:
+          type: string
+        slug:
+          type: string
+        kind:
+          type: string
+          enum: [mcp_http, github, gitea, coder]
+        endpoint_url:
+          type: string
+        auth_header:
+          type: string
+        auth_prefix:
+          type: string
+        secret:
+          type: string
+        headers:
+          type: object
+          additionalProperties:
+            type: string
+
+    ProbeResult:
+      type: object
+      required: [ok, tools, writes]
+      properties:
+        ok:
+          type: boolean
+        tools:
+          type: integer
+        writes:
+          type: integer
+        message:
+          type: string
+
+    RemoteMcpTool:
+      type: object
+      required: [name, exposed_name, description, read_only, effective_mode]
+      properties:
+        name:
+          type: string
+        exposed_name:
+          type: string
+        description:
+          type: string
+        inputSchema:
+          $ref: "#/components/schemas/JSONObject"
+        read_only:
+          type: boolean
+        effective_mode:
+          type: string
+
+    CatalogApp:
+      type: object
+      required: [app_id, slug, title, description, kind, auth_type, endpoint_url, token_header, token_prefix, token_hint, enabled, updated_at_ms]
+      properties:
+        app_id:
+          type: string
+        slug:
+          type: string
+        title:
+          type: string
+        icon:
+          type: string
+        description:
+          type: string
+        kind:
+          type: string
+          enum: [github, gitea, mcp_http]
+        auth_type:
+          type: string
+          enum: [token, oauth, none]
+        endpoint_url:
+          type: string
+        token_header:
+          type: string
+        token_prefix:
+          type: string
+        headers:
+          type: object
+          additionalProperties:
+            type: string
+        token_hint:
+          type: string
+        oauth_authorize_url:
+          type: string
+        oauth_token_url:
+          type: string
+        oauth_token_body:
+          type: string
+        oauth_scopes:
+          type: string
+        oauth_client_id:
+          type: string
+        has_client_secret:
+          type: boolean
+        needs_user_client:
+          type: boolean
+        supports_device_flow:
+          type: boolean
+        source:
+          type: string
+        enabled:
+          type: boolean
+        connection_count:
+          type: integer
+        updated_at_ms:
+          type: integer
+          format: int64
+        connected:
+          $ref: "#/components/schemas/AppConnection"
+
+    SaveCatalogAppInput:
+      type: object
+      required: [slug, title, kind, auth_type, endpoint_url]
+      properties:
+        app_id:
+          type: string
+        slug:
+          type: string
+        title:
+          type: string
+        icon:
+          type: string
+        description:
+          type: string
+        kind:
+          type: string
+          enum: [github, gitea, mcp_http]
+        auth_type:
+          type: string
+          enum: [token, oauth, none]
+        endpoint_url:
+          type: string
+        token_header:
+          type: string
+        token_prefix:
+          type: string
+        headers:
+          type: object
+          additionalProperties:
+            type: string
+        token_hint:
+          type: string
+        oauth_authorize_url:
+          type: string
+        oauth_token_url:
+          type: string
+        oauth_token_body:
+          type: string
+        oauth_scopes:
+          type: string
+        oauth_client_id:
+          type: string
+        oauth_client_secret:
+          type: string
+        enabled:
+          type: boolean
+
+    DeviceFlowStatus:
+      type: object
+      required: [state]
+      properties:
+        state:
+          type: string
+        app_slug:
+          type: string
+        user_code:
+          type: string
+        verification_uri:
+          type: string
+        expires_at_ms:
+          type: integer
+          format: int64
+        connection_id:
+          type: string
+        error:
+          type: string
+
+    Skill:
+      type: object
+      required: [skill_id, scope, org_id, user_id, name, description, sha256, can_undo, enabled, source, created_at_ms, updated_at_ms]
+      properties:
+        skill_id:
+          type: string
+        scope:
+          type: string
+          enum: [public, user]
+        org_id:
+          type: string
+        user_id:
+          type: string
+        name:
+          type: string
+        description:
+          type: string
+        body:
+          type: string
+        sha256:
+          type: string
+        can_undo:
+          type: boolean
+        enabled:
+          type: boolean
+        source:
+          type: string
+        used_by_bot:
+          type: boolean
+        used_by_count:
+          type: integer
+        created_at_ms:
+          type: integer
+          format: int64
+        updated_at_ms:
+          type: integer
+          format: int64
+
+    SaveSkillInput:
+      type: object
+      properties:
+        skill_id:
+          type: string
+        name:
+          type: string
+        description:
+          type: string
+        body:
+          type: string
+        text:
+          type: string
+        enabled:
+          type: boolean
+        source:
+          type: string
+
+    FeishuConfig:
+      type: object
+      required: [org_id, user_id, app_id, has_secret, api_base_url, away, push_enabled, push_delay_sec, updated_at_ms]
+      properties:
+        org_id:
+          type: string
+        user_id:
+          type: string
+        app_id:
+          type: string
+        has_secret:
+          type: boolean
+        secret_mask:
+          type: string
+        verification_token:
+          type: string
+        api_base_url:
+          type: string
+        bound_open_id:
+          type: string
+        away:
+          type: boolean
+        push_enabled:
+          type: boolean
+        push_delay_sec:
+          type: integer
+        updated_at_ms:
+          type: integer
+          format: int64
+
+    SaveFeishuConfigInput:
+      type: object
+      required: [app_id]
+      properties:
+        app_id:
+          type: string
+        app_secret:
+          type: string
+        verification_token:
+          type: string
+        api_base_url:
+          type: string
+
+    FeishuQRScanStatus:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+        qr_url:
+          type: string
+        expires_in:
+          type: integer
+        app_id:
+          type: string
+        bound_open_id:
+          type: string
+        error:
+          type: string
+
+    CursorStatus:
+      type: object
+      required: [signed_in, waiting]
+      properties:
+        signed_in:
+          type: boolean
+        waiting:
+          type: boolean
+        login_url:
+          type: string
+        error:
+          type: string
+
+    GrokCard:
+      type: object
+      required: [share_id, name, url]
+      properties:
+        share_id:
+          type: string
+        name:
+          type: string
+        creator:
+          type: string
+        description:
+          type: string
+        color:
+          type: string
+        url:
+          type: string
+        slug:
+          type: string
+
+    GrokExportPkg:
+      type: object
+      required: [format, name, description, instructions, skills, routines, plugins, memories]
+      properties:
+        format:
+          type: string
+        name:
+          type: string
+        description:
+          type: string
+        instructions:
+          type: string
+        getting_started:
+          type: string
+        skills:
+          type: array
+          items:
+            $ref: "#/components/schemas/BotSpecSkill"
+        routines:
+          type: array
+          items: {}
+        plugins:
+          type: array
+          items: {}
+        memories:
+          type: array
+          items:
+            type: string
+
+    GrokPreviewResponse:
+      type: object
+      required: [need_cursor_auth]
+      properties:
+        need_cursor_auth:
+          type: boolean
+        expired:
+          type: boolean
+        message:
+          type: string
+        card:
+          $ref: "#/components/schemas/GrokCard"
+        grok_package:
+          $ref: "#/components/schemas/GrokExportPkg"
+        package:
+          $ref: "#/components/schemas/BotSpecPackage"
+        raw_json:
+          type: string
+
+    CoderWorkspaceSummary:
+      type: object
+      required: [id, name, owner_name, status, runner_id, runner_online, coder_web_ide_url, vscode_remote_uri]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        owner_name:
+          type: string
+        template_name:
+          type: string
+        template_display_name:
+          type: string
+        status:
+          type: string
+        agent_status:
+          type: string
+        runner_id:
+          type: string
+        runner_online:
+          type: boolean
+        coder_web_ide_url:
+          type: string
+        vscode_remote_uri:
+          type: string
+        last_used_at:
+          type: string
+
+    WakeWorkspaceResponse:
+      type: object
+      required: [workspace, woke_from_sleep]
+      properties:
+        workspace:
+          $ref: "#/components/schemas/CoderWorkspaceSummary"
+        woke_from_sleep:
+          type: boolean
+        pairing_command:
+          type: string
+
+    CloudTask:
+      type: object
+      required: [task_id, org_id, user_id, session_id, workspace_owner, workspace_name, runner_id, repo_path, base_branch, worktree_slug, worktree_path, branch_name, title, prompt, status, created_at_ms, updated_at_ms]
+      properties:
+        task_id:
+          type: string
+        org_id:
+          type: string
+        user_id:
+          type: string
+        session_id:
+          type: string
+        workspace_owner:
+          type: string
+        workspace_name:
+          type: string
+        runner_id:
+          type: string
+        repo_path:
+          type: string
+        base_branch:
+          type: string
+        worktree_slug:
+          type: string
+        worktree_path:
+          type: string
+        branch_name:
+          type: string
+        title:
+          type: string
+        prompt:
+          type: string
+        status:
+          type: string
+        coder_web_ide_url:
+          type: string
+        vscode_remote_uri:
+          type: string
+        pr_url:
+          type: string
+        summary:
+          type: string
+        last_error:
+          type: string
+        created_at_ms:
+          type: integer
+          format: int64
+        updated_at_ms:
+          type: integer
+          format: int64
+
+    VCoderPendingGate:
+      type: object
+      required: [gate_id, gate_kind, tool_name, created_at_ms]
+      properties:
+        gate_id:
+          type: string
+        gate_kind:
+          type: string
+        tool_name:
+          type: string
+        reason:
+          type: string
+        tainted:
+          type: boolean
+        arguments:
+          $ref: "#/components/schemas/JSONObject"
+        outbound_preview:
+          $ref: "#/components/schemas/JSONObject"
+        created_at_ms:
+          type: integer
+          format: int64
+
+    VCoderTaskDetail:
+      type: object
+      required: [task]
+      properties:
+        task:
+          $ref: "#/components/schemas/CloudTask"
+        pending_gate:
+          $ref: "#/components/schemas/VCoderPendingGate"
+
+    DispatchVCoderTaskRequest:
+      type: object
+      required: [workspace_name, prompt]
+      properties:
+        bot_id:
+          type: string
+        workspace_owner:
+          type: string
+        workspace_name:
+          type: string
+        repo_path:
+          type: string
+        base_branch:
+          type: string
+        title:
+          type: string
+        prompt:
+          type: string
+        model:
+          type: string
+        forge_repo:
+          type: string
+
+    # --- Admin ---
+    HubSyncStatus:
+      type: object
+      required: [configured, templates_updated, skills_updated, apps_updated]
+      properties:
+        configured:
+          type: boolean
+        hub_dir:
+          type: string
+        bots_dir:
+          type: string
+        skills_dir:
+          type: string
+        mcp_dir:
+          type: string
+        last_synced_at_ms:
+          type: integer
+          format: int64
+        templates_updated:
+          type: integer
+        skills_updated:
+          type: integer
+        apps_updated:
+          type: integer
+        templates_removed:
+          type: integer
+        skills_removed:
+          type: integer
+        apps_removed:
+          type: integer
+        digest:
+          type: string
+        last_error:
+          type: string
+
+    LocalAccount:
+      type: object
+      required: [org_id, username, is_admin, disabled, created_at_ms, updated_at_ms]
+      properties:
+        org_id:
+          type: string
+        username:
+          type: string
+        is_admin:
+          type: boolean
+        disabled:
+          type: boolean
+        created_at_ms:
+          type: integer
+          format: int64
+        updated_at_ms:
+          type: integer
+          format: int64
+
+    AdminUserSummary:
+      type: object
+      required: [org_id, user_id, bot_count, session_count, disabled, is_admin, has_byok, updated_at_ms, machine_id, machine_status]
+      properties:
+        org_id:
+          type: string
+        user_id:
+          type: string
+        display_name:
+          type: string
+        email:
+          type: string
+        department:
+          type: string
+        auth_source:
+          type: string
+        bot_count:
+          type: integer
+        session_count:
+          type: integer
+        disabled:
+          type: boolean
+        is_admin:
+          type: boolean
+        has_byok:
+          type: boolean
+        has_local_password:
+          type: boolean
+        default_model:
+          type: string
+        last_login_at_ms:
+          type: integer
+          format: int64
+        updated_at_ms:
+          type: integer
+          format: int64
+        machine_id:
+          type: string
+        machine_status:
+          type: string
+
+    AdminOverviewResponse:
+      type: object
+      required: [self_org_id, self_user_id, users, catalog_apps, public_skills, market, hub_status]
+      properties:
+        self_org_id:
+          type: string
+        self_user_id:
+          type: string
+        users:
+          type: array
+          items:
+            $ref: "#/components/schemas/AdminUserSummary"
+        catalog_apps:
+          type: array
+          items:
+            $ref: "#/components/schemas/CatalogApp"
+        public_skills:
+          type: array
+          items:
+            $ref: "#/components/schemas/Skill"
+        market:
+          type: array
+          items:
+            $ref: "#/components/schemas/MarketTemplate"
+        hub_status:
+          $ref: "#/components/schemas/HubSyncStatus"
+
+    AdminCreateUserRequest:
+      type: object
+      required: [username, password]
+      properties:
+        org_id:
+          type: string
+        username:
+          type: string
+        password:
+          type: string
+        is_admin:
+          type: boolean
+
+    AdminSaveMarketTemplateRequest:
+      type: object
+      properties:
+        template_id:
+          type: string
+        tagline:
+          type: string
+        enabled:
+          type: boolean
+        raw_json:
+          type: string
+        package:
+          $ref: "#/components/schemas/BotSpecPackage"
+
+    AdminImportMarketBatchRequest:
+      type: object
+      required: [files]
+      properties:
+        files:
+          type: array
+          items:
+            type: object
+            required: [file, raw_json]
+            properties:
+              file:
+                type: string
+              template_id:
+                type: string
+              raw_json:
+                type: string
+
+    AdminImportMarketBatchResponse:
+      type: object
+      required: [imported, results]
+      properties:
+        imported:
+          type: integer
+        results:
+          type: array
+          items:
+            type: object
+            required: [file, ok]
+            properties:
+              file:
+                type: string
+              ok:
+                type: boolean
+              template_id:
+                type: string
+              name:
+                type: string
+              error:
+                type: string

@@ -75,7 +75,7 @@ func (d *stubBackendDriver) StatusSandbox(_ context.Context, id string) (model.R
 	return model.RuntimeStatus{SandboxID: id, State: st, WorkspaceDir: "/workspace"}, nil
 }
 
-func TestProvisionerdGinEnvelopeAuthAndEndToEndClientProtocol(t *testing.T) {
+func TestProvisionerdGinAuthAndEndToEndClientProtocol(t *testing.T) {
 	// 1. Empty PROVISIONER_TOKEN must be rejected on startup
 	if _, err := providerhttp.NewServer(providerhttp.ServerConfig{
 		Token:  "   ",
@@ -94,31 +94,31 @@ func TestProvisionerdGinEnvelopeAuthAndEndToEndClientProtocol(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	// 2. Unauthenticated client requests must fail with 401 envelope
+	// 2. Unauthenticated client requests must fail with 401 error body
 	badClient := client.New(ts.URL, "wrong-secret", ts.Client())
 	if _, err := badClient.CreateSandbox(context.Background(), model.SandboxSpec{SandboxID: "m-unauth-01"}); err == nil || !strings.Contains(err.Error(), response.CodeUnauthorized) {
-		t.Fatalf("expected 401 unauthorized envelope error with wrong token, got: %v", err)
+		t.Fatalf("expected 401 unauthorized error with wrong token, got: %v", err)
 	}
 
-	// 3. Invalid sandbox ID path parameter must be rejected with 400 invalid_argument envelope
+	// 3. Invalid sandbox ID path parameter must be rejected with 400 invalid_argument error body
 	cli := client.New(ts.URL, "cluster-provisioner-secret", ts.Client())
 	ctx := context.Background()
 	if _, err := cli.CreateSandbox(ctx, model.SandboxSpec{SandboxID: "-bad$id"}); err == nil || !strings.Contains(err.Error(), response.CodeInvalidArgument) {
-		t.Fatalf("expected 400 invalid_argument envelope error, got: %v", err)
+		t.Fatalf("expected 400 invalid_argument error, got: %v", err)
 	}
 
-	// 4. Legacy `/v1/machines/create` route must no longer exist (404 not_found envelope)
+	// 4. Legacy `/v1/machines/create` route must no longer exist (404 not_found error body)
 	legacyReq, _ := nethttp.NewRequest(nethttp.MethodPost, ts.URL+"/v1/machines/create", strings.NewReader(`{}`))
 	legacyReq.Header.Set("Authorization", "Bearer cluster-provisioner-secret")
 	legacyResp, err := ts.Client().Do(legacyReq)
 	if err != nil {
 		t.Fatalf("legacy route request: %v", err)
 	}
-	var legacyEnv response.Envelope[any]
-	_ = json.NewDecoder(legacyResp.Body).Decode(&legacyEnv)
+	var legacyErr response.ErrorBody
+	_ = json.NewDecoder(legacyResp.Body).Decode(&legacyErr)
 	_ = legacyResp.Body.Close()
-	if legacyResp.StatusCode != nethttp.StatusNotFound || legacyEnv.Code != response.CodeNotFound || legacyEnv.RequestID == "" {
-		t.Fatalf("expected 404 not_found envelope with request_id on removed legacy route, got status=%d env=%+v", legacyResp.StatusCode, legacyEnv)
+	if legacyResp.StatusCode != nethttp.StatusNotFound || legacyErr.Code != response.CodeNotFound || legacyErr.RequestID == "" {
+		t.Fatalf("expected 404 not_found error body with request_id on removed legacy route, got status=%d err=%+v", legacyResp.StatusCode, legacyErr)
 	}
 
 	// 5. Authenticated HTTP Client drives full `/api/v1/machines/:id` lifecycle
@@ -176,20 +176,20 @@ func TestProvisionerdGinEnvelopeAuthAndEndToEndClientProtocol(t *testing.T) {
 		t.Fatalf("expected absent after purge_storage=true, got %+v", st)
 	}
 
-	// 6. Healthz & Readyz return uniform envelope without auth and preserve caller X-Request-ID
+	// 6. Healthz & Readyz return direct JSON without auth and preserve caller X-Request-ID header
 	probeReq, _ := nethttp.NewRequest(nethttp.MethodGet, ts.URL+"/healthz", nil)
 	probeReq.Header.Set(response.HeaderRequestID, "req-probe-42")
 	resp, err := ts.Client().Do(probeReq)
 	if err != nil || resp.StatusCode != nethttp.StatusOK {
 		t.Fatalf("expected 200 on /healthz, got resp=%v err=%v", resp, err)
 	}
-	var healthEnv response.Envelope[response.HealthStatus]
-	if err := json.NewDecoder(resp.Body).Decode(&healthEnv); err != nil {
-		t.Fatalf("decode /healthz envelope: %v", err)
+	var health response.HealthStatus
+	if err := json.NewDecoder(resp.Body).Decode(&health); err != nil {
+		t.Fatalf("decode /healthz payload: %v", err)
 	}
 	_ = resp.Body.Close()
-	if healthEnv.Code != response.CodeOK || healthEnv.Data.Status != "ok" || healthEnv.Data.Driver != "stub" || healthEnv.RequestID != "req-probe-42" {
-		t.Fatalf("unexpected /healthz envelope: %+v", healthEnv)
+	if health.Status != "ok" || health.Driver != "stub" {
+		t.Fatalf("unexpected /healthz payload: %+v", health)
 	}
 	if gotHdr := resp.Header.Get(response.HeaderRequestID); gotHdr != "req-probe-42" {
 		t.Fatalf("expected echoed X-Request-ID header req-probe-42, got %q", gotHdr)

@@ -14,11 +14,12 @@ import (
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/api"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
+	controlhttp "github.com/curu-labs/vbot-controld/control/http"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
+	"github.com/curu-labs/vbot-controld/control/service"
 	"github.com/curu-labs/vbot-controld/control/storage/cluster"
-	"github.com/curu-labs/vbot-controld/control/transport"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
 
@@ -39,8 +40,8 @@ func TestRunnerTaskTakeover(t *testing.T) {
 	startPod := func(id string, ln *chanListener, steps ...llm.ScriptedStep) (*runner.Hub, *agent.Runtime, *http.Server) {
 		hub := runner.NewClusterHub("", runner.HubOptions{PodID: id, PodPeerURL: "http://" + id, Directory: dir, Authenticator: e2eAuthn, InternalSecret: "test-only", PeerHTTPClient: peer})
 		rt := agent.New(store, nil, hub, agent.Config{Owner: id, ForegroundWait: 150 * time.Millisecond})
-		cp := transport.NewAuthenticatedControlPlane(rt, hub, llm.NewScriptedProvider(steps...), e2eAuthn)
-		server := &http.Server{Handler: cp.Handler()}
+		cp := service.NewAuthenticatedControlPlane(rt, hub, llm.NewScriptedProvider(steps...), e2eAuthn)
+		server := &http.Server{Handler: controlhttp.NewServer(cp).Handler()}
 		go func() { _ = server.Serve(ln) }()
 		t.Cleanup(func() { _ = server.Close() })
 		return hub, rt, server
@@ -75,7 +76,7 @@ func TestRunnerTaskTakeover(t *testing.T) {
 	for i := 1; i <= 3; i++ {
 		sid := client.createEmployee(t, fmt.Sprintf("SWE 工程师 %d", i), rid)
 		sids[i] = sid
-		client.call(t, "turn.submit", map[string]string{"session_id": sid, "prompt": "run jobs"}, nil)
+		client.do(t, http.MethodPost, "/api/v1/sessions/"+sid+"/turns", map[string]string{"prompt": "run jobs"}, nil)
 		for client.waitEvent(t, api.EventTurnCompleted, stderr).SessionID != sid {
 		}
 		jobs, err := store.ListTasks(ctx, sid, 10)
@@ -88,7 +89,7 @@ func TestRunnerTaskTakeover(t *testing.T) {
 		}
 		handles[jobs[0].RemoteID] = jobs[0].Handle
 	}
-	client.peer.Close()
+	client.Close()
 	_ = srv.Close()
 	if _, err = os.Stat(filepath.Join(root, "conflict")); !os.IsNotExist(err) {
 		t.Fatal("conflicting write was allowed")
@@ -130,7 +131,7 @@ func TestRunnerTaskTakeover(t *testing.T) {
 		var res struct {
 			Cancelled bool `json:"cancelled"`
 		}
-		cli.call(t, "tasks.cancel", map[string]string{"session_id": sids[n], "handle": handles[fmt.Sprintf("bg_%d", n)]}, &res)
+		cli.do(t, http.MethodPost, "/api/v1/sessions/"+sids[n]+"/tasks/"+handles[fmt.Sprintf("bg_%d", n)]+"/cancel", nil, &res)
 		return res.Cancelled
 	}
 	if !cancel(1) || cancel(1) {

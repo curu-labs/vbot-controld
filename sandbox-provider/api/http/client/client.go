@@ -16,15 +16,13 @@ import (
 )
 
 const (
-	codeOK            = "ok"
 	codeNotFound      = "not_found"
 	codeQuotaExceeded = "quota_exceeded"
 )
 
-type wireEnvelope[T any] struct {
+type wireError struct {
 	Code      string `json:"code"`
 	Message   string `json:"message"`
-	Data      T      `json:"data"`
 	RequestID string `json:"request_id"`
 }
 
@@ -65,7 +63,7 @@ func (c *Client) machinePath(id string) string {
 }
 
 func (c *Client) CreateSandbox(ctx context.Context, spec model.SandboxSpec) (string, error) {
-	st, err := doEnvelope[model.RuntimeStatus](ctx, c, http.MethodPut, c.machinePath(spec.SandboxID), spec)
+	st, err := doJSON[model.RuntimeStatus](ctx, c, http.MethodPut, c.machinePath(spec.SandboxID), spec)
 	if err != nil {
 		return "", err
 	}
@@ -76,7 +74,7 @@ func (c *Client) CreateSandbox(ctx context.Context, spec model.SandboxSpec) (str
 }
 
 func (c *Client) StartSandbox(ctx context.Context, spec model.SandboxSpec) (string, error) {
-	st, err := doEnvelope[model.RuntimeStatus](ctx, c, http.MethodPost, c.machinePath(spec.SandboxID)+"/start", spec)
+	st, err := doJSON[model.RuntimeStatus](ctx, c, http.MethodPost, c.machinePath(spec.SandboxID)+"/start", spec)
 	if errors.Is(err, model.ErrRuntimeAbsent) {
 		return c.CreateSandbox(ctx, spec)
 	}
@@ -90,7 +88,7 @@ func (c *Client) StartSandbox(ctx context.Context, spec model.SandboxSpec) (stri
 }
 
 func (c *Client) StopSandbox(ctx context.Context, sandboxID string) error {
-	_, err := doEnvelope[model.RuntimeStatus](ctx, c, http.MethodPost, c.machinePath(sandboxID)+"/stop", nil)
+	_, err := doJSON[model.RuntimeStatus](ctx, c, http.MethodPost, c.machinePath(sandboxID)+"/stop", nil)
 	return err
 }
 
@@ -103,15 +101,15 @@ func (c *Client) DestroySandboxWithOptions(ctx context.Context, sandboxID string
 	if purgeStorage {
 		p += "?purge_storage=1"
 	}
-	_, err := doEnvelope[model.RuntimeStatus](ctx, c, http.MethodDelete, p, nil)
+	_, err := doJSON[model.RuntimeStatus](ctx, c, http.MethodDelete, p, nil)
 	return err
 }
 
 func (c *Client) StatusSandbox(ctx context.Context, sandboxID string) (model.RuntimeStatus, error) {
-	return doEnvelope[model.RuntimeStatus](ctx, c, http.MethodGet, c.machinePath(sandboxID), nil)
+	return doJSON[model.RuntimeStatus](ctx, c, http.MethodGet, c.machinePath(sandboxID), nil)
 }
 
-func doEnvelope[T any](ctx context.Context, c *Client, method, path string, payload any) (T, error) {
+func doJSON[T any](ctx context.Context, c *Client, method, path string, payload any) (T, error) {
 	var zero T
 	var bodyReader io.Reader
 	if payload != nil {
@@ -144,23 +142,24 @@ func doEnvelope[T any](ctx context.Context, c *Client, method, path string, payl
 		return zero, err
 	}
 
-	var env wireEnvelope[T]
-	hasEnvelope := json.Unmarshal(rawResp, &env) == nil && env.Code != ""
-
-	if resp.StatusCode == http.StatusNotFound || (hasEnvelope && env.Code == codeNotFound) {
-		return zero, model.ErrRuntimeAbsent
-	}
-	if resp.StatusCode == http.StatusTooManyRequests || (hasEnvelope && env.Code == codeQuotaExceeded) {
-		return zero, model.ErrSandboxQuotaExceeded
-	}
-	if resp.StatusCode >= 300 || (hasEnvelope && env.Code != codeOK) {
-		if hasEnvelope {
-			return zero, fmt.Errorf("provisionerd %s %s HTTP %d (%s): %s", method, path, resp.StatusCode, env.Code, env.Message)
+	if resp.StatusCode >= 300 {
+		var apiErr wireError
+		hasErr := json.Unmarshal(rawResp, &apiErr) == nil && apiErr.Code != ""
+		if resp.StatusCode == http.StatusNotFound || (hasErr && apiErr.Code == codeNotFound) {
+			return zero, model.ErrRuntimeAbsent
+		}
+		if resp.StatusCode == http.StatusTooManyRequests || (hasErr && apiErr.Code == codeQuotaExceeded) {
+			return zero, model.ErrSandboxQuotaExceeded
+		}
+		if hasErr {
+			return zero, fmt.Errorf("provisionerd %s %s HTTP %d (%s): %s", method, path, resp.StatusCode, apiErr.Code, apiErr.Message)
 		}
 		return zero, fmt.Errorf("provisionerd %s %s HTTP %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(rawResp)))
 	}
-	if !hasEnvelope {
-		return zero, fmt.Errorf("provisionerd %s %s: malformed response envelope", method, path)
+
+	var out T
+	if err := json.Unmarshal(rawResp, &out); err != nil {
+		return zero, fmt.Errorf("provisionerd %s %s: decode response: %w", method, path, err)
 	}
-	return env.Data, nil
+	return out, nil
 }

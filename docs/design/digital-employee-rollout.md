@@ -24,10 +24,10 @@
 
 | 顺序 | 交付物与主责仓库 | 验收条件 | 人日 |
 | --- | --- | --- | --- |
-| 1 | **固定运行边界**。controld 在创建、更新、导入和恢复员工时校验主电脑，移除在线 Runner 兜底和临时 `GrantAll`。覆盖 [Runner 选择](../../control/transport/bot_rpc.go) 与 [员工装配](../../control/transport/employee.go) | 仅有本机在线、云电脑唤醒失败或旧会话绑定本机时，云任务明确进入待恢复状态，本机调用为零。主电脑恢复后可继续 | 1～2 |
+| 1 | **固定运行边界**。controld 在创建、更新、导入和恢复员工时校验主电脑，移除在线 Runner 兜底和临时 `GrantAll`。覆盖 [Runner 选择](../../control/service/ops.go) 与 [员工装配](../../control/service/employee.go) | 仅有本机在线、云电脑唤醒失败或旧会话绑定本机时，云任务明确进入待恢复状态，本机调用为零。主电脑恢复后可继续 | 1～2 |
 | 2 | **打通首条消息**。App、controld 与部署配置统一桌面回环来源、登录和模型可用性判断。由服务端报告平台与 BYOK 的可用状态 | 真实 Tauri 默认端口与备用端口均能登录、订阅和重连，未授权来源被拒。仅平台、仅 BYOK、两者均可用时可发消息，均不可用时给出配置入口 | 1～2 |
 | 3 | **锁定跨仓验证**。App CI 将 C2 样例来源从功能分支改为固定提交。controld 对照 C1 校验操作、参数、权限分类和返回值，增加 C2 真实调用测试 | 人为改动一项共享操作或删掉已交付的 RPC，测试能明确指出差异。设备与入职接口的回归用例随第 5 项启用 | 1～2 |
-| 4 | **保证建库与声明式演进可用**。controld 收敛为 [`control/db`](../../control/db/migrate.go) 声明式 GORM Schema 自动迁移与 [`control/identity/local`](../../control/identity/local/store.go) 管理员统计，修复[错误处理](../../control/transport/llm_admin_rpc.go) | SQLite、PostgreSQL 分别验证并发建库与声明式字段演进幂等性 | 2～3 |
+| 4 | **保证建库与声明式演进可用**。controld 收敛为 [`control/db`](../../control/db/migrate.go) 声明式 GORM Schema 自动迁移与 [`control/identity/local`](../../control/identity/local/store.go) 管理员统计，修复[错误处理](../../control/http/handler_llm_admin.go) | SQLite、PostgreSQL 分别验证并发建库与声明式字段演进幂等性 | 2～3 |
 | 5 | **完成 VBOT-44**。controld 与 App 分两批交付设备管理和入职授权。接通 `device.*`、`local__*`、`bot.authorizations.*` 和审批记忆范围 | 设备四档、离线、撤销、跨用户隔离均有用例。授权保存后重新登录仍有效，撤销后下一次操作立即生效。已批准动作执行前重新核对设备、授权和文件状态 | 3～5 |
 | 6 | **岗位联调**。Hub 更新 `send_message`、`handoff`、`no_update` 等旧指令和白名单，App 与 controld 验收首席、巡检岗位 | 首席能委托同事并汇报，巡检无变化时静默。通过下方离线委托验收，保存各仓提交号与测试记录 | 2 |
 
@@ -101,7 +101,7 @@
 
 #### 1000 个在线用户的实测范围
 
-[容量用例](../../control/transport/capacity_test.go)在 `870f76e` 上运行。单机、单个 Go 测试进程内启动 3 个控制面实例，各自使用独立 HTTP 监听、SQL 连接池及 Redis 客户端，共用 PostgreSQL 17 和 Redis 7。一个组织的 1000 个不同用户各持有一条已认证 WebSocket 订阅。各阶段依次计时，后续阶段保持连接。
+[容量用例](../../control/http/capacity_test.go)在 `870f76e` 上运行。单机、单个 Go 测试进程内启动 3 个控制面实例，各自使用独立 HTTP 监听、SQL 连接池及 Redis 客户端，共用 PostgreSQL 17 和 Redis 7。一个组织的 1000 个不同用户各持有一条已认证 WebSocket 订阅。各阶段依次计时，后续阶段保持连接。
 
 | 阶段 | 次数 | 并发 | 完成数/秒 | P50 毫秒 | P95 毫秒 | P99 毫秒 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -117,7 +117,7 @@
 复跑需设置 `VBOT_TEST_POSTGRES_URL`（允许新建独立 schema）、`VBOT_TEST_REDIS_ADDR`（隔离的 Redis 地址）和 `VCODER_RUNNER_BIN`（v0.3.2）。另已通过 24 用户的竞态检查。完整容量测试单独运行。
 
 ```sh
-VBOT_LOAD_USERS=1000 VBOT_LOAD_REAL_LEASE=1 go test -count=1 -timeout=5m -run '^TestReplicaCapacity$' -v ./control/transport
+VBOT_LOAD_USERS=1000 VBOT_LOAD_REAL_LEASE=1 go test -count=1 -timeout=5m -run '^TestReplicaCapacity$' -v ./control/http
 ```
 
 本次覆盖短时 1000 人在线、其中 100 人同时发起工作。1000 人同时工作、持续负载、跨主机通信、真实模型延迟和大规模云电脑资源消耗仍需在目标环境测量。
