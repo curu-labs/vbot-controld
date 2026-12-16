@@ -23,7 +23,7 @@ func (cp *Server) listScopedMemoriesHTTP(c *gin.Context, scope, botID string) {
 	ctx := c.Request.Context()
 	hot, archivedCount, err := st.InjectedScopedMemories(ctx, caller, scope, botID, "")
 	if err != nil {
-		abortDomainError(c,err)
+		abortDomainError(c, err)
 		return
 	}
 	resp := gin.H{
@@ -36,7 +36,7 @@ func (cp *Server) listScopedMemoriesHTTP(c *gin.Context, scope, botID string) {
 	if c.Query("tier") == "all" || queryBool(c, "include_archived") {
 		cold, cerr := st.ListScopedMemories(ctx, caller, scope, botID, "", bot.MemoryTierCold, 0)
 		if cerr != nil {
-			abortDomainError(c,cerr)
+			abortDomainError(c, cerr)
 			return
 		}
 		resp["cold"] = cold
@@ -66,7 +66,7 @@ func (cp *Server) saveScopedMemoryHTTP(c *gin.Context, scope, botID string) {
 		Actor:   "user",
 	})
 	if err != nil {
-		abortDomainError(c,err)
+		abortDomainError(c, err)
 		return
 	}
 	c.JSON(http.StatusCreated, gin.H{
@@ -87,7 +87,7 @@ func (cp *Server) listScopedMemoryJournalHTTP(c *gin.Context, scope, botID strin
 	}
 	list, err := st.ListMemoryJournal(c.Request.Context(), caller, scope, botID, "", 40)
 	if err != nil {
-		abortDomainError(c,err)
+		abortDomainError(c, err)
 		return
 	}
 	if list == nil {
@@ -123,7 +123,7 @@ func (cp *Server) replaceScopedMemoryHTTP(c *gin.Context, scope, botID string) {
 		Actor:    "user",
 	})
 	if err != nil {
-		abortDomainError(c,err)
+		abortDomainError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"memory": updated, "demoted": demoted})
@@ -142,7 +142,7 @@ func (cp *Server) deleteScopedMemoryHTTP(c *gin.Context, scope, botID string) {
 		return
 	}
 	if err := st.RemoveScopedMemory(c.Request.Context(), caller, scope, botID, "", memoryID, "user"); err != nil {
-		abortDomainError(c,err)
+		abortDomainError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"status": "ok"})
@@ -188,12 +188,12 @@ func (cp *Server) serveTidyBotMemoriesHTTP(c *gin.Context) {
 	}
 	b, err := st.GetBot(c.Request.Context(), caller, botID)
 	if err != nil {
-		abortDomainError(c,err)
+		abortDomainError(c, err)
 		return
 	}
 	applied, err := cp.TidySessionMemories(c.Request.Context(), b.SessionID)
 	if err != nil {
-		abortDomainError(c,err)
+		abortDomainError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"applied": applied})
@@ -245,7 +245,7 @@ func (cp *Server) serveMemoryJournalHTTP(c *gin.Context) {
 	}
 	undoRec, err := st.UndoMemoryJournal(c.Request.Context(), caller, jid, "user")
 	if err != nil {
-		abortDomainError(c,err)
+		abortDomainError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"status": "ok", "undo_entry": undoRec})

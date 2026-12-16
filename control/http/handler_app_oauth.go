@@ -6,8 +6,8 @@ import (
 	"strings"
 
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
-	"github.com/curu-labs/vbot-controld/control/identity/sso"
 	"github.com/curu-labs/vbot-controld/control/http/response"
+	"github.com/curu-labs/vbot-controld/control/identity/sso"
 	"github.com/gin-gonic/gin"
 )
 

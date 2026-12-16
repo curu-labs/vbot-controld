@@ -12,9 +12,9 @@ import (
 	"time"
 
 	"github.com/curu-labs/vbot-controld/control/api"
-	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/control/http/middleware"
 	"github.com/curu-labs/vbot-controld/control/http/response"
+	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	providermodel "github.com/curu-labs/vbot-controld/sandbox-provider/model"
 	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/gin-gonic/gin"

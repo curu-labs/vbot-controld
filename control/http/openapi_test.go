@@ -11,8 +11,8 @@ import (
 	"testing"
 
 	"github.com/curu-labs/vbot-controld/control/api"
-	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/http/response"
+	"github.com/curu-labs/vbot-controld/control/runner"
 	"gopkg.in/yaml.v3"
 )
 
