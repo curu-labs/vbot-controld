@@ -1,0 +1,181 @@
+name: Build & Push Dev Images (Manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Branch or ref to build (leave empty to use the selected ref above)"
+        required: false
+        default: ""
+        type: string
+      target:
+        description: "Service image to build"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - controld
+          - provisionerd
+          - sandboxd
+      tag:
+        description: "Optional extra Docker tag (e.g. dev, test-1)"
+        required: false
+        default: ""
+        type: string
+
+concurrency:
+  group: docker-manual-${{ inputs.branch || github.ref_name }}-${{ inputs.target }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  prepare:
+    name: Prepare tags & matrix
+    runs-on: ubuntu-latest
+    outputs:
+      ref: ${{ steps.meta.outputs.ref }}
+      sha: ${{ steps.meta.outputs.sha }}
+      tag_prefix: ${{ steps.meta.outputs.tag_prefix }}
+      version_tag: ${{ steps.meta.outputs.version_tag }}
+      extra_tag: ${{ steps.meta.outputs.extra_tag }}
+      matrix: ${{ steps.meta.outputs.matrix }}
+    steps:
+      - name: Checkout ref
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          ref: ${{ inputs.branch || github.ref_name }}
+
+      - name: Resolve tags & build matrix
+        id: meta
+        env:
+          TARGET_REF: ${{ inputs.branch || github.ref_name }}
+          TARGET: ${{ inputs.target }}
+          EXTRA_TAG: ${{ inputs.tag }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          OWNER=$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')
+
+          TAG_PREFIX=$(printf '%s' "$TARGET_REF" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9_.-]+/-/g; s/^[.-]+//; s/[.-]+$//')
+          TAG_PREFIX=${TAG_PREFIX:0:105}
+          TAG_PREFIX=$(printf '%s' "$TAG_PREFIX" | sed -E 's/[.-]+$//')
+          if [ -z "$TAG_PREFIX" ]; then
+            echo "::error::Ref '$TARGET_REF' cannot be converted to a valid Docker tag prefix"
+            exit 1
+          fi
+
+          if [ -n "$EXTRA_TAG" ]; then
+            if ! printf '%s' "$EXTRA_TAG" | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$'; then
+              echo "::error::Invalid extra Docker tag '$EXTRA_TAG'"
+              exit 1
+            fi
+          fi
+
+          SHA=$(git rev-parse HEAD)
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          VERSION_TAG="${TAG_PREFIX}-$(date -u +'%Y%m%d')-${SHORT_SHA}"
+
+          case "$TARGET" in
+            all)
+              MATRIX="{\"include\":[{\"target\":\"controld\",\"image\":\"ghcr.io/${OWNER}/vbot-controld\"},{\"target\":\"provisionerd\",\"image\":\"ghcr.io/${OWNER}/vbot-provisionerd\"},{\"target\":\"sandboxd\",\"image\":\"ghcr.io/${OWNER}/vbot-sandboxd\"}]}"
+              ;;
+            controld|provisionerd|sandboxd)
+              MATRIX="{\"include\":[{\"target\":\"${TARGET}\",\"image\":\"ghcr.io/${OWNER}/vbot-${TARGET}\"}]}"
+              ;;
+            *)
+              echo "::error::Unsupported target '$TARGET'"
+              exit 1
+              ;;
+          esac
+
+          echo "ref=${TARGET_REF}" >> "$GITHUB_OUTPUT"
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "tag_prefix=${TAG_PREFIX}" >> "$GITHUB_OUTPUT"
+          echo "version_tag=${VERSION_TAG}" >> "$GITHUB_OUTPUT"
+          echo "extra_tag=${EXTRA_TAG}" >> "$GITHUB_OUTPUT"
+          echo "matrix=${MATRIX}" >> "$GITHUB_OUTPUT"
+
+  publish:
+    name: Build & Push ${{ matrix.target }} (amd64)
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    steps:
+      - name: Checkout exact commit
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          ref: ${{ needs.prepare.outputs.sha }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compose image tags
+        id: tags
+        env:
+          IMAGE: ${{ matrix.image }}
+          TAG_PREFIX: ${{ needs.prepare.outputs.tag_prefix }}
+          VERSION_TAG: ${{ needs.prepare.outputs.version_tag }}
+          EXTRA_TAG: ${{ needs.prepare.outputs.extra_tag }}
+        run: |
+          {
+            echo "list<<EOF"
+            echo "${IMAGE}:${TAG_PREFIX}"
+            echo "${IMAGE}:${VERSION_TAG}"
+            if [ -n "$EXTRA_TAG" ] && [ "$EXTRA_TAG" != "$TAG_PREFIX" ] && [ "$EXTRA_TAG" != "$VERSION_TAG" ]; then
+              echo "${IMAGE}:${EXTRA_TAG}"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build & push image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          target: ${{ matrix.target }}
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.tags.outputs.list }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ needs.prepare.outputs.sha }}
+            org.opencontainers.image.version=${{ needs.prepare.outputs.version_tag }}
+            org.opencontainers.image.licenses=PolyForm-Noncommercial-1.0.0
+          cache-from: type=gha,scope=dev-${{ matrix.target }}
+          cache-to: type=gha,mode=max,scope=dev-${{ matrix.target }}
+
+      - name: Write summary
+        env:
+          TAGS: ${{ steps.tags.outputs.list }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          REF: ${{ needs.prepare.outputs.ref }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+          TARGET: ${{ matrix.target }}
+          IMAGE: ${{ matrix.image }}
+        run: |
+          {
+            echo "### ${TARGET} (linux/amd64)"
+            echo ""
+            echo "- **Ref**: \`${REF}\`"
+            echo "- **Commit**: \`${SHA}\`"
+            echo "- **Digest**: \`${IMAGE}@${DIGEST}\`"
+            echo ""
+            echo '```text'
+            printf '%s\n' "$TAGS"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
