@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -52,21 +53,29 @@ func (h *Hub) ExecuteTool(ctx context.Context, runnerID string, p protocol.ToolE
 			}
 			res, err := h.execute(ctx, c, p, onStream)
 			if err == nil || !errors.Is(err, protocol.ErrPeerClosed) || p.IdempotencyKey == "" {
+				if err != nil {
+					slog.WarnContext(ctx, "runner tool.execute failed", "tool_name", p.ToolName, "attempt", attempt+1, "error", err)
+				}
 				return res, err
 			}
+			slog.WarnContext(ctx, "runner peer closed mid-call, retrying", "tool_name", p.ToolName, "attempt", attempt+1)
 		} else if r, ok := h.remote(ctx, runnerID); ok && r.PodID != h.podID && r.PodPeerURL != "" {
 			if err := h.callerMayUse(ctx, r.OrgID, r.OwnerUserID); err != nil {
 				return protocol.ToolExecuteResult{}, err
 			}
 			var res protocol.ToolExecuteResult
-			if h.forward(ctx, r.PodPeerURL, runnerID, "tool.execute", p, &res) == nil {
+			if ferr := h.forward(ctx, r.PodPeerURL, runnerID, "tool.execute", p, &res); ferr == nil {
 				return res, nil
+			} else {
+				slog.WarnContext(ctx, "runner peer forward failed", "tool_name", p.ToolName, "peer_pod_id", r.PodID, "attempt", attempt+1, "error", ferr)
 			}
 		}
 		if err := h.waitBriefly(ctx, runnerID); err != nil {
+			slog.WarnContext(ctx, "runner offline for tool.execute", "tool_name", p.ToolName, "error", err)
 			return protocol.ToolExecuteResult{}, err
 		}
 	}
+	slog.WarnContext(ctx, "runner offline after retry", "tool_name", p.ToolName)
 	return protocol.ToolExecuteResult{}, fmt.Errorf("%w: %s", ErrRunnerOffline, runnerID)
 }
 

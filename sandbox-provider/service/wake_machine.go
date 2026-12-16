@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -99,6 +100,7 @@ func (m *Manager) ensureUserMachineOnce(ctx context.Context, caller tenant.Princ
 		m.removeSandboxRecord(machineID)
 		return model.SandboxInstance{}, err
 	}
+	startTime := time.Now()
 	wsDir, err := m.driver.CreateSandbox(ctx, model.SandboxSpec{
 		SandboxID:         machineID,
 		OrgID:             caller.OrgID,
@@ -112,12 +114,26 @@ func (m *Manager) ensureUserMachineOnce(ctx context.Context, caller tenant.Princ
 	})
 	if err != nil {
 		m.removeSandboxRecord(machineID)
+		slog.ErrorContext(ctx, "persistent machine create failed",
+			"sandbox_id", machineID,
+			"org_id", caller.OrgID,
+			"user_id", caller.UserID,
+			"driver", m.driver.Name(),
+			"duration_ms", time.Since(startTime).Milliseconds(),
+			"error", err,
+		)
 		return model.SandboxInstance{}, fmt.Errorf("create persistent machine: %w", err)
 	}
 	if err := m.waitIfRequired(ctx, machineID); err != nil {
 		// Preserve persistent PVC/volume even if runner failed to connect in time
 		_ = model.DestroyWithStoragePolicy(context.Background(), m.driver, machineID, false)
 		m.removeSandboxRecord(machineID)
+		slog.ErrorContext(ctx, "persistent machine runner wait timed out",
+			"sandbox_id", machineID,
+			"driver", m.driver.Name(),
+			"duration_ms", time.Since(startTime).Milliseconds(),
+			"error", err,
+		)
 		return model.SandboxInstance{}, err
 	}
 
@@ -132,6 +148,13 @@ func (m *Manager) ensureUserMachineOnce(ctx context.Context, caller tenant.Princ
 	if metaStore != nil {
 		_ = metaStore.SaveSandbox(ctx, inst)
 	}
+	slog.InfoContext(ctx, "persistent machine created",
+		"sandbox_id", machineID,
+		"org_id", caller.OrgID,
+		"user_id", caller.UserID,
+		"driver", m.driver.Name(),
+		"duration_ms", time.Since(startTime).Milliseconds(),
+	)
 	return inst, nil
 }
 
@@ -205,6 +228,7 @@ func (m *Manager) wakeInstance(ctx context.Context, inst model.SandboxInstance) 
 		MemoryLimit:       m.cfg.DefaultMemoryLimit,
 	}
 
+	startTime := time.Now()
 	var wsDir string
 	if hib, ok := m.driver.(model.HibernatableDriver); ok {
 		wsDir, err = hib.StartSandbox(ctx, spec)
@@ -212,9 +236,21 @@ func (m *Manager) wakeInstance(ctx context.Context, inst model.SandboxInstance) 
 		wsDir, err = m.driver.CreateSandbox(ctx, spec)
 	}
 	if err != nil {
+		slog.ErrorContext(ctx, "persistent machine wake failed",
+			"sandbox_id", inst.SandboxID,
+			"driver", m.driver.Name(),
+			"duration_ms", time.Since(startTime).Milliseconds(),
+			"error", err,
+		)
 		return model.SandboxInstance{}, fmt.Errorf("wake persistent machine %s: %w", inst.SandboxID, err)
 	}
 	if err := m.waitIfRequired(ctx, inst.SandboxID); err != nil {
+		slog.ErrorContext(ctx, "persistent machine wake runner wait timed out",
+			"sandbox_id", inst.SandboxID,
+			"driver", m.driver.Name(),
+			"duration_ms", time.Since(startTime).Milliseconds(),
+			"error", err,
+		)
 		return model.SandboxInstance{}, err
 	}
 
@@ -234,5 +270,12 @@ func (m *Manager) wakeInstance(ctx context.Context, inst model.SandboxInstance) 
 	if metaStore != nil {
 		_ = metaStore.SaveSandbox(ctx, inst)
 	}
+	slog.InfoContext(ctx, "persistent machine woken",
+		"sandbox_id", inst.SandboxID,
+		"org_id", inst.OrgID,
+		"user_id", inst.OwnerUserID,
+		"driver", m.driver.Name(),
+		"duration_ms", time.Since(startTime).Milliseconds(),
+	)
 	return inst, nil
 }

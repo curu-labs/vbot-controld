@@ -14,17 +14,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	controldb "github.com/curu-labs/vbot-controld/control/db"
-	"github.com/curu-labs/vbot-controld/telemetry"
-	"github.com/curu-labs/vbot-controld/tenant"
-	"gorm.io/gorm"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
 	"sync"
 	"time"
+
+	controldb "github.com/curu-labs/vbot-controld/control/db"
+	"github.com/curu-labs/vbot-controld/telemetry"
+	"github.com/curu-labs/vbot-controld/tenant"
+	"gorm.io/gorm"
 )
 
 type OIDCConfig struct {
@@ -616,11 +618,13 @@ func (p *OIDCProvider) AuthenticateCallback(ctx context.Context, state, code str
 
 	st, err := p.openAndConsumeStateTicket(ctx, state)
 	if err != nil {
+		slog.WarnContext(ctx, "oidc callback state rejected", "error", err)
 		return ExternalIdentity{}, "", err
 	}
 
 	doc, err := p.ensureDiscovery(ctx)
 	if err != nil {
+		slog.ErrorContext(ctx, "oidc discovery failed during callback", "error", err)
 		return ExternalIdentity{}, "", err
 	}
 	if strings.TrimSpace(doc.TokenEndpoint) == "" {
@@ -634,6 +638,7 @@ func (p *OIDCProvider) AuthenticateCallback(ctx context.Context, state, code str
 
 	tokResp, err := p.exchangeCode(ctx, doc, code, redirectURI, st.CodeVerifier)
 	if err != nil {
+		slog.WarnContext(ctx, "oidc code exchange failed", "token_endpoint", doc.TokenEndpoint, "error", err)
 		return ExternalIdentity{}, "", err
 	}
 
@@ -641,6 +646,7 @@ func (p *OIDCProvider) AuthenticateCallback(ctx context.Context, state, code str
 	if strings.TrimSpace(tokResp.IDToken) != "" {
 		claims, err = p.verifyIDTokenClaims(ctx, doc, tokResp.IDToken)
 		if err != nil {
+			slog.WarnContext(ctx, "oidc id_token verification failed", "error", err)
 			return ExternalIdentity{}, "", err
 		}
 		if p.needsUserinfoEnrichment(claims) && strings.TrimSpace(tokResp.AccessToken) != "" && strings.TrimSpace(doc.UserinfoEndpoint) != "" {
@@ -671,8 +677,10 @@ func (p *OIDCProvider) AuthenticateCallback(ctx context.Context, state, code str
 
 	id, err := p.extractExternalIdentity(claims)
 	if err != nil {
+		slog.WarnContext(ctx, "oidc identity claim extraction failed", "error", err)
 		return ExternalIdentity{}, "", err
 	}
+	slog.InfoContext(ctx, "oidc callback authenticated", "provider", p.cfg.ProviderName, "subject", id.Subject)
 	return id, st.ReturnOrigin, nil
 }
 

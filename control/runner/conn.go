@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"sync"
 	"time"
@@ -91,9 +92,19 @@ func (s *session) onRequest(ctx context.Context, method string, params json.RawM
 	// Versions first: an outdated runner learns what to upgrade rather than
 	// failing authentication.
 	if rej := protocol.CheckRunnerProtocol(reg.ProtocolVersion); rej != nil {
+		slog.WarnContext(ctx, "runner registration rejected by protocol version",
+			"runner_id", reg.RunnerID,
+			"protocol_version", reg.ProtocolVersion,
+			"reason", rej.Message,
+		)
 		return nil, rej
 	}
 	if err := s.h.authenticate(s.r, &reg); err != nil {
+		slog.WarnContext(ctx, "runner authentication failed",
+			"runner_id", reg.RunnerID,
+			"mode", reg.Mode,
+			"error", err,
+		)
 		return nil, &protocol.RpcError{Code: -32001, Message: err.Error()}
 	}
 
@@ -105,6 +116,12 @@ func (s *session) onRequest(ctx context.Context, method string, params json.RawM
 			public := reg
 			public.AuthToken = ""
 			if err := register(ctx, public); err != nil {
+				slog.ErrorContext(ctx, "runner desktop registration failed",
+					"runner_id", reg.RunnerID,
+					"org_id", reg.OrgID,
+					"user_id", reg.OwnerUserID,
+					"error", err,
+				)
 				return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "desktop registration failed"}
 			}
 		}
@@ -153,8 +170,18 @@ func (s *session) publish(c *conn) {
 	h.mu.Unlock()
 	s.bound = c
 	if h.dir != nil {
-		_ = h.dir.PutRoute(context.Background(), c.route(h), routeTTL)
+		if err := h.dir.PutRoute(context.Background(), c.route(h), routeTTL); err != nil {
+			slog.Warn("runner route publish failed", "runner_id", c.reg.RunnerID, "lease_id", c.lease, "error", err)
+		}
 	}
+	slog.Info("runner online",
+		"runner_id", c.reg.RunnerID,
+		"org_id", c.reg.OrgID,
+		"user_id", c.reg.OwnerUserID,
+		"mode", c.reg.Mode,
+		"protocol_version", c.info.ProtocolVersion,
+		"lease_id", c.lease,
+	)
 	if onCloud != nil && c.info.IsCloud() && c.reg.OwnerUserID != "" {
 		onCloud(c.reg.OrgID, c.reg.OwnerUserID, c.reg.RunnerID)
 	}
@@ -209,6 +236,14 @@ func (s *session) close() {
 	if current && h.dir != nil {
 		_ = h.dir.DeleteRoute(context.Background(), c.reg.RunnerID, h.podID, c.lease)
 	}
+	slog.Info("runner disconnected",
+		"runner_id", c.reg.RunnerID,
+		"org_id", c.reg.OrgID,
+		"user_id", c.reg.OwnerUserID,
+		"mode", c.reg.Mode,
+		"lease_id", c.lease,
+		"replaced", !current,
+	)
 }
 
 // authenticate binds the runner to its owner:

@@ -3,6 +3,7 @@ package kubernetes
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"strings"
@@ -325,12 +326,15 @@ func (d *Driver) CreateSandbox(ctx context.Context, spec model.SandboxSpec) (_ s
 	_, err = cs.CoreV1().Pods(d.cfg.Namespace).Create(ctx, pod, metav1.CreateOptions{})
 	if apierrors.IsAlreadyExists(err) {
 		// Replace exited/stale Pod while keeping PVC intact
+		slog.WarnContext(ctx, "k8s pod already exists, replacing stale pod", "sandbox_id", spec.SandboxID, "namespace", d.cfg.Namespace, "pod", pod.Name)
 		_ = d.deletePodOnly(ctx, cs, spec.SandboxID)
 		_, err = cs.CoreV1().Pods(d.cfg.Namespace).Create(ctx, pod, metav1.CreateOptions{})
 	}
 	if err != nil {
+		slog.ErrorContext(ctx, "k8s pod create failed", "sandbox_id", spec.SandboxID, "namespace", d.cfg.Namespace, "pod", pod.Name, "error", err)
 		return "", fmt.Errorf("k8s create pod %s: %w", pod.Name, err)
 	}
+	slog.InfoContext(ctx, "k8s pod created", "sandbox_id", spec.SandboxID, "namespace", d.cfg.Namespace, "pod", pod.Name, "persistent", spec.Persistent)
 	return "/workspace", nil
 }
 

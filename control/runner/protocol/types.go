@@ -163,8 +163,8 @@ type ToolStreamParams struct {
 }
 
 type WorkspaceSnapshotParams struct {
-	MaxFiles        int  `json:"max_files"`
-	IncludeGit      bool `json:"include_git"`
+	MaxFiles        int    `json:"max_files"`
+	IncludeGit      bool   `json:"include_git"`
 	IncludeSkills   bool   `json:"include_skills"`
 	IncludeVcoderMd bool   `json:"include_vcoder_md"`
 	Traceparent     string `json:"traceparent,omitempty"`

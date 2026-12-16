@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -50,10 +51,20 @@ func (s *AppStore) DiscoverTools(ctx context.Context, caller tenant.Principal, c
 	tools, err := s.fetchAllTools(ctx, sess, headers, conn.Slug)
 	if err != nil {
 		if errors.Is(err, errMcpUnauthorized) {
+			slog.WarnContext(ctx, "mcp connection unauthorized during tool discovery, marking expired",
+				"connection_id", connID,
+				"server_slug", conn.Slug,
+			)
 			_ = s.gdb.WithContext(ctx).
 				Model(&controldb.AppConnectionRecord{}).
 				Where("connection_id = ?", connID).
 				Update("status", "expired").Error
+		} else {
+			slog.WarnContext(ctx, "mcp tool discovery failed",
+				"connection_id", connID,
+				"server_slug", conn.Slug,
+				"error", err,
+			)
 		}
 		return nil, err
 	}
@@ -153,18 +164,31 @@ func (s *AppStore) CallGrantedMcpTool(ctx context.Context, caller tenant.Princip
 		argsPayload = rawArgs
 	}
 
+	startTime := time.Now()
 	resRaw, err := s.callSessionRPC(ctx, sess, headers, "tools/call", map[string]any{
 		"name":      route.RemoteTool,
 		"arguments": argsPayload,
 	})
 	if err != nil {
 		if errors.Is(err, errMcpUnauthorized) {
+			slog.WarnContext(ctx, "mcp tool call unauthorized, marking connection expired",
+				"connection_id", conn.ConnectionID,
+				"server_slug", route.ServerSlug,
+				"remote_tool", route.RemoteTool,
+			)
 			_ = s.gdb.WithContext(ctx).
 				Model(&controldb.AppConnectionRecord{}).
 				Where("connection_id = ?", conn.ConnectionID).
 				Update("status", "expired").Error
 			return fmt.Sprintf("MCP connection %q credential is unauthorized or expired; please update it in Connections settings.", conn.Name), true, nil
 		}
+		slog.WarnContext(ctx, "mcp tool call failed",
+			"connection_id", conn.ConnectionID,
+			"server_slug", route.ServerSlug,
+			"remote_tool", route.RemoteTool,
+			"duration_ms", time.Since(startTime).Milliseconds(),
+			"error", err,
+		)
 		return "", true, err
 	}
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -68,6 +69,12 @@ func (m *Manager) Provision(ctx context.Context, caller tenant.Principal, req mo
 				}
 			}
 			if len(existingList) >= m.cfg.MaxSandboxesPerUser {
+				slog.WarnContext(ctx, "sandbox quota exceeded",
+					"org_id", caller.OrgID,
+					"user_id", caller.UserID,
+					"active_count", len(existingList),
+					"limit", m.cfg.MaxSandboxesPerUser,
+				)
 				return model.SandboxInstance{}, fmt.Errorf(
 					"%w: %w (limit=%d)",
 					tenant.ErrQuotaExceeded,
@@ -94,6 +101,12 @@ func (m *Manager) Provision(ctx context.Context, caller tenant.Principal, req mo
 	}
 	if metaStore == nil && userActiveCount >= m.cfg.MaxSandboxesPerUser {
 		m.mu.Unlock()
+		slog.WarnContext(ctx, "sandbox quota exceeded",
+			"org_id", caller.OrgID,
+			"user_id", caller.UserID,
+			"active_count", userActiveCount,
+			"limit", m.cfg.MaxSandboxesPerUser,
+		)
 		return model.SandboxInstance{}, fmt.Errorf(
 			"%w: %w (limit=%d)",
 			tenant.ErrQuotaExceeded,
@@ -141,6 +154,7 @@ func (m *Manager) Provision(ctx context.Context, caller tenant.Principal, req mo
 		return model.SandboxInstance{}, err
 	}
 
+	startTime := time.Now()
 	wsDir, err := m.driver.CreateSandbox(ctx, model.SandboxSpec{
 		SandboxID:         sandboxID,
 		OrgID:             caller.OrgID,
@@ -156,12 +170,25 @@ func (m *Manager) Provision(ctx context.Context, caller tenant.Principal, req mo
 	})
 	if err != nil {
 		m.removeSandboxRecord(sandboxID)
+		slog.ErrorContext(ctx, "sandbox create failed",
+			"sandbox_id", sandboxID,
+			"driver", m.driver.Name(),
+			"persistent", req.Persistent,
+			"duration_ms", time.Since(startTime).Milliseconds(),
+			"error", err,
+		)
 		return model.SandboxInstance{}, fmt.Errorf("create cloud sandbox: %w", err)
 	}
 
 	if err := m.waitIfRequired(ctx, sandboxID); err != nil {
 		_ = model.DestroyWithStoragePolicy(context.Background(), m.driver, sandboxID, !req.Persistent)
 		m.removeSandboxRecord(sandboxID)
+		slog.ErrorContext(ctx, "sandbox runner wait timed out",
+			"sandbox_id", sandboxID,
+			"driver", m.driver.Name(),
+			"duration_ms", time.Since(startTime).Milliseconds(),
+			"error", err,
+		)
 		return model.SandboxInstance{}, err
 	}
 
@@ -180,6 +207,14 @@ func (m *Manager) Provision(ctx context.Context, caller tenant.Principal, req mo
 	if metaStore != nil {
 		_ = metaStore.SaveSandbox(ctx, readyCopy)
 	}
+	slog.InfoContext(ctx, "sandbox provisioned",
+		"sandbox_id", sandboxID,
+		"org_id", caller.OrgID,
+		"user_id", caller.UserID,
+		"driver", m.driver.Name(),
+		"persistent", req.Persistent,
+		"duration_ms", time.Since(startTime).Milliseconds(),
+	)
 
 	return readyCopy, nil
 }

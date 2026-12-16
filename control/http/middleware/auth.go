@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"log/slog"
 	"net/http"
 
 	"github.com/curu-labs/vbot-controld/control/http/response"
@@ -49,6 +50,7 @@ func RequireAuthJSON(authn RequestAuthenticator) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		caller, err := authn(c.Request)
 		if err != nil {
+			slog.WarnContext(c.Request.Context(), "http auth rejected", "path", c.Request.URL.Path, "error", err)
 			response.AbortErrorJSON(c, http.StatusUnauthorized, "未登录或登录已过期")
 			return
 		}
@@ -63,10 +65,17 @@ func RequireAdminJSON(authn RequestAuthenticator, checkAdmin AdminVerifier) gin.
 	return func(c *gin.Context) {
 		caller, err := authn(c.Request)
 		if err != nil {
+			slog.WarnContext(c.Request.Context(), "http admin auth rejected", "path", c.Request.URL.Path, "error", err)
 			response.AbortErrorJSON(c, http.StatusUnauthorized, "未登录或登录已过期")
 			return
 		}
 		if status, msg := checkAdmin(c.Request, caller); status != 0 {
+			slog.WarnContext(c.Request.Context(), "http admin permission denied",
+				"path", c.Request.URL.Path,
+				"org_id", caller.OrgID,
+				"user_id", caller.UserID,
+				"status", status,
+			)
 			response.AbortErrorJSON(c, status, msg)
 			return
 		}

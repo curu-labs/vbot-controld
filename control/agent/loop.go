@@ -102,10 +102,14 @@ func (r *Runtime) run(ctx context.Context, cancel context.CancelFunc, sessionID 
 	_ = r.store.SetStatus(ctx, sessionID, SessionRunning, st.runID)
 	r.emit(sessionID, st.runID, api.EventTurnStarted, api.TurnStarted{TurnID: st.runID})
 	r.activity(sessionID, st.runID, "", api.PhaseWorking)
+	startTime := time.Now()
+	slog.InfoContext(ctx, "agent run started")
 
 	calledTools := true
+	steps := 0
 	for step := 0; ; step++ {
 		if ctx.Err() != nil {
+			slog.InfoContext(ctx, "agent run cancelled", "steps", steps, "duration_ms", time.Since(startTime).Milliseconds())
 			r.endRun(ctx, st, api.EventTurnCancelled, api.TurnCancelled{TurnID: st.runID, Reason: "cancelled"})
 			return
 		}
@@ -129,6 +133,7 @@ func (r *Runtime) run(ctx context.Context, cancel context.CancelFunc, sessionID 
 			}
 		}
 		if step >= r.cfg.MaxStepsPerRun {
+			slog.WarnContext(ctx, "agent run reached max steps", "max_steps", r.cfg.MaxStepsPerRun)
 			_, _ = r.appendText(ctx, st, "system", fmt.Sprintf("（系统）本次连续执行已达 %d 步上限，已暂停。如果事情没做完，请在笔记里记下进度并用 remind_me 安排继续。", r.cfg.MaxStepsPerRun))
 			break
 		}
@@ -140,9 +145,11 @@ func (r *Runtime) run(ctx context.Context, cancel context.CancelFunc, sessionID 
 			r.failRun(ctx, st, err)
 			return
 		}
+		steps++
 		calledTools, err = r.step(ctx, st, step)
 		if err != nil {
 			if ctx.Err() != nil {
+				slog.InfoContext(ctx, "agent run cancelled", "steps", steps, "duration_ms", time.Since(startTime).Milliseconds())
 				r.endRun(ctx, st, api.EventTurnCancelled, api.TurnCancelled{TurnID: st.runID, Reason: "cancelled"})
 				return
 			}
@@ -157,6 +164,14 @@ func (r *Runtime) run(ctx context.Context, cancel context.CancelFunc, sessionID 
 		attribute.Int("cache_read_tokens", usage.CacheReadTokens),
 		attribute.Bool("spoke", st.spoke),
 	)
+	slog.InfoContext(ctx, "agent run completed",
+		"steps", steps,
+		"spoke", st.spoke,
+		"input_tokens", usage.InputTokens,
+		"output_tokens", usage.OutputTokens,
+		"cache_read_tokens", usage.CacheReadTokens,
+		"duration_ms", time.Since(startTime).Milliseconds(),
+	)
 	r.endRun(ctx, st, api.EventTurnCompleted, api.TurnCompleted{TurnID: st.runID, Spoke: st.spoke, Usage: &usage})
 }
 
@@ -170,7 +185,12 @@ func (r *Runtime) keepLease(ctx context.Context, cancel context.CancelFunc, sess
 			return
 		case <-t.C:
 			held, stop, err := r.store.Renew(renewCtx, sessionID, r.cfg.Owner, r.cfg.LeaseMs)
-			if err == nil && (!held || stop) {
+			if err != nil {
+				slog.WarnContext(renewCtx, "agent run lease renew failed", "error", err)
+				continue
+			}
+			if !held || stop {
+				slog.WarnContext(renewCtx, "agent run lease lost or stopped", "held", held, "stop", stop)
 				cancel()
 				return
 			}
@@ -415,9 +435,15 @@ func (r *Runtime) step(ctx context.Context, st *runState, stepIndex int) (bool, 
 					attribute.String("tool_call_id", c.ID),
 				),
 			)
+			tStart := time.Now()
 			out = r.dispatch(tctx, st, c)
 			if out.IsError {
 				tspan.SetStatus(codes.Error, "tool returned error")
+				slog.WarnContext(tctx, "agent tool execution failed",
+					"tool_name", c.Name,
+					"tool_call_id", c.ID,
+					"duration_ms", time.Since(tStart).Milliseconds(),
+				)
 			}
 			tspan.End()
 		}
@@ -471,6 +497,13 @@ func (r *Runtime) stream(ctx context.Context, st *runState, req llm.StreamReques
 		if after <= 0 {
 			after = time.Duration(1<<attempt) * time.Second
 		}
+		slog.WarnContext(ctx, "llm stream retrying",
+			"purpose", req.Purpose,
+			"model", req.Model,
+			"attempt", attempt+1,
+			"retry_after_ms", after.Milliseconds(),
+			"error", err,
+		)
 		r.emit(st.sess.SessionID, st.runID, api.EventModelRetry, api.ModelRetry{Attempt: attempt + 1, Error: err.Error()})
 		select {
 		case <-ctx.Done():

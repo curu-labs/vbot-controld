@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -518,18 +519,23 @@ func (d *Driver) CreateSandbox(ctx context.Context, spec model.SandboxSpec) (_ s
 	code, createErr := d.doJSON(ctx, ep, http.MethodPost, "/containers/create?"+nameQuery.Encode(), payload, nil)
 	if code == http.StatusNotFound {
 		// Remote node lacks the image locally -> pull and retry once
+		slog.InfoContext(ctx, "docker pulling missing image", "sandbox_id", spec.SandboxID, "endpoint", ep.raw, "image", payload.Image)
 		if pullErr := d.pullImage(ctx, ep, payload.Image); pullErr != nil {
+			slog.ErrorContext(ctx, "docker pull image failed", "sandbox_id", spec.SandboxID, "endpoint", ep.raw, "image", payload.Image, "error", pullErr)
 			return "", fmt.Errorf("docker pull image %s on %s: %w", payload.Image, ep.raw, pullErr)
 		}
 		_, createErr = d.doJSON(ctx, ep, http.MethodPost, "/containers/create?"+nameQuery.Encode(), payload, nil)
 	}
 	if createErr != nil {
+		slog.ErrorContext(ctx, "docker create container failed", "sandbox_id", spec.SandboxID, "endpoint", ep.raw, "error", createErr)
 		return "", fmt.Errorf("docker create container %s on %s: %w", containerNameFor(spec.SandboxID), ep.raw, createErr)
 	}
 
 	if err := d.startContainerOn(ctx, ep, spec.SandboxID); err != nil {
+		slog.ErrorContext(ctx, "docker start container failed", "sandbox_id", spec.SandboxID, "endpoint", ep.raw, "error", err)
 		return "", err
 	}
+	slog.InfoContext(ctx, "docker container created and started", "sandbox_id", spec.SandboxID, "endpoint", ep.raw, "persistent", spec.Persistent)
 	return "/workspace", nil
 }
 

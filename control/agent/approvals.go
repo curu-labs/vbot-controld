@@ -69,6 +69,7 @@ func (r *Runtime) recoverExecuting(ctx context.Context, sessionID string) error 
 		return err
 	}
 	for _, a := range acts {
+		slog.WarnContext(ctx, "recovering interrupted approved action", "action_id", a.ActionID, "tool_name", a.ToolName)
 		text := fmt.Sprintf("用户批准的 %s（%s）在执行过程中被中断（系统重启或故障），不确定是否已经生效。请先检查结果，需要时再重新发起。", a.ToolName, a.ActionID)
 		if err := r.reportApproved(ctx, a, text, a.Tainted); err != nil {
 			return err
@@ -99,6 +100,7 @@ type approvedOutcome struct {
 func (r *Runtime) executeApproved(ctx context.Context, st *runState, a Action) approvedOutcome {
 	c := Call{Session: st.sess, RunID: st.runID, ID: a.ToolCallID, Name: a.ToolName, Args: a.Arguments}
 	refuse := func(why string) approvedOutcome {
+		slog.WarnContext(ctx, "approved action refused", "action_id", a.ActionID, "tool_name", a.ToolName, "reason", why)
 		return approvedOutcome{text: fmt.Sprintf("用户批准了 %s（%s），但系统没有执行：%s", a.ToolName, a.ActionID, why), taint: a.Tainted}
 	}
 	// Arguments the user edited pass the gate again: hard rules still apply.
@@ -141,6 +143,7 @@ func (r *Runtime) executeApproved(ctx context.Context, st *runState, a Action) a
 		status = protocol.ToolStatusError
 	}
 	r.emit(st.sess.SessionID, st.runID, api.EventToolFinished, api.ToolFinished{ExecutionID: execID, ToolCallID: c.ID, ToolName: c.Name, Status: string(status), Output: res.Output, FilePath: filePath(c.Args)})
+	slog.InfoContext(ctx, "approved action executed", "action_id", a.ActionID, "tool_name", a.ToolName, "status", status)
 
 	outcome := "成功"
 	if res.IsError {

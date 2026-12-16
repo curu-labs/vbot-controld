@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -192,14 +193,27 @@ func (c *Client) doServiceJSON(ctx context.Context, caller tenant.Principal, met
 		return ErrAuthNotConfigured
 	}
 
+	startTime := time.Now()
 	resp, err := c.hc.Do(req)
 	if err != nil {
+		slog.WarnContext(ctx, "vcoder-cloud request failed",
+			"method", method,
+			"path", apiPath,
+			"duration_ms", time.Since(startTime).Milliseconds(),
+			"error", err,
+		)
 		return err
 	}
 	defer resp.Body.Close()
 
 	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if resp.StatusCode >= 300 {
+		slog.WarnContext(ctx, "vcoder-cloud returned error status",
+			"method", method,
+			"path", apiPath,
+			"status", resp.StatusCode,
+			"duration_ms", time.Since(startTime).Milliseconds(),
+		)
 		var errObj struct {
 			Error string `json:"error"`
 		}
