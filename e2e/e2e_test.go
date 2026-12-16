@@ -26,8 +26,9 @@ import (
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/control/storage/cluster"
-	"github.com/curu-labs/vbot-controld/control/transport"
-	"github.com/curu-labs/vbot-controld/control/transport/response"
+	controlhttp "github.com/curu-labs/vbot-controld/control/http"
+	"github.com/curu-labs/vbot-controld/control/service"
+	"github.com/curu-labs/vbot-controld/control/http/response"
 	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
@@ -501,8 +502,8 @@ func TestEmployeeWaitsForCloudWithOnlyDesktopOnline(t *testing.T) {
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: e2eAuthn})
 	rt := agent.New(store, nil, hub, agent.Config{MaxFailures: 1})
 	provider := llm.NewScriptedProvider(tools(call("write", "Write", `{"file_path":"report.md","content":"report"}`)), rest())
-	cp := transport.NewAuthenticatedControlPlane(rt, hub, provider, e2eAuthn)
-	ln := serveE2E(t, cp.Handler())
+	cp := service.NewAuthenticatedControlPlane(rt, hub, provider, e2eAuthn)
+	ln := serveE2E(t, controlhttp.NewServer(cp).Handler())
 	stderr := startRustRunner(t, bin, ln, "--runner-id", "desktop", "--workspace", desk, "--mode", "desktop", "--token", e2eToken(t))
 	waitRunner(t, hub, "desktop", stderr)
 	cli := dialE2EClient(t, ln, "")
@@ -545,8 +546,8 @@ func TestDesktopWriteApprovalE2E(t *testing.T) {
 			hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: e2eAuthn})
 			rt := agent.New(store, nil, hub, agent.Config{})
 			provider := llm.NewScriptedProvider(tools(call("local-report", "local__write", `{"file_path":"report.md","content":"report"}`)), rest(), rest())
-			cp := transport.NewAuthenticatedControlPlane(rt, hub, provider, e2eAuthn)
-			ln := serveE2E(t, cp.Handler())
+			cp := service.NewAuthenticatedControlPlane(rt, hub, provider, e2eAuthn)
+			ln := serveE2E(t, controlhttp.NewServer(cp).Handler())
 			token := e2eToken(t)
 			stderr := startRustRunner(t, bin, ln, "--runner-id", "desk", "--workspace", desk, "--mode", "desktop", "--token", token)
 			waitRunner(t, hub, "desk", stderr)
@@ -680,8 +681,8 @@ func TestEmployeeOnRustRunnerEndToEnd(t *testing.T) {
 	store := openE2EStore(t, nil)
 	hub := runner.NewHub("secret_runner_tok")
 	rt := agent.New(store, nil, hub, agent.Config{})
-	cp := transport.NewAuthenticatedControlPlane(rt, hub, scripted, e2eAuthn)
-	ln := serveE2E(t, cp.Handler())
+	cp := service.NewAuthenticatedControlPlane(rt, hub, scripted, e2eAuthn)
+	ln := serveE2E(t, controlhttp.NewServer(cp).Handler())
 
 	stderr := startRustRunner(t, runnerBin, ln,
 		"--runner-id", "rust_edge_01", "--workspace", wsDir, "--mode", "vm", "--token", "secret_runner_tok")
@@ -776,8 +777,8 @@ func TestCancelAndZeroTrustBoundaryE2E(t *testing.T) {
 	store := openE2EStore(t, nil)
 	hub := runner.NewHub("")
 	rt := agent.New(store, nil, hub, agent.Config{})
-	cp := transport.NewAuthenticatedControlPlane(rt, hub, scripted, e2eAuthn)
-	ln := serveE2E(t, cp.Handler())
+	cp := service.NewAuthenticatedControlPlane(rt, hub, scripted, e2eAuthn)
+	ln := serveE2E(t, controlhttp.NewServer(cp).Handler())
 
 	stderr := startRustRunner(t, runnerBin, ln, "--runner-id", "rust_cancel_01", "--workspace", wsDir, "--mode", "vm")
 	waitRunner(t, hub, "rust_cancel_01", stderr)
@@ -893,8 +894,8 @@ func TestCrossPodEmployeeApprovalAndReadBeforeEditE2E(t *testing.T) {
 			PeerHTTPClient: peerClient,
 		})
 		rt := agent.New(store, nil, hub, agent.Config{Owner: podID})
-		cp := transport.NewAuthenticatedControlPlane(rt, hub, scripted, authn)
-		srv := &http.Server{Handler: cp.Handler()}
+		cp := service.NewAuthenticatedControlPlane(rt, hub, scripted, authn)
+		srv := &http.Server{Handler: controlhttp.NewServer(cp).Handler()}
 		go func() { _ = srv.Serve(ln) }()
 		t.Cleanup(func() {
 			_ = ln.Close()
@@ -1006,8 +1007,8 @@ func TestLongRunnerCallMovesToBackgroundE2E(t *testing.T) {
 	store := openE2EStore(t, nil)
 	hub := runner.NewHub("")
 	rt := agent.New(store, nil, hub, agent.Config{ForegroundWait: 200 * time.Millisecond})
-	cp := transport.NewAuthenticatedControlPlane(rt, hub, scripted, e2eAuthn)
-	ln := serveE2E(t, cp.Handler())
+	cp := service.NewAuthenticatedControlPlane(rt, hub, scripted, e2eAuthn)
+	ln := serveE2E(t, controlhttp.NewServer(cp).Handler())
 
 	stderr := startRustRunner(t, runnerBin, ln, "--runner-id", "rust_bg_01", "--workspace", wsDir, "--mode", "vm")
 	waitRunner(t, hub, "rust_bg_01", stderr)

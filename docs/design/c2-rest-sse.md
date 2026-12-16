@@ -187,7 +187,7 @@
 
 | 分组 | 原 RPC | 新方法与路径 |
 | :--- | :--- | :--- |
-| **生态连接 (5)** | `ecosystem.connections.list` / `save` / `test` / `delete` / `tools` | `GET /api/v1/ecosystem/connections`<br>`PUT /api/v1/ecosystem/connections`<br>`POST /api/v1/ecosystem/connections/:id/test`<br>`DELETE /api/v1/ecosystem/connections/:id`<br>`GET /api/v1/ecosystem/connections/:id/tools` |
+| **生态连接 (5)** | `ecosystem.connections.list` / `save` / `test` / `delete` / `tools` | `GET /api/v1/ecosystem/connections`<br>`PUT /api/v1/ecosystem/connections`<br>`POST /api/v1/ecosystem/connections/:id/test`（保存前试连：`POST /api/v1/ecosystem/connections/test`）<br>`DELETE /api/v1/ecosystem/connections/:id`<br>`GET /api/v1/ecosystem/connections/:id/tools` |
 | **应用目录与 OAuth (6)** | `apps.catalog.list` / `connect`<br>`apps.oauth.start`<br>`apps.device.start` / `status` / `cancel` | `GET /api/v1/apps/catalog`<br>`POST /api/v1/apps/catalog/:appID/connect`<br>`POST /api/v1/apps/oauth/start`<br>`POST /api/v1/apps/device/start`<br>`GET /api/v1/apps/device/:flowID`<br>`POST /api/v1/apps/device/:flowID/cancel` |
 | **技能管理 (5)** | `skills.list` / `get` / `save` / `undo` / `delete` | `GET /api/v1/skills`<br>`GET /api/v1/skills/:id`（按名查询：`GET /api/v1/skills/by-name/:name`）<br>`PUT /api/v1/skills`<br>`POST /api/v1/skills/:id/undo`<br>`DELETE /api/v1/skills/:id` |
 | **飞书私聊桥接 (7)** | `channel.feishu.status` / `configure` / `bind_code` / `set_away` / `push_policy` / `scan.start` / `scan.status` | `GET /api/v1/channels/feishu`<br>`PUT /api/v1/channels/feishu`<br>`POST /api/v1/channels/feishu/bind-code`<br>`PUT /api/v1/channels/feishu/away`<br>`PUT /api/v1/channels/feishu/push-policy`<br>`POST /api/v1/channels/feishu/scan`<br>`GET /api/v1/channels/feishu/scan/:flowID` |
@@ -228,5 +228,5 @@
 ## 6. 实施分期（待评审通过后启动）
 
 1. **阶段 1（契约锁定）**：对齐第 5 节跨仓协同事项，更新 `api/README.md` 与 `api/golden_vectors.json` 至 C2 v3.0.0，同步给 `vbot-app`。
-2. **阶段 2（服务端路由重构）**：按第 3 节在 `control/transport/` 落地 `/api/v1/...` REST 处理器与 SSE 端点，统一使用 `middleware.RequireAuthJSON` / `RequireAdminJSON` 与 `response` 错误辅助，移除 `POST /rpc`、`/ws/client`、`rpc_registry.go` 与冗余旧 `/api/*` 路由。
-3. **阶段 3（测试与跨仓联调）**：将 `control/transport/*_test.go` 与 `e2e/*_test.go` 切换至 REST + SSE，与 `vbot-app` 完成端到端联调后合并主干；随后继续推进 `observability.md` 实施。
+2. **阶段 2（服务端路由重构）**：按第 3 节在 `control/http/` 落地 `/api/v1/...` REST 处理器与 SSE 端点，统一使用 `middleware.RequireAuthJSON` / `RequireAdminJSON` 与 `response` 错误辅助，移除 `POST /rpc`、`/ws/client`、`rpc_registry.go` 与冗余旧 `/api/*` 路由。
+3. **阶段 3（测试与跨仓联调）**：将 `control/http/*_test.go` 与 `e2e/*_test.go` 切换至 REST + SSE，与 `vbot-app` 完成端到端联调后合并主干；随后继续推进 `observability.md` 实施。

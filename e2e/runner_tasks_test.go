@@ -18,7 +18,8 @@ import (
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/control/storage/cluster"
-	"github.com/curu-labs/vbot-controld/control/transport"
+	controlhttp "github.com/curu-labs/vbot-controld/control/http"
+	"github.com/curu-labs/vbot-controld/control/service"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
 
@@ -39,8 +40,8 @@ func TestRunnerTaskTakeover(t *testing.T) {
 	startPod := func(id string, ln *chanListener, steps ...llm.ScriptedStep) (*runner.Hub, *agent.Runtime, *http.Server) {
 		hub := runner.NewClusterHub("", runner.HubOptions{PodID: id, PodPeerURL: "http://" + id, Directory: dir, Authenticator: e2eAuthn, InternalSecret: "test-only", PeerHTTPClient: peer})
 		rt := agent.New(store, nil, hub, agent.Config{Owner: id, ForegroundWait: 150 * time.Millisecond})
-		cp := transport.NewAuthenticatedControlPlane(rt, hub, llm.NewScriptedProvider(steps...), e2eAuthn)
-		server := &http.Server{Handler: cp.Handler()}
+		cp := service.NewAuthenticatedControlPlane(rt, hub, llm.NewScriptedProvider(steps...), e2eAuthn)
+		server := &http.Server{Handler: controlhttp.NewServer(cp).Handler()}
 		go func() { _ = server.Serve(ln) }()
 		t.Cleanup(func() { _ = server.Close() })
 		return hub, rt, server

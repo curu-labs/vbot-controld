@@ -1,0 +1,125 @@
+package controlhttp
+
+import (
+	"net/http"
+	"strings"
+
+	"github.com/curu-labs/vbot-controld/control/http/middleware"
+	"github.com/curu-labs/vbot-controld/control/http/response"
+	"github.com/curu-labs/vbot-controld/tenant"
+	"github.com/gin-gonic/gin"
+)
+
+func init() {
+	gin.SetMode(gin.ReleaseMode)
+}
+
+// Engine builds a configured Gin HTTP router with layered middleware (RequestID,
+// Recovery, CORS, and Bearer/Admin authentication) for the ControlPlane.
+func (cp *Server) Engine() *gin.Engine {
+	cp.BindSandboxStore()
+	cp.BindOIDCStore()
+
+	engine := gin.New()
+	engine.HandleMethodNotAllowed = true
+	_ = engine.SetTrustedProxies(nil)
+
+	engine.Use(
+		middleware.RequestID(),
+		middleware.Recovery(),
+		middleware.CORS(cp.originAllowed),
+	)
+
+	reqAuthJSON := middleware.RequireAuthJSON(cp.AuthenticateRequest)
+	reqAdminJSON := middleware.RequireAdminJSON(cp.AuthenticateRequest, cp.verifyHTTPAdmin)
+
+	engine.GET("/healthz", func(c *gin.Context) {
+		c.Data(http.StatusOK, "application/json", []byte(`{"status":"ok"}`))
+	})
+
+	if cp.Runners != nil {
+		engine.Any("/ws/runner", gin.WrapF(cp.Runners.ServeWS))
+		engine.Any("/internal/runner-rpc", gin.WrapF(cp.Runners.ServeInternalForward))
+	}
+
+	// Authentication & Enterprise Identity endpoints (consolidated under /auth/*)
+	engine.GET("/auth/config", cp.serveAuthConfig)
+	engine.GET("/auth/login", cp.serveAuthLogin)
+	engine.GET("/auth/oidc/login", cp.serveAuthLogin)
+	engine.POST("/auth/local/login", cp.serveLocalLoginHTTP)
+	engine.POST("/auth/refresh", cp.serveAuthRefresh)
+	engine.POST("/auth/logout", cp.serveAuthLogout)
+	engine.POST("/auth/logout-all", reqAuthJSON, cp.serveAuthLogoutAll)
+
+	callbackPaths := map[string]bool{
+		"/auth/callback":      true,
+		"/auth/oidc/callback": true,
+	}
+	for _, p := range []string{"/auth/callback", "/auth/oidc/callback"} {
+		engine.GET(p, cp.serveAuthCallback)
+	}
+	if cp.OIDC != nil {
+		if customCb := strings.TrimSpace(cp.OIDC.RedirectCallbackPath()); customCb != "" && !callbackPaths[customCb] && isSafeCustomCallbackPath(customCb) {
+			engine.GET(customCb, cp.serveAuthCallback)
+		}
+	}
+
+	engine.POST("/auth/token/exchange", cp.serveAuthTokenExchange)
+	engine.GET("/auth/mcp/oauth/callback", cp.serveMcpOAuthCallbackHTTP)
+
+	// C2 v3 Client HTTP REST + SSE API (`/api/v1/...`)
+	cp.registerV1Routes(engine, reqAuthJSON, reqAdminJSON)
+
+	// Webhooks
+	webhooks := engine.Group("/webhooks")
+	{
+		webhooks.POST("/vcoder", cp.serveVCoderWebhook)
+		webhooks.POST("/feishu/events", cp.serveFeishuEvents)
+		webhooks.POST("/feishu/card", cp.serveFeishuCardAction)
+	}
+
+	engine.NoMethod(func(c *gin.Context) {
+		response.AbortCodeJSON(c, http.StatusMethodNotAllowed, response.CodeNotFound, http.StatusText(http.StatusMethodNotAllowed))
+	})
+
+	engine.NoRoute(func(c *gin.Context) {
+		response.AbortCodeJSON(c, http.StatusNotFound, response.CodeNotFound, "not found")
+	})
+
+	return engine
+}
+
+func (cp *Server) verifyHTTPAdmin(r *http.Request, caller tenant.Principal) (int, string) {
+	if local := cp.LocalAuth; local != nil && local.IsUserDisabled(r.Context(), caller) {
+		return http.StatusForbidden, "账号已被管理员禁用"
+	}
+	if !cp.IsAdminPrincipal(r.Context(), caller) {
+		return http.StatusForbidden, "admin privilege required"
+	}
+	return 0, ""
+}
+
+func isSafeCustomCallbackPath(customCb string) bool {
+	if !strings.HasPrefix(customCb, "/") || strings.ContainsAny(customCb, ":*") {
+		return false
+	}
+	reserved := map[string]bool{
+		"/": true, "/healthz": true, "/ws/runner": true, "/internal/runner-rpc": true,
+		"/auth/config": true, "/auth/login": true, "/auth/oidc/login": true,
+		"/auth/local/login": true, "/auth/refresh": true,
+		"/auth/logout": true, "/auth/logout-all": true,
+		"/auth/token/exchange": true, "/auth/mcp/oauth/callback": true,
+	}
+	if reserved[customCb] {
+		return false
+	}
+	for _, prefix := range []string{
+		"/api/v1/",
+		"/webhooks/",
+	} {
+		if strings.HasPrefix(customCb, prefix) {
+			return false
+		}
+	}
+	return true
+}

@@ -1542,28 +1542,6 @@ paths:
         default:
           $ref: "#/components/responses/Error"
 
-  /api/v1/bots/{botID}/deliverables/{id}:
-    delete:
-      tags: [Bots]
-      operationId: deleteBotDeliverable
-      summary: 删除指定员工下的交付物
-      parameters:
-        - $ref: "#/components/parameters/BotID"
-        - name: id
-          in: path
-          required: true
-          schema:
-            type: string
-      responses:
-        "200":
-          description: 删除成功
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/DeletedResponse"
-        default:
-          $ref: "#/components/responses/Error"
-
   /api/v1/bots/{botID}/export-draft:
     post:
       tags: [Bots]
@@ -2281,36 +2259,6 @@ paths:
             schema:
               type: string
               format: binary
-      responses:
-        "200":
-          description: 上传成功
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/UploadFileResponse"
-        default:
-          $ref: "#/components/responses/Error"
-    put:
-      tags: [Infrastructure]
-      operationId: uploadBotWorkspaceFilePut
-      summary: 上传文件至员工工作区（PUT 方式）
-      parameters:
-        - $ref: "#/components/parameters/BotID"
-        - name: name
-          in: query
-          required: false
-          schema:
-            type: string
-      requestBody:
-        required: true
-        content:
-          application/octet-stream:
-            schema:
-              type: string
-              format: binary
-          application/json:
-            schema:
-              $ref: "#/components/schemas/UploadFileBase64Request"
       responses:
         "200":
           description: 上传成功

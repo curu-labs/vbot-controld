@@ -264,7 +264,7 @@ type ModelRetry struct {
 	Error   string `json:"error"`
 }
 
-// ── RPC shapes (C2 §2, §3) ──────────────────────────────────────────────────
+// ── REST payload shapes (C2 §2, §3) ─────────────────────────────────────────
 
 // Session turn statuses.
 const (
@@ -517,10 +517,10 @@ type DeviceView struct {
 	LastSeenMs int64       `json:"last_seen_ms"`
 }
 
-// ── RPC params ──────────────────────────────────────────────────────────────
+// ── REST request bodies ─────────────────────────────────────────────────────
 
 type TurnSubmitParams struct {
-	SessionID       string            `json:"session_id"`
+	SessionID       string            `json:"session_id,omitempty"`
 	Prompt          string            `json:"prompt"`
 	Attachments     []AttachmentInput `json:"attachments,omitempty"`
 	ClientMessageID string            `json:"client_message_id,omitempty"`
@@ -538,7 +538,7 @@ type AttachmentInput struct {
 }
 
 type ApprovalRespondParams struct {
-	ActionID          string          `json:"action_id"`
+	ActionID          string          `json:"action_id,omitempty"`
 	Decision          string          `json:"decision"`
 	ModifiedArguments json.RawMessage `json:"modified_arguments,omitempty"`
 	Feedback          string          `json:"feedback,omitempty"`
@@ -546,7 +546,7 @@ type ApprovalRespondParams struct {
 }
 
 type QuestionRespondParams struct {
-	ActionID string            `json:"action_id"`
+	ActionID string            `json:"action_id,omitempty"`
 	Answers  map[string]string `json:"answers"`
 	Feedback string            `json:"feedback,omitempty"`
 }
@@ -563,13 +563,13 @@ type TakeoverLeaseView struct {
 }
 
 type TakeoverReleaseParams struct {
-	BotID  string `json:"bot_id"`
+	BotID  string `json:"bot_id,omitempty"`
 	ConnID string `json:"conn_id"`
 	Note   string `json:"note,omitempty"`
 }
 
 type DeviceSetGrantParams struct {
-	RunnerID string      `json:"runner_id"`
+	RunnerID string      `json:"runner_id,omitempty"`
 	Grant    DeviceGrant `json:"grant"`
 	Name     string      `json:"name,omitempty"`
 }
@@ -577,18 +577,3 @@ type DeviceSetGrantParams struct {
 type DeviceSetGrantResult struct {
 	Device DeviceView `json:"device"`
 }
-
-// ── Error codes (C2 §1.2) ───────────────────────────────────────────────────
-
-const (
-	CodeParseError     = -32700
-	CodeInvalidRequest = -32600
-	CodeMethodNotFound = -32601
-	CodeInvalidParams  = -32602
-	CodeInternalError  = -32603
-	CodeUnauthorized   = -32001
-	CodeForbidden      = -32003
-	CodeNotFound       = -32004
-	CodeConflict       = -32009
-	CodeQuotaExceeded  = -32029
-)

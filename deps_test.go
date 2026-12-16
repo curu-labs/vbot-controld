@@ -20,10 +20,11 @@ var forbidden = []struct{ from, to, why string }{
 	{"sandbox-provider", "sandbox", "the provider must not depend on in-sandbox services"},
 	{"tenant", "", "tenant is a dependency-free leaf shared by control and sandbox-provider"},
 	{"control/api", "", "the C2 mirror is a leaf"},
-	{"control/db", "control", "control/db is the foundational schema/dialect layer and must not import control domain or transport packages"},
+	{"control/db", "control", "control/db is the foundational schema/dialect layer and must not import control domain, service, or http packages"},
 	{"control/db", "sandbox", "control/db must not depend on sandbox"},
 	{"control/db", "sandbox-provider", "control/db must not depend on sandbox-provider"},
-	{"control/transport/response", "", "transport/response is a pure HTTP response leaf"},
+	{"control/service", "control/http", "control/service must not depend on the HTTP transport layer"},
+	{"control/http/response", "", "control/http/response is a pure HTTP response leaf"},
 }
 
 // TestDependencyDirection keeps the three service domains one-way:
@@ -64,11 +65,14 @@ func TestDependencyDirection(t *testing.T) {
 			if dir == "control/db" && under(rel, "control/db/dbtest") {
 				t.Errorf("%s imports %s: control/db must not depend on test suite control/db/dbtest", path, rel)
 			}
-			if under(rel, "control/transport") && under(dir, "control") && !under(dir, "control/transport") {
-				t.Errorf("%s imports %s: domain packages must not depend on the transport layer", path, rel)
+			if under(rel, "control/http") && under(dir, "control") && !under(dir, "control/http") {
+				t.Errorf("%s imports %s: control packages must not depend on the HTTP layer", path, rel)
 			}
-			if under(dir, "control/transport/middleware") && !under(rel, "control/transport/response") && rel != "tenant" {
-				t.Errorf("%s imports %s: transport/middleware may only depend on transport/response or tenant", path, rel)
+			if under(rel, "control/service") && under(dir, "control") && !under(dir, "control/service") && !under(dir, "control/http") {
+				t.Errorf("%s imports %s: domain packages must not depend on control/service", path, rel)
+			}
+			if under(dir, "control/http/middleware") && !under(rel, "control/http/response") && rel != "tenant" {
+				t.Errorf("%s imports %s: control/http/middleware may only depend on control/http/response or tenant", path, rel)
 			}
 		}
 		return nil

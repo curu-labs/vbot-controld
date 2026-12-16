@@ -1,7 +1,7 @@
 # VBot 客户端 API 与事件流契约（契约 C2）
 
 - **版本**：`v3.0.0`（2026-12-16 升级为纯 HTTP REST `/api/v1/...` + SSE 事件流，完整映射见 [`docs/design/c2-rest-sse.md`](../docs/design/c2-rest-sse.md)；移除 `POST /rpc`、`/ws/client` 以及 `/api/*`、`/api/auth/*` 旧重复路由）
-- **机读契约**：[`api/openapi.yaml`](openapi.yaml)（OpenAPI 3.1.0，覆盖 `/api/v1/*`、`/auth/*` 与 `/healthz`，由 `control/transport/openapi_test.go` 与 Gin 路由表做双向一致性校验）
+- **机读契约**：[`api/openapi.yaml`](openapi.yaml)（OpenAPI 3.1.0，覆盖 `/api/v1/*`、`/auth/*` 与 `/healthz`，由 `control/http/openapi_test.go` 与 Gin 路由表做双向一致性校验）
 - **唯一权威源**：`vbot-controld/api/`（对应 [`ARCHITECTURE.md`](../../ARCHITECTURE.md) §1.3 C2、[`docs/design/c2-rest-sse.md`](../docs/design/c2-rest-sse.md) 与 [`docs/design/digital-employee.md`](../docs/design/digital-employee.md) §7）
 - **服务端实现**：`vbot-controld`（Go / Gin）
 - **客户端消费**：`vbot-app`（TypeScript / React 19 工作台，通过 `fetch` + `Authorization: Bearer <jwt>` 消费 REST 与 SSE，并跑 `golden_vectors.json` 校验）

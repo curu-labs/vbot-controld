@@ -6,7 +6,6 @@
       "method": "POST",
       "path": "/api/v1/sessions/sess_chief_01/turns",
       "body": {
-        "session_id": "sess_chief_01",
         "prompt": "帮我检查今天的值班巡检结果，下周一前提醒我复盘。",
         "client_message_id": "cmsg_9f31a2"
       }
@@ -170,7 +169,6 @@
       "method": "PUT",
       "path": "/api/v1/devices/desktop:user_01:macbook/grant",
       "body": {
-        "runner_id": "desktop:user_01:macbook",
         "grant": "ask",
         "name": "办公 MacBook Pro"
       }
@@ -195,7 +193,6 @@
       "method": "POST",
       "path": "/api/v1/actions/act_appr_01/approve",
       "body": {
-        "action_id": "act_appr_01",
         "decision": "allow_once"
       }
     },
@@ -203,7 +200,6 @@
       "method": "POST",
       "path": "/api/v1/actions/act_q_01/answer",
       "body": {
-        "action_id": "act_q_01",
         "answers": {
           "review_time": "2026-12-14T10:00"
         }
@@ -213,7 +209,6 @@
       "method": "POST",
       "path": "/api/v1/bots/bot_chief_01/takeover/release",
       "body": {
-        "bot_id": "bot_chief_01",
         "conn_id": "vnc_conn_01",
         "note": "已完成企业 SSO 二次验证登录"
       }

@@ -21,7 +21,8 @@ import (
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
-	"github.com/curu-labs/vbot-controld/control/transport"
+	controlhttp "github.com/curu-labs/vbot-controld/control/http"
+	"github.com/curu-labs/vbot-controld/control/service"
 	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
@@ -57,8 +58,8 @@ func TestOfflineDelegation(t *testing.T) {
 				}
 				hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: e2eAuthn})
 				rt := agent.New(store, nil, hub, agent.Config{MaxFailures: 1, ForegroundWait: 250 * time.Millisecond})
-				cp := transport.NewAuthenticatedControlPlane(rt, hub, provider, e2eAuthn)
-				srv := httptest.NewServer(cp.Handler())
+				cp := service.NewAuthenticatedControlPlane(rt, hub, provider, e2eAuthn)
+				srv := httptest.NewServer(controlhttp.NewServer(cp).Handler())
 				stop := func() { srv.Close(); _ = rawDB.Close() }
 				return srv, rt, hub, stop
 			}
