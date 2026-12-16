@@ -10,11 +10,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/telemetry/gormotel"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/ncruces/go-sqlite3/gormlite"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 	_ "modernc.org/sqlite"
 )
 
@@ -52,13 +52,9 @@ func DetectDialect(dsn string) Dialect {
 	return DialectSQLite
 }
 
-func gormConfig(logQueries bool) *gorm.Config {
-	lvl := logger.Silent
-	if logQueries {
-		lvl = logger.Info
-	}
+func gormConfig(dbSystem string, logQueries bool) *gorm.Config {
 	return &gorm.Config{
-		Logger:                 logger.Default.LogMode(lvl),
+		Logger:                 gormotel.NewLogger(dbSystem, logQueries, 0),
 		SkipDefaultTransaction: true,
 		PrepareStmt:            false,
 	}
@@ -148,9 +144,15 @@ func wrapSQLDB(rawDB *sql.DB, isPostgres bool, logQueries bool) (*gorm.DB, Diale
 		gdb, err := gorm.Open(postgres.New(postgres.Config{
 			Conn:                 rawDB,
 			PreferSimpleProtocol: true,
-		}), gormConfig(logQueries))
+		}), gormConfig("postgresql", logQueries))
+		if err == nil {
+			_ = gdb.Use(gormotel.NewPlugin("postgresql"))
+		}
 		return gdb, DialectPostgres, err
 	}
-	gdb, err := gorm.Open(gormlite.OpenDB(rawDB), gormConfig(logQueries))
+	gdb, err := gorm.Open(gormlite.OpenDB(rawDB), gormConfig("sqlite", logQueries))
+	if err == nil {
+		_ = gdb.Use(gormotel.NewPlugin("sqlite"))
+	}
 	return gdb, DialectSQLite, err
 }

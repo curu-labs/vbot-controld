@@ -81,6 +81,7 @@ type AgentInboxRecord struct {
 	Status       string `gorm:"column:status;type:text;not null;index:idx_agent_inbox_due,priority:1;index:idx_agent_inbox_session,priority:2"`
 	ClaimedRunID string `gorm:"column:claimed_run_id;type:text;not null;default:''"`
 	ConsumedAtMs int64  `gorm:"column:consumed_at_ms;not null;default:0"`
+	Traceparent  string `gorm:"column:traceparent;type:text;not null;default:''"`
 	CreatedAtMs  int64  `gorm:"column:created_at_ms;not null"`
 }
 

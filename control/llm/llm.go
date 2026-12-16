@@ -16,6 +16,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/curu-labs/vbot-controld/telemetry"
 )
 
 type Role string
@@ -249,6 +251,10 @@ func Retryable(err error) (bool, time.Duration) {
 
 // ── Shared HTTP/SSE plumbing ────────────────────────────────────────────────
 
+var defaultLLMHTTPClient = &http.Client{
+	Transport: telemetry.NewHTTPTransport(nil),
+}
+
 func post(ctx context.Context, client *http.Client, url string, body any, header http.Header, provider string) (*http.Response, error) {
 	payload, err := json.Marshal(body)
 	if err != nil {
@@ -261,7 +267,7 @@ func post(ctx context.Context, client *http.Client, url string, body any, header
 	req.Header = header
 	req.Header.Set("Content-Type", "application/json")
 	if client == nil {
-		client = http.DefaultClient
+		client = defaultLLMHTTPClient
 	}
 	resp, err := client.Do(req)
 	if err != nil {

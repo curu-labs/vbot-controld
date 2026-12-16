@@ -84,3 +84,19 @@ VBOT_RUNNER_BIN=/absolute/path/to/vbot-runner go test -count=1 -race ./e2e/...
 主模型、压缩和记忆调用共用 SQL 额度。按请求内容的 UTF-8 字节数除以三向上取整估算输入，并预留输出上限。额度不足时先缩小输出，无法容纳输入则拒绝本次模型调用。返回后按服务商报告的输入与输出结算，缓存读取包含在输入中。估算误差可能让实际用量高于预留值，后续请求按结算后的余额准入。跨分钟返回的结果只调整请求开始时的窗口。进程退出后，未结算的占用最迟在下一分钟失效。账单仍以模型报告的用量为准。
 
 记忆整理的 45 秒空闲等待、目录摘要、执行租约和重试时间保存在 `vbot_jobs`。每个实例每秒查找待整理的会话，最多并行处理 4 个。单次执行限时 2 分钟，150 秒后可由其他实例接管。失败从 1 分钟起指数退避，最长 30 分钟。目录同步依赖所有实例挂载同一版本的 Hub。作业租约避免并发消费，进程在写入部分记忆后退出仍可能导致模型重算。
+
+### 日志与链路追踪
+
+`controld`、`provisionerd`、`sandboxd` 共用 `telemetry/` 可观测底座（`log/slog` + OpenTelemetry OTLP/HTTP，详见 [observability.md](docs/design/observability.md)）。未配置 `OTEL_EXPORTER_OTLP_ENDPOINT` 时仅在本地生成合规 W3C `trace_id`/`span_id` 并写入结构化日志，零远程导出开销。
+
+| 环境变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `LOG_LEVEL` | `info` | 日志级别：`debug` / `info` / `warn` / `error` |
+| `LOG_FORMAT` | `json` | 日志格式：`json`（容器采集）/ `text`（本地开发） |
+| `OTEL_SERVICE_NAME` | 按二进制默认 | 默认分别为 `controld`、`provisionerd`、`sandboxd` |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | 空 | OTLP/HTTP 接收端地址（如 `http://tempo:4318`）；为空时关闭远程导出 |
+| `OTEL_EXPORTER_OTLP_HEADERS` | 空 | 可选 OTLP 请求头（`k1=v1,k2=v2`） |
+| `OTEL_EXPORTER_OTLP_INSECURE` | `false` | 内网非 TLS OTLP 开关 |
+| `OTEL_TRACES_SAMPLER_ARG` | `1.0` | 采样率（`0.0` ~ `1.0`），`ParentBased(TraceIDRatioBased)` |
+| `DB_SLOW_THRESHOLD` | `200ms` | GORM 慢查询告警阈值 |
+

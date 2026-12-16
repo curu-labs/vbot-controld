@@ -7,7 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"os"
 	"sort"
 	"strings"
@@ -22,8 +22,11 @@ import (
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/sandbox"
 	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
+	"github.com/curu-labs/vbot-controld/telemetry"
 	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -174,6 +177,9 @@ func (cp *ControlPlane) TickScheduler(ctx context.Context, now time.Time) int {
 	if cp.Agent == nil {
 		return 0
 	}
+	ctx, span := telemetry.Tracer("control/service").Start(ctx, "job.scheduler_tick", trace.WithNewRoot())
+	defer span.End()
+
 	fired := 0
 	if st := cp.Bots; st != nil {
 		fired = st.DispatchDue(ctx, now, func(tctx context.Context, sessionID, _, name, prompt string) error {
@@ -187,6 +193,7 @@ func (cp *ControlPlane) TickScheduler(ctx context.Context, now time.Time) int {
 			return err
 		})
 	}
+	span.SetAttributes(attribute.Int("routines_fired", fired))
 	cp.Agent.Tick(ctx, now)
 	cp.dispatchDelayedFeishuPushes(ctx, now)
 	cp.reapIdleTakeovers(ctx, now)
@@ -275,10 +282,14 @@ func (cp *ControlPlane) reapIdleTakeovers(ctx context.Context, now time.Time) {
 	if tk == nil {
 		return
 	}
+	ctx, span := telemetry.Tracer("control/service").Start(ctx, "job.reap_idle_takeovers")
+	defer span.End()
+
 	idle, err := tk.ReapIdle(ctx, now)
 	if err != nil {
-		log.Printf("[controld] reap idle takeovers: %v", err)
+		slog.ErrorContext(ctx, "reap idle takeovers failed", "error", err)
 	}
+	span.SetAttributes(attribute.Int("reaped_count", len(idle)))
 	for _, l := range idle {
 		if l.SessionID != "" {
 			cp.EmitEvent(ctx, l.SessionID, "", api.EventDesktopReleased, api.DesktopTakeover{BotID: l.BotID, ConnID: l.ConnID, Reason: "idle"})
@@ -308,7 +319,11 @@ func (cp *ControlPlane) executeBrowserToolOnRunner(
 		"args":   parsed,
 	})
 	escapedJSON := strings.ReplaceAll(string(reqBytes), "'", `'\''`)
-	curlCmd := fmt.Sprintf("curl -sS -X POST http://127.0.0.1:9330/v1/browser/do -H 'Content-Type: application/json' -d '%s'", escapedJSON)
+	var headerFlags strings.Builder
+	for k, v := range telemetry.InjectHeaders(ctx) {
+		fmt.Fprintf(&headerFlags, " -H '%s: %s'", k, v)
+	}
+	curlCmd := fmt.Sprintf("curl -sS -X POST http://127.0.0.1:9330/v1/browser/do -H 'Content-Type: application/json'%s -d '%s'", headerFlags.String(), escapedJSON)
 	bashArgs, _ := json.Marshal(map[string]any{"command": curlCmd})
 	res, err := exec.ExecuteTool(ctx, runnerID, protocol.ToolExecuteParams{
 		ExecutionID: "brw_" + uuid.NewString()[:8],

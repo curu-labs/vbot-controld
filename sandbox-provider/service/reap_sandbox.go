@@ -2,10 +2,14 @@ package service
 
 import (
 	"context"
+	"log/slog"
 	"strings"
 	"time"
 
 	"github.com/curu-labs/vbot-controld/sandbox-provider/model"
+	"github.com/curu-labs/vbot-controld/telemetry"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Hibernate stops a persistent Machine while preserving its `/workspace` storage (`StatusStopped`).
@@ -41,6 +45,7 @@ func (m *Manager) Hibernate(ctx context.Context, sandboxID string) error {
 	}
 	if hib, ok := m.driver.(model.HibernatableDriver); ok {
 		if err := hib.StopSandbox(ctx, sandboxID); err != nil {
+			slog.ErrorContext(ctx, "sandbox hibernate failed", "sandbox_id", sandboxID, "error", err)
 			return err
 		}
 	} else {
@@ -56,6 +61,7 @@ func (m *Manager) Hibernate(ctx context.Context, sandboxID string) error {
 			_ = metaStore.SaveSandbox(ctx, inst)
 		}
 	}
+	slog.InfoContext(ctx, "sandbox hibernated", "sandbox_id", sandboxID)
 	return nil
 }
 
@@ -65,6 +71,9 @@ func (m *Manager) ReapExpired(ctx context.Context, now time.Time) int {
 	if m == nil || m.driver == nil {
 		return 0
 	}
+	ctx, span := telemetry.Tracer("sandbox-provider/service").Start(ctx, "job.sandbox_reaper", trace.WithNewRoot())
+	defer span.End()
+
 	nowMs := now.UnixMilli()
 	ttlMs := m.cfg.IdleTTL.Milliseconds()
 	seen := make(map[string]bool)
@@ -111,7 +120,11 @@ func (m *Manager) ReapExpired(ctx context.Context, now time.Time) int {
 	m.mu.Unlock()
 
 	for _, id := range expiredEphemeralIDs {
-		_ = model.DestroyWithStoragePolicy(ctx, m.driver, id, true)
+		if err := model.DestroyWithStoragePolicy(ctx, m.driver, id, true); err != nil {
+			slog.WarnContext(ctx, "reap expired ephemeral sandbox failed", "sandbox_id", id, "error", err)
+		} else {
+			slog.InfoContext(ctx, "reaped expired ephemeral sandbox", "sandbox_id", id)
+		}
 	}
 
 	hibernated := 0
@@ -150,10 +163,14 @@ func (m *Manager) ReapExpired(ctx context.Context, now time.Time) int {
 			continue
 		}
 
+		var stopErr error
 		if canHib {
-			_ = hibDriver.StopSandbox(ctx, inst.SandboxID)
+			stopErr = hibDriver.StopSandbox(ctx, inst.SandboxID)
 		} else {
-			_ = model.DestroyWithStoragePolicy(ctx, m.driver, inst.SandboxID, false)
+			stopErr = model.DestroyWithStoragePolicy(ctx, m.driver, inst.SandboxID, false)
+		}
+		if stopErr != nil {
+			slog.WarnContext(ctx, "reap hibernate persistent sandbox failed", "sandbox_id", inst.SandboxID, "error", stopErr)
 		}
 		inst.Status = model.StatusStopped
 		m.mu.Lock()
@@ -165,8 +182,13 @@ func (m *Manager) ReapExpired(ctx context.Context, now time.Time) int {
 		}
 		unlock()
 		hibernated++
+		slog.InfoContext(ctx, "hibernated expired persistent sandbox", "sandbox_id", inst.SandboxID, "org_id", inst.OrgID, "user_id", inst.OwnerUserID)
 	}
 
+	span.SetAttributes(
+		attribute.Int("reaped_ephemeral", len(expiredEphemeralIDs)),
+		attribute.Int("hibernated_persistent", hibernated),
+	)
 	return len(expiredEphemeralIDs) + hibernated
 }
 

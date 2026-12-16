@@ -6,18 +6,22 @@ import (
 	"github.com/curu-labs/vbot-controld/sandbox-provider/api/http/handler"
 	"github.com/curu-labs/vbot-controld/sandbox-provider/api/http/middleware"
 	"github.com/curu-labs/vbot-controld/sandbox-provider/api/http/response"
+	"github.com/curu-labs/vbot-controld/telemetry/ginmw"
 	"github.com/gin-gonic/gin"
 )
 
 func (s *Server) registerRoutes(engine *gin.Engine, bodyLimit int64, accessLog bool) {
 	engine.Use(
+		ginmw.Trace("provisionerd"),
 		middleware.RequestID(),
-		middleware.Recovery(),
-		middleware.MaxBodyBytes(bodyLimit),
 	)
 	if accessLog {
 		engine.Use(middleware.AccessLogger())
 	}
+	engine.Use(
+		middleware.Recovery(),
+		middleware.MaxBodyBytes(bodyLimit),
+	)
 
 	engine.NoRoute(func(c *gin.Context) {
 		response.Fail(c, nethttp.StatusNotFound, response.CodeNotFound, "route not found")

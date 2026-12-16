@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	controldb "github.com/curu-labs/vbot-controld/control/db"
+	"github.com/curu-labs/vbot-controld/telemetry"
 	"gorm.io/gorm"
 )
 
@@ -26,6 +27,7 @@ func fromDBInboxItem(r controldb.AgentInboxRecord) InboxItem {
 		CreatedAtMs: r.CreatedAtMs,
 		Depth:       r.Depth,
 		Taint:       r.Taint != 0,
+		Traceparent: r.Traceparent,
 	}
 	if r.DataJSON != "" {
 		it.Data = json.RawMessage(r.DataJSON)
@@ -46,6 +48,9 @@ func (s *Store) Enqueue(ctx context.Context, it InboxItem) (InboxItem, bool, err
 		it.DeliverAtMs = now
 	}
 	it.Status = statusPending
+	if it.Traceparent == "" {
+		it.Traceparent = telemetry.ExtractTraceparent(ctx)
+	}
 	if it.DedupeKey != "" {
 		var n int64
 		if err := s.gdb.WithContext(ctx).
@@ -68,6 +73,7 @@ func (s *Store) Enqueue(ctx context.Context, it InboxItem) (InboxItem, bool, err
 		DeliverAtMs: it.DeliverAtMs,
 		DedupeKey:   it.DedupeKey,
 		Status:      it.Status,
+		Traceparent: it.Traceparent,
 		CreatedAtMs: it.CreatedAtMs,
 	}
 	err := s.gdb.WithContext(ctx).Create(&rec).Error

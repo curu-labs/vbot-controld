@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/curu-labs/vbot-controld/telemetry"
 )
 
 var ErrSSRFBlocked = errors.New("blocked unsafe or private network endpoint (SSRF protection)")
@@ -134,7 +136,7 @@ func NewSafeHTTPClient(timeout time.Duration, allowPrivate bool) *http.Client {
 
 	return &http.Client{
 		Timeout:   timeout,
-		Transport: transport,
+		Transport: telemetry.NewHTTPTransport(transport),
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return errors.New("stopped after 5 redirects")

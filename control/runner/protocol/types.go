@@ -121,6 +121,7 @@ type ToolExecuteParams struct {
 	Arguments      json.RawMessage `json:"arguments"`
 	TimeoutMs      uint64          `json:"timeout_ms"`
 	SandboxPolicy  SandboxPolicy   `json:"sandbox_policy"`
+	Traceparent    string          `json:"traceparent,omitempty"`
 }
 
 type ToolStatus string
@@ -162,10 +163,11 @@ type ToolStreamParams struct {
 }
 
 type WorkspaceSnapshotParams struct {
-	MaxFiles        int  `json:"max_files"`
-	IncludeGit      bool `json:"include_git"`
-	IncludeSkills   bool `json:"include_skills"`
-	IncludeVcoderMd bool `json:"include_vcoder_md"`
+	MaxFiles        int    `json:"max_files"`
+	IncludeGit      bool   `json:"include_git"`
+	IncludeSkills   bool   `json:"include_skills"`
+	IncludeVcoderMd bool   `json:"include_vcoder_md"`
+	Traceparent     string `json:"traceparent,omitempty"`
 }
 
 type WorkspaceSnapshotResult struct {

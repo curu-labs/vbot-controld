@@ -77,6 +77,8 @@ type InboxItem struct {
 	Depth int `json:"depth,omitempty"`
 	// Taint marks content from untrusted sources (approved tool output, web pages).
 	Taint bool `json:"taint,omitempty"`
+	// Traceparent captures the W3C traceparent of the producer request for async Span Links.
+	Traceparent string `json:"-"`
 }
 
 // Session is an employee's resident stream.

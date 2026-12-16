@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -76,10 +77,12 @@ func (c *Controller) Execute(ctx context.Context, op string, args ActionArgs) (A
 
 	wsURL, err := c.resolvePageWSURL(ctx)
 	if err != nil {
+		slog.WarnContext(ctx, "sandbox cdp resolve page failed", "op", op, "cdp_url", c.cdpBaseURL, "error", err)
 		return ActionResult{}, fmt.Errorf("connect chromium CDP (%s): %w", c.cdpBaseURL, err)
 	}
 	conn, _, err := websocket.DefaultDialer.DialContext(ctx, wsURL, nil)
 	if err != nil {
+		slog.WarnContext(ctx, "sandbox cdp dial websocket failed", "op", op, "error", err)
 		return ActionResult{}, fmt.Errorf("dial CDP target websocket: %w", err)
 	}
 	defer conn.Close()

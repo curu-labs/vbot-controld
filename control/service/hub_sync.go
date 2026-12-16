@@ -6,7 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -14,6 +14,10 @@ import (
 	"time"
 
 	"github.com/curu-labs/vbot-controld/control/storage/jobs"
+	"github.com/curu-labs/vbot-controld/telemetry"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // HubSyncStatus reports the current external `vbot-hub` hot-reload configuration and latest sync result.
@@ -200,11 +204,22 @@ func (cp *ControlPlane) EnsureHubSyncedOnce(ctx context.Context) {
 
 // SyncHub incrementally reloads changed `bots/*.json`, `skills/*.md`, and `mcp/*.json` files from the
 // external `vbot-hub` directory into the Control Plane database without restarting or overwriting `source='admin'` edits.
-func (cp *ControlPlane) SyncHub(ctx context.Context, force bool) (HubSyncStatus, error) {
+func (cp *ControlPlane) SyncHub(ctx context.Context, force bool) (_ HubSyncStatus, retErr error) {
 	botsDir, skillsDir, mcpDir, configured := cp.resolveHubDirs()
 	if !configured {
 		return HubSyncStatus{Configured: false}, nil
 	}
+	ctx, span := telemetry.Tracer("control/service").Start(ctx, "job.hub_sync",
+		trace.WithNewRoot(),
+		trace.WithAttributes(attribute.Bool("force", force)),
+	)
+	defer func() {
+		if retErr != nil {
+			span.RecordError(retErr)
+			span.SetStatus(codes.Error, retErr.Error())
+		}
+		span.End()
+	}()
 	if cp.Agent == nil {
 		return HubSyncStatus{}, errors.New("missing job database")
 	}
@@ -324,15 +339,19 @@ func (cp *ControlPlane) StartHubSync(ctx context.Context, interval time.Duration
 	}
 	_, _, _, configured := cp.resolveHubDirs()
 	if !configured {
-		log.Printf("[controld] hub directory not configured (-hub-dir / VBOT_HUB_DIR empty); starting without external hub seeds")
+		slog.InfoContext(ctx, "hub directory not configured; starting without external hub seeds")
 		return
 	}
 	st, err := cp.SyncHub(ctx, false)
 	if err != nil {
-		log.Printf("[controld] initial hub sync completed with warnings (%s)", st.LastError)
+		slog.WarnContext(ctx, "initial hub sync completed with warnings", "error", st.LastError)
 	} else {
-		log.Printf("[controld] synced external hub (%s): templates=%d skills=%d mcp=%d",
-			firstNonEmpty(st.HubDir, st.MCPDir), st.TemplatesUpdated, st.SkillsUpdated, st.AppsUpdated)
+		slog.InfoContext(ctx, "synced external hub",
+			"dir", firstNonEmpty(st.HubDir, st.MCPDir),
+			"templates", st.TemplatesUpdated,
+			"skills", st.SkillsUpdated,
+			"mcp", st.AppsUpdated,
+		)
 	}
 	if interval <= 0 {
 		return
@@ -347,11 +366,17 @@ func (cp *ControlPlane) StartHubSync(ctx context.Context, interval time.Duration
 			case <-ticker.C:
 				res, serr := cp.SyncHub(ctx, false)
 				if serr != nil {
-					log.Printf("[controld] hub hot-reload warning: %s", res.LastError)
+					slog.WarnContext(ctx, "hub hot-reload warning", "error", res.LastError)
 				} else if res.TemplatesUpdated > 0 || res.SkillsUpdated > 0 || res.AppsUpdated > 0 ||
 					res.TemplatesRemoved > 0 || res.SkillsRemoved > 0 || res.AppsRemoved > 0 {
-					log.Printf("[controld] hub hot-reloaded changes: templates=%d(-%d) skills=%d(-%d) mcp=%d(-%d)",
-						res.TemplatesUpdated, res.TemplatesRemoved, res.SkillsUpdated, res.SkillsRemoved, res.AppsUpdated, res.AppsRemoved)
+					slog.InfoContext(ctx, "hub hot-reloaded changes",
+						"templates_updated", res.TemplatesUpdated,
+						"templates_removed", res.TemplatesRemoved,
+						"skills_updated", res.SkillsUpdated,
+						"skills_removed", res.SkillsRemoved,
+						"mcp_updated", res.AppsUpdated,
+						"mcp_removed", res.AppsRemoved,
+					)
 				}
 			}
 		}

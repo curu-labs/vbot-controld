@@ -8,23 +8,44 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
+	"github.com/curu-labs/vbot-controld/telemetry"
 	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 )
 
 // ExecuteTool runs an operation on a runner, wherever it is connected. A call
 // with an idempotency key is retried once when the socket drops mid-call (the
 // runner deduplicates by key); a runner that is reconnecting gets a few
 // seconds to come back.
-func (h *Hub) ExecuteTool(ctx context.Context, runnerID string, p protocol.ToolExecuteParams, onStream func(protocol.ToolStreamParams)) (protocol.ToolExecuteResult, error) {
+func (h *Hub) ExecuteTool(ctx context.Context, runnerID string, p protocol.ToolExecuteParams, onStream func(protocol.ToolStreamParams)) (_ protocol.ToolExecuteResult, retErr error) {
 	if p.ExecutionID == "" {
 		p.ExecutionID = "exec_" + uuid.NewString()
 	}
+	ctx = telemetry.WithAttrs(ctx, telemetry.RunnerID(runnerID), telemetry.ExecutionID(p.ExecutionID))
+	ctx, span := telemetry.Tracer("control/runner").Start(ctx, "runner.rpc/tool.execute")
+	if p.Traceparent == "" {
+		p.Traceparent = telemetry.ExtractTraceparent(ctx)
+	}
+	span.SetAttributes(
+		attribute.String("runner_id", runnerID),
+		attribute.String("execution_id", p.ExecutionID),
+		attribute.String("tool_name", p.ToolName),
+	)
+	defer func() {
+		if retErr != nil {
+			span.RecordError(retErr)
+			span.SetStatus(codes.Error, retErr.Error())
+		}
+		span.End()
+	}()
 	for attempt := 0; attempt < 2; attempt++ {
 		if c := h.local(runnerID); c != nil {
 			if err := h.callerMayUse(ctx, c.reg.OrgID, c.reg.OwnerUserID); err != nil {
@@ -32,21 +53,29 @@ func (h *Hub) ExecuteTool(ctx context.Context, runnerID string, p protocol.ToolE
 			}
 			res, err := h.execute(ctx, c, p, onStream)
 			if err == nil || !errors.Is(err, protocol.ErrPeerClosed) || p.IdempotencyKey == "" {
+				if err != nil {
+					slog.WarnContext(ctx, "runner tool.execute failed", "tool_name", p.ToolName, "attempt", attempt+1, "error", err)
+				}
 				return res, err
 			}
+			slog.WarnContext(ctx, "runner peer closed mid-call, retrying", "tool_name", p.ToolName, "attempt", attempt+1)
 		} else if r, ok := h.remote(ctx, runnerID); ok && r.PodID != h.podID && r.PodPeerURL != "" {
 			if err := h.callerMayUse(ctx, r.OrgID, r.OwnerUserID); err != nil {
 				return protocol.ToolExecuteResult{}, err
 			}
 			var res protocol.ToolExecuteResult
-			if h.forward(ctx, r.PodPeerURL, runnerID, "tool.execute", p, &res) == nil {
+			if ferr := h.forward(ctx, r.PodPeerURL, runnerID, "tool.execute", p, &res); ferr == nil {
 				return res, nil
+			} else {
+				slog.WarnContext(ctx, "runner peer forward failed", "tool_name", p.ToolName, "peer_pod_id", r.PodID, "attempt", attempt+1, "error", ferr)
 			}
 		}
 		if err := h.waitBriefly(ctx, runnerID); err != nil {
+			slog.WarnContext(ctx, "runner offline for tool.execute", "tool_name", p.ToolName, "error", err)
 			return protocol.ToolExecuteResult{}, err
 		}
 	}
+	slog.WarnContext(ctx, "runner offline after retry", "tool_name", p.ToolName)
 	return protocol.ToolExecuteResult{}, fmt.Errorf("%w: %s", ErrRunnerOffline, runnerID)
 }
 
@@ -96,7 +125,20 @@ func (h *Hub) sendTool(ctx context.Context, c *conn, p protocol.ToolExecuteParam
 
 // WorkspaceSnapshot asks a runner, wherever it is connected, for a summary of
 // its workspace.
-func (h *Hub) WorkspaceSnapshot(ctx context.Context, runnerID string, p protocol.WorkspaceSnapshotParams) (protocol.WorkspaceSnapshotResult, error) {
+func (h *Hub) WorkspaceSnapshot(ctx context.Context, runnerID string, p protocol.WorkspaceSnapshotParams) (_ protocol.WorkspaceSnapshotResult, retErr error) {
+	ctx = telemetry.WithAttrs(ctx, telemetry.RunnerID(runnerID))
+	ctx, span := telemetry.Tracer("control/runner").Start(ctx, "runner.rpc/workspace.snapshot")
+	if p.Traceparent == "" {
+		p.Traceparent = telemetry.ExtractTraceparent(ctx)
+	}
+	span.SetAttributes(attribute.String("runner_id", runnerID))
+	defer func() {
+		if retErr != nil {
+			span.RecordError(retErr)
+			span.SetStatus(codes.Error, retErr.Error())
+		}
+		span.End()
+	}()
 	var out protocol.WorkspaceSnapshotResult
 	for attempt := 0; attempt < 2; attempt++ {
 		if c := h.local(runnerID); c != nil {

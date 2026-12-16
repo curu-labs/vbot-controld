@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -30,6 +30,7 @@ import (
 	"github.com/curu-labs/vbot-controld/sandbox-provider/kubernetes"
 	providermodel "github.com/curu-labs/vbot-controld/sandbox-provider/model"
 	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
+	"github.com/curu-labs/vbot-controld/telemetry"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
 
@@ -156,12 +157,14 @@ func main() {
 		if raw := strings.TrimSpace(getenv(key)); !explicit[name] && raw != "" {
 			n, err := strconv.Atoi(raw)
 			if err != nil {
-				log.Fatalf("%s must be a positive integer", key)
+				slog.Error("invalid quota env", "key", key, "error", err)
+				os.Exit(1)
 			}
 			*dst = n
 		}
 		if *dst <= 0 {
-			log.Fatalf("-%s must be positive", name)
+			slog.Error("quota flag must be positive", "flag", name)
+			os.Exit(1)
 		}
 	}
 	quotaLimit("max-turns-per-user", "VBOT_MAX_TURNS_PER_USER", maxTurns)
@@ -231,6 +234,16 @@ func main() {
 	appCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
 
+	telCfg := telemetry.ConfigFromEnv("controld")
+	if telCfg.PodID == "" && strings.TrimSpace(*podID) != "" {
+		telCfg.PodID = strings.TrimSpace(*podID)
+	}
+	shutdownTelemetry, err := telemetry.Init(appCtx, telCfg)
+	if err != nil {
+		slog.Error("init telemetry failed", "error", err)
+		os.Exit(1)
+	}
+
 	var hotBus cluster.EventBus
 	var dir cluster.RunnerDirectory
 	if *redisAddr != "" {
@@ -256,13 +269,15 @@ func main() {
 	}
 	gdb, rawDB, _, err := controldb.Open(appCtx, controldb.Config{DSN: dsn})
 	if err != nil {
-		log.Fatalf("open database: %v", err)
+		slog.Error("open database failed", "error", err)
+		os.Exit(1)
 	}
 	defer rawDB.Close()
 
 	store, err := agent.NewStore(gdb, hotBus)
 	if err != nil {
-		log.Fatalf("init agent store: %v", err)
+		slog.Error("init agent store failed", "error", err)
+		os.Exit(1)
 	}
 
 	llmAuthToken := strings.TrimSpace(getenv("VBOT_AUTH_TOKEN"))
@@ -306,7 +321,8 @@ func main() {
 		prov.BearerAuth = useBearer
 		modelProvider = prov
 	default:
-		log.Fatalf("unknown LLM provider %q (VBOT_LLM_PROVIDER / -provider): want anthropic or openai", *providerKind)
+		slog.Error("unknown LLM provider", "provider", *providerKind, "want", "anthropic or openai")
+		os.Exit(1)
 	}
 
 	var allowedOrigins []string
@@ -332,7 +348,8 @@ func main() {
 
 	oidcConfigured := *oidcClientID != "" && (*oidcIssuer != "" || (*oidcAuthURL != "" && *oidcTokenURL != ""))
 	if err := service.CheckServerSecrets(*jwtSecret, *vaultMasterKey, *oidcStateSecret, oidcConfigured); err != nil {
-		log.Fatalf("[controld] %v", err)
+		slog.Error("invalid server secrets", "error", err)
+		os.Exit(1)
 	}
 	authn := tenant.NewAuthenticator(*jwtSecret)
 	var oidcProv *sso.OIDCProvider
@@ -417,7 +434,8 @@ func main() {
 		})
 		metaSt, merr := providerdb.NewFromGORM(appCtx, gdb)
 		if merr != nil {
-			log.Fatalf("[controld] migrate sandbox metadata store: %v", merr)
+			slog.Error("migrate sandbox metadata store failed", "error", merr)
+			os.Exit(1)
 		}
 		sandboxMgr.AttachMetadataStore(metaSt)
 		sandboxMgr.SetActivityGuard(store.HasRunningTaskOnRunner)
@@ -456,13 +474,14 @@ func main() {
 	cp.SetVault(vault.New(strings.TrimSpace(*vaultMasterKey)))
 	if strings.TrimSpace(*adminUsername) != "" && *adminPassword != "" {
 		if created, berr := cp.BootstrapAdminFromEnv(appCtx, *adminUsername, *adminPassword); berr != nil {
-			log.Printf("[controld] warning: bootstrap local admin %q failed: %v", *adminUsername, berr)
+			slog.Warn("bootstrap local admin failed", "username", *adminUsername, "error", berr)
 		} else if created {
-			log.Printf("[controld] bootstrapped initial local admin account %q in org %q", *adminUsername, cp.DefaultLocalOrg)
+			slog.Info("bootstrapped initial local admin account", "username", *adminUsername, "org_id", cp.DefaultLocalOrg)
 		}
 	}
 	if err := cp.ConfigureVCoderWebhook(getenv("VBOT_VCODER_WEBHOOK_URL"), getenv("VBOT_VCODER_WEBHOOK_SECRET")); err != nil {
-		log.Fatal(err)
+		slog.Error("configure vcoder webhook failed", "error", err)
+		os.Exit(1)
 	}
 	cp.HubDir = strings.TrimSpace(*hubDir)
 	cp.HubMCPDir = strings.TrimSpace(*hubMCPDir)
@@ -470,13 +489,21 @@ func main() {
 	cp.StartScheduler(appCtx, 15*time.Second)
 
 	if *pgDSN == "" && *dbPath == ":memory:" {
-		log.Printf("[controld] note: using ephemeral in-memory SQLite (-db :memory:); pass -db ./data/vbot.sqlite to persist state")
+		slog.Warn("using ephemeral in-memory SQLite; pass -db ./data/vbot.sqlite to persist state")
 	}
 	if loadedEnvPath != "" {
-		log.Printf("[controld] loaded defaults from %s", loadedEnvPath)
+		slog.Info("loaded env defaults", "path", loadedEnvPath)
 	}
-	log.Printf("[controld] listening on %s (provider=%s, pg=%t, redis=%t, auth=%t, oidc=%t, websearch=%t, sandbox=%q)",
-		*addr, *providerKind, *pgDSN != "", *redisAddr != "", authn.Enabled(), oidcProv != nil && oidcProv.Enabled(), webSearchMgr.Enabled(), *sandboxDriverName)
+	slog.Info("controld listening",
+		"addr", *addr,
+		"provider", *providerKind,
+		"pg", *pgDSN != "",
+		"redis", *redisAddr != "",
+		"auth", authn.Enabled(),
+		"oidc", oidcProv != nil && oidcProv.Enabled(),
+		"websearch", webSearchMgr.Enabled(),
+		"sandbox", *sandboxDriverName,
+	)
 
 	srv := &http.Server{
 		Addr:              *addr,
@@ -490,7 +517,11 @@ func main() {
 		_ = srv.Shutdown(shutCtx)
 	}()
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Fatalf("server exited: %v", err)
+		slog.Error("controld server exited", "error", err)
+		os.Exit(1)
 	}
-	log.Printf("[controld] shutdown complete")
+	flushCtx, flushCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer flushCancel()
+	_ = shutdownTelemetry(flushCtx)
+	slog.Info("controld shutdown complete")
 }

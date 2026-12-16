@@ -13,7 +13,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -177,12 +177,12 @@ func (s *SQLStore) SyncPublicSkillsFromDir(ctx context.Context, dir string) (int
 		}
 		rawBytes, rerr := os.ReadFile(filepath.Join(cleanDir, ent.Name()))
 		if rerr != nil {
-			log.Printf("[bot] hub skill read error (%s): %v", ent.Name(), rerr)
+			slog.WarnContext(ctx, "hub skill read error", "file", ent.Name(), "error", rerr)
 			continue
 		}
 		name, desc, body, perr := ParseSkillMarkdown(string(rawBytes))
 		if perr != nil {
-			log.Printf("[bot] skipping invalid hub skill %s: %v", ent.Name(), perr)
+			slog.WarnContext(ctx, "skipping invalid hub skill", "file", ent.Name(), "error", perr)
 			continue
 		}
 		sum := SkillSHA256(name, desc, body)

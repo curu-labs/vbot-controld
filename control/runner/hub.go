@@ -15,6 +15,7 @@ import (
 
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/control/storage/cluster"
+	"github.com/curu-labs/vbot-controld/telemetry"
 	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
@@ -133,7 +134,10 @@ func NewClusterHub(staticToken string, o HubOptions) *Hub {
 		o.PodID = "pod_" + uuid.NewString()[:8]
 	}
 	if o.PeerHTTPClient == nil {
-		o.PeerHTTPClient = &http.Client{Timeout: 90 * time.Second}
+		o.PeerHTTPClient = &http.Client{
+			Timeout:   90 * time.Second,
+			Transport: telemetry.NewHTTPTransport(nil),
+		}
 	}
 	return &Hub{
 		staticToken:    staticToken,

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/api"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/vault"
+	"github.com/curu-labs/vbot-controld/telemetry"
 	"github.com/curu-labs/vbot-controld/tenant"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -111,7 +113,10 @@ func NewFeishuBridge(gdb *gorm.DB, v *vault.Vault, client *http.Client) (*Feishu
 		v = vault.New("")
 	}
 	if client == nil {
-		client = &http.Client{Timeout: 15 * time.Second}
+		client = &http.Client{
+			Timeout:   15 * time.Second,
+			Transport: telemetry.NewHTTPTransport(nil),
+		}
 	}
 	return &FeishuBridge{
 		gdb:        gdb,
@@ -324,6 +329,7 @@ func (b *FeishuBridge) tenantAccessToken(ctx context.Context, cfg FeishuConfig) 
 		return "", err
 	}
 	if parsed.Code != 0 || parsed.TenantAccessToken == "" {
+		slog.WarnContext(ctx, "feishu tenant access token rejected", "app_id", cfg.AppID, "code", parsed.Code, "msg", parsed.Msg)
 		return "", fmt.Errorf("feishu auth error (%d): %s", parsed.Code, parsed.Msg)
 	}
 	ttl := time.Duration(parsed.Expire-60) * time.Second
@@ -367,11 +373,13 @@ func (b *FeishuBridge) SendPrivateText(ctx context.Context, caller tenant.Princi
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := b.httpClient.Do(req)
 	if err != nil {
+		slog.WarnContext(ctx, "feishu send private text failed", "app_id", cfg.AppID, "error", err)
 		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		slog.WarnContext(ctx, "feishu send private text non-2xx", "app_id", cfg.AppID, "status", resp.StatusCode)
 		return fmt.Errorf("feishu send message HTTP %d: %s", resp.StatusCode, string(raw))
 	}
 	return nil
@@ -485,7 +493,14 @@ func (b *FeishuBridge) SyncCardResolved(ctx context.Context, approvalID, resolve
 	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := b.httpClient.Do(req)
-	if err == nil && resp != nil {
+	if err != nil {
+		slog.WarnContext(ctx, "feishu sync card resolved failed", "approval_id", approvalID, "message_id", rec.MessageID, "error", err)
+		return
+	}
+	if resp != nil {
+		if resp.StatusCode >= 300 {
+			slog.WarnContext(ctx, "feishu sync card resolved non-2xx", "approval_id", approvalID, "message_id", rec.MessageID, "status", resp.StatusCode)
+		}
 		_ = resp.Body.Close()
 	}
 }

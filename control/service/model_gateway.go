@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -121,9 +121,11 @@ func (g *ModelGateway) StreamTurn(ctx context.Context, req llm.StreamRequest, cb
 		return llm.StreamResult{}, fmt.Errorf("unknown model purpose %q", req.Purpose)
 	}
 	if err := budgetRequest(&req, m); err != nil {
+		slog.WarnContext(ctx, "model request rejected by context budget", "purpose", req.Purpose, "model", m.ID, "error", err)
 		return llm.StreamResult{}, err
 	}
 	if err := g.usage.CheckSessionDailyBudget(ctx, g.sessionID, time.Now()); err != nil {
+		slog.WarnContext(ctx, "model request rejected by daily budget", "purpose", req.Purpose, "model", req.Model, "error", err)
 		return llm.StreamResult{}, err
 	}
 	var reservation quota.Reservation
@@ -134,6 +136,7 @@ func (g *ModelGateway) StreamTurn(ctx context.Context, req llm.StreamRequest, cb
 		}
 		reservation, req.MaxTokens, err = g.limits.Reserve(ctx, g.gdb, g.owner, time.Now(), (len(payload)+2)/3, req.MaxTokens)
 		if err != nil {
+			slog.WarnContext(ctx, "model request rejected by tpm quota", "purpose", req.Purpose, "model", req.Model, "error", err)
 			return llm.StreamResult{}, err
 		}
 	}
@@ -143,7 +146,7 @@ func (g *ModelGateway) StreamTurn(ctx context.Context, req llm.StreamRequest, cb
 	defer cancel()
 	u := res.Usage
 	if e := reservation.Settle(logCtx, u.InputTokens+u.OutputTokens); e != nil {
-		log.Printf("model quota settlement failed: %v", e)
+		slog.ErrorContext(logCtx, "model quota settlement failed", "error", e)
 	}
 	if err != nil && u == (llm.Usage{}) {
 		return res, err

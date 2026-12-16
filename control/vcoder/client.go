@@ -7,12 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
 
 	"github.com/curu-labs/vbot-controld/control/connectors/ssrf"
+	"github.com/curu-labs/vbot-controld/telemetry"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
 
@@ -128,7 +130,10 @@ type Client struct {
 func NewClient(cfg ClientConfig) *Client {
 	hc := cfg.HTTPClient
 	if hc == nil {
-		hc = &http.Client{Timeout: 95 * time.Second}
+		hc = &http.Client{
+			Timeout:   95 * time.Second,
+			Transport: telemetry.NewHTTPTransport(nil),
+		}
 	}
 	safeHC := cfg.HTTPClient
 	if safeHC == nil {
@@ -188,14 +193,27 @@ func (c *Client) doServiceJSON(ctx context.Context, caller tenant.Principal, met
 		return ErrAuthNotConfigured
 	}
 
+	startTime := time.Now()
 	resp, err := c.hc.Do(req)
 	if err != nil {
+		slog.WarnContext(ctx, "vcoder-cloud request failed",
+			"method", method,
+			"path", apiPath,
+			"duration_ms", time.Since(startTime).Milliseconds(),
+			"error", err,
+		)
 		return err
 	}
 	defer resp.Body.Close()
 
 	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if resp.StatusCode >= 300 {
+		slog.WarnContext(ctx, "vcoder-cloud returned error status",
+			"method", method,
+			"path", apiPath,
+			"status", resp.StatusCode,
+			"duration_ms", time.Since(startTime).Milliseconds(),
+		)
 		var errObj struct {
 			Error string `json:"error"`
 		}
