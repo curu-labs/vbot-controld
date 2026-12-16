@@ -1,7 +1,7 @@
 package transport
 
 import (
-	"encoding/json"
+	"net/http"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -29,20 +29,15 @@ func TestOfficeTemplatesAndSilentPatrol(t *testing.T) {
 	cp := newTestCP(t, provider, runner.NewHub(""), nil, nil)
 	cp.HubDir = resolveTestHubDir(t)
 	handler := cp.Handler()
-	call := func(method string, params any, out any) {
+	call := func(method, path string, body any, out any) {
 		t.Helper()
-		f := callRPC(t, handler, "org:observer", method, params)
-		if f.Error != nil {
-			t.Fatalf("%s: %+v", method, f.Error)
-		}
-		if err := json.Unmarshal(f.Result, out); err != nil {
-			t.Fatal(err)
-		}
+		res := doAPI(t, handler, "org:observer", method, path, body)
+		res.Decode(t, out)
 	}
 	var catalog struct {
 		Templates []bot.BotTemplate `json:"templates"`
 	}
-	call("bot.templates", map[string]any{}, &catalog)
+	call(http.MethodGet, "/api/v1/bots/templates", nil, &catalog)
 	if len(catalog.Templates) == 0 {
 		t.Fatal("empty template catalog")
 	}
@@ -65,7 +60,7 @@ func TestOfficeTemplatesAndSilentPatrol(t *testing.T) {
 		}
 	}
 	var b bot.Bot
-	call("bot.create", map[string]string{"template_id": "oncall-sentinel"}, &b)
+	call(http.MethodPost, "/api/v1/bots", map[string]string{"template_id": "oncall-sentinel"}, &b)
 	if len(b.ToolsAllowlist) == 0 && strings.HasPrefix(b.Instructions, "prompt for ") {
 		t.Skip("external vbot-hub not checked out")
 	}
@@ -81,7 +76,7 @@ func TestOfficeTemplatesAndSilentPatrol(t *testing.T) {
 		t.Fatal("patrol did not run")
 	}
 	var hist api.SessionHistoryResult
-	call("session.history", map[string]string{"session_id": b.SessionID}, &hist)
+	call(http.MethodGet, "/api/v1/sessions/"+b.SessionID+"/history", nil, &hist)
 	if len(hist.Messages) != 0 || len(hist.PendingActions) != 0 || hist.Session.TurnStatus != "idle" {
 		t.Fatalf("quiet patrol: %+v", hist)
 	}

@@ -141,111 +141,79 @@ func TestM6_CloudSkillsAndOptimisticUndo(t *testing.T) {
 	)
 
 	// Verify all 9 seeded public onboarding/meta skills
-	listResp := callRPC(t, h.handler, h.aliceTok, "skills.list", map[string]any{})
-	if listResp.Error != nil {
-		t.Fatalf("skills.list failed: %+v", listResp.Error)
-	}
 	var listed struct {
 		Skills []bot.Skill `json:"skills"`
 	}
-	_ = json.Unmarshal(listResp.Result, &listed)
+	doAPI(t, h.handler, h.aliceTok, http.MethodGet, "/api/v1/skills", nil).Decode(t, &listed)
 	if len(listed.Skills) < 9 {
 		t.Fatalf("expected at least 9 seeded public skills, got %d", len(listed.Skills))
 	}
 
-	createResp := callRPC(t, h.handler, h.aliceTok, "bot.create", map[string]any{
+	var aliceBot bot.Bot
+	doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/bots", map[string]any{
 		"name": "Alice 周报助手",
 		"role": "general",
-	})
-	if createResp.Error != nil {
-		t.Fatalf("bot.create failed: %+v", createResp.Error)
-	}
-	var aliceBot bot.Bot
-	_ = json.Unmarshal(createResp.Result, &aliceBot)
+	}).Decode(t, &aliceBot)
 
-	sub := callRPC(t, h.handler, h.aliceTok, "turn.submit", map[string]any{
-		"session_id": aliceBot.SessionID,
-		"prompt":     "把刚才的周报流程存成技能",
-	})
-	if sub.Error != nil {
-		t.Fatalf("turn.submit failed: %+v", sub.Error)
+	if sub := doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/sessions/"+aliceBot.SessionID+"/turns", map[string]any{
+		"prompt": "把刚才的周报流程存成技能",
+	}); !sub.OK() {
+		t.Fatalf("POST turns failed: status=%d body=%s", sub.Status, string(sub.Body))
 	}
 
 	// `skill_save` becomes a pending action with frozen arguments; nothing is saved yet.
 	act := m6WaitPendingAction(t, h, aliceBot.SessionID, office.ToolSkillSave)
 	m6WaitSent(t, h, aliceBot.SessionID, "已提交保存技能的审批")
 	waitSessionIdle(t, h.cp, aliceBot.SessionID)
-	if pre := callRPC(t, h.handler, h.aliceTok, "skills.get", map[string]any{"name": "weekly-sync"}); pre.Error == nil {
+	if pre := doAPI(t, h.handler, h.aliceTok, http.MethodGet, "/api/v1/skills/by-name/weekly-sync", nil); pre.OK() {
 		t.Fatalf("skill_save must not run before approval")
 	}
 
-	appResp := callRPC(t, h.handler, h.aliceTok, "approval.respond", map[string]any{
-		"action_id": act.ActionID,
-		"decision":  "allow_once",
-	})
-	if appResp.Error != nil {
-		t.Fatalf("approval.respond failed: %+v", appResp.Error)
-	}
-	if r := m6Respond(t, appResp); !r.OK || r.ActionID != act.ActionID || r.Status != "approved" {
+	var r api.ActionRespondResult
+	doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/actions/"+act.ActionID+"/approve", map[string]any{
+		"decision": "allow_once",
+	}).Decode(t, &r)
+	if !r.OK || r.ActionID != act.ActionID || r.Status != "approved" {
 		t.Fatalf("approval.respond = %+v", r)
 	}
 	m6WaitSent(t, h, aliceBot.SessionID, "已保存技能 weekly-sync")
 	waitSessionIdle(t, h.cp, aliceBot.SessionID)
 
 	// Verify skill saved and update it to test SHA-256 optimistic undo
-	getSk := callRPC(t, h.handler, h.aliceTok, "skills.get", map[string]any{"name": "weekly-sync"})
-	if getSk.Error != nil {
-		t.Fatalf("skills.get weekly-sync failed: %+v", getSk.Error)
-	}
 	var v1 bot.Skill
-	_ = json.Unmarshal(getSk.Result, &v1)
+	doAPI(t, h.handler, h.aliceTok, http.MethodGet, "/api/v1/skills/by-name/weekly-sync", nil).Decode(t, &v1)
 
-	updSk := callRPC(t, h.handler, h.aliceTok, "skills.save", map[string]any{
+	var v2 bot.Skill
+	doAPI(t, h.handler, h.aliceTok, http.MethodPut, "/api/v1/skills", map[string]any{
 		"name":        "weekly-sync",
 		"description": v1.Description,
 		"body":        "## 步骤 v2\n1. 先看 Jira 再看 PR",
-	})
-	if updSk.Error != nil {
-		t.Fatalf("skills.save v2 failed: %+v", updSk.Error)
-	}
-	var v2 bot.Skill
-	_ = json.Unmarshal(updSk.Result, &v2)
+	}).Decode(t, &v2)
 	if !v2.CanUndo || v2.SHA256 == v1.SHA256 {
 		t.Fatalf("expected CanUndo=true and updated SHA256, got %+v", v2)
 	}
 
 	// Stale `expect_sha256` must fail
-	badUndo := callRPC(t, h.handler, h.aliceTok, "skills.undo", map[string]any{
-		"skill_id":      v2.SkillID,
+	if badUndo := doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/skills/"+v2.SkillID+"/undo", map[string]any{
 		"expect_sha256": "deadbeef",
-	})
-	if badUndo.Error == nil {
+	}); badUndo.OK() {
 		t.Fatalf("expected conflict error on stale expect_sha256")
 	}
 
 	// Matching `expect_sha256` restores v1 body
-	goodUndo := callRPC(t, h.handler, h.aliceTok, "skills.undo", map[string]any{
-		"skill_id":      v2.SkillID,
-		"expect_sha256": v2.SHA256,
-	})
-	if goodUndo.Error != nil {
-		t.Fatalf("skills.undo failed: %+v", goodUndo.Error)
-	}
 	var restored bot.Skill
-	_ = json.Unmarshal(goodUndo.Result, &restored)
+	doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/skills/"+v2.SkillID+"/undo", map[string]any{
+		"expect_sha256": v2.SHA256,
+	}).Decode(t, &restored)
 	if !strings.Contains(restored.Body, "拉取本周已合并 PR") {
 		t.Fatalf("expected v1 body restored, got %q", restored.Body)
 	}
 
-	// Verify `bot.spec.export` bundles used custom skills
-	expResp := callRPC(t, h.handler, h.aliceTok, "bot.spec.export", map[string]any{"bot_id": aliceBot.BotID})
-	if expResp.Error != nil {
-		t.Fatalf("bot.spec.export failed: %+v", expResp.Error)
-	}
+	// Verify `GET /api/v1/bots/:id/spec` bundles used custom skills
 	var expOut struct {
 		Spec bot.BotSpecPackage `json:"spec"`
 	}
-	_ = json.Unmarshal(expResp.Result, &expOut)
+	doAPI(t, h.handler, h.aliceTok, http.MethodGet, "/api/v1/bots/"+aliceBot.BotID+"/spec", nil).Decode(t, &expOut)
 	if len(expOut.Spec.Skills) != 1 || expOut.Spec.Skills[0].Name != "weekly-sync" {
 		t.Fatalf("expected weekly-sync bundled in BotSpecPackage, got %+v", expOut.Spec.Skills)
 	}
@@ -321,20 +289,16 @@ func TestM6_AppCatalogOAuthDeviceAndInChatAutoResume(t *testing.T) {
 	defer oauthSrv.Close()
 
 	// Verify 8 seeded catalog apps
-	catResp := callRPC(t, h.handler, h.aliceTok, "apps.catalog.list", map[string]any{})
-	if catResp.Error != nil {
-		t.Fatalf("apps.catalog.list failed: %+v", catResp.Error)
-	}
 	var catOut struct {
 		Apps []ecosystem.CatalogApp `json:"apps"`
 	}
-	_ = json.Unmarshal(catResp.Result, &catOut)
+	doAPI(t, h.handler, h.aliceTok, http.MethodGet, "/api/v1/apps/catalog", nil).Decode(t, &catOut)
 	if len(catOut.Apps) < 8 {
 		t.Fatalf("expected >= 8 seeded catalog apps, got %d", len(catOut.Apps))
 	}
 
-	// Configure mock OAuth URLs on `jira` via `admin.mcp.catalog.save`
-	saveCat := callRPC(t, h.handler, h.adminTok, "admin.mcp.catalog.save", map[string]any{
+	// Configure mock OAuth URLs on `jira` via `PUT /api/v1/admin/mcp-catalog`
+	if saveCat := doAPI(t, h.handler, h.adminTok, http.MethodPut, "/api/v1/admin/mcp-catalog", map[string]any{
 		"slug":                "jira",
 		"title":               "Jira",
 		"kind":                ecosystem.ConnKindMCPHTTP,
@@ -345,23 +309,18 @@ func TestM6_AppCatalogOAuthDeviceAndInChatAutoResume(t *testing.T) {
 		"oauth_client_id":     "jira_cid",
 		"oauth_client_secret": "jira_secret",
 		"enabled":             true,
-	})
-	if saveCat.Error != nil {
-		t.Fatalf("admin.mcp.catalog.save failed: %+v", saveCat.Error)
+	}); !saveCat.OK() {
+		t.Fatalf("PUT /api/v1/admin/mcp-catalog failed: status=%d body=%s", saveCat.Status, string(saveCat.Body))
 	}
 
 	// Start OAuth flow & hit `/auth/mcp/oauth/callback`
-	startOAuth := callRPC(t, h.handler, h.aliceTok, "apps.oauth.start", map[string]any{
-		"slug":         "jira",
-		"redirect_uri": h.server.URL + "/auth/mcp/oauth/callback",
-	})
-	if startOAuth.Error != nil {
-		t.Fatalf("apps.oauth.start failed: %+v", startOAuth.Error)
-	}
 	var startRes struct {
 		AuthorizeURL string `json:"authorize_url"`
 	}
-	_ = json.Unmarshal(startOAuth.Result, &startRes)
+	doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/apps/oauth/start", map[string]any{
+		"slug":         "jira",
+		"redirect_uri": h.server.URL + "/auth/mcp/oauth/callback",
+	}).Decode(t, &startRes)
 	parsedAuth, err := url.Parse(startRes.AuthorizeURL)
 	if err != nil {
 		t.Fatal(err)
@@ -376,44 +335,38 @@ func TestM6_AppCatalogOAuthDeviceAndInChatAutoResume(t *testing.T) {
 
 	// Test GitHub Device Code flow
 	h.cp.Apps.SetGitHubOAuthBaseURL(oauthSrv.URL)
-	devStart := callRPC(t, h.handler, h.aliceTok, "apps.device.start", map[string]any{
+	if devStart := doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/apps/device/start", map[string]any{
 		"client_id": "Iv1.mockgithub",
-	})
-	if devStart.Error != nil {
-		t.Fatalf("apps.device.start failed: %+v", devStart.Error)
+	}); !devStart.OK() {
+		t.Fatalf("POST /api/v1/apps/device/start failed: status=%d body=%s", devStart.Status, string(devStart.Body))
 	}
 	waitFor(t, "GitHub device code flow authorized", func() bool {
-		stResp := callRPC(t, h.handler, h.aliceTok, "apps.device.status", map[string]any{"slug": "github"})
 		var st ecosystem.DeviceFlowStatus
-		_ = json.Unmarshal(stResp.Result, &st)
+		doAPI(t, h.handler, h.aliceTok, http.MethodGet, "/api/v1/apps/device/github", nil).Decode(t, &st)
 		return st.State == "done"
 	})
 
 	// In-chat `app_connect("plane")` files a pending action; connecting Plane
 	// out of band approves it and the employee learns the outcome from its inbox.
-	botResp := callRPC(t, h.handler, h.aliceTok, "bot.create", map[string]any{
+	var pmBot bot.Bot
+	doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/bots", map[string]any{
 		"name": "Plane 项目经理",
 		"role": "plane-pm",
-	})
-	var pmBot bot.Bot
-	_ = json.Unmarshal(botResp.Result, &pmBot)
+	}).Decode(t, &pmBot)
 
-	_ = callRPC(t, h.handler, h.aliceTok, "turn.submit", map[string]any{
-		"session_id": pmBot.SessionID,
-		"prompt":     "帮我连一下 Plane",
+	_ = doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/sessions/"+pmBot.SessionID+"/turns", map[string]any{
+		"prompt": "帮我连一下 Plane",
 	})
 	act := m6WaitPendingAction(t, h, pmBot.SessionID, office.ToolAppConnect)
 	m6WaitSent(t, h, pmBot.SessionID, "请在卡片里连接 Plane")
 	waitSessionIdle(t, h.cp, pmBot.SessionID)
 
-	connPlane := callRPC(t, h.handler, h.aliceTok, "apps.catalog.connect", map[string]any{
-		"slug":         "plane",
+	if connPlane := doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/apps/catalog/plane/connect", map[string]any{
 		"token":        "plane_api_tok_abc",
 		"endpoint_url": oauthSrv.URL + "/plane-mcp",
 		"bot_id":       pmBot.BotID,
-	})
-	if connPlane.Error != nil {
-		t.Fatalf("apps.catalog.connect failed: %+v", connPlane.Error)
+	}); !connPlane.OK() {
+		t.Fatalf("POST /api/v1/apps/catalog/plane/connect failed: status=%d body=%s", connPlane.Status, string(connPlane.Body))
 	}
 
 	m6WaitSent(t, h, pmBot.SessionID, "Plane 已连接并授权完成")
@@ -434,26 +387,16 @@ func TestM6_AppCatalogOAuthDeviceAndInChatAutoResume(t *testing.T) {
 func TestM6_BotMarketAnd8CharShareCodes(t *testing.T) {
 	h := newM6Harness(t)
 
-	mktList := callRPC(t, h.handler, h.aliceTok, "market.templates.list", map[string]any{})
-	if mktList.Error != nil {
-		t.Fatalf("market.templates.list failed: %+v", mktList.Error)
-	}
 	var mkt struct {
 		Templates []bot.MarketTemplate `json:"templates"`
 	}
-	_ = json.Unmarshal(mktList.Result, &mkt)
+	doAPI(t, h.handler, h.aliceTok, http.MethodGet, "/api/v1/market/templates", nil).Decode(t, &mkt)
 	if len(mkt.Templates) < 8 {
 		t.Fatalf("expected >= 8 seeded market templates, got %d", len(mkt.Templates))
 	}
 
-	impMkt := callRPC(t, h.handler, h.aliceTok, "market.templates.import", map[string]any{
-		"template_id": "builtin-committer-guard",
-	})
-	if impMkt.Error != nil {
-		t.Fatalf("market.templates.import failed: %+v", impMkt.Error)
-	}
 	var guardBot bot.Bot
-	_ = json.Unmarshal(impMkt.Result, &guardBot)
+	doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/market/templates/builtin-committer-guard/import", nil).Decode(t, &guardBot)
 	if guardBot.BotID == "" {
 		t.Fatalf("expected imported market bot")
 	}
@@ -470,44 +413,30 @@ func TestM6_BotMarketAnd8CharShareCodes(t *testing.T) {
 		}
 	}
 
-	draftResp := callRPC(t, h.handler, h.aliceTok, "bot.export_draft", map[string]any{
-		"bot_id":          guardBot.BotID,
+	var draft bot.ExportDraft
+	doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/bots/"+guardBot.BotID+"/export-draft", map[string]any{
 		"memories":        []string{"提交前必须跑 go test -race"},
 		"getting_started": "发送你的 PR 链接即可开始守门检查。",
-	})
-	if draftResp.Error != nil {
-		t.Fatalf("bot.export_draft failed: %+v", draftResp.Error)
-	}
-	var draft bot.ExportDraft
-	_ = json.Unmarshal(draftResp.Result, &draft)
+	}).Decode(t, &draft)
 
 	// The chat preview card re-reads the draft by id; only its owner may.
-	getResp := callRPC(t, h.handler, h.aliceTok, "bot.export_draft.get", map[string]any{"draft_id": draft.DraftID})
-	if getResp.Error != nil {
-		t.Fatalf("bot.export_draft.get failed: %+v", getResp.Error)
-	}
 	var got bot.ExportDraft
-	_ = json.Unmarshal(getResp.Result, &got)
+	doAPI(t, h.handler, h.aliceTok, http.MethodGet, "/api/v1/bots/"+guardBot.BotID+"/export-draft?draft_id="+url.QueryEscape(draft.DraftID), nil).Decode(t, &got)
 	if got.DraftID != draft.DraftID || got.Package.Name != draft.Package.Name || len(got.Package.Memories) != 1 {
 		t.Fatalf("draft round-trip mismatch: %+v", got)
 	}
-	if other := callRPC(t, h.handler, h.bobTok, "bot.export_draft.get", map[string]any{"draft_id": draft.DraftID}); other.Error == nil {
+	if other := doAPI(t, h.handler, h.bobTok, http.MethodGet, "/api/v1/bots/"+guardBot.BotID+"/export-draft?draft_id="+url.QueryEscape(draft.DraftID), nil); other.OK() {
 		t.Fatal("bob must not read alice's export draft")
 	}
 
-	pubResp := callRPC(t, h.handler, h.aliceTok, "bot.share.publish", map[string]any{
-		"bot_id":        guardBot.BotID,
-		"draft_id":      draft.DraftID,
-		"include_chats": true,
-	})
-	if pubResp.Error != nil {
-		t.Fatalf("bot.share.publish failed: %+v", pubResp.Error)
-	}
 	var pubOut struct {
 		Code         string `json:"code"`
 		ChatMessages int    `json:"chat_messages"`
 	}
-	_ = json.Unmarshal(pubResp.Result, &pubOut)
+	doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/bots/"+guardBot.BotID+"/share", map[string]any{
+		"draft_id":      draft.DraftID,
+		"include_chats": true,
+	}).Decode(t, &pubOut)
 	if len(pubOut.Code) != 9 || pubOut.Code[4] != '-' {
 		t.Fatalf("expected XXXX-XXXX share code, got %q", pubOut.Code)
 	}
@@ -516,16 +445,11 @@ func TestM6_BotMarketAnd8CharShareCodes(t *testing.T) {
 	}
 
 	// Bob previews & imports Alice's Bot via share code (case-insensitive)
-	prevResp := callRPC(t, h.handler, h.bobTok, "bot.share.preview", map[string]any{"code": strings.ToLower(pubOut.Code)})
-	if prevResp.Error != nil {
-		t.Fatalf("bot.share.preview failed: %+v", prevResp.Error)
-	}
-	impShare := callRPC(t, h.handler, h.bobTok, "bot.share.import", map[string]any{"code": pubOut.Code})
-	if impShare.Error != nil {
-		t.Fatalf("bot.share.import failed: %+v", impShare.Error)
+	if prevResp := doAPI(t, h.handler, h.bobTok, http.MethodGet, "/api/v1/shares/"+strings.ToLower(pubOut.Code), nil); !prevResp.OK() {
+		t.Fatalf("GET /api/v1/shares/:code failed: status=%d body=%s", prevResp.Status, string(prevResp.Body))
 	}
 	var bobBot bot.Bot
-	_ = json.Unmarshal(impShare.Result, &bobBot)
+	doAPI(t, h.handler, h.bobTok, http.MethodPost, "/api/v1/shares/"+pubOut.Code+"/import", nil).Decode(t, &bobBot)
 	if bobBot.UserID != "user_bob" {
 		t.Fatalf("expected imported bot owned by user_bob, got %q", bobBot.UserID)
 	}
@@ -548,12 +472,10 @@ func TestM6_BotMarketAnd8CharShareCodes(t *testing.T) {
 	}
 
 	// Alice revokes share code -> subsequent preview fails
-	revResp := callRPC(t, h.handler, h.aliceTok, "bot.share.revoke", map[string]any{"bot_id": guardBot.BotID})
-	if revResp.Error != nil {
-		t.Fatalf("bot.share.revoke failed: %+v", revResp.Error)
+	if revResp := doAPI(t, h.handler, h.aliceTok, http.MethodDelete, "/api/v1/bots/"+guardBot.BotID+"/share", nil); !revResp.OK() {
+		t.Fatalf("DELETE /api/v1/bots/:id/share failed: status=%d body=%s", revResp.Status, string(revResp.Body))
 	}
-	afterRev := callRPC(t, h.handler, h.bobTok, "bot.share.preview", map[string]any{"code": pubOut.Code})
-	if afterRev.Error == nil {
+	if afterRev := doAPI(t, h.handler, h.bobTok, http.MethodGet, "/api/v1/shares/"+pubOut.Code, nil); afterRev.OK() {
 		t.Fatalf("expected error previewing revoked share code")
 	}
 }
@@ -610,54 +532,46 @@ func TestM6_FeishuQRScanAndAwayMode(t *testing.T) {
 	fb := h.cp.Feishu
 	fb.SetRegistrationURL(feishuSrv.URL + "/oauth/v1/app/registration")
 
-	startScan := callRPC(t, h.handler, h.aliceTok, "channel.feishu.scan.start", map[string]any{})
-	if startScan.Error != nil {
-		t.Fatalf("channel.feishu.scan.start failed: %+v", startScan.Error)
+	if startScan := doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/channels/feishu/scan", nil); !startScan.OK() {
+		t.Fatalf("POST /api/v1/channels/feishu/scan failed: status=%d body=%s", startScan.Status, string(startScan.Body))
 	}
 	waitFor(t, "Feishu QR scan connected", func() bool {
-		st := callRPC(t, h.handler, h.aliceTok, "channel.feishu.scan.status", map[string]any{})
 		var status struct {
 			Status string `json:"status"`
 			AppID  string `json:"app_id"`
 		}
-		_ = json.Unmarshal(st.Result, &status)
+		doAPI(t, h.handler, h.aliceTok, http.MethodGet, "/api/v1/channels/feishu/scan/current", nil).Decode(t, &status)
 		return status.Status == "connected" && status.AppID == "cli_scan_auto_888"
 	})
 
 	// `away` ON -> desktop message -> `away` auto-resets to false.
-	setAway := callRPC(t, h.handler, h.aliceTok, "channel.feishu.set_away", map[string]any{"away": true})
-	if setAway.Error != nil {
-		t.Fatalf("channel.feishu.set_away failed: %+v", setAway.Error)
+	if setAway := doAPI(t, h.handler, h.aliceTok, http.MethodPut, "/api/v1/channels/feishu/away", map[string]any{"away": true}); !setAway.OK() {
+		t.Fatalf("PUT /api/v1/channels/feishu/away failed: status=%d body=%s", setAway.Status, string(setAway.Body))
 	}
-	stBefore := callRPC(t, h.handler, h.aliceTok, "channel.feishu.status", map[string]any{})
 	var cfgBefore struct {
 		Away bool `json:"away"`
 	}
-	_ = json.Unmarshal(stBefore.Result, &cfgBefore)
+	doAPI(t, h.handler, h.aliceTok, http.MethodGet, "/api/v1/channels/feishu", nil).Decode(t, &cfgBefore)
 	if !cfgBefore.Away {
 		t.Fatalf("expected away=true before desktop message")
 	}
 
-	bResp := callRPC(t, h.handler, h.aliceTok, "bot.create", map[string]any{"name": "Feishu Concierge", "role": "feishu-concierge"})
 	var fsBot bot.Bot
-	_ = json.Unmarshal(bResp.Result, &fsBot)
-	sub := callRPC(t, h.handler, h.aliceTok, "turn.submit", map[string]any{
-		"session_id": fsBot.SessionID,
-		"prompt":     "我回工位了",
-	})
-	if sub.Error != nil {
-		t.Fatalf("turn.submit failed: %+v", sub.Error)
+	doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/bots", map[string]any{"name": "Feishu Concierge", "role": "feishu-concierge"}).Decode(t, &fsBot)
+	if sub := doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/sessions/"+fsBot.SessionID+"/turns", map[string]any{
+		"prompt": "我回工位了",
+	}); !sub.OK() {
+		t.Fatalf("POST turns failed: status=%d body=%s", sub.Status, string(sub.Body))
 	}
 	m6WaitSent(t, h, fsBot.SessionID, "收到桌面消息")
 	waitSessionIdle(t, h.cp, fsBot.SessionID)
 
-	stAfter := callRPC(t, h.handler, h.aliceTok, "channel.feishu.status", map[string]any{})
 	var cfgAfter struct {
 		Away bool `json:"away"`
 	}
-	_ = json.Unmarshal(stAfter.Result, &cfgAfter)
+	doAPI(t, h.handler, h.aliceTok, http.MethodGet, "/api/v1/channels/feishu", nil).Decode(t, &cfgAfter)
 	if cfgAfter.Away {
-		t.Fatalf("expected desktop turn.submit to auto-clear Feishu away mode")
+		t.Fatalf("expected desktop turn submit to auto-clear Feishu away mode")
 	}
 }
 
@@ -721,34 +635,26 @@ func TestM6_PRReviewFollowUpThreads(t *testing.T) {
 	}))
 	defer giteaSrv.Close()
 
-	bResp := callRPC(t, h.handler, h.aliceTok, "bot.create", map[string]any{"name": "PR Reviewer", "role": "code-reviewer"})
 	var revBot bot.Bot
-	_ = json.Unmarshal(bResp.Result, &revBot)
+	doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/bots", map[string]any{"name": "PR Reviewer", "role": "code-reviewer"}).Decode(t, &revBot)
 
-	connResp := callRPC(t, h.handler, h.aliceTok, "ecosystem.connections.save", map[string]any{
+	var conn ecosystem.AppConnection
+	doAPI(t, h.handler, h.aliceTok, http.MethodPut, "/api/v1/ecosystem/connections", map[string]any{
 		"name":         "Local Gitea",
 		"slug":         "gitea",
 		"kind":         ecosystem.ConnKindGitea,
 		"endpoint_url": giteaSrv.URL,
 		"secret":       "gitea_pat_secret",
-	})
-	if connResp.Error != nil {
-		t.Fatalf("ecosystem.connections.save failed: %+v", connResp.Error)
-	}
-	var conn ecosystem.AppConnection
-	_ = json.Unmarshal(connResp.Result, &conn)
-	grantResp := callRPC(t, h.handler, h.aliceTok, "bot.grants.save", map[string]any{
-		"bot_id":        revBot.BotID,
+	}).Decode(t, &conn)
+	if grantResp := doAPI(t, h.handler, h.aliceTok, http.MethodPut, "/api/v1/bots/"+revBot.BotID+"/grants", map[string]any{
 		"connection_id": conn.ConnectionID,
 		"enabled":       true,
-	})
-	if grantResp.Error != nil {
-		t.Fatalf("bot.grants.save failed: %+v", grantResp.Error)
+	}); !grantResp.OK() {
+		t.Fatalf("PUT /api/v1/bots/:id/grants failed: status=%d body=%s", grantResp.Status, string(grantResp.Body))
 	}
 
-	_ = callRPC(t, h.handler, h.aliceTok, "turn.submit", map[string]any{
-		"session_id": revBot.SessionID,
-		"prompt":     "复查 PR #42",
+	_ = doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/sessions/"+revBot.SessionID+"/turns", map[string]any{
+		"prompt": "复查 PR #42",
 	})
 
 	// `pr_resolve_thread` is an outbound write: it becomes a pending action.
@@ -764,14 +670,11 @@ func TestM6_PRReviewFollowUpThreads(t *testing.T) {
 		t.Fatalf("expected pr_fetch tool_result to contain unresolved prior_threads comment")
 	}
 
-	appResp := callRPC(t, h.handler, h.aliceTok, "approval.respond", map[string]any{
-		"action_id": act.ActionID,
-		"decision":  "allow_once",
-	})
-	if appResp.Error != nil {
-		t.Fatalf("approval.respond failed: %+v", appResp.Error)
-	}
-	if r := m6Respond(t, appResp); !r.OK || r.ActionID != act.ActionID || r.Status != "approved" {
+	var r api.ActionRespondResult
+	doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/actions/"+act.ActionID+"/approve", map[string]any{
+		"decision": "allow_once",
+	}).Decode(t, &r)
+	if !r.OK || r.ActionID != act.ActionID || r.Status != "approved" {
 		t.Fatalf("approval.respond = %+v", r)
 	}
 	m6WaitSent(t, h, revBot.SessionID, "已复查并标记线程 9001 已解决")
@@ -867,12 +770,11 @@ func TestM6_WorkspaceUploadDeliverablePreviewAndBrowserConfinement(t *testing.T)
 	}
 	waitRunnerPublished(t, h.cp.Runners, "runner-alice-upload")
 
-	bResp := callRPC(t, h.handler, h.aliceTok, "bot.create", map[string]any{
+	var fileBot bot.Bot
+	doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/bots", map[string]any{
 		"name":      "File Bot",
 		"runner_id": "runner-alice-upload",
-	})
-	var fileBot bot.Bot
-	_ = json.Unmarshal(bResp.Result, &fileBot)
+	}).Decode(t, &fileBot)
 
 	// Upload HTML file via `POST /api/v1/bots/{id}/upload?name=evil.html`
 	upReq := httptest.NewRequest(http.MethodPost, "/api/v1/bots/"+fileBot.BotID+"/upload?name=evil.html", bytes.NewReader([]byte("<script>alert(1)</script>")))
@@ -883,14 +785,13 @@ func TestM6_WorkspaceUploadDeliverablePreviewAndBrowserConfinement(t *testing.T)
 		t.Fatalf("upload failed (%d): %s", upRec.Code, upRec.Body.String())
 	}
 
-	// Upload Markdown file via JSON-RPC `workspace.upload_file`
-	mdResp := callRPC(t, h.handler, h.aliceTok, "workspace.upload_file", map[string]any{
+	// Upload Markdown file via `POST /api/v1/bots/:botID/upload`
+	if mdResp := doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/bots/"+fileBot.BotID+"/upload", map[string]any{
 		"bot_id":         fileBot.BotID,
 		"file_name":      "summary.md",
 		"content_base64": base64.StdEncoding.EncodeToString([]byte("# 周报摘要\n一切顺利")),
-	})
-	if mdResp.Error != nil {
-		t.Fatalf("workspace.upload_file failed: %+v", mdResp.Error)
+	}); !mdResp.OK() {
+		t.Fatalf("POST /api/v1/bots/:botID/upload failed: status=%d body=%s", mdResp.Status, string(mdResp.Body))
 	}
 
 	// Register deliverables for both files
@@ -1034,41 +935,34 @@ func TestM6_UserBYOKCustomLLMSelfEvolutionAndPlatformAdmin(t *testing.T) {
 	}))
 	defer byokSrv.Close()
 
-	saveLLM := callRPC(t, h.handler, h.aliceTok, "user.llm.save", map[string]any{
+	if saveLLM := doAPI(t, h.handler, h.aliceTok, http.MethodPut, "/api/v1/user/llm", map[string]any{
 		"provider_kind": "openai",
 		"base_url":      byokSrv.URL,
 		"api_key":       "sk-alice-byok-secret-1234",
 		"default_model": "alice-custom-gpt-4.1",
 		"enabled":       true,
-	})
-	if saveLLM.Error != nil {
-		t.Fatalf("user.llm.save failed: %+v", saveLLM.Error)
-	}
-	probeResp := callRPC(t, h.handler, h.aliceTok, "user.llm.probe_models", map[string]any{
-		"provider_kind": "openai",
-	})
-	if probeResp.Error != nil {
-		t.Fatalf("user.llm.probe_models failed: %+v", probeResp.Error)
+	}); !saveLLM.OK() {
+		t.Fatalf("PUT /api/v1/user/llm failed: status=%d body=%s", saveLLM.Status, string(saveLLM.Body))
 	}
 	var probed struct {
 		Models []string `json:"models"`
 	}
-	_ = json.Unmarshal(probeResp.Result, &probed)
+	doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/user/llm/probe", map[string]any{
+		"provider_kind": "openai",
+	}).Decode(t, &probed)
 	if len(probed.Models) != 2 || probed.Models[0] != "alice-custom-gpt-4.1" {
 		t.Fatalf("unexpected probed models: %+v", probed.Models)
 	}
 
 	// Alice's employee MUST think with her BYOK model instead of the platform provider.
-	bResp := callRPC(t, h.handler, h.aliceTok, "bot.create", map[string]any{
+	var aliceBot bot.Bot
+	doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/bots", map[string]any{
 		"name":            "BYOK Bot",
 		"tools_allowlist": []string{"read", "grep"},
-	})
-	var aliceBot bot.Bot
-	_ = json.Unmarshal(bResp.Result, &aliceBot)
+	}).Decode(t, &aliceBot)
 
-	_ = callRPC(t, h.handler, h.aliceTok, "turn.submit", map[string]any{
-		"session_id": aliceBot.SessionID,
-		"prompt":     "测试 BYOK 连通性",
+	_ = doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/sessions/"+aliceBot.SessionID+"/turns", map[string]any{
+		"prompt": "测试 BYOK 连通性",
 	})
 	waitFor(t, "BYOK model output in the employee's stream", func() bool {
 		return m6StreamContains(t, h, aliceBot.SessionID, "assistant", "来自 Alice 自定义 BYOK 模型的回复")
@@ -1079,24 +973,22 @@ func TestM6_UserBYOKCustomLLMSelfEvolutionAndPlatformAdmin(t *testing.T) {
 	}
 
 	// Disable BYOK so the scripted platform model drives `bot_update_profile` & least-privilege `create_bot`.
-	_ = callRPC(t, h.handler, h.aliceTok, "user.llm.save", map[string]any{
+	_ = doAPI(t, h.handler, h.aliceTok, http.MethodPut, "/api/v1/user/llm", map[string]any{
 		"provider_kind": "openai",
 		"base_url":      byokSrv.URL,
 		"enabled":       false,
 	})
-	_ = callRPC(t, h.handler, h.aliceTok, "turn.submit", map[string]any{
-		"session_id": aliceBot.SessionID,
-		"prompt":     "升级你的名字并创建一个子助手",
+	_ = doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/sessions/"+aliceBot.SessionID+"/turns", map[string]any{
+		"prompt": "升级你的名字并创建一个子助手",
 	})
 	m6WaitSent(t, h, aliceBot.SessionID, "已更新人设并创建子 Bot")
 	waitSessionIdle(t, h.cp, aliceBot.SessionID)
 
 	// Parent profile updated AND child Bot `tools_allowlist` intersected (`bash` stripped, only `read` allowed!)
-	botsList := callRPC(t, h.handler, h.aliceTok, "bot.list", map[string]any{})
 	var allBots struct {
 		Bots []bot.Bot `json:"bots"`
 	}
-	_ = json.Unmarshal(botsList.Result, &allBots)
+	doAPI(t, h.handler, h.aliceTok, http.MethodGet, "/api/v1/bots", nil).Decode(t, &allBots)
 	var foundParent, foundChild bool
 	for _, b := range allBots.Bots {
 		if b.BotID == aliceBot.BotID && b.Name == "进化版助手" {
@@ -1113,35 +1005,20 @@ func TestM6_UserBYOKCustomLLMSelfEvolutionAndPlatformAdmin(t *testing.T) {
 		t.Fatalf("expected updated parent (%v) and spawned child (%v), bots=%+v", foundParent, foundChild, allBots.Bots)
 	}
 
-	// Platform Admin: non-admin Alice cannot call `admin.overview`; `admin_root` can disable Bob!
-	aliceAdmin := callRPC(t, h.handler, h.aliceTok, "admin.overview", map[string]any{})
-	if aliceAdmin.Error == nil || aliceAdmin.Error.Code != CodeForbidden {
-		t.Fatalf("expected Alice forbidden from admin.overview, got %+v", aliceAdmin.Error)
+	// Platform Admin: non-admin Alice cannot call GET /api/v1/admin/overview; `admin_root` can disable Bob!
+	if aliceAdmin := doAPI(t, h.handler, h.aliceTok, http.MethodGet, "/api/v1/admin/overview", nil); aliceAdmin.Status != http.StatusForbidden {
+		t.Fatalf("expected Alice forbidden from GET /api/v1/admin/overview, got status=%d body=%s", aliceAdmin.Status, string(aliceAdmin.Body))
 	}
-	adminOv := callRPC(t, h.handler, h.adminTok, "admin.overview", map[string]any{})
-	if adminOv.Error != nil {
-		t.Fatalf("admin.overview failed: %+v", adminOv.Error)
+	if adminOv := doAPI(t, h.handler, h.adminTok, http.MethodGet, "/api/v1/admin/overview", nil); !adminOv.OK() {
+		t.Fatalf("GET /api/v1/admin/overview failed: status=%d body=%s", adminOv.Status, string(adminOv.Body))
 	}
-	disableBob := callRPC(t, h.handler, h.adminTok, "admin.users.update", map[string]any{
+	if disableBob := doAPI(t, h.handler, h.adminTok, http.MethodPatch, "/api/v1/admin/users/user_bob", map[string]any{
 		"org_id":   "org_acme",
-		"user_id":  "user_bob",
 		"disabled": true,
-	})
-	if disableBob.Error != nil {
-		t.Fatalf("admin.users.update failed: %+v", disableBob.Error)
+	}); !disableBob.OK() {
+		t.Fatalf("PATCH /api/v1/admin/users/user_bob failed: status=%d body=%s", disableBob.Status, string(disableBob.Body))
 	}
-	bobBlocked := callRPC(t, h.handler, h.bobTok, "bot.list", map[string]any{})
-	if bobBlocked.Error == nil || bobBlocked.Error.Code != CodeForbidden {
-		t.Fatalf("expected disabled user Bob blocked with CodeForbidden, got %+v", bobBlocked.Error)
+	if bobBlocked := doAPI(t, h.handler, h.bobTok, http.MethodGet, "/api/v1/bots", nil); bobBlocked.Status != http.StatusForbidden {
+		t.Fatalf("expected disabled user Bob blocked with 403, got status=%d body=%s", bobBlocked.Status, string(bobBlocked.Body))
 	}
-}
-
-// m6Respond decodes an approval.respond / question.respond result.
-func m6Respond(t *testing.T, f protocol.RawFrame) api.ActionRespondResult {
-	t.Helper()
-	var r api.ActionRespondResult
-	if err := json.Unmarshal(f.Result, &r); err != nil {
-		t.Fatalf("decode respond result %s: %v", f.Result, err)
-	}
-	return r
 }

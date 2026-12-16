@@ -5,14 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/curu-labs/vbot-controld/control/agent/office"
-
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/policy"
-	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/tenant"
+	"github.com/gin-gonic/gin"
 )
 
 func (cp *ControlPlane) prepareSkillsTool(
@@ -158,94 +158,116 @@ func (cp *ControlPlane) executeSkillsTool(
 	return false, "", false, false, nil
 }
 
-func (cp *ControlPlane) handleSkillsRPC(ctx context.Context, caller tenant.Principal, method string, params json.RawMessage) (any, *protocol.RpcError, bool) {
+func (cp *ControlPlane) handleSkillsList(c *gin.Context) {
+	ctx, caller := requestContext(c)
 	bots := cp.Bots
-
-	switch method {
-	case "skills.list":
-		if bots == nil {
-			return map[string]any{"skills": []bot.Skill{}}, nil, true
-		}
-		var p struct {
-			BotID       string `json:"bot_id"`
-			IncludeBody bool   `json:"include_body"`
-		}
-		if len(params) > 0 {
-			_ = json.Unmarshal(params, &p)
-		}
-		list, err := bots.ListVisibleSkills(ctx, caller, p.BotID, p.IncludeBody)
-		if err != nil {
-			return nil, mapDomainError(err), true
-		}
-		return map[string]any{"skills": list}, nil, true
-
-	case "skills.get":
-		if bots == nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "bot store unavailable"}, true
-		}
-		var p struct {
-			SkillID string `json:"skill_id"`
-			Name    string `json:"name"`
-		}
-		_ = json.Unmarshal(params, &p)
-		if p.SkillID != "" {
-			sk, err := bots.GetSkillByID(ctx, caller, p.SkillID, false)
-			if err != nil {
-				return nil, mapDomainError(err), true
-			}
-			return sk, nil, true
-		}
-		sk, err := bots.GetVisibleSkillByName(ctx, caller, p.Name)
-		if err != nil {
-			return nil, mapDomainError(err), true
-		}
-		return sk, nil, true
-
-	case "skills.save":
-		if bots == nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "bot store unavailable"}, true
-		}
-		var in bot.SaveSkillInput
-		if err := json.Unmarshal(params, &in); err != nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: err.Error()}, true
-		}
-		sk, err := bots.SaveUserSkill(ctx, caller, in)
-		if err != nil {
-			return nil, mapDomainError(err), true
-		}
-		return sk, nil, true
-
-	case "skills.undo":
-		if bots == nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "bot store unavailable"}, true
-		}
-		var p struct {
-			SkillID      string `json:"skill_id"`
-			ExpectSHA256 string `json:"expect_sha256"`
-		}
-		if err := json.Unmarshal(params, &p); err != nil || p.SkillID == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "missing skill_id"}, true
-		}
-		sk, err := bots.UndoUserSkill(ctx, caller, p.SkillID, p.ExpectSHA256)
-		if err != nil {
-			return nil, mapDomainError(err), true
-		}
-		return sk, nil, true
-
-	case "skills.delete":
-		if bots == nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "bot store unavailable"}, true
-		}
-		var p struct {
-			SkillID string `json:"skill_id"`
-		}
-		if err := json.Unmarshal(params, &p); err != nil || p.SkillID == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "missing skill_id"}, true
-		}
-		if err := bots.DeleteUserSkill(ctx, caller, p.SkillID); err != nil {
-			return nil, mapDomainError(err), true
-		}
-		return map[string]any{"deleted": true}, nil, true
+	if bots == nil {
+		c.JSON(http.StatusOK, gin.H{"skills": []bot.Skill{}})
+		return
 	}
-	return nil, nil, false
+	list, err := bots.ListVisibleSkills(ctx, caller, strings.TrimSpace(c.Query("bot_id")), queryBool(c, "include_body"))
+	if err != nil {
+		abortDomainError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"skills": list})
+}
+
+func (cp *ControlPlane) handleSkillsGetByID(c *gin.Context) {
+	ctx, caller := requestContext(c)
+	bots := cp.Bots
+	if bots == nil {
+		abortHTTPError(c, internalErr("bot store unavailable"))
+		return
+	}
+	sk, err := bots.GetSkillByID(ctx, caller, strings.TrimSpace(c.Param("id")), false)
+	if err != nil {
+		abortDomainError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, sk)
+}
+
+func (cp *ControlPlane) handleSkillsGetByName(c *gin.Context) {
+	ctx, caller := requestContext(c)
+	bots := cp.Bots
+	if bots == nil {
+		abortHTTPError(c, internalErr("bot store unavailable"))
+		return
+	}
+	sk, err := bots.GetVisibleSkillByName(ctx, caller, strings.TrimSpace(c.Param("name")))
+	if err != nil {
+		abortDomainError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, sk)
+}
+
+func (cp *ControlPlane) handleSkillsSave(c *gin.Context) {
+	ctx, caller := requestContext(c)
+	bots := cp.Bots
+	if bots == nil {
+		abortHTTPError(c, internalErr("bot store unavailable"))
+		return
+	}
+	var in bot.SaveSkillInput
+	if err := bindJSON(c, &in); err != nil {
+		abortHTTPError(c, badRequestErr(err.Error()))
+		return
+	}
+	sk, err := bots.SaveUserSkill(ctx, caller, in)
+	if err != nil {
+		abortDomainError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, sk)
+}
+
+func (cp *ControlPlane) handleSkillsUndo(c *gin.Context) {
+	ctx, caller := requestContext(c)
+	bots := cp.Bots
+	if bots == nil {
+		abortHTTPError(c, internalErr("bot store unavailable"))
+		return
+	}
+	var p struct {
+		SkillID      string `json:"skill_id"`
+		ExpectSHA256 string `json:"expect_sha256"`
+	}
+	if err := bindJSON(c, &p); err != nil {
+		abortHTTPError(c, badRequestErr("missing skill_id"))
+		return
+	}
+	if id := strings.TrimSpace(c.Param("id")); id != "" {
+		p.SkillID = id
+	}
+	if p.SkillID == "" {
+		abortHTTPError(c, badRequestErr("missing skill_id"))
+		return
+	}
+	sk, err := bots.UndoUserSkill(ctx, caller, p.SkillID, p.ExpectSHA256)
+	if err != nil {
+		abortDomainError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, sk)
+}
+
+func (cp *ControlPlane) handleSkillsDelete(c *gin.Context) {
+	ctx, caller := requestContext(c)
+	bots := cp.Bots
+	if bots == nil {
+		abortHTTPError(c, internalErr("bot store unavailable"))
+		return
+	}
+	skillID := strings.TrimSpace(c.Param("id"))
+	if skillID == "" {
+		abortHTTPError(c, badRequestErr("missing skill_id"))
+		return
+	}
+	if err := bots.DeleteUserSkill(ctx, caller, skillID); err != nil {
+		abortDomainError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"deleted": true})
 }

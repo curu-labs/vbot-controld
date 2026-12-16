@@ -5,14 +5,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-
 	"testing"
 	"time"
 
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
-	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/control/vault"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
@@ -25,22 +23,22 @@ func TestLLMReadinessForDesktop(t *testing.T) {
 			key = "platform-test-key"
 		}
 		h.cp.Provider = llm.NewOpenAI("", key)
-		check := func(method string, args map[string]any, want bool) {
+		check := func(method, path string, args map[string]any, want bool) {
 			t.Helper()
-			res := callRPC(t, h.handler, h.aliceTok, method, args)
+			res := doAPI(t, h.handler, h.aliceTok, method, path, args)
 			var cfg struct {
 				Ready *bool `json:"llm_ready"`
 			}
-			if res.Error != nil || json.Unmarshal(res.Result, &cfg) != nil || cfg.Ready == nil || *cfg.Ready != want {
-				t.Fatalf("platform=%v %s: expected llm_ready=%v, got %s (%v)", platform, method, want, res.Result, res.Error)
+			if !res.OK() || json.Unmarshal(res.Body, &cfg) != nil || cfg.Ready == nil || *cfg.Ready != want {
+				t.Fatalf("platform=%v %s %s: expected llm_ready=%v, got status=%d body=%s", platform, method, path, want, res.Status, string(res.Body))
 			}
 		}
-		check("user.llm.get", nil, platform)
-		check("user.llm.save", map[string]any{"enabled": true, "provider_kind": "openai", "api_key": "own-test-key"}, false)
-		check("user.llm.save", map[string]any{"enabled": true, "provider_kind": "openai", "default_model": "user-model"}, true)
-		check("user.llm.get", nil, true)
-		check("user.llm.save", map[string]any{"enabled": false, "provider_kind": "openai"}, platform)
-		check("user.llm.get", nil, platform)
+		check(http.MethodGet, "/api/v1/user/llm", nil, platform)
+		check(http.MethodPut, "/api/v1/user/llm", map[string]any{"enabled": true, "provider_kind": "openai", "api_key": "own-test-key"}, false)
+		check(http.MethodPut, "/api/v1/user/llm", map[string]any{"enabled": true, "provider_kind": "openai", "default_model": "user-model"}, true)
+		check(http.MethodGet, "/api/v1/user/llm", nil, true)
+		check(http.MethodPut, "/api/v1/user/llm", map[string]any{"enabled": false, "provider_kind": "openai"}, platform)
+		check(http.MethodGet, "/api/v1/user/llm", nil, platform)
 	}
 }
 
@@ -57,22 +55,19 @@ func TestPlatformModelCatalogue(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := cp.Handler()
-	call := func(method string, params map[string]any) protocol.RawFrame {
+	call := func(method, path string, params map[string]any) apiResponse {
 		t.Helper()
-		return callRPC(t, h, tok, method, params)
+		return doAPI(t, h, tok, method, path, params)
 	}
-	refused := func(what string, resp protocol.RawFrame) {
+	refused := func(what string, resp apiResponse) {
 		t.Helper()
-		if resp.Error == nil || resp.Error.Code != protocol.CodeInvalidParams || resp.Error.Message == "" {
-			t.Fatalf("%s: want an invalid-params error, got %+v", what, resp.Error)
+		if resp.Status != http.StatusBadRequest || resp.ErrMsg() == "" {
+			t.Fatalf("%s: want 400 error, got status=%d body=%s", what, resp.Status, string(resp.Body))
 		}
 	}
 
 	var cat ModelCatalogResult
-	resp := call("llm.models", nil)
-	if resp.Error != nil || json.Unmarshal(resp.Result, &cat) != nil {
-		t.Fatalf("llm.models = %+v", resp)
-	}
+	call(http.MethodGet, "/api/v1/llm/models", nil).Decode(t, &cat)
 	if cat.DefaultModel != DefaultPlatformModel || len(cat.Models) != len(DefaultPlatformModels()) || cat.Models[0].ContextWindow == 0 || cat.Models[0].Tier == "" {
 		t.Fatalf("llm.models = %+v", cat)
 	}
@@ -80,25 +75,22 @@ func TestPlatformModelCatalogue(t *testing.T) {
 	var list struct {
 		Bots []bot.Bot `json:"bots"`
 	}
-	_ = json.Unmarshal(call("bot.list", map[string]any{"auto_bootstrap": true}).Result, &list)
+	call(http.MethodGet, "/api/v1/bots?auto_bootstrap=true", nil).Decode(t, &list)
 	primary := list.Bots[0]
 
-	if resp := call("session.set_model", map[string]any{"session_id": primary.SessionID, "model": "claude-haiku-5.5"}); resp.Error == nil || resp.Error.Code != CodeNotFound {
-		t.Fatalf("session.set_model: want 404 (CodeNotFound), got %+v", resp.Error)
-	}
-	refused("bot.create", call("bot.create", map[string]any{"name": "B", "model": "default"}))
-	refused("bot.update", call("bot.update", map[string]any{"bot_id": primary.BotID, "model": "gpt-4.1"}))
-	refused("user.llm.save", call("user.llm.save", map[string]any{"provider_kind": "openai", "default_model": "gpt-4.1", "enabled": false}))
+	refused("bot.create", call(http.MethodPost, "/api/v1/bots", map[string]any{"name": "B", "model": "default"}))
+	refused("bot.update", call(http.MethodPatch, "/api/v1/bots/"+primary.BotID, map[string]any{"model": "gpt-4.1"}))
+	refused("user.llm.save", call(http.MethodPut, "/api/v1/user/llm", map[string]any{"provider_kind": "openai", "default_model": "gpt-4.1", "enabled": false}))
 
-	refused("bot.update catalog model", call("bot.update", map[string]any{"bot_id": primary.BotID, "model": "Claude-Opus-5-5"}))
+	refused("bot.update catalog model", call(http.MethodPatch, "/api/v1/bots/"+primary.BotID, map[string]any{"model": "Claude-Opus-5-5"}))
 
 	// On the user's own gateway any model goes.
 	byok := httptest.NewServer(http.NotFoundHandler())
 	defer byok.Close()
-	if resp := call("user.llm.save", map[string]any{"provider_kind": "openai", "base_url": byok.URL, "api_key": "sk-own", "context_window": 32768, "default_model": "deepseek-v4.1-flash", "enabled": true}); resp.Error != nil {
-		t.Fatalf("user.llm.save with an own gateway: %+v", resp.Error)
+	if resp := call(http.MethodPut, "/api/v1/user/llm", map[string]any{"provider_kind": "openai", "base_url": byok.URL, "api_key": "sk-own", "context_window": 32768, "default_model": "deepseek-v4.1-flash", "enabled": true}); !resp.OK() {
+		t.Fatalf("user.llm.save with an own gateway: status=%d body=%s", resp.Status, string(resp.Body))
 	}
-	refused("bot.update own model", call("bot.update", map[string]any{"bot_id": primary.BotID, "model": "deepseek-v4.1-flash"}))
+	refused("bot.update own model", call(http.MethodPatch, "/api/v1/bots/"+primary.BotID, map[string]any{"model": "deepseek-v4.1-flash"}))
 	meta, err := cp.Agent.Store().GetSession(t.Context(), primary.SessionID)
 	if err != nil {
 		t.Fatal(err)
@@ -113,5 +105,5 @@ func TestPlatformModelCatalogue(t *testing.T) {
 		}
 	}
 	// Turning the own gateway off with a model only it serves is refused.
-	refused("user.llm.save disabling", call("user.llm.save", map[string]any{"provider_kind": "openai", "base_url": byok.URL, "default_model": "deepseek-v4.1-flash", "enabled": false}))
+	refused("user.llm.save disabling", call(http.MethodPut, "/api/v1/user/llm", map[string]any{"provider_kind": "openai", "base_url": byok.URL, "default_model": "deepseek-v4.1-flash", "enabled": false}))
 }

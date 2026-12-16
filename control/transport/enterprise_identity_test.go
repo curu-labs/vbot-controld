@@ -88,18 +88,14 @@ func TestEnterpriseSingleOrg_IAMBinding_RefreshLogout_DisableAndOrgScopedAdmin(t
 		t.Fatalf("unexpected callback fragment: %v", frag)
 	}
 
-	// 2. auth.whoami reports fixed enterprise org_id, department, and auth_source="sso".
-	whoResp := callRPC(t, h, aliceJWT, "auth.whoami", map[string]any{})
-	if whoResp.Error != nil {
-		t.Fatalf("auth.whoami failed: %+v", whoResp.Error)
-	}
+	// 2. GET /api/v1/auth/me reports fixed enterprise org_id, department, and auth_source="sso".
 	var who map[string]any
-	_ = json.Unmarshal(whoResp.Result, &who)
+	doAPI(t, h, aliceJWT, http.MethodGet, "/api/v1/auth/me", nil).Decode(t, &who)
 	if who["org_id"] != "corp_hq" || who["user_id"] != "alice.li" || who["department"] != "产品研发部" || who["auth_source"] != "sso" {
 		t.Fatalf("unexpected whoami: %+v", who)
 	}
 
-	// 3. IAM user immediately appears in admin.overview (even with 0 bots/sessions).
+	// 3. IAM user immediately appears in GET /api/v1/admin/overview (even with 0 bots/sessions).
 	adminJWT, _, _, err := cp.mintSessionTokens(context.Background(), tenant.Principal{
 		OrgID:  "corp_hq",
 		UserID: "boss",
@@ -108,14 +104,10 @@ func TestEnterpriseSingleOrg_IAMBinding_RefreshLogout_DisableAndOrgScopedAdmin(t
 	if err != nil {
 		t.Fatal(err)
 	}
-	ovResp := callRPC(t, h, adminJWT, "admin.overview", map[string]any{})
-	if ovResp.Error != nil {
-		t.Fatalf("admin.overview failed: %+v", ovResp.Error)
-	}
 	var ov struct {
 		Users []localauth.AdminUserSummary `json:"users"`
 	}
-	_ = json.Unmarshal(ovResp.Result, &ov)
+	doAPI(t, h, adminJWT, http.MethodGet, "/api/v1/admin/overview", nil).Decode(t, &ov)
 	foundAlice := false
 	for _, u := range ov.Users {
 		if u.UserID == "alice.li" {
@@ -147,7 +139,7 @@ func TestEnterpriseSingleOrg_IAMBinding_RefreshLogout_DisableAndOrgScopedAdmin(t
 	}
 	aliceJWT2 := frag2.Get("vcoder_jwt")
 	who2 := map[string]any{}
-	_ = json.Unmarshal(callRPC(t, h, aliceJWT2, "auth.whoami", map[string]any{}).Result, &who2)
+	doAPI(t, h, aliceJWT2, http.MethodGet, "/api/v1/auth/me", nil).Decode(t, &who2)
 	if who2["department"] != "AI 平台部" || who2["email"] != "alice.renamed@corp.internal" {
 		t.Fatalf("expected updated profile in whoami, got %+v", who2)
 	}
@@ -182,22 +174,19 @@ func TestEnterpriseSingleOrg_IAMBinding_RefreshLogout_DisableAndOrgScopedAdmin(t
 	if logoutRec.Code != http.StatusOK {
 		t.Fatalf("POST /auth/logout failed: %d", logoutRec.Code)
 	}
-	revokedResp := callRPC(t, h, refOut.Token, "auth.whoami", map[string]any{})
-	if revokedResp.Error == nil || revokedResp.Error.Code != CodeUnauthorized {
-		t.Fatalf("expected CodeUnauthorized after /auth/logout, got %+v", revokedResp)
+	if revokedResp := doAPI(t, h, refOut.Token, http.MethodGet, "/api/v1/auth/me", nil); revokedResp.Status != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after /auth/logout, got status=%d body=%s", revokedResp.Status, string(revokedResp.Body))
 	}
 
-	// 7. Admin disables Alice -> revokes her remaining session, blocks /auth/callback with 403, and blocks /ws/client with 403!
-	disResp := callRPC(t, h, adminJWT, "admin.users.update", map[string]any{
-		"user_id":  "alice.li",
+	// 7. Admin disables Alice -> revokes her remaining session, blocks /auth/callback with 403, and blocks SSE with 403!
+	if disResp := doAPI(t, h, adminJWT, http.MethodPatch, "/api/v1/admin/users/alice.li", map[string]any{
 		"disabled": true,
-	})
-	if disResp.Error != nil {
-		t.Fatalf("admin disable failed: %+v", disResp.Error)
+	}); !disResp.OK() {
+		t.Fatalf("admin disable failed: status=%d body=%s", disResp.Status, string(disResp.Body))
 	}
 	// Remaining session aliceJWT2 was revoked immediately on disable.
-	if resp := callRPC(t, h, aliceJWT2, "auth.whoami", map[string]any{}); resp.Error == nil {
-		t.Fatalf("expected revoked/disabled error after admin disable, got %+v", resp)
+	if resp := doAPI(t, h, aliceJWT2, http.MethodGet, "/api/v1/auth/me", nil); resp.OK() {
+		t.Fatalf("expected revoked/disabled error after admin disable, got status=%d body=%s", resp.Status, string(resp.Body))
 	}
 	// New IAM callback MUST be rejected with 403 before minting any JWT.
 	cbDisabled := httptest.NewRecorder()
@@ -221,20 +210,18 @@ func TestEnterpriseSingleOrg_IAMBinding_RefreshLogout_DisableAndOrgScopedAdmin(t
 	// - foreign org_id with matching admin username MUST NOT grant admin;
 	// - admin cannot pass a foreign org_id into admin.users.update.
 	backdoorTok, _ := authn.SignToken(tenant.Principal{OrgID: "corp_hq", UserID: "admin_root", ExpUnix: time.Now().Add(time.Hour).Unix()})
-	if resp := callRPC(t, h, backdoorTok, "admin.overview", map[string]any{}); resp.Error == nil || resp.Error.Code != CodeForbidden {
-		t.Fatalf("admin_root backdoor must be disabled in SingleOrgID mode, got %+v", resp)
+	if resp := doAPI(t, h, backdoorTok, http.MethodGet, "/api/v1/admin/overview", nil); resp.Status != http.StatusForbidden {
+		t.Fatalf("admin_root backdoor must be disabled in SingleOrgID mode, got status=%d body=%s", resp.Status, string(resp.Body))
 	}
 	foreignAdminTok, _ := authn.SignToken(tenant.Principal{OrgID: "foreign_org", UserID: "boss", ExpUnix: time.Now().Add(time.Hour).Unix()})
-	if resp := callRPC(t, h, foreignAdminTok, "admin.overview", map[string]any{}); resp.Error == nil || resp.Error.Code != CodeForbidden {
-		t.Fatalf("foreign org matching VBOT_ADMIN_USERS must be rejected in SingleOrgID mode, got %+v", resp)
+	if resp := doAPI(t, h, foreignAdminTok, http.MethodGet, "/api/v1/admin/overview", nil); resp.Status != http.StatusForbidden {
+		t.Fatalf("foreign org matching VBOT_ADMIN_USERS must be rejected in SingleOrgID mode, got status=%d body=%s", resp.Status, string(resp.Body))
 	}
-	crossOrgUpdate := callRPC(t, h, adminJWT, "admin.users.update", map[string]any{
+	if crossOrgUpdate := doAPI(t, h, adminJWT, http.MethodPatch, "/api/v1/admin/users/someone", map[string]any{
 		"org_id":   "other_org",
-		"user_id":  "someone",
 		"disabled": true,
-	})
-	if crossOrgUpdate.Error == nil || crossOrgUpdate.Error.Code != CodeForbidden {
-		t.Fatalf("expected CodeForbidden on cross-org admin.users.update, got %+v", crossOrgUpdate)
+	}); crossOrgUpdate.Status != http.StatusForbidden {
+		t.Fatalf("expected 403 on cross-org PATCH /api/v1/admin/users/:user_id, got status=%d body=%s", crossOrgUpdate.Status, string(crossOrgUpdate.Body))
 	}
 
 	// 9. Local login issues expiring Access JWT (non-zero ExpUnix) + refresh_token!

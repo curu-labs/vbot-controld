@@ -79,13 +79,13 @@ func TestFeishuQuestionFormCard(t *testing.T) {
 	srv := httptest.NewServer(handler)
 	defer srv.Close()
 
-	rpc := func(method string, params any) json.RawMessage {
+	apiCall := func(method, path string, body any) []byte {
 		t.Helper()
-		frame := callRPC(t, handler, "acme:fq-user", method, params)
-		if frame.Error != nil {
-			t.Fatalf("%s: %+v", method, frame.Error)
+		res := doAPI(t, handler, "acme:fq-user", method, path, body)
+		if !res.OK() {
+			t.Fatalf("%s %s: status=%d body=%s", method, path, res.Status, string(res.Body))
 		}
-		return frame.Result
+		return res.Body
 	}
 	post := func(path string, v any) map[string]any {
 		t.Helper()
@@ -103,13 +103,13 @@ func TestFeishuQuestionFormCard(t *testing.T) {
 	var list struct {
 		Bots []bot.Bot `json:"bots"`
 	}
-	_ = json.Unmarshal(rpc("bot.list", map[string]any{"auto_bootstrap": true}), &list)
+	_ = json.Unmarshal(apiCall(http.MethodGet, "/api/v1/bots?auto_bootstrap=true", nil), &list)
 	chief := list.Bots[0]
-	rpc("channel.feishu.configure", map[string]any{"app_id": "cli_fq", "app_secret": "s", "api_base_url": feishuAPI.URL})
+	apiCall(http.MethodPut, "/api/v1/channels/feishu", map[string]any{"app_id": "cli_fq", "app_secret": "s", "api_base_url": feishuAPI.URL})
 	var bind struct {
 		Code string `json:"code"`
 	}
-	_ = json.Unmarshal(rpc("channel.feishu.bind_code", map[string]any{}), &bind)
+	_ = json.Unmarshal(apiCall(http.MethodPost, "/api/v1/channels/feishu/bind-code", nil), &bind)
 	feishuText := func(id, text string) {
 		content, _ := json.Marshal(map[string]string{"text": text})
 		post("/webhooks/feishu/events", map[string]any{

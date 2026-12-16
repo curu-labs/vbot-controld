@@ -3,6 +3,7 @@ package transport
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
@@ -105,23 +106,23 @@ func TestBotFirstRPC_AutoBootstrap_PendingInbox_AndAllowWithPatch(t *testing.T) 
 	srv := httptest.NewServer(handler)
 	defer srv.Close()
 
-	rpcCall := func(method string, params any) map[string]any {
+	apiCall := func(method, path string, body any) map[string]any {
 		t.Helper()
-		frame := callRPC(t, handler, "org_acme:alice", method, params)
-		if frame.Error != nil {
-			t.Fatalf("rpc %s error: %+v", method, frame.Error)
+		res := doAPI(t, handler, "org_acme:alice", method, path, body)
+		if !res.OK() {
+			t.Fatalf("%s %s error: status=%d body=%s", method, path, res.Status, string(res.Body))
 		}
 		var out map[string]any
-		if len(frame.Result) > 0 {
-			if err := json.Unmarshal(frame.Result, &out); err != nil {
-				t.Fatalf("decode %s: %v", method, err)
+		if len(res.Body) > 0 {
+			if err := json.Unmarshal(res.Body, &out); err != nil {
+				t.Fatalf("decode %s %s: %v", method, path, err)
 			}
 		}
 		return out
 	}
 
-	// 1. Auto-bootstrap Chief Bot + Persistent Machine on first `bot.list`
-	listRes := rpcCall("bot.list", map[string]any{"auto_bootstrap": true})
+	// 1. Auto-bootstrap Chief Bot + Persistent Machine on first GET /api/v1/bots
+	listRes := apiCall(http.MethodGet, "/api/v1/bots?auto_bootstrap=true", nil)
 	rawBots, _ := json.Marshal(listRes["bots"])
 	var bots []bot.Bot
 	_ = json.Unmarshal(rawBots, &bots)
@@ -135,29 +136,27 @@ func TestBotFirstRPC_AutoBootstrap_PendingInbox_AndAllowWithPatch(t *testing.T) 
 	}
 
 	// 2. Verify dedicated persistent Machine was created in `ready` state
-	machStatus := rpcCall("machine.status", map[string]any{})
+	machStatus := apiCall(http.MethodGet, "/api/v1/machine", nil)
 	if machStatus["machine"] == nil {
-		t.Fatalf("expected user persistent machine in machine.status: %+v", machStatus)
+		t.Fatalf("expected user persistent machine in GET /api/v1/machine: %+v", machStatus)
 	}
 
 	// 3. Give Chief Bot a `git push` require_rule. A command in the sandbox runs
 	// unconfirmed unless a role rule requires confirmation.
-	rpcCall("bot.update", map[string]any{
-		"bot_id":        chief.BotID,
+	apiCall(http.MethodPatch, "/api/v1/bots/"+chief.BotID, map[string]any{
 		"require_rules": []string{`git push`},
 	})
 
 	// 4. Submit a task that hits Chief Bot's `git push` require_rule -> a pending
 	// action with frozen arguments, listed across the user's sessions.
-	rpcCall("turn.submit", map[string]any{
-		"session_id": chief.SessionID,
-		"prompt":     "推送当前分支",
+	apiCall(http.MethodPost, "/api/v1/sessions/"+chief.SessionID+"/turns", map[string]any{
+		"prompt": "推送当前分支",
 	})
 
 	var inbox []api.PendingActionItem
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		inRes := rpcCall("pending.list", map[string]any{})
+		inRes := apiCall(http.MethodGet, "/api/v1/pending", nil)
 		rawItems, _ := json.Marshal(inRes["items"])
 		_ = json.Unmarshal(rawItems, &inbox)
 		if len(inbox) == 1 {
@@ -173,13 +172,12 @@ func TestBotFirstRPC_AutoBootstrap_PendingInbox_AndAllowWithPatch(t *testing.T) 
 	}
 
 	// 5. Approve WITH PATCH (`allow_with_patch` + `modified_arguments`) and verify Runner receives patched command!
-	resolved := rpcCall("approval.respond", map[string]any{
-		"action_id":          inbox[0].ActionID,
+	resolved := apiCall(http.MethodPost, "/api/v1/actions/"+inbox[0].ActionID+"/approve", map[string]any{
 		"decision":           "allow_with_patch",
 		"modified_arguments": map[string]any{"command": "git push origin swe/safe-branch"},
 	})
 	if resolved["ok"] != true || resolved["action_id"] != inbox[0].ActionID || resolved["status"] != "approved" {
-		t.Fatalf("approval.respond = %+v", resolved)
+		t.Fatalf("approve = %+v", resolved)
 	}
 
 	deadline = time.Now().Add(3 * time.Second)
@@ -213,8 +211,8 @@ func TestBotFirstRPC_AutoBootstrap_PendingInbox_AndAllowWithPatch(t *testing.T) 
 		t.Fatalf("expected no pending action after approval, got %+v", acts)
 	}
 
-	// 6. bot.create gives a new employee its own resident session.
-	created := rpcCall("bot.create", map[string]any{"name": "评审员"})
+	// 6. POST /api/v1/bots gives a new employee its own resident session.
+	created := apiCall(http.MethodPost, "/api/v1/bots", map[string]any{"name": "评审员"})
 	newBotID, _ := created["bot_id"].(string)
 	newSID, _ := created["session_id"].(string)
 	if newBotID == "" || newSID == "" || newSID == chief.SessionID {

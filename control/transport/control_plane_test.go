@@ -119,66 +119,58 @@ func TestControlPlaneWebBotEndpointsAndTenantIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 3. session.list only returns the caller's own sessions.
+	// 3. GET /api/v1/sessions only returns the caller's own sessions.
 	var listed struct {
 		Sessions []api.SessionView `json:"sessions"`
 	}
-	listResp := callRPC(t, handler, aliceTok, "session.list", map[string]any{"limit": 20})
-	if listResp.Error != nil {
-		t.Fatalf("session.list failed: %+v", listResp.Error)
-	}
-	_ = json.Unmarshal(listResp.Result, &listed)
+	doAPI(t, handler, aliceTok, http.MethodGet, "/api/v1/sessions?limit=20", nil).Decode(t, &listed)
 	if len(listed.Sessions) != 1 || listed.Sessions[0].SessionID != aliceSess.SessionID {
 		t.Fatalf("expected exactly Alice's session, got %+v", listed.Sessions)
 	}
-	bobList := callRPC(t, handler, bobTok, "session.list", map[string]any{})
-	_ = json.Unmarshal(bobList.Result, &listed)
+	doAPI(t, handler, bobTok, http.MethodGet, "/api/v1/sessions", nil).Decode(t, &listed)
 	if len(listed.Sessions) != 1 || listed.Sessions[0].SessionID != bobSess.SessionID {
 		t.Fatalf("expected exactly Bob's session, got %+v", listed.Sessions)
 	}
 
 	// 4. Bob cannot read or write Alice's session.
-	for _, method := range []string{"session.history", "session.get", "session.notes", "session.stream", "turn.submit"} {
-		resp := callRPC(t, handler, bobTok, method, map[string]any{"session_id": aliceSess.SessionID, "prompt": "hi"})
-		if resp.Error == nil || resp.Error.Code != CodeForbidden {
-			t.Fatalf("expected CodeForbidden when Bob calls %s on Alice's session, got %+v", method, resp.Error)
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{http.MethodGet, "/api/v1/sessions/" + aliceSess.SessionID + "/history", nil},
+		{http.MethodGet, "/api/v1/sessions/" + aliceSess.SessionID, nil},
+		{http.MethodGet, "/api/v1/sessions/" + aliceSess.SessionID + "/notes", nil},
+		{http.MethodGet, "/api/v1/sessions/" + aliceSess.SessionID + "/stream", nil},
+		{http.MethodPost, "/api/v1/sessions/" + aliceSess.SessionID + "/turns", map[string]any{"prompt": "hi"}},
+	} {
+		resp := doAPI(t, handler, bobTok, tc.method, tc.path, tc.body)
+		if resp.Status != http.StatusForbidden {
+			t.Fatalf("expected 403 when Bob calls %s %s, got status=%d body=%s", tc.method, tc.path, resp.Status, string(resp.Body))
 		}
 	}
 
 	// 5. Alice reads her chat history: the send exchange with the user.
-	histResp := callRPC(t, handler, aliceTok, "session.history", map[string]any{"session_id": aliceSess.SessionID})
-	if histResp.Error != nil {
-		t.Fatalf("session.history failed: %+v", histResp.Error)
-	}
 	var hist api.SessionHistoryResult
-	if err := json.Unmarshal(histResp.Result, &hist); err != nil {
-		t.Fatal(err)
-	}
+	doAPI(t, handler, aliceTok, http.MethodGet, "/api/v1/sessions/"+aliceSess.SessionID+"/history", nil).Decode(t, &hist)
 	if hist.Session.SessionID != aliceSess.SessionID || len(hist.Messages) != 2 ||
 		hist.Messages[0].Direction != "in" || hist.Messages[0].Peer != "user" || hist.Messages[0].Text != "重构 Web Bot 网关与多租户连接池" ||
 		hist.Messages[1].Direction != "out" || hist.Messages[1].Peer != "user" || hist.Messages[1].Text != "收到，先对齐 RPC 协议" {
 		t.Fatalf("unexpected history payload: %+v", hist)
 	}
 
-	// 6. The resident session's lifecycle and model are not client-controlled:
-	// removed endpoints return 404 (CodeNotFound) and change nothing.
-	for _, method := range []string{"session.set_model", "session.delete", "session.create", "session.fork", "session.rewind", "session.set_mode", "queue.steer"} {
-		resp := callRPC(t, handler, aliceTok, method, map[string]any{"session_id": aliceSess.SessionID, "model": "claude-opus-5.5"})
-		if resp.Error == nil || resp.Error.Code != CodeNotFound {
-			t.Fatalf("expected %s to be removed (404), got %+v", method, resp.Error)
-		}
-	}
+	// 6. The resident session's lifecycle and model are not client-controlled.
 	var got api.SessionView
-	_ = json.Unmarshal(callRPC(t, handler, aliceTok, "session.get", map[string]any{"session_id": aliceSess.SessionID}).Result, &got)
+	doAPI(t, handler, aliceTok, http.MethodGet, "/api/v1/sessions/"+aliceSess.SessionID, nil).Decode(t, &got)
 	if got.SessionID != aliceSess.SessionID || got.RunnerID != "runner-desktop-alice" || got.TurnStatus != api.TurnIdle {
 		t.Fatalf("unexpected session.get: %+v", got)
 	}
 	var fields map[string]any
-	_ = json.Unmarshal(callRPC(t, handler, aliceTok, "session.get", map[string]any{"session_id": aliceSess.SessionID}).Result, &fields)
+	doAPI(t, handler, aliceTok, http.MethodGet, "/api/v1/sessions/"+aliceSess.SessionID, nil).Decode(t, &fields)
 	if _, ok := fields["model"]; ok {
 		t.Fatal("session model should be absent")
 	}
-	_ = json.Unmarshal(callRPC(t, handler, aliceTok, "session.list", map[string]any{}).Result, &listed)
+	doAPI(t, handler, aliceTok, http.MethodGet, "/api/v1/sessions", nil).Decode(t, &listed)
 	if len(listed.Sessions) != 1 {
 		t.Fatalf("expected Alice's session to survive, got %+v", listed.Sessions)
 	}
@@ -225,42 +217,33 @@ func TestControlPlaneLocalLoginAndDynamicSandboxVMProvisioning(t *testing.T) {
 		t.Fatalf("missing token in login payload: %s", loginRec.Body.String())
 	}
 
-	// 3. `auth.whoami` with the issued SSO JWT.
-	whoResp := callRPC(t, h, ssoJWT, "auth.whoami", map[string]any{})
-	if whoResp.Error != nil {
-		t.Fatalf("auth.whoami failed: %+v", whoResp.Error)
-	}
+	// 3. GET /api/v1/auth/me with the issued SSO JWT.
 	var who map[string]any
-	_ = json.Unmarshal(whoResp.Result, &who)
+	doAPI(t, h, ssoJWT, http.MethodGet, "/api/v1/auth/me", nil).Decode(t, &who)
 	if who["user_id"] != "chen.li" || who["org_id"] != "org_acme" {
 		t.Fatalf("unexpected whoami: %+v", who)
 	}
 
 	// 4. Hiring an employee on `auto:vm` provisions the user's Cloud Machine.
-	botResp := callRPC(t, h, ssoJWT, "bot.create", map[string]any{"name": "研发助理", "runner_id": "auto:vm"})
-	if botResp.Error != nil {
-		t.Fatalf("bot.create(auto:vm) failed: %+v", botResp.Error)
-	}
 	var created bot.Bot
-	_ = json.Unmarshal(botResp.Result, &created)
+	doAPI(t, h, ssoJWT, http.MethodPost, "/api/v1/bots", map[string]any{"name": "研发助理", "runner_id": "auto:vm"}).Decode(t, &created)
 
 	var sessMeta api.SessionView
-	_ = json.Unmarshal(callRPC(t, h, ssoJWT, "session.get", map[string]any{"session_id": created.SessionID}).Result, &sessMeta)
+	doAPI(t, h, ssoJWT, http.MethodGet, "/api/v1/sessions/"+created.SessionID, nil).Decode(t, &sessMeta)
 	if !strings.HasPrefix(sessMeta.RunnerID, "vm-") || sessMeta.BotID != created.BotID {
 		t.Fatalf("expected auto:vm employee session to bind vm-* sandbox, got %+v", sessMeta)
 	}
 
-	// 5. `sandbox.list` & `sandbox.release`.
+	// 5. GET /api/v1/sandboxes & DELETE /api/v1/sandboxes/:id.
 	var sbListed struct {
 		Sandboxes []providermodel.SandboxInstance `json:"sandboxes"`
 	}
-	_ = json.Unmarshal(callRPC(t, h, ssoJWT, "sandbox.list", map[string]any{}).Result, &sbListed)
+	doAPI(t, h, ssoJWT, http.MethodGet, "/api/v1/sandboxes", nil).Decode(t, &sbListed)
 	if len(sbListed.Sandboxes) != 1 || sbListed.Sandboxes[0].SandboxID != sessMeta.RunnerID {
 		t.Fatalf("unexpected sandbox.list: %+v", sbListed.Sandboxes)
 	}
-	relResp := callRPC(t, h, ssoJWT, "sandbox.release", map[string]any{"sandbox_id": sessMeta.RunnerID})
-	if relResp.Error != nil {
-		t.Fatalf("sandbox.release failed: %+v", relResp.Error)
+	if relResp := doAPI(t, h, ssoJWT, http.MethodDelete, "/api/v1/sandboxes/"+sessMeta.RunnerID, nil); !relResp.OK() {
+		t.Fatalf("DELETE /api/v1/sandboxes/%s failed: status=%d body=%s", sessMeta.RunnerID, relResp.Status, string(relResp.Body))
 	}
 }
 
@@ -286,9 +269,9 @@ func TestControlPlaneDeviceTokenRejectionOriginAllowlistAndVMOwnership(t *testin
 	h := cp.Handler()
 
 	// 1. Runner device JWTs MUST be rejected on client REST and SSE endpoints.
-	devRPC := callRPC(t, h, deviceTok, "session.list", map[string]any{})
-	if devRPC.Error == nil || (devRPC.Error.Code != CodeUnauthorized && devRPC.Error.Code != CodeForbidden) {
-		t.Fatalf("expected runner device token rejected on REST, got %+v", devRPC.Error)
+	devResp := doAPI(t, h, deviceTok, http.MethodGet, "/api/v1/sessions", nil)
+	if devResp.Status != http.StatusUnauthorized && devResp.Status != http.StatusForbidden {
+		t.Fatalf("expected runner device token rejected on REST, got status=%d body=%s", devResp.Status, string(devResp.Body))
 	}
 	sseReq := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/sess_1/events", nil)
 	sseReq.Header.Set("Authorization", "Bearer "+deviceTok)
@@ -311,23 +294,19 @@ func TestControlPlaneDeviceTokenRejectionOriginAllowlistAndVMOwnership(t *testin
 	}
 
 	// 3. Alice's employee gets her Cloud Machine; Bob in the same org cannot bind an employee to it or read its files.
-	aliceBot := callRPC(t, h, aliceTok, "bot.create", map[string]any{"name": "Alice 助理", "runner_id": "auto:vm"})
-	if aliceBot.Error != nil {
-		t.Fatalf("alice bot.create(auto:vm) failed: %+v", aliceBot.Error)
-	}
 	var created bot.Bot
-	_ = json.Unmarshal(aliceBot.Result, &created)
+	doAPI(t, h, aliceTok, http.MethodPost, "/api/v1/bots", map[string]any{"name": "Alice 助理", "runner_id": "auto:vm"}).Decode(t, &created)
 	if !strings.HasPrefix(created.RunnerID, "vm-") {
 		t.Fatalf("expected Alice's employee on a vm-* machine, got %q", created.RunnerID)
 	}
 
-	bobSteal := callRPC(t, h, bobTok, "bot.create", map[string]any{"name": "Bob 助理", "runner_id": created.RunnerID})
-	if bobSteal.Error == nil || bobSteal.Error.Code != CodeForbidden {
-		t.Fatalf("expected CodeForbidden when Bob binds Alice's Cloud VM %q, got %+v", created.RunnerID, bobSteal.Error)
+	bobSteal := doAPI(t, h, bobTok, http.MethodPost, "/api/v1/bots", map[string]any{"name": "Bob 助理", "runner_id": created.RunnerID})
+	if bobSteal.Status != http.StatusForbidden {
+		t.Fatalf("expected 403 when Bob binds Alice's Cloud VM %q, got status=%d body=%s", created.RunnerID, bobSteal.Status, string(bobSteal.Body))
 	}
-	bobFiles := callRPC(t, h, bobTok, "workspace.files", map[string]any{"runner_id": created.RunnerID})
-	if bobFiles.Error == nil || bobFiles.Error.Code != CodeForbidden {
-		t.Fatalf("expected CodeForbidden when Bob inspects Alice's Cloud VM files, got %+v", bobFiles.Error)
+	bobFiles := doAPI(t, h, bobTok, http.MethodGet, "/api/v1/workspaces/files?runner_id="+url.QueryEscape(created.RunnerID), nil)
+	if bobFiles.Status != http.StatusForbidden {
+		t.Fatalf("expected 403 when Bob inspects Alice's Cloud VM files, got status=%d body=%s", bobFiles.Status, string(bobFiles.Body))
 	}
 }
 
@@ -350,41 +329,33 @@ func TestCrossPodAndRestartSandboxOwnershipAuthorization(t *testing.T) {
 	podB := buildPodHandler("pod_b") // Pod B has an empty in-memory sandbox map.
 
 	// 1. Alice provisions a Cloud Sandbox VM on Pod A.
-	provResp := callRPC(t, podA, aliceTok, "machine.wake", map[string]any{})
-	if provResp.Error != nil {
-		t.Fatalf("podA machine.wake failed: %+v", provResp.Error)
-	}
 	var inst providermodel.SandboxInstance
-	_ = json.Unmarshal(provResp.Result, &inst)
+	doAPI(t, podA, aliceTok, http.MethodPost, "/api/v1/machine/wake", nil).Decode(t, &inst)
 
-	// 2. Alice uses her VM on Pod B (bind an employee + `sandbox.list`) via shared SQL.
-	podBBot := callRPC(t, podB, aliceTok, "bot.create", map[string]any{"name": "Pod B 助理", "runner_id": inst.SandboxID})
-	if podBBot.Error != nil {
-		t.Fatalf("expected Alice allowed to bind her Cloud VM %s on peer Pod B, got %+v", inst.SandboxID, podBBot.Error)
+	// 2. Alice uses her VM on Pod B (bind an employee + GET /api/v1/sandboxes) via shared SQL.
+	if podBBot := doAPI(t, podB, aliceTok, http.MethodPost, "/api/v1/bots", map[string]any{"name": "Pod B 助理", "runner_id": inst.SandboxID}); !podBBot.OK() {
+		t.Fatalf("expected Alice allowed to bind her Cloud VM %s on peer Pod B, got status=%d body=%s", inst.SandboxID, podBBot.Status, string(podBBot.Body))
 	}
 	var listed struct {
 		Sandboxes []providermodel.SandboxInstance `json:"sandboxes"`
 	}
-	_ = json.Unmarshal(callRPC(t, podB, aliceTok, "sandbox.list", map[string]any{}).Result, &listed)
+	doAPI(t, podB, aliceTok, http.MethodGet, "/api/v1/sandboxes", nil).Decode(t, &listed)
 	if len(listed.Sandboxes) != 1 || listed.Sandboxes[0].SandboxID != inst.SandboxID {
 		t.Fatalf("expected Pod B sandbox.list to return Alice's VM, got %+v", listed.Sandboxes)
 	}
 
 	// 3. Bob on Pod B is still forbidden from binding or releasing Alice's VM.
-	bobPodB := callRPC(t, podB, bobTok, "bot.create", map[string]any{"name": "Bob 助理", "runner_id": inst.SandboxID})
-	if bobPodB.Error == nil || bobPodB.Error.Code != CodeForbidden {
-		t.Fatalf("expected Bob forbidden on Pod B, got %+v", bobPodB.Error)
+	if bobPodB := doAPI(t, podB, bobTok, http.MethodPost, "/api/v1/bots", map[string]any{"name": "Bob 助理", "runner_id": inst.SandboxID}); bobPodB.Status != http.StatusForbidden {
+		t.Fatalf("expected Bob forbidden on Pod B, got status=%d body=%s", bobPodB.Status, string(bobPodB.Body))
 	}
-	bobRelPodB := callRPC(t, podB, bobTok, "sandbox.release", map[string]any{"sandbox_id": inst.SandboxID})
-	if bobRelPodB.Error == nil || bobRelPodB.Error.Code != CodeForbidden {
-		t.Fatalf("expected Bob release forbidden on Pod B, got %+v", bobRelPodB.Error)
+	if bobRelPodB := doAPI(t, podB, bobTok, http.MethodDelete, "/api/v1/sandboxes/"+inst.SandboxID, nil); bobRelPodB.Status != http.StatusForbidden {
+		t.Fatalf("expected Bob release forbidden on Pod B, got status=%d body=%s", bobRelPodB.Status, string(bobRelPodB.Body))
 	}
 
 	// 4. A restarted pod (fresh Manager & Hub) still lets Alice release her VM.
 	podC := buildPodHandler("pod_c_restarted")
-	relPodC := callRPC(t, podC, aliceTok, "sandbox.release", map[string]any{"sandbox_id": inst.SandboxID})
-	if relPodC.Error != nil {
-		t.Fatalf("expected Alice able to release VM after restart on Pod C, got %+v", relPodC.Error)
+	if relPodC := doAPI(t, podC, aliceTok, http.MethodDelete, "/api/v1/sandboxes/"+inst.SandboxID, nil); !relPodC.OK() {
+		t.Fatalf("expected Alice able to release VM after restart on Pod C, got status=%d body=%s", relPodC.Status, string(relPodC.Body))
 	}
 }
 

@@ -3,6 +3,7 @@ package transport
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -11,12 +12,11 @@ import (
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/runner"
-	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 // sessionRPCHarness is an employee session of alice plus helpers for the C2
-// session RPCs.
+// session HTTP endpoints.
 type sessionRPCHarness struct {
 	t     *testing.T
 	cp    *ControlPlane
@@ -31,41 +31,35 @@ func newSessionRPCHarness(t *testing.T) *sessionRPCHarness {
 	authn := tenant.NewAuthenticator("")
 	cp := newTestCP(t, noopProvider{}, runner.NewClusterHub("", runner.HubOptions{Authenticator: authn}), nil, authn)
 	cp.HubDir = resolveTestHubDir(t)
-	created := callRPC(t, cp.Handler(), "org_acme:user_alice", "bot.create", map[string]any{"name": "周报助理"})
+	created := doAPI(t, cp.Handler(), "org_acme:user_alice", http.MethodPost, "/api/v1/bots", map[string]any{"name": "周报助理"})
 	var b bot.Bot
-	if created.Error != nil || json.Unmarshal(created.Result, &b) != nil || b.SessionID == "" {
-		t.Fatalf("bot.create = %+v", created)
+	created.Decode(t, &b)
+	if b.SessionID == "" {
+		t.Fatalf("POST /api/v1/bots missing session_id: %+v", b)
 	}
 	st := cp.Agent.Store()
 	waitSessionIdle(t, cp, b.SessionID)
 	return &sessionRPCHarness{t: t, cp: cp, st: st, sid: b.SessionID, alice: "org_acme:user_alice", bob: "org_acme:user_bob"}
 }
 
-func (h *sessionRPCHarness) call(token, method string, params any) protocol.RawFrame {
+func (h *sessionRPCHarness) call(token, method, path string, body any) apiResponse {
 	h.t.Helper()
-	return callRPC(h.t, h.cp.Handler(), token, method, params)
+	return doAPI(h.t, h.cp.Handler(), token, method, path, body)
 }
 
 // ok calls as alice and decodes the result into out.
-func (h *sessionRPCHarness) ok(method string, params, out any) {
+func (h *sessionRPCHarness) ok(method, path string, body, out any) {
 	h.t.Helper()
-	f := h.call(h.alice, method, params)
-	if f.Error != nil {
-		h.t.Fatalf("%s failed: %+v", method, f.Error)
-	}
-	if out != nil {
-		if err := json.Unmarshal(f.Result, out); err != nil {
-			h.t.Fatalf("decode %s result %s: %v", method, f.Result, err)
-		}
-	}
+	r := h.call(h.alice, method, path, body)
+	r.Decode(h.t, out)
 }
 
-// fails calls as token and expects the given error code.
-func (h *sessionRPCHarness) fails(token string, code int, method string, params any) {
+// fails calls as token and expects the given HTTP status code.
+func (h *sessionRPCHarness) fails(token string, status int, method, path string, body any) {
 	h.t.Helper()
-	f := h.call(token, method, params)
-	if f.Error == nil || f.Error.Code != code {
-		h.t.Fatalf("%s %v: want error %d, got %+v (result %s)", method, params, code, f.Error, f.Result)
+	r := h.call(token, method, path, body)
+	if r.Status != status {
+		h.t.Fatalf("%s %s: want HTTP %d, got %d (body %s)", method, path, status, r.Status, string(r.Body))
 	}
 }
 
@@ -85,29 +79,28 @@ func (h *sessionRPCHarness) event(kind string) json.RawMessage {
 	return nil
 }
 
-// turn.submit queues the message in the inbox and is idempotent by
+// POST /api/v1/sessions/:id/turns queues the message in the inbox and is idempotent by
 // client_message_id; the chat view is the send exchange.
 func TestSessionRPC_TurnSubmitIdempotentAndChatView(t *testing.T) {
 	h := newSessionRPCHarness(t)
 
-	h.fails(h.alice, api.CodeInvalidParams, "turn.submit", map[string]any{"session_id": h.sid, "prompt": "  "})
-	h.fails(h.alice, api.CodeInvalidParams, "turn.submit", map[string]any{"prompt": "no session"})
+	h.fails(h.alice, http.StatusBadRequest, http.MethodPost, "/api/v1/sessions/"+h.sid+"/turns", map[string]any{"prompt": "  "})
 
-	params := map[string]any{"session_id": h.sid, "prompt": "整理一下周报", "client_message_id": "cm_1",
+	params := map[string]any{"prompt": "整理一下周报", "client_message_id": "cm_1",
 		"attachments": []map[string]any{{"name": "report.xlsx", "path": "/workspace/report.xlsx", "size_bytes": 2048}}}
 	var first, again api.TurnSubmitResult
-	h.ok("turn.submit", params, &first)
+	h.ok(http.MethodPost, "/api/v1/sessions/"+h.sid+"/turns", params, &first)
 	if first.InboxID == "" || first.MessageID != "m_"+first.InboxID || !first.Queued {
 		t.Fatalf("turn.submit = %+v", first)
 	}
-	h.ok("turn.submit", params, &again)
+	h.ok(http.MethodPost, "/api/v1/sessions/"+h.sid+"/turns", params, &again)
 	if again != first {
 		t.Fatalf("repeated client_message_id must return the same inbox item: %+v vs %+v", again, first)
 	}
 	waitSessionIdle(t, h.cp, h.sid)
 
 	var hist api.SessionHistoryResult
-	h.ok("session.history", map[string]any{"session_id": h.sid}, &hist)
+	h.ok(http.MethodGet, "/api/v1/sessions/"+h.sid+"/history", nil, &hist)
 	if len(hist.Messages) != 1 {
 		t.Fatalf("expected one chat message, got %+v", hist.Messages)
 	}
@@ -134,7 +127,7 @@ func TestSessionRPC_TurnSubmitIdempotentAndChatView(t *testing.T) {
 
 	// The expanded view pages the full stream, which includes the inbox entry.
 	var stream api.SessionStreamResult
-	h.ok("session.stream", map[string]any{"session_id": h.sid}, &stream)
+	h.ok(http.MethodGet, "/api/v1/sessions/"+h.sid+"/stream", nil, &stream)
 	if len(stream.Entries) == 0 || stream.Tasks == nil {
 		t.Fatalf("unexpected session.stream: %+v", stream)
 	}
@@ -156,14 +149,14 @@ func TestSessionRPC_TurnSubmitIdempotentAndChatView(t *testing.T) {
 		Notes        string `json:"notes"`
 		NotesVersion *int64 `json:"notes_version"`
 	}
-	h.ok("session.notes", map[string]any{"session_id": h.sid}, &notes)
+	h.ok(http.MethodGet, "/api/v1/sessions/"+h.sid+"/notes", nil, &notes)
 	if notes.NotesVersion == nil {
 		t.Fatalf("session.notes must carry notes_version")
 	}
 }
 
-// queue.update / queue.remove / queue.clear address unclaimed inbox items by
-// inbox_id and report inbox_updated / messages_cancelled.
+// queue endpoints address unclaimed inbox items by inbox_id and report
+// inbox_updated / messages_cancelled.
 func TestSessionRPC_QueueByInboxID(t *testing.T) {
 	h := newSessionRPCHarness(t)
 	ctx := context.Background()
@@ -178,13 +171,12 @@ func TestSessionRPC_QueueByInboxID(t *testing.T) {
 	}
 	a, b, c := enqueue(agent.KindMessage, "first"), enqueue(agent.KindMessage, "second"), enqueue(agent.KindMessage, "third")
 
-	h.fails(h.alice, CodeNotFound, "queue.update", map[string]any{"session_id": h.sid, "prompt": "x"})
-	h.fails(h.bob, api.CodeForbidden, "queue.update", map[string]any{"session_id": h.sid, "inbox_id": a.ID, "prompt": "hijack"})
+	h.fails(h.bob, http.StatusForbidden, http.MethodPatch, "/api/v1/sessions/"+h.sid+"/queue/"+a.ID, map[string]any{"prompt": "hijack"})
 
 	var upd struct {
 		Updated bool `json:"updated"`
 	}
-	h.ok("queue.update", map[string]any{"session_id": h.sid, "inbox_id": a.ID, "prompt": "first, edited"}, &upd)
+	h.ok(http.MethodPatch, "/api/v1/sessions/"+h.sid+"/queue/"+a.ID, map[string]any{"prompt": "first, edited"}, &upd)
 	if !upd.Updated {
 		t.Fatalf("queue.update did not update")
 	}
@@ -196,7 +188,7 @@ func TestSessionRPC_QueueByInboxID(t *testing.T) {
 	var rem struct {
 		Removed bool `json:"removed"`
 	}
-	h.ok("queue.remove", map[string]any{"session_id": h.sid, "inbox_id": b.ID}, &rem)
+	h.ok(http.MethodDelete, "/api/v1/sessions/"+h.sid+"/queue/"+b.ID, nil, &rem)
 	if !rem.Removed {
 		t.Fatalf("queue.remove did not remove")
 	}
@@ -206,7 +198,7 @@ func TestSessionRPC_QueueByInboxID(t *testing.T) {
 	}
 
 	var hist api.SessionHistoryResult
-	h.ok("session.history", map[string]any{"session_id": h.sid}, &hist)
+	h.ok(http.MethodGet, "/api/v1/sessions/"+h.sid+"/history", nil, &hist)
 	if len(hist.Queue) != 2 || hist.Queue[0].InboxID != a.ID || hist.Queue[0].Prompt != "first, edited" || hist.Queue[1].InboxID != c.ID {
 		t.Fatalf("unexpected queue: %+v", hist.Queue)
 	}
@@ -214,18 +206,18 @@ func TestSessionRPC_QueueByInboxID(t *testing.T) {
 	var cleared struct {
 		RemovedIDs []string `json:"removed_ids"`
 	}
-	h.ok("queue.clear", map[string]any{"session_id": h.sid}, &cleared)
+	h.ok(http.MethodDelete, "/api/v1/sessions/"+h.sid+"/queue", nil, &cleared)
 	if len(cleared.RemovedIDs) != 2 {
 		t.Fatalf("queue.clear = %+v", cleared)
 	}
-	h.ok("session.history", map[string]any{"session_id": h.sid}, &hist)
+	h.ok(http.MethodGet, "/api/v1/sessions/"+h.sid+"/history", nil, &hist)
 	if len(hist.Queue) != 0 {
 		t.Fatalf("expected an empty queue after clear, got %+v", hist.Queue)
 	}
 }
 
-// approval.respond and question.respond only answer their own kind, enforce
-// the taint rule and report already-decided actions as conflicts.
+// approve and answer only handle their own kind, enforce the taint rule,
+// and report already-decided actions as conflicts.
 func TestSessionRPC_RespondActionContract(t *testing.T) {
 	h := newSessionRPCHarness(t)
 	ctx := context.Background()
@@ -243,11 +235,11 @@ func TestSessionRPC_RespondActionContract(t *testing.T) {
 	question := create(agent.Action{Kind: agent.ActionQuestion, ToolCallID: "call_3", ToolName: "AskUserQuestion",
 		Preview: json.RawMessage(`{"kind":"questions","questions":[{"id":"day","question":"哪天？","input_type":"date"}]}`)})
 
-	// pending.list shows all three with the C2 item shape.
+	// GET /api/v1/pending shows all three with the C2 item shape.
 	var pending struct {
 		Items []api.PendingActionItem `json:"items"`
 	}
-	h.ok("pending.list", map[string]any{}, &pending)
+	h.ok(http.MethodGet, "/api/v1/pending", nil, &pending)
 	kinds := map[string]string{}
 	for _, it := range pending.Items {
 		kinds[it.ActionID] = it.Kind
@@ -266,68 +258,55 @@ func TestSessionRPC_RespondActionContract(t *testing.T) {
 	}
 
 	// Parameter and kind errors.
-	h.fails(h.alice, api.CodeInvalidParams, "approval.respond", map[string]any{"decision": "allow_once"})
-	h.fails(h.alice, api.CodeInvalidParams, "approval.respond", map[string]any{"action_id": approval.ActionID, "decision": "approve"})
-	h.fails(h.alice, api.CodeInvalidParams, "approval.respond", map[string]any{"action_id": approval.ActionID, "decision": "allow_with_patch"})
-	h.fails(h.alice, api.CodeInvalidParams, "approval.respond", map[string]any{"action_id": approval.ActionID, "decision": "allow_once", "remember_scope": "forever"})
-	h.fails(h.alice, api.CodeInvalidParams, "approval.respond", map[string]any{"action_id": question.ActionID, "decision": "allow_once"})
-	h.fails(h.alice, api.CodeInvalidParams, "question.respond", map[string]any{"action_id": approval.ActionID, "answers": map[string]string{"day": "2026-12-12"}})
-	h.fails(h.alice, api.CodeNotFound, "approval.respond", map[string]any{"action_id": "act_missing", "decision": "deny"})
-	h.fails(h.alice, api.CodeNotFound, "question.respond", map[string]any{"action_id": "act_missing", "answers": map[string]string{}})
+	h.fails(h.alice, http.StatusBadRequest, http.MethodPost, "/api/v1/actions/"+approval.ActionID+"/approve", map[string]any{"decision": "approve"})
+	h.fails(h.alice, http.StatusBadRequest, http.MethodPost, "/api/v1/actions/"+approval.ActionID+"/approve", map[string]any{"decision": "allow_with_patch"})
+	h.fails(h.alice, http.StatusBadRequest, http.MethodPost, "/api/v1/actions/"+approval.ActionID+"/approve", map[string]any{"decision": "allow_once", "remember_scope": "forever"})
+	h.fails(h.alice, http.StatusBadRequest, http.MethodPost, "/api/v1/actions/"+question.ActionID+"/approve", map[string]any{"decision": "allow_once"})
+	h.fails(h.alice, http.StatusBadRequest, http.MethodPost, "/api/v1/actions/"+approval.ActionID+"/answer", map[string]any{"answers": map[string]string{"day": "2026-12-12"}})
+	h.fails(h.alice, http.StatusNotFound, http.MethodPost, "/api/v1/actions/act_missing/approve", map[string]any{"decision": "deny"})
+	h.fails(h.alice, http.StatusNotFound, http.MethodPost, "/api/v1/actions/act_missing/answer", map[string]any{"answers": map[string]string{}})
 
 	// Another user cannot answer.
-	h.fails(h.bob, api.CodeForbidden, "approval.respond", map[string]any{"action_id": approval.ActionID, "decision": "allow_once"})
-	h.fails(h.bob, api.CodeForbidden, "question.respond", map[string]any{"action_id": question.ActionID, "answers": map[string]string{"day": "2026-12-12"}})
+	h.fails(h.bob, http.StatusForbidden, http.MethodPost, "/api/v1/actions/"+approval.ActionID+"/approve", map[string]any{"decision": "allow_once"})
+	h.fails(h.bob, http.StatusForbidden, http.MethodPost, "/api/v1/actions/"+question.ActionID+"/answer", map[string]any{"answers": map[string]string{"day": "2026-12-12"}})
 
 	// An action on untrusted content can never be allowed permanently.
-	h.fails(h.alice, api.CodeForbidden, "approval.respond", map[string]any{"action_id": tainted.ActionID, "decision": "allow_always"})
-	h.fails(h.alice, api.CodeForbidden, "approval.respond", map[string]any{"action_id": tainted.ActionID, "decision": "allow_once", "remember_scope": "device_rule"})
+	h.fails(h.alice, http.StatusForbidden, http.MethodPost, "/api/v1/actions/"+tainted.ActionID+"/approve", map[string]any{"decision": "allow_always"})
+	h.fails(h.alice, http.StatusForbidden, http.MethodPost, "/api/v1/actions/"+tainted.ActionID+"/approve", map[string]any{"decision": "allow_once", "remember_scope": "device_rule"})
 	if a, _ := h.st.GetAction(ctx, tainted.ActionID); a.Status != "pending" {
 		t.Fatalf("a refused response must leave the action pending, got %q", a.Status)
 	}
 
 	// Deny, then the same action again is a conflict.
 	var res api.ActionRespondResult
-	h.ok("approval.respond", map[string]any{"action_id": tainted.ActionID, "decision": "deny", "feedback": "不要发"}, &res)
+	h.ok(http.MethodPost, "/api/v1/actions/"+tainted.ActionID+"/approve", map[string]any{"decision": "deny", "feedback": "不要发"}, &res)
 	if !res.OK || res.ActionID != tainted.ActionID || res.Status != "denied" {
-		t.Fatalf("approval.respond deny = %+v", res)
+		t.Fatalf("approve deny = %+v", res)
 	}
 	var resolved api.ApprovalResolved
 	if err := json.Unmarshal(h.event(api.EventApprovalResolved), &resolved); err != nil ||
 		resolved.ActionID != tainted.ActionID || resolved.ToolCallID != "call_2" || resolved.Decision != api.DecisionDeny || resolved.Via != api.ViaDesktop {
 		t.Fatalf("unexpected approval_resolved: %+v (%v)", resolved, err)
 	}
-	h.fails(h.alice, api.CodeConflict, "approval.respond", map[string]any{"action_id": tainted.ActionID, "decision": "allow_once"})
+	h.fails(h.alice, http.StatusConflict, http.MethodPost, "/api/v1/actions/"+tainted.ActionID+"/approve", map[string]any{"decision": "allow_once"})
 
 	// Answer the question.
-	h.ok("question.respond", map[string]any{"action_id": question.ActionID, "answers": map[string]string{"day": "2026-12-12"}}, &res)
+	h.ok(http.MethodPost, "/api/v1/actions/"+question.ActionID+"/answer", map[string]any{"answers": map[string]string{"day": "2026-12-12"}}, &res)
 	if !res.OK || res.ActionID != question.ActionID || res.Status != "answered" {
-		t.Fatalf("question.respond = %+v", res)
+		t.Fatalf("answer = %+v", res)
 	}
 	var answered api.QuestionAnswered
 	if err := json.Unmarshal(h.event(api.EventQuestionAnswered), &answered); err != nil || answered.ActionID != question.ActionID ||
 		answered.ToolCallID != "call_3" || answered.Answers["day"] != "2026-12-12" || answered.Decision != "answered" || answered.Via != api.ViaDesktop {
 		t.Fatalf("unexpected question_answered: %+v (%v)", answered, err)
 	}
-	h.fails(h.alice, api.CodeConflict, "question.respond", map[string]any{"action_id": question.ActionID, "answers": map[string]string{"day": "2026-12-13"}})
+	h.fails(h.alice, http.StatusConflict, http.MethodPost, "/api/v1/actions/"+question.ActionID+"/answer", map[string]any{"answers": map[string]string{"day": "2026-12-13"}})
 	waitSessionIdle(t, h.cp, h.sid)
 
 	var hist api.SessionHistoryResult
-	h.ok("session.history", map[string]any{"session_id": h.sid}, &hist)
+	h.ok(http.MethodGet, "/api/v1/sessions/"+h.sid+"/history", nil, &hist)
 	if len(hist.PendingActions) != 1 || hist.PendingActions[0].ActionID != approval.ActionID || hist.PendingActions[0].Kind != api.ActionApproval {
 		t.Fatalf("expected only the untouched approval to stay pending, got %+v", hist.PendingActions)
-	}
-}
-
-// The RPCs dropped by C2 v2 answer method-not-found.
-func TestSessionRPC_RemovedMethods(t *testing.T) {
-	h := newSessionRPCHarness(t)
-	for _, method := range []string{"session.create", "session.delete", "session.fork", "session.rewind", "session.set_mode",
-		"session.set_model", "queue.steer", "bot.handoff_fork", "bot.wakeups.cancel"} {
-		h.fails(h.alice, CodeNotFound, method, map[string]any{"session_id": h.sid, "bot_id": "b", "model": "m"})
-	}
-	if _, err := h.st.GetSession(context.Background(), h.sid); err != nil {
-		t.Fatalf("the session must survive the removed RPCs: %v", err)
 	}
 }
 
@@ -337,22 +316,20 @@ func TestTaskVisibilityAndStopRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	params := map[string]string{"session_id": h.sid, "handle": job.Handle}
-	for _, method := range []string{"tasks.list", "tasks.cancel"} {
-		h.fails(h.bob, api.CodeForbidden, method, params)
-	}
+	h.fails(h.bob, http.StatusForbidden, http.MethodGet, "/api/v1/sessions/"+h.sid+"/tasks", nil)
+	h.fails(h.bob, http.StatusForbidden, http.MethodPost, "/api/v1/sessions/"+h.sid+"/tasks/"+job.Handle+"/cancel", nil)
 	var result struct {
 		Cancelled bool                   `json:"cancelled"`
 		Task      api.BackgroundTaskView `json:"task"`
 	}
-	h.ok("tasks.cancel", params, &result)
+	h.ok(http.MethodPost, "/api/v1/sessions/"+h.sid+"/tasks/"+job.Handle+"/cancel", nil, &result)
 	if result.Cancelled || !result.Task.CancelRequested {
 		t.Fatalf("unconfirmed stop %+v", result)
 	}
 	var list struct {
 		Tasks []api.BackgroundTaskView `json:"tasks"`
 	}
-	h.ok("tasks.list", params, &list)
+	h.ok(http.MethodGet, "/api/v1/sessions/"+h.sid+"/tasks", nil, &list)
 	if len(list.Tasks) != 1 || list.Tasks[0] != result.Task {
 		t.Fatalf("mismatched tasks %+v", list)
 	}

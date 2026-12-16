@@ -170,15 +170,10 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *
 	bob := tenant.Principal{OrgID: "org_curu", UserID: "bob"}
 
 	// 1. Bootstrap Alice's Chief Bot & save personal Coder token in Vault (internal K8s Coder URL allowed via TrustedCoderURL!)
-	listRes, rpcErr := cp.dispatchClientMethod(ctx, alice, "bot.list", json.RawMessage(`{"auto_bootstrap":true}`))
-	if rpcErr != nil {
-		t.Fatalf("bot.list: %+v", rpcErr)
-	}
-	botsRaw, _ := json.Marshal(listRes)
 	var parsedBots struct {
 		Bots []bot.Bot `json:"bots"`
 	}
-	_ = json.Unmarshal(botsRaw, &parsedBots)
+	cp.doAPIAs(t, alice, http.MethodGet, "/api/v1/bots?auto_bootstrap=true", nil).Decode(t, &parsedBots)
 	chief := parsedBots.Bots[0]
 
 	apps := cp.Apps
@@ -201,14 +196,13 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *
 		t.Fatalf("SaveBotGrant coder: %v", err)
 	}
 
-	// 2. RPC `coder.workspaces.list` lists Alice's persistent Coder workspace
-	wsOut, rpcErr := cp.dispatchClientMethod(ctx, alice, "coder.workspaces.list", json.RawMessage(`{"bot_id":"`+chief.BotID+`"}`))
-	if rpcErr != nil {
-		t.Fatalf("coder.workspaces.list: %+v", rpcErr)
+	// 2. GET /api/v1/coder/workspaces lists Alice's persistent Coder workspace
+	wsRes := cp.doAPIAs(t, alice, http.MethodGet, "/api/v1/coder/workspaces?bot_id="+chief.BotID, nil)
+	if !wsRes.OK() {
+		t.Fatalf("GET /api/v1/coder/workspaces failed: status=%d body=%s", wsRes.Status, string(wsRes.Body))
 	}
-	wsJSON, _ := json.Marshal(wsOut)
-	if !strings.Contains(string(wsJSON), "dev-main") {
-		t.Fatalf("expected dev-main workspace, got %s", string(wsJSON))
+	if !strings.Contains(string(wsRes.Body), "dev-main") {
+		t.Fatalf("expected dev-main workspace, got %s", string(wsRes.Body))
 	}
 
 	// 3. Dispatch a coding task via the `vcoder_task_dispatch` tool: it is tracked as a
@@ -358,12 +352,10 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *
 	}
 
 	// 4. Verify cross-tenant schedule overwrite IDOR protection (`P0` security regression guard)
-	bobListRes, _ := cp.dispatchClientMethod(ctx, bob, "bot.list", json.RawMessage(`{"auto_bootstrap":true}`))
-	bobRaw, _ := json.Marshal(bobListRes)
 	var bobBots struct {
 		Bots []bot.Bot `json:"bots"`
 	}
-	_ = json.Unmarshal(bobRaw, &bobBots)
+	cp.doAPIAs(t, bob, http.MethodGet, "/api/v1/bots?auto_bootstrap=true", nil).Decode(t, &bobBots)
 
 	aliceSched, err := cp.Bots.SaveSchedule(ctx, alice, bot.SaveScheduleInput{
 		BotID:    chief.BotID,

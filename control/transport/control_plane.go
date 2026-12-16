@@ -14,7 +14,6 @@ import (
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/agent/office"
 	"github.com/curu-labs/vbot-controld/control/agent/websearch"
-	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/connectors/channel"
 	"github.com/curu-labs/vbot-controld/control/connectors/gitforge"
@@ -32,14 +31,6 @@ import (
 	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
 	"github.com/curu-labs/vbot-controld/tenant"
 	"gorm.io/gorm"
-)
-
-const (
-	CodeUnauthorized  = api.CodeUnauthorized
-	CodeForbidden     = api.CodeForbidden
-	CodeNotFound      = api.CodeNotFound
-	CodeConflict      = api.CodeConflict
-	CodeQuotaExceeded = api.CodeQuotaExceeded
 )
 
 type autoTidySetting struct {

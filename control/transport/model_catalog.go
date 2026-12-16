@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/curu-labs/vbot-controld/control/llm"
-	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
 
@@ -123,17 +122,14 @@ func (cp *ControlPlane) usesOwnGateway(ctx context.Context, caller tenant.Princi
 	return err == nil && ok
 }
 
-func rejectBotModel(params json.RawMessage) *protocol.RpcError {
-	var p struct {
-		Model string `json:"model"`
-	}
-	if json.Unmarshal(params, &p) != nil || strings.TrimSpace(p.Model) != "" {
-		return invalidParams("模型由控制面按用途选择。个人网关请使用 user.llm.save。")
+func rejectBotModel(rawModel string) *httpError {
+	if strings.TrimSpace(rawModel) != "" {
+		return badRequestErr("模型由控制面按用途选择。个人网关请使用 user.llm.save。")
 	}
 	return nil
 }
 
-func (cp *ControlPlane) catalogModel(model string) (string, *protocol.RpcError) {
+func (cp *ControlPlane) catalogModel(model string) (string, *httpError) {
 	model = strings.TrimSpace(model)
 	if model == "" {
 		return "", nil
@@ -147,8 +143,5 @@ func (cp *ControlPlane) catalogModel(model string) (string, *protocol.RpcError) 
 	for _, m := range all {
 		ids = append(ids, m.ID)
 	}
-	return "", &protocol.RpcError{
-		Code:    protocol.CodeInvalidParams,
-		Message: fmt.Sprintf("model %q is not served by the platform gateway; choose one of %s", model, strings.Join(ids, ", ")),
-	}
+	return "", badRequestErr(fmt.Sprintf("model %q is not served by the platform gateway; choose one of %s", model, strings.Join(ids, ", ")))
 }

@@ -16,7 +16,6 @@ import (
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
-	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
 
@@ -80,14 +79,9 @@ func TestScopedMemoryArchival_UndoJournal_AndTeamMemory_VBOT1_2_4(t *testing.T) 
 
 	alice := tenant.Principal{OrgID: "acme", UserID: "alice"}
 
-	callRPC := func(method string, params any) (json.RawMessage, *protocol.RpcError) {
-		rawParams, _ := json.Marshal(params)
-		res, rpcErr := cp.dispatchClientMethod(tenant.WithPrincipal(ctx, alice), alice, method, rawParams)
-		if rpcErr != nil {
-			return nil, rpcErr
-		}
-		rawRes, _ := json.Marshal(res)
-		return rawRes, nil
+	callAPI := func(method, path string, body any) apiResponse {
+		t.Helper()
+		return cp.doAPIAs(t, alice, method, path, body)
 	}
 
 	// Create primary/chief Bot and a non-primary specialist Bot.
@@ -139,19 +133,12 @@ func TestScopedMemoryArchival_UndoJournal_AndTeamMemory_VBOT1_2_4(t *testing.T) 
 		}
 	}
 
-	listRaw, rpcErr := callRPC("bot.memories.list", map[string]any{
-		"bot_id":           swe.BotID,
-		"include_archived": true,
-	})
-	if rpcErr != nil {
-		t.Fatalf("bot.memories.list failed: %+v", rpcErr)
-	}
 	var listRes struct {
 		Memories      []bot.BotMemory `json:"memories"`
 		ArchivedCount int             `json:"archived_count"`
 		Archived      []bot.BotMemory `json:"archived"`
 	}
-	_ = json.Unmarshal(listRaw, &listRes)
+	callAPI(http.MethodGet, "/api/v1/bots/"+swe.BotID+"/memories?include_archived=true", nil).Decode(t, &listRes)
 	if len(listRes.Memories) != 3 || listRes.ArchivedCount != 1 || len(listRes.Archived) != 1 {
 		t.Fatalf("expected 3 hot + 1 archived, got hot=%d archivedCount=%d archived=%+v", len(listRes.Memories), listRes.ArchivedCount, listRes.Archived)
 	}
@@ -216,17 +203,10 @@ func TestScopedMemoryArchival_UndoJournal_AndTeamMemory_VBOT1_2_4(t *testing.T) 
 		t.Fatalf("memory_forget failed: %v", ferr)
 	}
 
-	jRaw, rpcErr := callRPC("bot.memories.journal", map[string]any{
-		"bot_id": swe.BotID,
-		"scope":  "bot",
-	})
-	if rpcErr != nil {
-		t.Fatalf("bot.memories.journal failed: %+v", rpcErr)
-	}
 	var jRes struct {
 		Journal []bot.MemoryJournal `json:"journal"`
 	}
-	_ = json.Unmarshal(jRaw, &jRes)
+	callAPI(http.MethodGet, "/api/v1/bots/"+swe.BotID+"/memories/journal", nil).Decode(t, &jRes)
 	if len(jRes.Journal) < 6 {
 		t.Fatalf("expected >= 6 journal entries (4 adds + 1 replace + 1 remove), got %d", len(jRes.Journal))
 	}
@@ -240,16 +220,16 @@ func TestScopedMemoryArchival_UndoJournal_AndTeamMemory_VBOT1_2_4(t *testing.T) 
 	}
 
 	// Undo the `remove` -> restores `beta4` AND logs an explicit `op="undo"` journal record!
-	if _, uerr := callRPC("bot.memories.undo", map[string]any{"journal_id": latestRemove.JournalID}); uerr != nil {
-		t.Fatalf("undo remove failed: %+v", uerr)
+	if r := callAPI(http.MethodPost, "/api/v1/memory-journal/"+latestRemove.JournalID+"/undo", nil); !r.OK() {
+		t.Fatalf("undo remove failed: status=%d body=%s", r.Status, string(r.Body))
 	}
 	// Undoing the same entry twice returns conflict/error
-	if _, uerr2 := callRPC("bot.memories.undo", map[string]any{"journal_id": latestRemove.JournalID}); uerr2 == nil {
+	if r := callAPI(http.MethodPost, "/api/v1/memory-journal/"+latestRemove.JournalID+"/undo", nil); r.OK() {
 		t.Fatalf("expected second undo on same journal entry to fail")
 	}
 	// Undo the `replace` -> restores original `alpha4`!
-	if _, uerr := callRPC("bot.memories.undo", map[string]any{"journal_id": prevReplace.JournalID}); uerr != nil {
-		t.Fatalf("undo replace failed: %+v", uerr)
+	if r := callAPI(http.MethodPost, "/api/v1/memory-journal/"+prevReplace.JournalID+"/undo", nil); !r.OK() {
+		t.Fatalf("undo replace failed: status=%d body=%s", r.Status, string(r.Body))
 	}
 
 	afterUndoList, _ := bots.ListScopedMemories(ctx, alice, bot.MemoryScopeBot, swe.BotID, "", "", 0)
@@ -264,8 +244,7 @@ func TestScopedMemoryArchival_UndoJournal_AndTeamMemory_VBOT1_2_4(t *testing.T) 
 	}
 
 	// Verify the undo operations themselves are recorded in the journal (`VBOT-2` criterion 3)!
-	jAfterRaw, _ := callRPC("bot.memories.journal", map[string]any{"bot_id": swe.BotID, "scope": "bot"})
-	_ = json.Unmarshal(jAfterRaw, &jRes)
+	callAPI(http.MethodGet, "/api/v1/bots/"+swe.BotID+"/memories/journal", nil).Decode(t, &jRes)
 	if jRes.Journal[0].Op != bot.MemoryOpUndo || jRes.Journal[1].Op != bot.MemoryOpUndo {
 		t.Fatalf("expected undo actions themselves to be recorded in journal, got top 2: %+v, %+v", jRes.Journal[0], jRes.Journal[1])
 	}
@@ -417,14 +396,10 @@ func TestPostChatAutoTidyAndManualTidy_VBOT3(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rawParams, _ := json.Marshal(map[string]any{"bot_id": created.BotID})
-	res, rpcErr := cp.dispatchClientMethod(tenant.WithPrincipal(ctx, alice), alice, "bot.memories.tidy", rawParams)
-	if rpcErr != nil {
-		t.Fatalf("manual bot.memories.tidy RPC failed: %+v", rpcErr)
-	}
-	resMap, _ := res.(map[string]any)
+	var resMap map[string]any
+	cp.doAPIAs(t, alice, http.MethodPost, "/api/v1/bots/"+created.BotID+"/memories/tidy", map[string]any{}).Decode(t, &resMap)
 	if fmt.Sprint(resMap["applied"]) != "1" {
-		t.Fatalf("expected manual tidy applied=1, got %+v", res)
+		t.Fatalf("expected manual tidy applied=1, got %+v", resMap)
 	}
 	_, inputs = mockLLM.tidySnapshot()
 	if last := inputs[len(inputs)-1]; !strings.Contains(last, "发布窗口") || strings.Contains(last, "Conventional Commits。") {

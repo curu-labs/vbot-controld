@@ -1,6 +1,6 @@
 # 客户端契约 C2 v3：HTTP REST + SSE 收敛方案
 
-> 状态：Draft（待 `vbot-controld` × `vbot-app` 联合评审）  
+> 状态：Implemented（2026-12-16 已在 `vbot-controld` 完成全部三阶段落地与去 RPC 清理）  
 > 适用范围：客户端与控制面（`controld`）之间的 **C2 契约**（`api/README.md`、`api/golden_vectors.json`、`control/api/`）  
 > 不受影响范围：`controld <-> vbot-runner`（`/ws/runner`，C1 双向 WS JSON-RPC）、`/internal/runner-rpc`、`provisionerd`、`sandboxd`、外部 Webhook（`/webhooks/*`）
 
@@ -53,22 +53,22 @@
 - **续传游标**：
   - 优先读取标准请求头 `Last-Event-ID`，其次读取查询参数 `?after_seq=<uint64>`；
   - 仅订阅实时流（原 `MAX_SAFE_INTEGER` 语义）：支持 `?mode=live`（或 `?after_seq=latest`），语义更清晰。
-- **帧格式**（复用现有 `api.Event*` 类型与 Payload）：
+- **帧格式**（复用现有 `api.Event*` 类型与 Payload，统一 `event: session.event`）：
   ```text
   # 持久化事件：携带单调递增 id（供 Last-Event-ID 续传）
   id: 42
-  event: message
-  data: {"seq":42,"run_id":"run_...","kind":"message","payload":{"id":"msg_...","direction":"out","text":"你好"}}
+  event: session.event
+  data: {"session_id":"sess_01","turn_id":"run_...","seq":42,"timestamp_ms":1765435200000,"kind":"message","payload":{"id":"msg_...","direction":"out","text":"你好"}}
 
   # 瞬态事件（message_delta / thinking_delta / tool_stream / activity）：不携带 id，不推进持久化游标
-  event: message_delta
-  data: {"run_id":"run_...","kind":"message_delta","payload":{"message_id":"msg_...","delta":"你"}}
+  event: session.event
+  data: {"session_id":"sess_01","turn_id":"run_...","seq":43,"timestamp_ms":1765435200500,"kind":"message_delta","payload":{"message_id":"msg_...","delta":"你"}}
 
-  # 心跳保活注释帧（每 15–20 秒）
+  # 心跳保活注释帧（每 18 秒）
   : ping
   ```
   - 仅持久化事件携带 `id: <seq>`（与原 `api.Transient()` 语义一致）。
-  - 服务端每 15–20 秒发送 `: ping\n\n` 心跳注释帧，防止反向代理空闲断连。
+  - 服务端每 18 秒发送 `: ping\n\n` 心跳注释帧，防止反向代理空闲断连。
 
 ---
 

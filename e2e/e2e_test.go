@@ -340,83 +340,36 @@ func (c *e2eClient) subscribeSSE(sessionID string, afterSeq uint64) error {
 	return nil
 }
 
-func (c *e2eClient) call(t *testing.T, method string, params, out any) {
+func (c *e2eClient) subscribe(t *testing.T, sessionID string, afterSeq uint64) {
 	t.Helper()
-	if err := c.try(method, params, out); err != nil {
-		t.Fatalf("%s: %v", method, err)
+	if err := c.subscribeSSE(sessionID, afterSeq); err != nil {
+		t.Fatalf("subscribeSSE(%s): %v", sessionID, err)
 	}
 }
 
-func (c *e2eClient) try(method string, params, out any) error {
-	var m map[string]any
-	if params != nil {
-		raw, _ := json.Marshal(params)
-		_ = json.Unmarshal(raw, &m)
+func (c *e2eClient) do(t *testing.T, method, path string, body, out any) {
+	t.Helper()
+	if err := c.tryDo(method, path, body, out); err != nil {
+		t.Fatalf("%s %s: %v", method, path, err)
 	}
-	if m == nil {
-		m = map[string]any{}
-	}
-	str := func(k string) string {
-		if v, ok := m[k]; ok && v != nil {
-			return fmt.Sprint(v)
-		}
-		return ""
-	}
-	esc := func(k string) string { return url.PathEscape(str(k)) }
+}
 
-	if method == "session.subscribe" {
-		var afterSeq uint64
-		if v, ok := m["after_seq"].(float64); ok && v > 0 {
-			afterSeq = uint64(v)
-		}
-		return c.subscribeSSE(str("session_id"), afterSeq)
-	}
-
-	var httpMethod, path string
-	var sendBody bool
-	switch method {
-	case "bot.create":
-		httpMethod, path, sendBody = http.MethodPost, "/api/v1/bots", true
-	case "bot.deliverables.list":
-		httpMethod, path = http.MethodGet, "/api/v1/bots/"+esc("bot_id")+"/deliverables"
-	case "session.history":
-		httpMethod, path = http.MethodGet, "/api/v1/sessions/"+esc("session_id")+"/history"
-	case "turn.submit":
-		httpMethod, path, sendBody = http.MethodPost, "/api/v1/sessions/"+esc("session_id")+"/turns", true
-	case "turn.cancel":
-		httpMethod, path = http.MethodPost, "/api/v1/sessions/"+esc("session_id")+"/turns/cancel"
-	case "tasks.cancel":
-		httpMethod, path = http.MethodPost, "/api/v1/sessions/"+esc("session_id")+"/tasks/"+esc("handle")+"/cancel"
-	case "approval.respond":
-		httpMethod, path, sendBody = http.MethodPost, "/api/v1/actions/"+esc("action_id")+"/approve", true
-	case "device.list":
-		httpMethod, path = http.MethodGet, "/api/v1/devices"
-	case "device.set_grant":
-		httpMethod, path, sendBody = http.MethodPut, "/api/v1/devices/"+esc("runner_id")+"/grant", true
-	case "device.delete":
-		httpMethod, path = http.MethodDelete, "/api/v1/devices/"+esc("runner_id")
-	case "device.rules.delete":
-		q := url.Values{}
-		if r := str("rule"); r != "" {
-			q.Set("rule", r)
-		}
-		httpMethod, path = http.MethodDelete, "/api/v1/devices/"+esc("runner_id")+"/rules?"+q.Encode()
-	default:
-		return fmt.Errorf("unsupported e2e method %q", method)
-	}
-
+func (c *e2eClient) tryDo(method, path string, body, out any) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	var bodyReader io.Reader
-	if sendBody && params != nil {
-		raw, _ := json.Marshal(params)
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
 		bodyReader = bytes.NewReader(raw)
 	}
-	req, err := http.NewRequestWithContext(ctx, httpMethod, c.baseURL+path, bodyReader)
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, bodyReader)
 	if err != nil {
 		return err
 	}
-	if sendBody && params != nil {
+	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Header.Set("Authorization", "Bearer "+c.bearer)
@@ -428,20 +381,20 @@ func (c *e2eClient) try(method string, params, out any) error {
 		return err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var eb response.ErrorBody
-		_ = json.Unmarshal(body, &eb)
+		_ = json.Unmarshal(respBody, &eb)
 		if eb.Message != "" {
 			return fmt.Errorf("%s: %s", eb.Code, eb.Message)
 		}
-		return fmt.Errorf("http %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return fmt.Errorf("http %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
 	}
-	if out != nil && len(bytes.TrimSpace(body)) > 0 {
-		return json.Unmarshal(body, out)
+	if out != nil && len(bytes.TrimSpace(respBody)) > 0 {
+		return json.Unmarshal(respBody, out)
 	}
 	return nil
 }
@@ -479,11 +432,11 @@ func (c *e2eClient) createEmployee(t *testing.T, name, runnerID string) string {
 	var b struct {
 		SessionID string `json:"session_id"`
 	}
-	c.call(t, "bot.create", map[string]any{"name": name, "role": "swe", "runner_id": runnerID}, &b)
+	c.do(t, http.MethodPost, "/api/v1/bots", map[string]any{"name": name, "role": "swe", "runner_id": runnerID}, &b)
 	if b.SessionID == "" {
-		t.Fatalf("bot.create returned no session")
+		t.Fatalf("POST /api/v1/bots returned no session")
 	}
-	c.call(t, "session.subscribe", protocol.SessionSubscribeParams{SessionID: b.SessionID}, nil)
+	c.subscribe(t, b.SessionID, 0)
 	return b.SessionID
 }
 
@@ -492,7 +445,7 @@ type e2eHistory = api.SessionHistoryResult
 func (c *e2eClient) history(t *testing.T, sessionID string) e2eHistory {
 	t.Helper()
 	var h e2eHistory
-	c.call(t, "session.history", map[string]string{"session_id": sessionID}, &h)
+	c.do(t, http.MethodGet, "/api/v1/sessions/"+url.PathEscape(sessionID)+"/history", nil, &h)
 	return h
 }
 
@@ -553,11 +506,11 @@ func TestEmployeeWaitsForCloudWithOnlyDesktopOnline(t *testing.T) {
 	stderr := startRustRunner(t, bin, ln, "--runner-id", "desktop", "--workspace", desk, "--mode", "desktop", "--token", e2eToken(t))
 	waitRunner(t, hub, "desktop", stderr)
 	cli := dialE2EClient(t, ln, "")
-	if err := cli.try("bot.create", map[string]string{"name": "不能绑定", "runner_id": "desktop"}, nil); err == nil || !strings.Contains(err.Error(), "forbidden") {
+	if err := cli.tryDo(http.MethodPost, "/api/v1/bots", map[string]string{"name": "不能绑定", "runner_id": "desktop"}, nil); err == nil || !strings.Contains(err.Error(), "forbidden") {
 		t.Fatalf("desktop primary accepted: %v", err)
 	}
 	sid := cli.createEmployee(t, "报告员工", "")
-	cli.call(t, "turn.submit", map[string]string{"session_id": sid, "prompt": "写报告"}, nil)
+	cli.do(t, http.MethodPost, "/api/v1/sessions/"+sid+"/turns", map[string]string{"prompt": "写报告"}, nil)
 	cli.waitEvent(t, api.EventTurnFailed, stderr)
 	ctx := context.Background()
 	if store.Runnable(ctx, sid, time.Now().UnixMilli()) {
@@ -609,14 +562,14 @@ func TestDesktopWriteApprovalE2E(t *testing.T) {
 			var list struct {
 				Devices []api.DeviceView `json:"devices"`
 			}
-			cli.call(t, "device.list", map[string]any{}, &list)
+			cli.do(t, http.MethodGet, "/api/v1/devices", nil, &list)
 			if len(list.Devices) != 1 || !list.Devices[0].Online || list.Devices[0].Grant != "ask" {
 				t.Fatal(list)
 			}
-			if cli.try("device.delete", map[string]string{"runner_id": "desk"}, nil) == nil {
+			if cli.tryDo(http.MethodDelete, "/api/v1/devices/desk", nil, nil) == nil {
 				t.Fatal("deleted online device")
 			}
-			cli.call(t, "turn.submit", map[string]string{"session_id": sid, "prompt": "将报告另存至本机"}, nil)
+			cli.do(t, http.MethodPost, "/api/v1/sessions/"+sid+"/turns", map[string]string{"prompt": "将报告另存至本机"}, nil)
 			cli.waitEvent(t, api.EventTurnCompleted, stderr)
 			hist := cli.history(t, sid)
 			if len(hist.PendingActions) != 1 {
@@ -639,27 +592,27 @@ func TestDesktopWriteApprovalE2E(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "revoke":
-				cli.call(t, "device.set_grant", api.DeviceSetGrantParams{RunnerID: "desk", Grant: api.GrantNever}, nil)
+				cli.do(t, http.MethodPut, "/api/v1/devices/desk/grant", api.DeviceSetGrantParams{RunnerID: "desk", Grant: api.GrantNever}, nil)
 			case "remember":
 				params.Decision = api.DecisionAllowAlways
 				params.RememberScope = api.RememberDeviceRule
 			}
-			cli.call(t, "approval.respond", params, nil)
+			cli.do(t, http.MethodPost, "/api/v1/actions/"+a.ActionID+"/approve", params, nil)
 			cli.waitEvent(t, api.EventTurnCompleted, stderr)
 			again := dialE2EClient(t, ln, token)
-			if again.try("approval.respond", params, nil) == nil {
+			if again.tryDo(http.MethodPost, "/api/v1/actions/"+a.ActionID+"/approve", params, nil) == nil {
 				t.Fatal("duplicate approval accepted")
 			}
 			if len(again.history(t, sid).PendingActions) != 0 {
 				t.Fatal("action still pending")
 			}
 			if scenario == "remember" {
-				again.call(t, "device.list", nil, &list)
+				again.do(t, http.MethodGet, "/api/v1/devices", nil, &list)
 				if len(list.Devices[0].AllowRules) != 1 {
 					t.Fatal(list)
 				}
-				again.call(t, "device.rules.delete", map[string]string{"runner_id": "desk", "rule": list.Devices[0].AllowRules[0]}, nil)
-				again.call(t, "device.list", nil, &list)
+				again.do(t, http.MethodDelete, "/api/v1/devices/desk/rules?rule="+url.QueryEscape(list.Devices[0].AllowRules[0]), nil, nil)
+				again.do(t, http.MethodGet, "/api/v1/devices", nil, &list)
 				if len(list.Devices[0].AllowRules) != 0 {
 					t.Fatal(list)
 				}
@@ -738,7 +691,7 @@ func TestEmployeeOnRustRunnerEndToEnd(t *testing.T) {
 	sid := cli.createEmployee(t, "SWE 工程师", "rust_edge_01")
 
 	var submitted api.TurnSubmitResult
-	cli.call(t, "turn.submit", map[string]any{"session_id": sid, "prompt": "Update the banner to production and run verification"}, &submitted)
+	cli.do(t, http.MethodPost, "/api/v1/sessions/"+sid+"/turns", map[string]any{"prompt": "Update the banner to production and run verification"}, &submitted)
 	if !submitted.Queued || submitted.InboxID == "" || submitted.MessageID != agent.MessageIDOf(submitted.InboxID) {
 		t.Fatalf("expected turn.submit to queue an inbox message, got %+v", submitted)
 	}
@@ -846,7 +799,7 @@ func TestCancelAndZeroTrustBoundaryE2E(t *testing.T) {
 
 	cli := dialE2EClient(t, ln, "")
 	sid := cli.createEmployee(t, "SWE 工程师", "rust_cancel_01")
-	cli.call(t, "turn.submit", map[string]any{"session_id": sid, "prompt": "Run a long sleep"}, nil)
+	cli.do(t, http.MethodPost, "/api/v1/sessions/"+sid+"/turns", map[string]any{"prompt": "Run a long sleep"}, nil)
 
 	cli.waitEvent(t, api.EventToolStarted, stderr)
 	time.Sleep(80 * time.Millisecond) // let `sleep 30` actually start on the runner
@@ -854,7 +807,7 @@ func TestCancelAndZeroTrustBoundaryE2E(t *testing.T) {
 	var res struct {
 		Cancelled bool `json:"cancelled"`
 	}
-	cli.call(t, "turn.cancel", map[string]string{"session_id": sid}, &res)
+	cli.do(t, http.MethodPost, "/api/v1/sessions/"+sid+"/turns/cancel", nil, &res)
 	if !res.Cancelled {
 		t.Fatalf("expected turn.cancel to stop the running loop")
 	}
@@ -958,7 +911,7 @@ func TestCrossPodEmployeeApprovalAndReadBeforeEditE2E(t *testing.T) {
 
 	// 1. Bob on Pod-2 may not put an employee on Alice's computer.
 	bob := dialE2EClient(t, pod2Ln, bobToken)
-	err := bob.try("bot.create", map[string]any{"name": "Bob SWE", "role": "swe", "runner_id": "alice_mac_runner"}, nil)
+	err := bob.tryDo(http.MethodPost, "/api/v1/bots", map[string]any{"name": "Bob SWE", "role": "swe", "runner_id": "alice_mac_runner"}, nil)
 	if err == nil || !strings.Contains(err.Error(), "forbidden") {
 		t.Fatalf("expected Bob to be forbidden from using Alice's runner, got err=%v", err)
 	}
@@ -966,7 +919,7 @@ func TestCrossPodEmployeeApprovalAndReadBeforeEditE2E(t *testing.T) {
 	// 2. Alice works through Pod-2 although her runner is on Pod-1.
 	alice2 := dialE2EClient(t, pod2Ln, aliceToken)
 	sid := alice2.createEmployee(t, "SWE 工程师", "alice_mac_runner")
-	alice2.call(t, "turn.submit", map[string]any{"session_id": sid, "prompt": "Bump Version in service.go to v2 and set CHANNEL=stable in .env"}, nil)
+	alice2.do(t, http.MethodPost, "/api/v1/sessions/"+sid+"/turns", map[string]any{"prompt": "Bump Version in service.go to v2 and set CHANNEL=stable in .env"}, nil)
 	approval := alice2.waitEvent(t, api.EventApprovalRequested, stderr)
 	alice2.waitEvent(t, api.EventTurnCompleted, stderr)
 
@@ -995,11 +948,10 @@ func TestCrossPodEmployeeApprovalAndReadBeforeEditE2E(t *testing.T) {
 	if h.Session.TurnStatus != agent.SessionWaiting || len(h.PendingActions) != 1 || h.PendingActions[0].ActionID != gate.ActionID {
 		t.Fatalf("expected the pending .env write on Pod-1, got status=%s actions=%+v", h.Session.TurnStatus, h.PendingActions)
 	}
-	alice1.call(t, "session.subscribe", protocol.SessionSubscribeParams{SessionID: sid, AfterSeq: h.LastSeq}, nil)
+	alice1.subscribe(t, sid, h.LastSeq)
 	var responded api.ActionRespondResult
-	alice1.call(t, "approval.respond", map[string]any{
-		"action_id": gate.ActionID,
-		"decision":  api.DecisionAllowOnce,
+	alice1.do(t, http.MethodPost, "/api/v1/actions/"+gate.ActionID+"/approve", map[string]any{
+		"decision": api.DecisionAllowOnce,
 	}, &responded)
 	if !responded.OK || responded.ActionID != gate.ActionID || responded.Status != "approved" {
 		t.Fatalf("approval.respond = %+v", responded)
@@ -1062,7 +1014,7 @@ func TestLongRunnerCallMovesToBackgroundE2E(t *testing.T) {
 
 	cli := dialE2EClient(t, ln, "")
 	sid := cli.createEmployee(t, "SWE 工程师", "rust_bg_01")
-	cli.call(t, "turn.submit", map[string]any{"session_id": sid, "prompt": "Run the build"}, nil)
+	cli.do(t, http.MethodPost, "/api/v1/sessions/"+sid+"/turns", map[string]any{"prompt": "Run the build"}, nil)
 
 	startedEv := cli.waitEvent(t, api.EventTaskStarted, stderr)
 	var started api.TaskStarted

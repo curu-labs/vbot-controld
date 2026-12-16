@@ -50,12 +50,8 @@ func TestRestartRecoveryReclaimsDeadLoopAndLostBackgroundTask(t *testing.T) {
 	cp := newTestCP(t, prov, runner.NewClusterHub("", runner.HubOptions{Authenticator: authn}), nil, authn)
 	cp.HubDir = resolveTestHubDir(t)
 	tok := "org_acme:user_alice"
-	bResp := callRPC(t, cp.Handler(), tok, "bot.create", map[string]any{"name": "Crash Recovery Bot"})
-	if bResp.Error != nil {
-		t.Fatalf("bot.create: %+v", bResp.Error)
-	}
 	var crashBot bot.Bot
-	_ = json.Unmarshal(bResp.Result, &crashBot)
+	doAPI(t, cp.Handler(), tok, http.MethodPost, "/api/v1/bots", map[string]any{"name": "Crash Recovery Bot"}).Decode(t, &crashBot)
 	sid := crashBot.SessionID
 
 	// Simulate a process that died mid-run: its loop lease expired while the
@@ -182,23 +178,18 @@ func TestEmployeeRejectsDesktopPrimaryRunnerAndForgedCards(t *testing.T) {
 	stopDesktop := dialRunner("runner-desktop", protocol.RunnerModeDesktopLocal)
 	defer stopDesktop()
 
-	bResp := callRPC(t, h.handler, h.aliceTok, "bot.create", map[string]any{
+	var swBot bot.Bot
+	doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/bots", map[string]any{
 		"name":      "Switchable Bot",
 		"runner_id": "runner-cloud",
-	})
-	var swBot bot.Bot
-	_ = json.Unmarshal(bResp.Result, &swBot)
+	}).Decode(t, &swBot)
 
-	if bResp.Error != nil {
-		t.Fatal(bResp.Error)
-	}
 	// A desktop may only be used as an explicitly authorized connector.
-	updResp := callRPC(t, h.handler, h.aliceTok, "bot.update", map[string]any{
-		"bot_id":    swBot.BotID,
+	updResp := doAPI(t, h.handler, h.aliceTok, http.MethodPatch, "/api/v1/bots/"+swBot.BotID, map[string]any{
 		"runner_id": "runner-desktop",
 	})
-	if updResp.Error == nil || updResp.Error.Code != CodeForbidden {
-		t.Fatalf("desktop switch should fail: %+v", updResp)
+	if updResp.Status != http.StatusForbidden {
+		t.Fatalf("desktop switch should fail with 403: status=%d body=%s", updResp.Status, string(updResp.Body))
 	}
 	meta, err := h.cp.Agent.Store().GetSession(context.Background(), swBot.SessionID)
 	if err != nil || meta.RunnerID != "runner-cloud" {
@@ -229,8 +220,8 @@ func TestEmployeeRejectsDesktopPrimaryRunnerAndForgedCards(t *testing.T) {
 		Email:   "admin@customer.com",
 		ExpUnix: time.Now().Add(time.Hour).Unix(),
 	})
-	internAdmin := callRPC(t, h.handler, internTok, "admin.overview", map[string]any{})
-	if internAdmin.Error == nil || internAdmin.Error.Code != CodeForbidden {
-		t.Fatalf("expected admin_intern / admin@customer.com to be forbidden from admin.overview, got %+v", internAdmin.Error)
+	internAdmin := doAPI(t, h.handler, internTok, http.MethodGet, "/api/v1/admin/overview", nil)
+	if internAdmin.Status != http.StatusForbidden {
+		t.Fatalf("expected admin_intern / admin@customer.com to be forbidden from GET /api/v1/admin/overview, got status=%d body=%s", internAdmin.Status, string(internAdmin.Body))
 	}
 }

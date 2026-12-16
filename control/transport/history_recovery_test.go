@@ -105,14 +105,12 @@ func TestSessionHistoryRecoveryBoundaryAndDedupedSubscribe(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	histFrame := callRPC(t, handler, token, "session.history", map[string]any{"session_id": sid})
-	if histFrame.Error != nil {
-		t.Fatalf("session.history failed: %+v", histFrame.Error)
+	histResp := doAPI(t, handler, token, http.MethodGet, "/api/v1/sessions/"+sid+"/history", nil)
+	if !histResp.OK() {
+		t.Fatalf("GET history failed: status=%d body=%s", histResp.Status, string(histResp.Body))
 	}
 	var snap api.SessionHistoryResult
-	if err := json.Unmarshal(histFrame.Result, &snap); err != nil {
-		t.Fatalf("decode history snapshot: %v", err)
-	}
+	histResp.Decode(t, &snap)
 	if snap.Session.TurnStatus != agent.SessionWaiting || snap.Session.NotesVersion != notesVersion {
 		t.Fatalf("unexpected session: %+v", snap.Session)
 	}

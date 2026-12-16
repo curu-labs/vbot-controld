@@ -2,7 +2,6 @@ package transport
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -25,12 +24,9 @@ func TestUserUsageSummary_CrossBotParityTimezoneAndValidation(t *testing.T) {
 
 	// Create 3 Bots (and later delete Bot C to test `_deleted` aggregation too!)
 	createBot := func(name string) bot.Bot {
-		resp := callRPC(t, handler, aliceTok, "bot.create", map[string]any{"name": name})
-		if resp.Error != nil {
-			t.Fatalf("bot.create %s: %+v", name, resp.Error)
-		}
+		resp := doAPI(t, handler, aliceTok, http.MethodPost, "/api/v1/bots", map[string]any{"name": name})
 		var b bot.Bot
-		_ = json.Unmarshal(resp.Result, &b)
+		resp.Decode(t, &b)
 		return b
 	}
 	botA := createBot("总助A")
@@ -78,9 +74,8 @@ func TestUserUsageSummary_CrossBotParityTimezoneAndValidation(t *testing.T) {
 	})
 
 	// Delete Bot C to verify deleted-Bot merging doesn't drop usage
-	delResp := callRPC(t, handler, aliceTok, "bot.delete", map[string]any{"bot_id": botC.BotID, "force": true})
-	if delResp.Error != nil {
-		t.Fatalf("bot.delete C: %+v", delResp.Error)
+	if delResp := doAPI(t, handler, aliceTok, http.MethodDelete, "/api/v1/bots/"+botC.BotID+"?force=true", nil); !delResp.OK() {
+		t.Fatalf("DELETE bot C: status=%d body=%s", delResp.Status, string(delResp.Body))
 	}
 
 	// 1. Criterion 1 & 2: Sum of `by_time`, `by_model`, `by_bot`, and `cells` MUST match,

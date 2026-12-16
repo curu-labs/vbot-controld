@@ -13,7 +13,6 @@ import (
 
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/bot"
-	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/control/transport/middleware"
 	"github.com/curu-labs/vbot-controld/control/transport/response"
 	"github.com/curu-labs/vbot-controld/tenant"
@@ -31,8 +30,8 @@ var (
 	highEntropyTokenRedactRe = regexp.MustCompile(`\b(sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{14,}|xox[baprs]-[A-Za-z0-9-]{14,})\b`)
 )
 
-// BuildSessionMarkdownExport renders a session's transcript into Markdown (`bot-lite/control/internal/api/export_chat.go` parity, VBOT-6).
-// Strictly enforces `(OrgID, UserID)` session ownership: attempting to export another user's session returns `ErrSessionExportNotFound` (HTTP 404).
+// BuildSessionMarkdownExport renders a session's transcript into Markdown.
+// Strictly enforces (OrgID, UserID) session ownership: attempting to export another user's session returns ErrSessionExportNotFound (HTTP 404).
 func (cp *ControlPlane) BuildSessionMarkdownExport(ctx context.Context, caller tenant.Principal, sessionID string, now time.Time) (string, string, error) {
 	sid := strings.TrimSpace(sessionID)
 	if sid == "" || cp.Agent == nil {
@@ -68,7 +67,6 @@ func (cp *ControlPlane) BuildSessionMarkdownExport(ctx context.Context, caller t
 	return filename, sb.String(), nil
 }
 
-// serveSessionExportHTTP serves `GET /api/sessions/:id/export.md` as a downloadable `.md` attachment.
 func (cp *ControlPlane) serveSessionExportHTTP(c *gin.Context) {
 	caller, _ := middleware.Principal(c)
 	sid, _ := url.PathUnescape(strings.TrimSpace(c.Param("id")))
@@ -89,8 +87,6 @@ func (cp *ControlPlane) serveSessionExportHTTP(c *gin.Context) {
 	c.Data(http.StatusOK, "text/markdown; charset=utf-8", []byte(md))
 }
 
-// collectRedactedBotChats gathers selectable user & assistant messages for a Bot's conversation (`bot-lite` `chats.go` parity),
-// stripping hidden bootstrap triggers and redacting the user's BYOK LLM key and high-entropy tokens.
 func (cp *ControlPlane) collectRedactedBotChats(ctx context.Context, caller tenant.Principal, botID string, selectedIDs []string) ([]bot.BotSharedChatSession, error) {
 	bots := cp.Bots
 	if bots == nil || cp.Agent == nil {
@@ -159,42 +155,19 @@ func (cp *ControlPlane) collectRedactedBotChats(ctx context.Context, caller tena
 	}}, nil
 }
 
-func (cp *ControlPlane) handleExportChatRPC(ctx context.Context, caller tenant.Principal, method string, params json.RawMessage) (any, *protocol.RpcError, bool) {
-	switch method {
-	case "session.export_markdown":
-		var p struct {
-			SessionID string `json:"session_id"`
-		}
-		if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.SessionID) == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "missing session_id"}, true
-		}
-		filename, md, err := cp.BuildSessionMarkdownExport(ctx, caller, p.SessionID, time.Now())
-		if err != nil {
-			if errors.Is(err, ErrSessionExportNotFound) {
-				return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "404: 会话不存在"}, true
-			}
-			return nil, mapDomainError(err), true
-		}
-		return map[string]any{
-			"session_id": strings.TrimSpace(p.SessionID),
-			"filename":   filename,
-			"markdown":   md,
-		}, nil, true
-
-	case "bot.chats.list":
-		var p struct {
-			BotID string `json:"bot_id"`
-		}
-		if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.BotID) == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "missing bot_id"}, true
-		}
-		sessions, err := cp.collectRedactedBotChats(ctx, caller, p.BotID, nil)
-		if err != nil {
-			return nil, mapDomainError(err), true
-		}
-		return map[string]any{"sessions": sessions}, nil, true
+func (cp *ControlPlane) handleBotChatsList(c *gin.Context) {
+	ctx, caller := requestContext(c)
+	botID := strings.TrimSpace(c.Param("botID"))
+	if botID == "" {
+		abortHTTPError(c, badRequestErr("missing bot_id"))
+		return
 	}
-	return nil, nil, false
+	sessions, err := cp.collectRedactedBotChats(ctx, caller, botID, nil)
+	if err != nil {
+		abortDomainError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"sessions": sessions})
 }
 
 func prettyExportJSON(s string) string {

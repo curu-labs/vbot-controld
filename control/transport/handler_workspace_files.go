@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	MaxWorkspaceUploadBytes     = 10 << 20 // 10 MiB (`bot-lite` `maxUpload` parity)
+	MaxWorkspaceUploadBytes     = 10 << 20 // 10 MiB
 	MaxDeliverablePreviewBytes  = 1 << 20  // 1 MiB inline preview cap
 	MaxDeliverableDownloadBytes = 10 << 20
 )
@@ -167,6 +167,37 @@ func (cp *ControlPlane) serveBotUploadHTTP(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"path": relPath, "size": len(rawBytes)})
 }
 
+func (cp *ControlPlane) handleBotUploadJSON(c *gin.Context) {
+	ctx, caller := requestContext(c)
+	var p struct {
+		BotID         string `json:"bot_id"`
+		FileName      string `json:"file_name"`
+		ContentBase64 string `json:"content_base64"`
+	}
+	if err := bindJSON(c, &p); err != nil {
+		abortHTTPError(c, badRequestErr("bot_id and file_name are required"))
+		return
+	}
+	if botID := strings.TrimSpace(c.Param("botID")); botID != "" {
+		p.BotID = botID
+	}
+	if p.BotID == "" || p.FileName == "" {
+		abortHTTPError(c, badRequestErr("bot_id and file_name are required"))
+		return
+	}
+	rawBytes, err := base64.StdEncoding.DecodeString(strings.TrimSpace(p.ContentBase64))
+	if err != nil {
+		abortHTTPError(c, badRequestErr("invalid content_base64"))
+		return
+	}
+	relPath, err := cp.uploadFileToBotWorkspace(ctx, caller, p.BotID, p.FileName, rawBytes)
+	if err != nil {
+		abortDomainError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"path": relPath, "size": len(rawBytes)})
+}
+
 func (cp *ControlPlane) serveDeliverableContentHTTP(c *gin.Context) {
 	caller, _ := middleware.Principal(c)
 	delivID := strings.TrimSpace(c.Param("id"))
@@ -192,51 +223,28 @@ func (cp *ControlPlane) serveDeliverableContentHTTP(c *gin.Context) {
 	c.Data(http.StatusOK, ct, data)
 }
 
-func (cp *ControlPlane) handleWorkspaceFilesRPC(ctx context.Context, caller tenant.Principal, method string, params json.RawMessage) (any, *protocol.RpcError, bool) {
-	switch method {
-	case "workspace.upload_file":
-		var p struct {
-			BotID         string `json:"bot_id"`
-			FileName      string `json:"file_name"`
-			ContentBase64 string `json:"content_base64"`
-		}
-		if err := json.Unmarshal(params, &p); err != nil || p.BotID == "" || p.FileName == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "bot_id and file_name are required"}, true
-		}
-		rawBytes, err := base64.StdEncoding.DecodeString(strings.TrimSpace(p.ContentBase64))
-		if err != nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "invalid content_base64"}, true
-		}
-		relPath, err := cp.uploadFileToBotWorkspace(ctx, caller, p.BotID, p.FileName, rawBytes)
-		if err != nil {
-			return nil, mapDomainError(err), true
-		}
-		return map[string]any{"path": relPath, "size": len(rawBytes)}, nil, true
-
-	case "bot.deliverables.content":
-		var p struct {
-			DeliverableID string `json:"deliverable_id"`
-			Download      bool   `json:"download"`
-		}
-		if err := json.Unmarshal(params, &p); err != nil || p.DeliverableID == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "missing deliverable_id"}, true
-		}
-		d, rawBytes, ct, err := cp.readDeliverableBytes(ctx, caller, p.DeliverableID, p.Download)
-		if err != nil {
-			return nil, mapDomainError(err), true
-		}
-		res := map[string]any{
-			"deliverable_id": d.DeliverableID,
-			"name":           d.Name,
-			"content_type":   ct,
-			"size":           len(rawBytes),
-			"inline_safe":    isInlineSafeContentType(ct),
-			"content_base64": base64.StdEncoding.EncodeToString(rawBytes),
-		}
-		if strings.HasPrefix(ct, "text/") {
-			res["text"] = string(rawBytes)
-		}
-		return res, nil, true
+func (cp *ControlPlane) handleDeliverableContentJSON(c *gin.Context) {
+	ctx, caller := requestContext(c)
+	delivID := strings.TrimSpace(c.Param("id"))
+	if delivID == "" {
+		abortHTTPError(c, badRequestErr("missing deliverable_id"))
+		return
 	}
-	return nil, nil, false
+	d, rawBytes, ct, err := cp.readDeliverableBytes(ctx, caller, delivID, queryBool(c, "download"))
+	if err != nil {
+		abortDomainError(c, err)
+		return
+	}
+	res := gin.H{
+		"deliverable_id": d.DeliverableID,
+		"name":           d.Name,
+		"content_type":   ct,
+		"size":           len(rawBytes),
+		"inline_safe":    isInlineSafeContentType(ct),
+		"content_base64": base64.StdEncoding.EncodeToString(rawBytes),
+	}
+	if strings.HasPrefix(ct, "text/") {
+		res["text"] = string(rawBytes)
+	}
+	c.JSON(http.StatusOK, res)
 }

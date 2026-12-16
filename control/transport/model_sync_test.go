@@ -3,12 +3,12 @@ package transport
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/curu-labs/vbot-controld/control/agent"
-	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
@@ -62,14 +62,11 @@ func TestAccountModelIgnoresLegacySessionAndBotOverrides(t *testing.T) {
 	handler := cp.Handler()
 
 	// 1. Bootstrap primary Bot (model starts empty: use system/user default).
-	listResp := callRPC(t, handler, aliceTok, "bot.list", map[string]any{"auto_bootstrap": true})
-	if listResp.Error != nil {
-		t.Fatalf("bot.list failed: %+v", listResp.Error)
-	}
+	listResp := doAPI(t, handler, aliceTok, http.MethodGet, "/api/v1/bots?auto_bootstrap=true", nil)
 	var listOut struct {
 		Bots []bot.Bot `json:"bots"`
 	}
-	_ = json.Unmarshal(listResp.Result, &listOut)
+	listResp.Decode(t, &listOut)
 	if len(listOut.Bots) == 0 {
 		t.Fatalf("expected bootstrapped bot")
 	}
@@ -77,11 +74,11 @@ func TestAccountModelIgnoresLegacySessionAndBotOverrides(t *testing.T) {
 	var wire struct {
 		Bots []map[string]any `json:"bots"`
 	}
-	if err := json.Unmarshal(listResp.Result, &wire); err != nil {
+	if err := json.Unmarshal(listResp.Body, &wire); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := wire.Bots[0]["model"]; ok {
-		t.Fatal("bot.list exposed legacy model")
+		t.Fatal("GET /api/v1/bots exposed legacy model")
 	}
 	waitSessionIdle(t, cp, primary.SessionID)
 
@@ -90,9 +87,9 @@ func TestAccountModelIgnoresLegacySessionAndBotOverrides(t *testing.T) {
 		t.Helper()
 		before := len(prov.recordedModels())
 		sent := len(sentToUser(t, cp, primary.SessionID))
-		resp := callRPC(t, handler, aliceTok, "turn.submit", map[string]any{"session_id": primary.SessionID, "prompt": prompt})
-		if resp.Error != nil {
-			t.Fatalf("turn.submit %q failed: %+v", prompt, resp.Error)
+		resp := doAPI(t, handler, aliceTok, http.MethodPost, "/api/v1/sessions/"+primary.SessionID+"/turns", map[string]any{"prompt": prompt})
+		if !resp.OK() {
+			t.Fatalf("POST turns %q failed: status=%d body=%s", prompt, resp.Status, string(resp.Body))
 		}
 		waitFor(t, "reply to "+prompt, func() bool { return len(sentToUser(t, cp, primary.SessionID)) > sent })
 		waitSessionIdle(t, cp, primary.SessionID)
@@ -113,23 +110,20 @@ func TestAccountModelIgnoresLegacySessionAndBotOverrides(t *testing.T) {
 
 	// 2. Save user default_model WITHOUT enabling custom BYOK provider. On the
 	// platform gateway it is stored under its catalogue ID.
-	saveResp := callRPC(t, handler, aliceTok, "user.llm.save", map[string]any{
+	saveResp := doAPI(t, handler, aliceTok, http.MethodPut, "/api/v1/user/llm", map[string]any{
 		"provider_kind": "openai",
 		"default_model": "claude-sonnet-5-5",
 		"enabled":       false,
 	})
-	if saveResp.Error != nil {
-		t.Fatalf("user.llm.save failed: %+v", saveResp.Error)
+	if !saveResp.OK() {
+		t.Fatalf("PUT /api/v1/user/llm failed: status=%d body=%s", saveResp.Status, string(saveResp.Body))
 	}
 	assertModel(submit("hello with user default model"), "claude-sonnet-5.5")
 
-	// 3. The chat cannot pick a model any more (session.set_model is removed);
+	// 3. The chat cannot pick a model any more;
 	// stale values in upgraded databases cannot override the account route.
-	if resp := callRPC(t, handler, aliceTok, "session.set_model", map[string]any{"session_id": primary.SessionID, "model": "claude-opus-5.5"}); resp.Error == nil || resp.Error.Code != CodeNotFound {
-		t.Fatalf("expected session.set_model to be removed (404), got %+v", resp.Error)
-	}
-	if resp := callRPC(t, handler, aliceTok, "bot.update", map[string]any{"bot_id": primary.BotID, "model": "claude-opus-5.5"}); resp.Error == nil || resp.Error.Code != api.CodeInvalidParams {
-		t.Fatalf("bot model override accepted: %+v", resp)
+	if resp := doAPI(t, handler, aliceTok, http.MethodPatch, "/api/v1/bots/"+primary.BotID, map[string]any{"model": "claude-opus-5.5"}); resp.Status != http.StatusBadRequest {
+		t.Fatalf("bot model override accepted: status=%d body=%s", resp.Status, string(resp.Body))
 	}
 	gdb := cp.Agent.Store().GORM()
 	for _, table := range []string{"bots", "agent_sessions"} {

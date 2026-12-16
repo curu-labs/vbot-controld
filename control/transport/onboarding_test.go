@@ -83,16 +83,12 @@ func TestOnboarding_DeferredUntilLLMReady_AndOneShotBootstrap(t *testing.T) {
 	}
 	handler := cp.Handler()
 
-	// 1. Before the LLM is ready, `bot.list(auto_bootstrap: true)` keeps
+	// 1. Before the LLM is ready, `GET /api/v1/bots?auto_bootstrap=true` keeps
 	// `first_skill` intact and puts nothing in the inbox.
-	listResp := callRPC(t, handler, aliceTok, "bot.list", map[string]any{"auto_bootstrap": true})
-	if listResp.Error != nil {
-		t.Fatalf("bot.list failed: %+v", listResp.Error)
-	}
 	var listOut struct {
 		Bots []bot.Bot `json:"bots"`
 	}
-	_ = json.Unmarshal(listResp.Result, &listOut)
+	doAPI(t, handler, aliceTok, http.MethodGet, "/api/v1/bots?auto_bootstrap=true", nil).Decode(t, &listOut)
 	if len(listOut.Bots) != 1 {
 		t.Fatalf("expected 1 bootstrapped bot, got %d", len(listOut.Bots))
 	}
@@ -110,13 +106,12 @@ func TestOnboarding_DeferredUntilLLMReady_AndOneShotBootstrap(t *testing.T) {
 	// 2. Once the LLM is ready, saving LLM settings resumes the deferred
 	// onboarding: a system note asks the employee to load the skill and greet.
 	cp.EnableAutoOnboarding = true
-	saveResp := callRPC(t, handler, aliceTok, "user.llm.save", map[string]any{
+	if saveResp := doAPI(t, handler, aliceTok, http.MethodPut, "/api/v1/user/llm", map[string]any{
 		"provider_kind": "anthropic",
 		"default_model": "claude-sonnet-5.5",
 		"enabled":       false,
-	})
-	if saveResp.Error != nil {
-		t.Fatalf("user.llm.save failed: %+v", saveResp.Error)
+	}); !saveResp.OK() {
+		t.Fatalf("PUT /api/v1/user/llm failed: status=%d body=%s", saveResp.Status, string(saveResp.Body))
 	}
 	waitFor(t, "onboarding greeting", func() bool { return len(sentToUser(t, cp, primary.SessionID)) == 1 })
 	waitSessionIdle(t, cp, primary.SessionID)
@@ -137,15 +132,14 @@ func TestOnboarding_DeferredUntilLLMReady_AndOneShotBootstrap(t *testing.T) {
 
 	// `first_skill` was claimed and cleared; saving the settings again does
 	// not re-run onboarding.
-	listAfter := callRPC(t, handler, aliceTok, "bot.list", map[string]any{})
 	var listAfterOut struct {
 		Bots []bot.Bot `json:"bots"`
 	}
-	_ = json.Unmarshal(listAfter.Result, &listAfterOut)
+	doAPI(t, handler, aliceTok, http.MethodGet, "/api/v1/bots", nil).Decode(t, &listAfterOut)
 	if listAfterOut.Bots[0].FirstSkill != "" {
 		t.Fatalf("expected first_skill cleared after claim, got %q", listAfterOut.Bots[0].FirstSkill)
 	}
-	_ = callRPC(t, handler, aliceTok, "user.llm.save", map[string]any{
+	_ = doAPI(t, handler, aliceTok, http.MethodPut, "/api/v1/user/llm", map[string]any{
 		"provider_kind": "anthropic",
 		"default_model": "claude-sonnet-5.5",
 		"enabled":       false,
@@ -159,14 +153,10 @@ func TestOnboarding_DeferredUntilLLMReady_AndOneShotBootstrap(t *testing.T) {
 	}
 
 	// 3. Creating a specialist Bot when the LLM is ready starts its onboarding skill.
-	createResp := callRPC(t, handler, aliceTok, "bot.create", map[string]any{
-		"template_id": "plane-pm",
-	})
-	if createResp.Error != nil {
-		t.Fatalf("bot.create(plane-pm) failed: %+v", createResp.Error)
-	}
 	var planeBot bot.Bot
-	_ = json.Unmarshal(createResp.Result, &planeBot)
+	doAPI(t, handler, aliceTok, http.MethodPost, "/api/v1/bots", map[string]any{
+		"template_id": "plane-pm",
+	}).Decode(t, &planeBot)
 	waitFor(t, "plane-pm greeting", func() bool { return len(sentToUser(t, cp, planeBot.SessionID)) == 1 })
 	waitSessionIdle(t, cp, planeBot.SessionID)
 
@@ -279,19 +269,14 @@ func TestOnboarding_GrantAndFeishuAutoResolve(t *testing.T) {
 	defer mcpSrv.Close()
 
 	// 1. Plane bot: app_connect called with app_id ("builtin-plane") preserves slug preview and auto-resolves.
-	botResp := callRPC(t, h.handler, h.aliceTok, "bot.create", map[string]any{
+	var pmBot bot.Bot
+	doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/bots", map[string]any{
 		"name": "Plane 助理测试",
 		"role": "general",
-	})
-	if botResp.Error != nil {
-		t.Fatalf("bot.create failed: %+v", botResp.Error)
-	}
-	var pmBot bot.Bot
-	_ = json.Unmarshal(botResp.Result, &pmBot)
+	}).Decode(t, &pmBot)
 
-	_ = callRPC(t, h.handler, h.aliceTok, "turn.submit", map[string]any{
-		"session_id": pmBot.SessionID,
-		"prompt":     "帮我连 Plane",
+	_ = doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/sessions/"+pmBot.SessionID+"/turns", map[string]any{
+		"prompt": "帮我连 Plane",
 	})
 	connAct := m6WaitPendingAction(t, h, pmBot.SessionID, office.ToolAppConnect)
 	if pv := connAct.PreviewView(); pv == nil || pv.Kind != "app_connect" || pv.Slug != "plane" || pv.Title != "Plane" || pv.AuthType != "token" {
@@ -299,16 +284,11 @@ func TestOnboarding_GrantAndFeishuAutoResolve(t *testing.T) {
 	}
 	waitSessionIdle(t, h.cp, pmBot.SessionID)
 
-	connResp := callRPC(t, h.handler, h.aliceTok, "apps.catalog.connect", map[string]any{
-		"slug":         "plane",
+	var conn ecosystem.AppConnection
+	doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/apps/catalog/plane/connect", map[string]any{
 		"token":        "plane_tok_123",
 		"endpoint_url": mcpSrv.URL,
-	})
-	if connResp.Error != nil {
-		t.Fatalf("apps.catalog.connect failed: %+v", connResp.Error)
-	}
-	var conn ecosystem.AppConnection
-	_ = json.Unmarshal(connResp.Result, &conn)
+	}).Decode(t, &conn)
 
 	// 2. Auto-resolved app_connect wakes the bot -> bot requests app_grant.
 	grantAct := m6WaitPendingAction(t, h, pmBot.SessionID, office.ToolAppGrant)
@@ -317,14 +297,12 @@ func TestOnboarding_GrantAndFeishuAutoResolve(t *testing.T) {
 	}
 	waitSessionIdle(t, h.cp, pmBot.SessionID)
 
-	// Out-of-band bot.grants.save auto-resolves pending app_grant.
-	grantResp := callRPC(t, h.handler, h.aliceTok, "bot.grants.save", map[string]any{
-		"bot_id":        pmBot.BotID,
+	// Out-of-band PUT /api/v1/bots/:id/grants auto-resolves pending app_grant.
+	if grantResp := doAPI(t, h.handler, h.aliceTok, http.MethodPut, "/api/v1/bots/"+pmBot.BotID+"/grants", map[string]any{
 		"connection_id": conn.ConnectionID,
 		"enabled":       true,
-	})
-	if grantResp.Error != nil {
-		t.Fatalf("bot.grants.save failed: %+v", grantResp.Error)
+	}); !grantResp.OK() {
+		t.Fatalf("PUT /api/v1/bots/%s/grants failed: status=%d body=%s", pmBot.BotID, grantResp.Status, string(grantResp.Body))
 	}
 	m6WaitSent(t, h, pmBot.SessionID, "Plane 授权已完成")
 	waitSessionIdle(t, h.cp, pmBot.SessionID)
@@ -337,18 +315,13 @@ func TestOnboarding_GrantAndFeishuAutoResolve(t *testing.T) {
 	}
 
 	// 3. Feishu bot: configure without app_secret must NOT prematurely resolve request_feishu_connect.
-	fsResp := callRPC(t, h.handler, h.aliceTok, "bot.create", map[string]any{
+	var fsBot bot.Bot
+	doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/bots", map[string]any{
 		"name": "飞书管家测试",
 		"role": "feishu",
-	})
-	if fsResp.Error != nil {
-		t.Fatalf("bot.create(feishu) failed: %+v", fsResp.Error)
-	}
-	var fsBot bot.Bot
-	_ = json.Unmarshal(fsResp.Result, &fsBot)
-	_ = callRPC(t, h.handler, h.aliceTok, "turn.submit", map[string]any{
-		"session_id": fsBot.SessionID,
-		"prompt":     "连接飞书",
+	}).Decode(t, &fsBot)
+	_ = doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/sessions/"+fsBot.SessionID+"/turns", map[string]any{
+		"prompt": "连接飞书",
 	})
 	fsAct := m6WaitPendingAction(t, h, fsBot.SessionID, office.ToolRequestFeishuConnect)
 	if pv := fsAct.PreviewView(); pv == nil || pv.Kind != "feishu_connect" {
@@ -356,22 +329,20 @@ func TestOnboarding_GrantAndFeishuAutoResolve(t *testing.T) {
 	}
 	waitSessionIdle(t, h.cp, fsBot.SessionID)
 
-	partialCfg := callRPC(t, h.handler, h.aliceTok, "channel.feishu.configure", map[string]any{
+	if partialCfg := doAPI(t, h.handler, h.aliceTok, http.MethodPut, "/api/v1/channels/feishu", map[string]any{
 		"app_id": "cli_test_123",
-	})
-	if partialCfg.Error != nil {
-		t.Fatalf("partial channel.feishu.configure failed: %+v", partialCfg.Error)
+	}); !partialCfg.OK() {
+		t.Fatalf("partial PUT /api/v1/channels/feishu failed: status=%d body=%s", partialCfg.Status, string(partialCfg.Body))
 	}
 	if stillPending, _ := h.cp.Agent.Store().PendingActions(ctx, fsBot.SessionID); len(stillPending) != 1 {
 		t.Fatalf("expected request_feishu_connect to stay pending without app_secret, got %+v", stillPending)
 	}
 
-	fullCfg := callRPC(t, h.handler, h.aliceTok, "channel.feishu.configure", map[string]any{
+	if fullCfg := doAPI(t, h.handler, h.aliceTok, http.MethodPut, "/api/v1/channels/feishu", map[string]any{
 		"app_id":     "cli_test_123",
 		"app_secret": "sec_test_xyz",
-	})
-	if fullCfg.Error != nil {
-		t.Fatalf("full channel.feishu.configure failed: %+v", fullCfg.Error)
+	}); !fullCfg.OK() {
+		t.Fatalf("full PUT /api/v1/channels/feishu failed: status=%d body=%s", fullCfg.Status, string(fullCfg.Body))
 	}
 	m6WaitSent(t, h, fsBot.SessionID, "飞书应用已连接")
 	waitSessionIdle(t, h.cp, fsBot.SessionID)

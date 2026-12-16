@@ -5,14 +5,15 @@ import (
 	"encoding/json"
 	"os"
 	"reflect"
+	"strconv"
 	"testing"
 )
 
 type golden struct {
-	Contract     string                     `json:"contract"`
-	Version      string                     `json:"version"`
-	RPCExamples  map[string]json.RawMessage `json:"rpc_examples"`
-	EventExample map[string]json.RawMessage `json:"event_examples"`
+	Contract        string                     `json:"contract"`
+	Version         string                     `json:"version"`
+	RESTExamples    map[string]json.RawMessage `json:"rest_examples"`
+	SSEEventExample map[string]json.RawMessage `json:"sse_event_examples"`
 }
 
 func loadGolden(t *testing.T) golden {
@@ -52,43 +53,42 @@ func roundTrip(t *testing.T, name string, raw json.RawMessage, out any) {
 	}
 }
 
-type rpcRequest struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      string          `json:"id"`
-	Method  string          `json:"method"`
-	Params  json.RawMessage `json:"params"`
+type restRequest struct {
+	Method string          `json:"method"`
+	Path   string          `json:"path"`
+	Body   json.RawMessage `json:"body"`
 }
 
-type rpcResponse struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      string          `json:"id"`
-	Result  json.RawMessage `json:"result"`
+type restResponse struct {
+	Status int             `json:"status"`
+	Body   json.RawMessage `json:"body"`
 }
 
-type eventFrame struct {
-	JSONRPC string `json:"jsonrpc"`
-	Method  string `json:"method"`
-	Params  struct {
+type sseEventFrame struct {
+	ID    string `json:"id,omitempty"`
+	Event string `json:"event"`
+	Data  struct {
 		SessionID   string          `json:"session_id"`
 		TurnID      string          `json:"turn_id"`
 		Seq         uint64          `json:"seq"`
 		TimestampMs uint64          `json:"timestamp_ms"`
 		Kind        string          `json:"kind"`
 		Payload     json.RawMessage `json:"payload"`
-	} `json:"params"`
+	} `json:"data"`
 }
 
-func TestGoldenRPCs(t *testing.T) {
+func TestGoldenREST(t *testing.T) {
 	g := loadGolden(t)
 	requests := map[string]struct {
 		method string
-		params any
+		path   string
+		body   any
 	}{
-		"turn_submit_request":      {"turn.submit", &TurnSubmitParams{}},
-		"device_set_grant_request": {"device.set_grant", &DeviceSetGrantParams{}},
-		"approval_respond_request": {"approval.respond", &ApprovalRespondParams{}},
-		"question_respond_request": {"question.respond", &QuestionRespondParams{}},
-		"takeover_release_request": {"takeover.release", &TakeoverReleaseParams{}},
+		"turn_submit_request":      {"POST", "/api/v1/sessions/sess_chief_01/turns", &TurnSubmitParams{}},
+		"device_set_grant_request": {"PUT", "/api/v1/devices/desktop:user_01:macbook/grant", &DeviceSetGrantParams{}},
+		"approval_respond_request": {"POST", "/api/v1/actions/act_appr_01/approve", &ApprovalRespondParams{}},
+		"question_respond_request": {"POST", "/api/v1/actions/act_q_01/answer", &QuestionRespondParams{}},
+		"takeover_release_request": {"POST", "/api/v1/bots/bot_chief_01/takeover/release", &TakeoverReleaseParams{}},
 	}
 	responses := map[string]any{
 		"turn_submit_response":      &TurnSubmitResult{},
@@ -97,27 +97,30 @@ func TestGoldenRPCs(t *testing.T) {
 		"takeover_acquire_response": &TakeoverLeaseView{},
 		"device_set_grant_response": &DeviceSetGrantResult{},
 	}
-	for name, raw := range g.RPCExamples {
+	for name, raw := range g.RESTExamples {
 		if want, ok := requests[name]; ok {
-			var req rpcRequest
+			var req restRequest
 			roundTrip(t, name, raw, &req)
-			if req.Method != want.method {
-				t.Fatalf("%s: method %q, want %q", name, req.Method, want.method)
+			if req.Method != want.method || req.Path != want.path {
+				t.Fatalf("%s: got %s %s, want %s %s", name, req.Method, req.Path, want.method, want.path)
 			}
-			roundTrip(t, name+".params", req.Params, want.params)
+			roundTrip(t, name+".body", req.Body, want.body)
 			continue
 		}
 		if out, ok := responses[name]; ok {
-			var res rpcResponse
+			var res restResponse
 			roundTrip(t, name, raw, &res)
-			roundTrip(t, name+".result", res.Result, out)
+			if res.Status != 200 {
+				t.Fatalf("%s: status %d, want 200", name, res.Status)
+			}
+			roundTrip(t, name+".body", res.Body, out)
 			continue
 		}
-		t.Fatalf("golden rpc example %q has no Go type", name)
+		t.Fatalf("golden REST example %q has no Go type", name)
 	}
 }
 
-func TestGoldenEvents(t *testing.T) {
+func TestGoldenSSEEvents(t *testing.T) {
 	g := loadGolden(t)
 	payloads := map[string]any{
 		EventMessageDelta:      &MessageDelta{},
@@ -127,19 +130,26 @@ func TestGoldenEvents(t *testing.T) {
 		EventTakeoverRequested: &TakeoverRequested{},
 		EventTaskStarted:       &TaskStarted{},
 	}
-	for name, raw := range g.EventExample {
-		var ev eventFrame
+	for name, raw := range g.SSEEventExample {
+		var ev sseEventFrame
 		roundTrip(t, name, raw, &ev)
-		if ev.Method != "session.event" {
-			t.Fatalf("%s: method %q", name, ev.Method)
+		if ev.Event != "session.event" {
+			t.Fatalf("%s: event %q, want session.event", name, ev.Event)
 		}
-		out, ok := payloads[ev.Params.Kind]
+		out, ok := payloads[ev.Data.Kind]
 		if !ok {
-			t.Fatalf("golden event %q (%s) has no Go payload type", name, ev.Params.Kind)
+			t.Fatalf("golden event %q (%s) has no Go payload type", name, ev.Data.Kind)
 		}
-		roundTrip(t, name+".payload", ev.Params.Payload, out)
-		if Transient(ev.Params.Kind) != (ev.Params.Kind == EventMessageDelta || ev.Params.Kind == EventActivity) {
-			t.Fatalf("%s: wrong persistence class", ev.Params.Kind)
+		roundTrip(t, name+".data.payload", ev.Data.Payload, out)
+		isTransient := Transient(ev.Data.Kind)
+		if isTransient != (ev.Data.Kind == EventMessageDelta || ev.Data.Kind == EventActivity) {
+			t.Fatalf("%s: wrong persistence class", ev.Data.Kind)
+		}
+		if isTransient && ev.ID != "" {
+			t.Fatalf("%s: transient SSE event must not carry id, got %q", name, ev.ID)
+		}
+		if !isTransient && ev.ID != strconv.FormatUint(ev.Data.Seq, 10) {
+			t.Fatalf("%s: persistent SSE event id=%q, want %d", name, ev.ID, ev.Data.Seq)
 		}
 	}
 }

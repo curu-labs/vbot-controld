@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -33,20 +34,20 @@ func TestTakeoverReleaseNeedsTheLeaseHolder(t *testing.T) {
 	cp.HubDir = resolveTestHubDir(t)
 	h := cp.Handler()
 	const tok = "acme:tk-user"
-	ok := func(method string, params any) json.RawMessage {
+	ok := func(method, path string, body any) []byte {
 		t.Helper()
-		resp := callRPC(t, h, tok, method, params)
-		if resp.Error != nil {
-			t.Fatalf("%s: %+v", method, resp.Error)
+		resp := doAPI(t, h, tok, method, path, body)
+		if !resp.OK() {
+			t.Fatalf("%s %s: status=%d body=%s", method, path, resp.Status, string(resp.Body))
 		}
-		return resp.Result
+		return resp.Body
 	}
 	var list struct {
 		Bots []bot.Bot `json:"bots"`
 	}
-	_ = json.Unmarshal(ok("bot.list", map[string]any{"auto_bootstrap": true}), &list)
+	_ = json.Unmarshal(ok(http.MethodGet, "/api/v1/bots?auto_bootstrap=true", nil), &list)
 	b := list.Bots[0]
-	ok("turn.submit", map[string]any{"session_id": b.SessionID, "prompt": "帮我登录内网"})
+	ok(http.MethodPost, "/api/v1/sessions/"+b.SessionID+"/turns", map[string]any{"prompt": "帮我登录内网"})
 	ctx := context.Background()
 	var action agent.Action
 	waitFor(t, "the takeover action", func() bool {
@@ -74,20 +75,20 @@ func TestTakeoverReleaseNeedsTheLeaseHolder(t *testing.T) {
 	}
 
 	// The lease is exactly the C2 TakeoverLeaseView.
-	dec := json.NewDecoder(bytes.NewReader(ok("takeover.acquire", map[string]any{"bot_id": b.BotID, "conn_id": "win_a"})))
+	dec := json.NewDecoder(bytes.NewReader(ok(http.MethodPost, "/api/v1/bots/"+b.BotID+"/takeover/acquire", map[string]any{"conn_id": "win_a"})))
 	dec.DisallowUnknownFields()
 	var lease api.TakeoverLeaseView
 	if err := dec.Decode(&lease); err != nil || !lease.Active || lease.ConnID != "win_a" || lease.LeaseUntilMs <= lease.TakenAtMs {
 		t.Fatalf("lease %+v %v", lease, err)
 	}
-	if r := callRPC(t, h, tok, "takeover.release", map[string]any{"bot_id": b.BotID}); r.Error == nil || r.Error.Code != -32602 {
-		t.Fatalf("release without conn_id: %+v", r.Error)
+	if r := doAPI(t, h, tok, http.MethodPost, "/api/v1/bots/"+b.BotID+"/takeover/release", map[string]any{}); r.Status != http.StatusBadRequest {
+		t.Fatalf("release without conn_id: status=%d body=%s", r.Status, string(r.Body))
 	}
 	var rel struct {
 		Released bool     `json:"released"`
 		Resolved []string `json:"resolved_action_ids"`
 	}
-	_ = json.Unmarshal(ok("takeover.release", map[string]any{"bot_id": b.BotID, "conn_id": "win_b"}), &rel)
+	_ = json.Unmarshal(ok(http.MethodPost, "/api/v1/bots/"+b.BotID+"/takeover/release", map[string]any{"conn_id": "win_b"}), &rel)
 	if rel.Released || len(rel.Resolved) != 0 || len(events(api.EventDesktopReleased)) != 0 {
 		t.Fatalf("another window released: %+v", rel)
 	}
@@ -102,7 +103,7 @@ func TestTakeoverReleaseNeedsTheLeaseHolder(t *testing.T) {
 		t.Fatalf("idle lapse resolved the takeover: %s", got.Status)
 	}
 
-	_ = json.Unmarshal(ok("takeover.release", map[string]any{"bot_id": b.BotID, "conn_id": "win_a", "note": "登好了"}), &rel)
+	_ = json.Unmarshal(ok(http.MethodPost, "/api/v1/bots/"+b.BotID+"/takeover/release", map[string]any{"conn_id": "win_a", "note": "登好了"}), &rel)
 	if !rel.Released || len(rel.Resolved) != 1 || rel.Resolved[0] != action.ActionID {
 		t.Fatalf("late release %+v", rel)
 	}

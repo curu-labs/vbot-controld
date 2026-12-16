@@ -137,21 +137,20 @@ func TestM4_CrossBotDelegation_FeishuDualSync_AndDesktopTakeoverResume(t *testin
 	srv := httptest.NewServer(handler)
 	defer srv.Close()
 
-	rpcCall := func(method string, params any) json.RawMessage {
+	apiCall := func(method, path string, body any) apiResponse {
 		t.Helper()
-		frame := callRPC(t, handler, "acme:m4-user", method, params)
-		if frame.Error != nil {
-			t.Fatalf("rpc %s failed: [%d] %s", method, frame.Error.Code, frame.Error.Message)
+		res := doAPI(t, handler, "acme:m4-user", method, path, body)
+		if !res.OK() {
+			t.Fatalf("%s %s failed: status=%d body=%s", method, path, res.Status, string(res.Body))
 		}
-		return frame.Result
+		return res
 	}
 
 	// 2. Seed Chief, PR Reviewer, and SWE Engineer
-	rawList := rpcCall("bot.list", map[string]any{"auto_bootstrap": true})
 	var listOut struct {
 		Bots []bot.Bot `json:"bots"`
 	}
-	_ = json.Unmarshal(rawList, &listOut)
+	apiCall(http.MethodGet, "/api/v1/bots?auto_bootstrap=true", nil).Decode(t, &listOut)
 	var chiefBot bot.Bot
 	for _, b := range listOut.Bots {
 		if b.IsPrimary {
@@ -159,29 +158,26 @@ func TestM4_CrossBotDelegation_FeishuDualSync_AndDesktopTakeoverResume(t *testin
 		}
 	}
 	if chiefBot.BotID == "" {
-		t.Fatalf("expected an auto-bootstrapped chief, got %s", rawList)
+		t.Fatalf("expected an auto-bootstrapped chief, got %+v", listOut.Bots)
 	}
-	rawRev := rpcCall("bot.create", map[string]any{"template_id": "pr-reviewer"})
 	var revBot bot.Bot
-	_ = json.Unmarshal(rawRev, &revBot)
+	apiCall(http.MethodPost, "/api/v1/bots", map[string]any{"template_id": "pr-reviewer"}).Decode(t, &revBot)
 
-	rawSWE := rpcCall("bot.create", map[string]any{"template_id": "swe-engineer"})
 	var sweBot bot.Bot
-	_ = json.Unmarshal(rawSWE, &sweBot)
+	apiCall(http.MethodPost, "/api/v1/bots", map[string]any{"template_id": "swe-engineer"}).Decode(t, &sweBot)
 	chiefName, revName, sweName = chiefBot.Name, revBot.Name, sweBot.Name
 
 	// 3. Configure Feishu & bind user via one-time bind code webhook
 	sec := "feishu_secret_xyz"
-	rpcCall("channel.feishu.configure", map[string]any{
+	apiCall(http.MethodPut, "/api/v1/channels/feishu", map[string]any{
 		"app_id":       "cli_vbot_test",
 		"app_secret":   sec,
 		"api_base_url": feishuAPI.URL,
 	})
-	rawBind := rpcCall("channel.feishu.bind_code", map[string]any{})
 	var bindOut struct {
 		Code string `json:"code"`
 	}
-	_ = json.Unmarshal(rawBind, &bindOut)
+	apiCall(http.MethodPost, "/api/v1/channels/feishu/bind-code", nil).Decode(t, &bindOut)
 
 	postFeishuEvent := func(eventID, text string) {
 		contentJSON, _ := json.Marshal(map[string]string{"text": text})
@@ -219,11 +215,10 @@ func TestM4_CrossBotDelegation_FeishuDualSync_AndDesktopTakeoverResume(t *testin
 	// 4. Wait until SWE's `request_takeover` is a pending takeover action (and a Feishu card is pushed!)
 	var takeoverGate api.PendingActionItem
 	waitFor(t, "SWE takeover action", func() bool {
-		rawInbox := rpcCall("pending.list", map[string]any{})
 		var wrap struct {
 			Items []api.PendingActionItem `json:"items"`
 		}
-		_ = json.Unmarshal(rawInbox, &wrap)
+		apiCall(http.MethodGet, "/api/v1/pending", nil).Decode(t, &wrap)
 		if len(wrap.Items) == 1 && wrap.Items[0].Kind == api.ActionTakeover {
 			takeoverGate = wrap.Items[0]
 			return true
@@ -270,20 +265,19 @@ func TestM4_CrossBotDelegation_FeishuDualSync_AndDesktopTakeoverResume(t *testin
 		t.Fatalf("expected the chief to acknowledge the user once so far, got %q", got)
 	}
 
-	// A takeover is not an approval or a question: only takeover.release completes it.
-	for method, params := range map[string]map[string]any{
-		"approval.respond": {"action_id": takeoverGate.ActionID, "decision": "allow_once"},
-		"question.respond": {"action_id": takeoverGate.ActionID, "answers": map[string]string{"default": "ok"}},
+	// A takeover is not an approval or a question: only takeover release completes it.
+	for path, params := range map[string]map[string]any{
+		"/api/v1/actions/" + takeoverGate.ActionID + "/approve": {"decision": "allow_once"},
+		"/api/v1/actions/" + takeoverGate.ActionID + "/answer":  {"answers": map[string]string{"default": "ok"}},
 	} {
-		resp := callRPC(t, srv.Config.Handler, "acme:m4-user", method, params)
-		if resp.Error == nil || resp.Error.Code != api.CodeInvalidParams {
-			t.Fatalf("expected %s on a takeover action to be -32602, got %+v", method, resp.Error)
+		resp := doAPI(t, srv.Config.Handler, "acme:m4-user", http.MethodPost, path, params)
+		if resp.Status != http.StatusBadRequest {
+			t.Fatalf("expected POST %s on a takeover action to be 400, got status=%d body=%s", path, resp.Status, string(resp.Body))
 		}
 	}
 
 	// 5. Acquire Desktop Takeover -> verify `browser_*` is blocked while user controls screen -> Release Takeover -> verify auto-resume & Feishu card sync!
-	rpcCall("takeover.acquire", map[string]any{
-		"bot_id":     sweBot.BotID,
+	apiCall(http.MethodPost, "/api/v1/bots/"+sweBot.BotID+"/takeover/acquire", map[string]any{
 		"conn_id":    "desk_win_1",
 		"target_url": "https://sso.example.com/login",
 	})
@@ -303,16 +297,15 @@ func TestM4_CrossBotDelegation_FeishuDualSync_AndDesktopTakeoverResume(t *testin
 		t.Fatalf("expected browser_click to yield while user holds desktop takeover, got %v", prepErr)
 	}
 
-	rawRel := rpcCall("takeover.release", map[string]any{
-		"bot_id":  sweBot.BotID,
-		"conn_id": "desk_win_1",
-	})
 	var rel struct {
 		Released          bool     `json:"released"`
 		ResolvedActionIDs []string `json:"resolved_action_ids"`
 	}
-	if err := json.Unmarshal(rawRel, &rel); err != nil || !rel.Released || len(rel.ResolvedActionIDs) != 1 || rel.ResolvedActionIDs[0] != takeoverGate.ActionID {
-		t.Fatalf("expected takeover.release to resolve the pending takeover action, got %s", string(rawRel))
+	apiCall(http.MethodPost, "/api/v1/bots/"+sweBot.BotID+"/takeover/release", map[string]any{
+		"conn_id": "desk_win_1",
+	}).Decode(t, &rel)
+	if !rel.Released || len(rel.ResolvedActionIDs) != 1 || rel.ResolvedActionIDs[0] != takeoverGate.ActionID {
+		t.Fatalf("expected takeover release to resolve the pending takeover action, got %+v", rel)
 	}
 
 	// SWE gets the handback as an action result, reports to the chief, the chief tells the user.

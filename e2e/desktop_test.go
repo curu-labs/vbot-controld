@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -117,7 +118,7 @@ func TestOfflineDelegation(t *testing.T) {
 			sid := cli.createEmployee(t, "报告助理", "")
 			input := api.TurnSubmitParams{SessionID: sid, Prompt: "云端整理报告", ClientMessageID: "offline-report-1"}
 			var receipt api.TurnSubmitResult
-			cli.call(t, "turn.submit", input, &receipt)
+			cli.do(t, http.MethodPost, "/api/v1/sessions/"+sid+"/turns", input, &receipt)
 			cli.waitEvent(t, api.EventTurnFailed, &syncBuffer{})
 			cli.Close()
 			exit()
@@ -171,20 +172,20 @@ func TestOfflineDelegation(t *testing.T) {
 			cli = connect(srv, origin)
 			hist := cli.history(t, sid)
 			var replay api.TurnSubmitResult
-			cli.call(t, "turn.submit", input, &replay)
+			cli.do(t, http.MethodPost, "/api/v1/sessions/"+sid+"/turns", input, &replay)
 			if replay != receipt {
 				t.Fatalf("input replay %+v != %+v", replay, receipt)
 			}
 			var files struct {
 				Items []json.RawMessage `json:"deliverables"`
 			}
-			cli.call(t, "bot.deliverables.list", map[string]string{"bot_id": hist.Session.BotID}, &files)
+			cli.do(t, http.MethodGet, "/api/v1/bots/"+hist.Session.BotID+"/deliverables", nil, &files)
 			if len(files.Items) != 1 {
 				t.Fatalf("deliverables %d", len(files.Items))
 			}
-			cli.call(t, "session.subscribe", protocol.SessionSubscribeParams{SessionID: sid, AfterSeq: hist.LastSeq}, nil)
+			cli.subscribe(t, sid, hist.LastSeq)
 			for n, decision := range []string{api.DecisionDeny, api.DecisionAllowOnce} {
-				cli.call(t, "turn.submit", api.TurnSubmitParams{SessionID: sid, Prompt: "另存本机", ClientMessageID: fmt.Sprintf("save-%d", n)}, nil)
+				cli.do(t, http.MethodPost, "/api/v1/sessions/"+sid+"/turns", api.TurnSubmitParams{SessionID: sid, Prompt: "另存本机", ClientMessageID: fmt.Sprintf("save-%d", n)}, nil)
 				event := cli.waitEvent(t, api.EventApprovalRequested, vmLogs)
 				cli.waitEvent(t, api.EventTurnCompleted, vmLogs)
 				var a api.PendingActionView
@@ -192,7 +193,7 @@ func TestOfflineDelegation(t *testing.T) {
 					t.Fatal(string(event.Payload))
 				}
 				response := api.ApprovalRespondParams{ActionID: a.ActionID, Decision: decision}
-				cli.call(t, "approval.respond", response, nil)
+				cli.do(t, http.MethodPost, "/api/v1/actions/"+a.ActionID+"/approve", response, nil)
 				if n == 0 {
 					cli.waitEvent(t, api.EventTurnCompleted, vmLogs)
 					if _, err := os.Stat(path); !os.IsNotExist(err) {
@@ -201,7 +202,7 @@ func TestOfflineDelegation(t *testing.T) {
 				} else {
 					cli.Close()
 					cli = connect(srv, origin)
-					if cli.try("approval.respond", response, nil) == nil {
+					if cli.tryDo(http.MethodPost, "/api/v1/actions/"+a.ActionID+"/approve", response, nil) == nil {
 						t.Fatal("replayed action accepted")
 					}
 				}
@@ -240,15 +241,15 @@ func TestOfflineDelegation(t *testing.T) {
 					t.Fatalf("message counts %v", seen)
 				}
 			}
-			cli.call(t, "session.subscribe", protocol.SessionSubscribeParams{SessionID: sid, AfterSeq: final.LastSeq}, nil)
-			cli.call(t, "turn.submit", api.TurnSubmitParams{SessionID: sid, Prompt: "在本机检查报告", ClientMessageID: "local-shell"}, nil)
+			cli.subscribe(t, sid, final.LastSeq)
+			cli.do(t, http.MethodPost, "/api/v1/sessions/"+sid+"/turns", api.TurnSubmitParams{SessionID: sid, Prompt: "在本机检查报告", ClientMessageID: "local-shell"}, nil)
 			event := cli.waitEvent(t, api.EventApprovalRequested, vmLogs)
 			var approval api.PendingActionView
 			if json.Unmarshal(event.Payload, &approval) != nil || approval.ToolName != "local__bash" {
 				t.Fatal(string(event.Payload))
 			}
 			cli.waitEvent(t, api.EventTurnCompleted, vmLogs)
-			cli.call(t, "approval.respond", api.ApprovalRespondParams{ActionID: approval.ActionID, Decision: api.DecisionAllowOnce}, nil)
+			cli.do(t, http.MethodPost, "/api/v1/actions/"+approval.ActionID+"/approve", api.ApprovalRespondParams{ActionID: approval.ActionID, Decision: api.DecisionAllowOnce}, nil)
 			cli.waitEvent(t, api.EventTaskStarted, vmLogs)
 			cli.waitEvent(t, api.EventTurnCompleted, vmLogs)
 			tasks := cli.history(t, sid).Tasks
@@ -259,7 +260,7 @@ func TestOfflineDelegation(t *testing.T) {
 				Cancelled bool                   `json:"cancelled"`
 				Task      api.BackgroundTaskView `json:"task"`
 			}
-			cli.call(t, "tasks.cancel", map[string]string{"session_id": sid, "handle": tasks[0].Handle}, &res)
+			cli.do(t, http.MethodPost, "/api/v1/sessions/"+sid+"/tasks/"+tasks[0].Handle+"/cancel", nil, &res)
 			if !res.Cancelled || res.Task.Status != "cancelled" || !strings.Contains(res.Task.Result, "report") {
 				t.Fatalf("desktop stop: %+v", res)
 			}

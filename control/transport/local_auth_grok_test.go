@@ -16,7 +16,6 @@ import (
 
 	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
-	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/control/vault"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
@@ -309,43 +308,34 @@ func TestCursorAuthAndGrokImport_VBOT8(t *testing.T) {
 	alice := tenant.Principal{OrgID: "acme", UserID: "alice"}
 	bob := tenant.Principal{OrgID: "acme", UserID: "bob"}
 
-	callRPC := func(caller tenant.Principal, method string, params any) (json.RawMessage, *protocol.RpcError) {
-		rawParams, _ := json.Marshal(params)
-		res, rpcErr := cp.dispatchClientMethod(tenant.WithPrincipal(ctx, caller), caller, method, rawParams)
-		if rpcErr != nil {
-			return nil, rpcErr
-		}
-		rawRes, _ := json.Marshal(res)
-		return rawRes, nil
+	callAPI := func(caller tenant.Principal, method, path string, body any) apiResponse {
+		t.Helper()
+		return cp.doAPIAs(t, caller, method, path, body)
 	}
 
-	// 1. Not connected to Cursor: `grok.preview` returns friendly `need_cursor_auth: true` without throwing an RPC error!
-	prevRaw, rpcErr := callRPC(alice, "grok.preview", map[string]any{"link": "https://x.ai/bot/" + shareID})
-	if rpcErr != nil {
-		t.Fatalf("expected no RPC error when Cursor is not connected, got %+v", rpcErr)
-	}
+	// 1. Not connected to Cursor: grok preview returns friendly `need_cursor_auth: true` without throwing an error!
 	var prevUnauth struct {
 		NeedCursorAuth bool   `json:"need_cursor_auth"`
 		Message        string `json:"message"`
 	}
-	_ = json.Unmarshal(prevRaw, &prevUnauth)
+	callAPI(alice, http.MethodPost, "/api/v1/imports/grok/preview", map[string]any{"link": "https://x.ai/bot/" + shareID}).Decode(t, &prevUnauth)
 	if !prevUnauth.NeedCursorAuth || !strings.Contains(prevUnauth.Message, "Cursor") {
 		t.Fatalf("expected need_cursor_auth=true prompt, got %+v", prevUnauth)
 	}
 
 	// 2. PKCE sign-in flow + polling + multi-user isolation + Vault encryption at rest.
-	signInRaw, rpcErr := callRPC(alice, "cursor.signin", map[string]any{})
-	if rpcErr != nil {
-		t.Fatalf("cursor.signin failed: %+v", rpcErr)
+	signInRes := callAPI(alice, http.MethodPost, "/api/v1/integrations/cursor/signin", nil)
+	if !signInRes.OK() {
+		t.Fatalf("cursor.signin failed: status=%d body=%s", signInRes.Status, string(signInRes.Body))
 	}
-	if !strings.Contains(string(signInRaw), "challenge=") || !strings.Contains(string(signInRaw), "uuid=") {
-		t.Fatalf("unexpected signin URL: %s", string(signInRaw))
+	if !strings.Contains(string(signInRes.Body), "challenge=") || !strings.Contains(string(signInRes.Body), "uuid=") {
+		t.Fatalf("unexpected signin URL: %s", string(signInRes.Body))
 	}
 
 	// Poll while waiting
-	stRaw, rpcErr := callRPC(alice, "cursor.status", map[string]any{})
-	if rpcErr != nil || !strings.Contains(string(stRaw), `"waiting":true`) {
-		t.Fatalf("expected waiting=true status, got %s err=%v", string(stRaw), rpcErr)
+	stRes := callAPI(alice, http.MethodGet, "/api/v1/integrations/cursor", nil)
+	if !stRes.OK() || !strings.Contains(string(stRes.Body), `"waiting":true`) {
+		t.Fatalf("expected waiting=true status, got status=%d body=%s", stRes.Status, string(stRes.Body))
 	}
 
 	// Complete browser login on mock server
@@ -353,13 +343,13 @@ func TestCursorAuthAndGrokImport_VBOT8(t *testing.T) {
 	pollReady = true
 	mu.Unlock()
 
-	stRaw, rpcErr = callRPC(alice, "cursor.status", map[string]any{})
-	if rpcErr != nil || !strings.Contains(string(stRaw), `"signed_in":true`) {
-		t.Fatalf("expected signed_in=true after poll, got %s err=%v", string(stRaw), rpcErr)
+	stRes = callAPI(alice, http.MethodGet, "/api/v1/integrations/cursor", nil)
+	if !stRes.OK() || !strings.Contains(string(stRes.Body), `"signed_in":true`) {
+		t.Fatalf("expected signed_in=true after poll, got status=%d body=%s", stRes.Status, string(stRes.Body))
 	}
-	// RPC response must NEVER contain raw tokens
-	if strings.Contains(string(stRaw), rawAccess) || strings.Contains(string(stRaw), rawRefresh) {
-		t.Fatalf("cursor.status leaked raw tokens: %s", string(stRaw))
+	// Response must NEVER contain raw tokens
+	if strings.Contains(string(stRes.Body), rawAccess) || strings.Contains(string(stRes.Body), rawRefresh) {
+		t.Fatalf("cursor.status leaked raw tokens: %s", string(stRes.Body))
 	}
 
 	// Verify DB stores Vault-encrypted ciphertext, NEVER plaintext tokens!
@@ -372,9 +362,9 @@ func TestCursorAuthAndGrokImport_VBOT8(t *testing.T) {
 	}
 
 	// Multi-user isolation: Bob cannot see Alice's Cursor login!
-	bobStRaw, rpcErr := callRPC(bob, "cursor.status", map[string]any{})
-	if rpcErr != nil || strings.Contains(string(bobStRaw), `"signed_in":true`) {
-		t.Fatalf("Bob must not see Alice's Cursor session: %s", string(bobStRaw))
+	bobStRes := callAPI(bob, http.MethodGet, "/api/v1/integrations/cursor", nil)
+	if !bobStRes.OK() || strings.Contains(string(bobStRes.Body), `"signed_in":true`) {
+		t.Fatalf("Bob must not see Alice's Cursor session: %s", string(bobStRes.Body))
 	}
 
 	// 3. All 3 Grok link formats preview cleanly, while malformed/404 links return clear errors.
@@ -383,36 +373,32 @@ func TestCursorAuthAndGrokImport_VBOT8(t *testing.T) {
 		"grokbot://app/v1/bot-template?id=" + shareID,
 		"https://x.ai/bot/marketplace/bots/" + slug,
 	} {
-		raw, rerr := callRPC(alice, "grok.preview", map[string]any{"link": link})
-		if rerr != nil {
-			t.Fatalf("grok.preview(%q) failed: %+v", link, rerr)
+		res := callAPI(alice, http.MethodPost, "/api/v1/imports/grok/preview", map[string]any{"link": link})
+		if !res.OK() {
+			t.Fatalf("grok.preview(%q) failed: status=%d body=%s", link, res.Status, string(res.Body))
 		}
-		if !strings.Contains(string(raw), "Go 架构评审官") || !strings.Contains(string(raw), "race-audit") {
-			t.Fatalf("grok.preview(%q) missing converted fields: %s", link, string(raw))
+		if !strings.Contains(string(res.Body), "Go 架构评审官") || !strings.Contains(string(res.Body), "race-audit") {
+			t.Fatalf("grok.preview(%q) missing converted fields: %s", link, string(res.Body))
 		}
 	}
 
-	if _, badErr := callRPC(alice, "grok.preview", map[string]any{"link": "https://evil.example.com/bot/123"}); badErr == nil {
+	if badRes := callAPI(alice, http.MethodPost, "/api/v1/imports/grok/preview", map[string]any{"link": "https://evil.example.com/bot/123"}); badRes.OK() {
 		t.Fatalf("expected invalid link error for non-x.ai domain")
 	}
-	if _, missErr := callRPC(alice, "grok.preview", map[string]any{"link": "https://x.ai/bot/ZzZzZzZzZzZzZzZzZzZz9"}); missErr == nil {
+	if missRes := callAPI(alice, http.MethodPost, "/api/v1/imports/grok/preview", map[string]any{"link": "https://x.ai/bot/ZzZzZzZzZzZzZzZzZzZz9"}); missRes.OK() {
 		t.Fatalf("expected missing bot error for 404 share ID")
 	}
 
 	// 4. Import creates a full VBot with instructions, skills (`getting-started` + `race-audit`), and memories!
-	impRaw, rpcErr := callRPC(alice, "grok.import", map[string]any{
-		"link": "https://x.ai/bot/marketplace/bots/" + slug,
-	})
-	if rpcErr != nil {
-		t.Fatalf("grok.import failed: %+v", rpcErr)
-	}
 	var imported struct {
 		BotID        string `json:"bot_id"`
 		Name         string `json:"name"`
 		Instructions string `json:"instructions"`
 		FirstSkill   string `json:"first_skill"`
 	}
-	_ = json.Unmarshal(impRaw, &imported)
+	callAPI(alice, http.MethodPost, "/api/v1/imports/grok/import", map[string]any{
+		"link": "https://x.ai/bot/marketplace/bots/" + slug,
+	}).Decode(t, &imported)
 	if imported.BotID == "" || imported.Name != "Go 架构评审官" || imported.FirstSkill != "getting-started" || !strings.Contains(imported.Instructions, "竞态") {
 		t.Fatalf("unexpected imported bot: %+v", imported)
 	}
@@ -439,8 +425,8 @@ func TestCursorAuthAndGrokImport_VBOT8(t *testing.T) {
 		Where("org_id = ? AND user_id = ?", alice.OrgID, alice.UserID).
 		Updates(map[string]any{"access_cipher": expCipher, "refresh_cipher": refCipher}).Error
 
-	if _, rerr := callRPC(alice, "grok.preview", map[string]any{"link": "https://x.ai/bot/" + shareID}); rerr != nil {
-		t.Fatalf("expected expired JWT to auto-renew seamlessly, got %+v", rerr)
+	if res := callAPI(alice, http.MethodPost, "/api/v1/imports/grok/preview", map[string]any{"link": "https://x.ai/bot/" + shareID}); !res.OK() {
+		t.Fatalf("expected expired JWT to auto-renew seamlessly, got status=%d body=%s", res.Status, string(res.Body))
 	}
 
 	// Now force renewal failure -> session cleared and returns `need_cursor_auth: true` prompt
@@ -450,13 +436,13 @@ func TestCursorAuthAndGrokImport_VBOT8(t *testing.T) {
 	mu.Lock()
 	forceRenewFail = true
 	mu.Unlock()
-	expiredPrevRaw, rerr := callRPC(alice, "grok.preview", map[string]any{"link": "https://x.ai/bot/" + shareID})
-	if rerr != nil || !strings.Contains(string(expiredPrevRaw), `"need_cursor_auth":true`) {
-		t.Fatalf("expected need_cursor_auth prompt on failed token renewal, got %s err=%v", string(expiredPrevRaw), rerr)
+	expiredPrevRes := callAPI(alice, http.MethodPost, "/api/v1/imports/grok/preview", map[string]any{"link": "https://x.ai/bot/" + shareID})
+	if !expiredPrevRes.OK() || !strings.Contains(string(expiredPrevRes.Body), `"need_cursor_auth":true`) {
+		t.Fatalf("expected need_cursor_auth prompt on failed token renewal, got status=%d body=%s", expiredPrevRes.Status, string(expiredPrevRes.Body))
 	}
 
 	// 6. Sign out removes session cleanly.
-	if _, rerr := callRPC(alice, "cursor.signout", map[string]any{}); rerr != nil {
-		t.Fatalf("cursor.signout failed: %+v", rerr)
+	if res := callAPI(alice, http.MethodPost, "/api/v1/integrations/cursor/signout", nil); !res.OK() {
+		t.Fatalf("cursor.signout failed: status=%d body=%s", res.Status, string(res.Body))
 	}
 }

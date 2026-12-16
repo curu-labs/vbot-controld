@@ -16,7 +16,6 @@ import (
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
-	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/control/vault"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
@@ -118,25 +117,23 @@ func TestM5_ColleagueDeliverables_UsageAccounting_BotSpec_AndActionExpiry(t *tes
 
 	handler := cp.Handler()
 
-	rpcCall := func(method string, params any) (json.RawMessage, *protocol.RpcError) {
-		frame := callRPC(t, handler, "acme:m5-user", method, params)
-		return frame.Result, frame.Error
+	apiCall := func(method, path string, body any) apiResponse {
+		return doAPI(t, handler, "acme:m5-user", method, path, body)
 	}
-	mustRPC := func(method string, params any) json.RawMessage {
+	mustAPI := func(method, path string, body any) apiResponse {
 		t.Helper()
-		res, rerr := rpcCall(method, params)
-		if rerr != nil {
-			t.Fatalf("rpc %s failed: [%d] %s", method, rerr.Code, rerr.Message)
+		res := apiCall(method, path, body)
+		if !res.OK() {
+			t.Fatalf("%s %s failed: status=%d body=%s", method, path, res.Status, string(res.Body))
 		}
 		return res
 	}
 
 	// 1. Seed Chief & PR Reviewer + grant GitHub connection to PR Reviewer
-	rawBots := mustRPC("bot.list", map[string]any{"auto_bootstrap": true})
 	var listWrap struct {
 		Bots []bot.Bot `json:"bots"`
 	}
-	_ = json.Unmarshal(rawBots, &listWrap)
+	mustAPI(http.MethodGet, "/api/v1/bots?auto_bootstrap=true", nil).Decode(t, &listWrap)
 	var chief bot.Bot
 	for _, b := range listWrap.Bots {
 		if b.IsPrimary {
@@ -144,23 +141,20 @@ func TestM5_ColleagueDeliverables_UsageAccounting_BotSpec_AndActionExpiry(t *tes
 		}
 	}
 
-	rawRev := mustRPC("bot.create", map[string]any{"template_id": "pr-reviewer"})
 	var revBot bot.Bot
-	_ = json.Unmarshal(rawRev, &revBot)
+	mustAPI(http.MethodPost, "/api/v1/bots", map[string]any{"template_id": "pr-reviewer"}).Decode(t, &revBot)
 
 	pat := "ghp_m5_token"
-	rawConn := mustRPC("ecosystem.connections.save", map[string]any{
+	var savedConn struct {
+		ConnectionID string `json:"connection_id"`
+	}
+	mustAPI(http.MethodPut, "/api/v1/ecosystem/connections", map[string]any{
 		"kind":         "github",
 		"name":         "GitHub Enterprise",
 		"endpoint_url": ghAPI.URL,
 		"secret":       pat,
-	})
-	var savedConn struct {
-		ConnectionID string `json:"connection_id"`
-	}
-	_ = json.Unmarshal(rawConn, &savedConn)
-	mustRPC("bot.grants.save", map[string]any{
-		"bot_id":        revBot.BotID,
+	}).Decode(t, &savedConn)
+	mustAPI(http.MethodPut, "/api/v1/bots/"+revBot.BotID+"/grants", map[string]any{
 		"connection_id": savedConn.ConnectionID,
 		"enabled":       true,
 	})
@@ -169,9 +163,8 @@ func TestM5_ColleagueDeliverables_UsageAccounting_BotSpec_AndActionExpiry(t *tes
 
 	// 2. Chief `send`s to the PR Reviewer -> Reviewer runs `repo_list` + `pr_list` and `send`s back
 	// -> the reply lands in the Chief's inbox -> Chief calls `deliver_file` and reports.
-	mustRPC("turn.submit", map[string]any{
-		"session_id": chief.SessionID,
-		"prompt":     "请找代码评审员查一下仓库和开放 PR，并生成交付物报告",
+	mustAPI(http.MethodPost, "/api/v1/sessions/"+chief.SessionID+"/turns", map[string]any{
+		"prompt": "请找代码评审员查一下仓库和开放 PR，并生成交付物报告",
 	})
 	waitFor(t, "chief to finish after colleague reply + deliver_file", chiefFinished.Load)
 	waitFor(t, "chief final report", func() bool { return len(sentToUser(t, cp, chief.SessionID)) == 2 })
@@ -179,49 +172,45 @@ func TestM5_ColleagueDeliverables_UsageAccounting_BotSpec_AndActionExpiry(t *tes
 	waitSessionIdle(t, cp, revBot.SessionID)
 
 	// 3. Verify Deliverable (`G1`) & Per-Bot Token Accounting (`G3`)
-	rawDeliv := mustRPC("bot.deliverables.list", map[string]any{"bot_id": chief.BotID})
-	if !strings.Contains(string(rawDeliv), "/workspace/reports/pr-18-audit.md") {
-		t.Fatalf("expected normalized deliverable path in bot.deliverables.list, got %s", string(rawDeliv))
+	rawDeliv := mustAPI(http.MethodGet, "/api/v1/bots/"+chief.BotID+"/deliverables", nil)
+	if !strings.Contains(string(rawDeliv.Body), "/workspace/reports/pr-18-audit.md") {
+		t.Fatalf("expected normalized deliverable path in deliverables, got %s", string(rawDeliv.Body))
 	}
 
-	rawUsage := mustRPC("bot.usage.get", map[string]any{"bot_id": chief.BotID})
 	var usageOut bot.BotUsageSummary
-	_ = json.Unmarshal(rawUsage, &usageOut)
+	mustAPI(http.MethodGet, "/api/v1/bots/"+chief.BotID+"/usage", nil).Decode(t, &usageOut)
 	if usageOut.TodayTotalTokens <= 0 || usageOut.TodayTurns < 1 {
 		t.Fatalf("expected positive token accounting on Chief Bot, got %+v", usageOut)
 	}
 
 	// 4. Verify `vcoderbot.grok/1` `BotSpec` Export & Import (`G4`) + imported routines start disabled (`G2`)
-	mustRPC("bot.schedules.save", map[string]any{
-		"bot_id":    revBot.BotID,
+	mustAPI(http.MethodPut, "/api/v1/bots/"+revBot.BotID+"/schedules", map[string]any{
 		"name":      "每日早间 PR 巡检",
 		"cron_expr": "0 9 * * 1-5",
 		"prompt":    "检查 acme/vbot 开放 PR",
 	})
-	rawExport := mustRPC("bot.spec.export", map[string]any{"bot_id": revBot.BotID, "include_memories": true})
 	var expOut struct {
 		RawJSON string `json:"raw_json"`
 	}
-	_ = json.Unmarshal(rawExport, &expOut)
+	mustAPI(http.MethodGet, "/api/v1/bots/"+revBot.BotID+"/spec?include_memories=true", nil).Decode(t, &expOut)
 	if !strings.Contains(expOut.RawJSON, `"format": "vcoderbot.grok/1"`) {
 		t.Fatalf("expected vcoderbot.grok/1 format in exported BotSpec, got %s", expOut.RawJSON)
 	}
 
 	importedSpec := strings.Replace(expOut.RawJSON, `"代码评审员"`, `"导入评审专家"`, 1)
-	rawImported := mustRPC("bot.spec.import", map[string]any{"raw_json": importedSpec})
 	var impBot bot.Bot
-	_ = json.Unmarshal(rawImported, &impBot)
-	rawImpScheds := mustRPC("bot.schedules.list", map[string]any{"bot_id": impBot.BotID})
+	mustAPI(http.MethodPost, "/api/v1/bots/import-spec", map[string]any{"raw_json": importedSpec}).Decode(t, &impBot)
+	impSchedRes := mustAPI(http.MethodGet, "/api/v1/bots/"+impBot.BotID+"/schedules", nil)
 	var schedWrap struct {
 		Schedules []bot.Schedule      `json:"schedules"`
 		Reminders *[]api.ReminderView `json:"reminders"`
 	}
-	_ = json.Unmarshal(rawImpScheds, &schedWrap)
+	impSchedRes.Decode(t, &schedWrap)
 	if len(schedWrap.Schedules) != 1 || schedWrap.Schedules[0].Enabled {
 		t.Fatalf("expected imported routine to start disabled until Dry Run, got %+v", schedWrap.Schedules)
 	}
-	if schedWrap.Reminders == nil || len(*schedWrap.Reminders) != 0 || strings.Contains(string(rawImpScheds), `"wakeups"`) {
-		t.Fatalf("expected bot.schedules.list to carry an empty reminders list (no wakeups), got %s", rawImpScheds)
+	if schedWrap.Reminders == nil || len(*schedWrap.Reminders) != 0 || strings.Contains(string(impSchedRes.Body), `"wakeups"`) {
+		t.Fatalf("expected bot schedules to carry an empty reminders list (no wakeups), got %s", string(impSchedRes.Body))
 	}
 
 	// 5. Unanswered pending actions expire on the scheduler tick and the employee is told (`G7`).
@@ -256,11 +245,11 @@ func TestM5_ColleagueDeliverables_UsageAccounting_BotSpec_AndActionExpiry(t *tes
 	if !expiredEvent {
 		t.Fatalf("expected approval_resolved{decision: expired, via: system} for %s", stale.ActionID)
 	}
-	if _, rerr := rpcCall("approval.respond", map[string]any{"action_id": stale.ActionID, "decision": "allow_once"}); rerr == nil || rerr.Code != api.CodeConflict {
-		t.Fatalf("expected approving an expired action to be a conflict (-32009), got %+v", rerr)
+	if resp := apiCall(http.MethodPost, "/api/v1/actions/"+stale.ActionID+"/approve", map[string]any{"decision": "allow_once"}); resp.Status != http.StatusConflict {
+		t.Fatalf("expected approving an expired action to be 409, got status=%d body=%s", resp.Status, string(resp.Body))
 	}
-	if _, rerr := rpcCall("approval.respond", map[string]any{"action_id": "act_missing", "decision": "allow_once"}); rerr == nil || rerr.Code != api.CodeNotFound {
-		t.Fatalf("expected an unknown action to be -32004, got %+v", rerr)
+	if resp := apiCall(http.MethodPost, "/api/v1/actions/act_missing/approve", map[string]any{"decision": "allow_once"}); resp.Status != http.StatusNotFound {
+		t.Fatalf("expected an unknown action to be 404, got status=%d body=%s", resp.Status, string(resp.Body))
 	}
 }
 
@@ -278,27 +267,27 @@ func TestM5_DailyBudgetBreakerStopsEmployee(t *testing.T) {
 	cp := newTestCP(t, prov, runner.NewClusterHub("", runner.HubOptions{Authenticator: authn}), nil, authn)
 	cp.HubDir = resolveTestHubDir(t)
 	h := cp.Handler()
-	mustRPC := func(method string, params any) json.RawMessage {
+	mustAPI := func(method, path string, body any) apiResponse {
 		t.Helper()
-		f := callRPC(t, h, "acme:m5-budget", method, params)
-		if f.Error != nil {
-			t.Fatalf("rpc %s failed: [%d] %s", method, f.Error.Code, f.Error.Message)
+		res := doAPI(t, h, "acme:m5-budget", method, path, body)
+		if !res.OK() {
+			t.Fatalf("%s %s failed: status=%d body=%s", method, path, res.Status, string(res.Body))
 		}
-		return f.Result
+		return res
 	}
 
 	var created bot.Bot
-	_ = json.Unmarshal(mustRPC("bot.create", map[string]any{"template_id": "pr-reviewer"}), &created)
-	mustRPC("turn.submit", map[string]any{"session_id": created.SessionID, "prompt": "第一件事"})
+	mustAPI(http.MethodPost, "/api/v1/bots", map[string]any{"template_id": "pr-reviewer"}).Decode(t, &created)
+	mustAPI(http.MethodPost, "/api/v1/sessions/"+created.SessionID+"/turns", map[string]any{"prompt": "第一件事"})
 	waitFor(t, "first reply", func() bool { return len(sentToUser(t, cp, created.SessionID)) == 1 })
 	waitSessionIdle(t, cp, created.SessionID)
 
 	// Trip the breaker (`limit = 10` < today's tokens).
-	mustRPC("bot.usage.set_limit", map[string]any{"bot_id": created.BotID, "daily_token_limit": 10})
+	mustAPI(http.MethodPut, "/api/v1/bots/"+created.BotID+"/usage/limit", map[string]any{"daily_token_limit": 10})
 	before := calls.Load()
 	ctx := context.Background()
 	seq, _ := cp.Agent.Store().LatestEventSeq(ctx, created.SessionID)
-	mustRPC("turn.submit", map[string]any{"session_id": created.SessionID, "prompt": "测试超预算熔断"})
+	mustAPI(http.MethodPost, "/api/v1/sessions/"+created.SessionID+"/turns", map[string]any{"prompt": "测试超预算熔断"})
 	waitFor(t, "budget breaker turn_failed", func() bool {
 		evs, _ := cp.Agent.Store().ListEventsSince(ctx, created.SessionID, seq)
 		for _, e := range evs {

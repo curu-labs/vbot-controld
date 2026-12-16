@@ -12,11 +12,9 @@ import (
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/agent/office"
 	"github.com/curu-labs/vbot-controld/control/api"
-
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/connectors/channel"
 	"github.com/curu-labs/vbot-controld/control/policy"
-	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/control/transport/response"
 	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/gin-gonic/gin"
@@ -137,102 +135,126 @@ func (cp *ControlPlane) executeFeishuTool(
 	return false, "", false, false, nil
 }
 
-func (cp *ControlPlane) handleFeishuRPC(ctx context.Context, caller tenant.Principal, method string, params json.RawMessage) (any, *protocol.RpcError, bool) {
-	switch method {
-	case "channel.feishu.status":
-		fb := cp.Feishu
-		if fb == nil {
-			return channel.FeishuConfig{}, nil, true
-		}
-		cfg, err := fb.GetConfig(ctx, caller)
-		if err != nil {
-			return nil, mapDomainError(err), true
-		}
-		return cfg, nil, true
-
-	case "channel.feishu.configure":
-		fb := cp.Feishu
-		if fb == nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "feishu bridge unavailable"}, true
-		}
-		var in channel.SaveFeishuConfigInput
-		if err := json.Unmarshal(params, &in); err != nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: err.Error()}, true
-		}
-		cfg, err := fb.SaveConfig(ctx, caller, in)
-		if err != nil {
-			return nil, mapDomainError(err), true
-		}
-		if cfg.AppID != "" && cfg.HasSecret {
-			cp.autoResolvePendingToolGate(ctx, caller, office.ToolRequestFeishuConnect, "")
-		}
-		return cfg, nil, true
-
-	case "channel.feishu.bind_code":
-		fb := cp.Feishu
-		if fb == nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "feishu bridge unavailable"}, true
-		}
-		code := fb.GenerateBindCode(caller)
-		return map[string]any{
-			"code":        code,
-			"instruction": fmt.Sprintf("请在飞书私聊机器人发送：绑定 %s（10 分钟内有效）", code),
-		}, nil, true
-
-	case "channel.feishu.set_away":
-		fb := cp.Feishu
-		if fb == nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "feishu bridge unavailable"}, true
-		}
-		var p struct {
-			Away bool `json:"away"`
-		}
-		if err := json.Unmarshal(params, &p); err != nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: err.Error()}, true
-		}
-		if err := fb.SetAway(ctx, caller, p.Away); err != nil {
-			return nil, mapDomainError(err), true
-		}
-		cfg, _ := fb.GetConfig(ctx, caller)
-		return cfg, nil, true
-
-	case "channel.feishu.push_policy":
-		fb := cp.Feishu
-		if fb == nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "feishu bridge unavailable"}, true
-		}
-		var p struct {
-			PushEnabled  *bool `json:"push_enabled"`
-			PushDelaySec *int  `json:"push_delay_sec"`
-		}
-		if err := json.Unmarshal(params, &p); err != nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: err.Error()}, true
-		}
-		cfg, err := fb.SavePushPolicy(ctx, caller, p.PushEnabled, p.PushDelaySec)
-		if err != nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: err.Error()}, true
-		}
-		return cfg, nil, true
-
-	case "channel.feishu.scan.start":
-		fb := cp.Feishu
-		if fb == nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "feishu bridge unavailable"}, true
-		}
-		st, err := fb.StartQRScan(ctx, caller)
-		if err != nil {
-			return nil, mapDomainError(err), true
-		}
-		return st, nil, true
-
-	case "channel.feishu.scan.status":
-		fb := cp.Feishu
-		if fb == nil {
-			return map[string]any{"status": "none"}, nil, true
-		}
-		return fb.GetQRScanStatus(caller), nil, true
+func (cp *ControlPlane) handleFeishuStatus(c *gin.Context) {
+	ctx, caller := requestContext(c)
+	fb := cp.Feishu
+	if fb == nil {
+		c.JSON(http.StatusOK, channel.FeishuConfig{})
+		return
 	}
-	return nil, nil, false
+	cfg, err := fb.GetConfig(ctx, caller)
+	if err != nil {
+		abortDomainError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, cfg)
+}
+
+func (cp *ControlPlane) handleFeishuConfigure(c *gin.Context) {
+	ctx, caller := requestContext(c)
+	fb := cp.Feishu
+	if fb == nil {
+		abortHTTPError(c, internalErr("feishu bridge unavailable"))
+		return
+	}
+	var in channel.SaveFeishuConfigInput
+	if err := bindJSON(c, &in); err != nil {
+		abortHTTPError(c, badRequestErr(err.Error()))
+		return
+	}
+	cfg, err := fb.SaveConfig(ctx, caller, in)
+	if err != nil {
+		abortDomainError(c, err)
+		return
+	}
+	if cfg.AppID != "" && cfg.HasSecret {
+		cp.autoResolvePendingToolGate(ctx, caller, office.ToolRequestFeishuConnect, "")
+	}
+	c.JSON(http.StatusOK, cfg)
+}
+
+func (cp *ControlPlane) handleFeishuBindCode(c *gin.Context) {
+	_, caller := requestContext(c)
+	fb := cp.Feishu
+	if fb == nil {
+		abortHTTPError(c, internalErr("feishu bridge unavailable"))
+		return
+	}
+	code := fb.GenerateBindCode(caller)
+	c.JSON(http.StatusOK, gin.H{
+		"code":        code,
+		"instruction": fmt.Sprintf("请在飞书私聊机器人发送：绑定 %s（10 分钟内有效）", code),
+	})
+}
+
+func (cp *ControlPlane) handleFeishuSetAway(c *gin.Context) {
+	ctx, caller := requestContext(c)
+	fb := cp.Feishu
+	if fb == nil {
+		abortHTTPError(c, internalErr("feishu bridge unavailable"))
+		return
+	}
+	var p struct {
+		Away bool `json:"away"`
+	}
+	if err := bindJSON(c, &p); err != nil {
+		abortHTTPError(c, badRequestErr(err.Error()))
+		return
+	}
+	if err := fb.SetAway(ctx, caller, p.Away); err != nil {
+		abortDomainError(c, err)
+		return
+	}
+	cfg, _ := fb.GetConfig(ctx, caller)
+	c.JSON(http.StatusOK, cfg)
+}
+
+func (cp *ControlPlane) handleFeishuPushPolicy(c *gin.Context) {
+	ctx, caller := requestContext(c)
+	fb := cp.Feishu
+	if fb == nil {
+		abortHTTPError(c, internalErr("feishu bridge unavailable"))
+		return
+	}
+	var p struct {
+		PushEnabled  *bool `json:"push_enabled"`
+		PushDelaySec *int  `json:"push_delay_sec"`
+	}
+	if err := bindJSON(c, &p); err != nil {
+		abortHTTPError(c, badRequestErr(err.Error()))
+		return
+	}
+	cfg, err := fb.SavePushPolicy(ctx, caller, p.PushEnabled, p.PushDelaySec)
+	if err != nil {
+		abortHTTPError(c, badRequestErr(err.Error()))
+		return
+	}
+	c.JSON(http.StatusOK, cfg)
+}
+
+func (cp *ControlPlane) handleFeishuScanStart(c *gin.Context) {
+	ctx, caller := requestContext(c)
+	fb := cp.Feishu
+	if fb == nil {
+		abortHTTPError(c, internalErr("feishu bridge unavailable"))
+		return
+	}
+	st, err := fb.StartQRScan(ctx, caller)
+	if err != nil {
+		abortDomainError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, st)
+}
+
+func (cp *ControlPlane) handleFeishuScanStatus(c *gin.Context) {
+	_, caller := requestContext(c)
+	fb := cp.Feishu
+	if fb == nil {
+		c.JSON(http.StatusOK, gin.H{"status": "none"})
+		return
+	}
+	c.JSON(http.StatusOK, fb.GetQRScanStatus(caller))
 }
 
 func (cp *ControlPlane) serveFeishuEvents(c *gin.Context) {
@@ -393,7 +415,6 @@ func (cp *ControlPlane) serveFeishuCardAction(c *gin.Context) {
 			SessionID  string `json:"session_id"`
 			Decision   string `json:"decision"`
 		} `json:"value"`
-		// FormValue holds a submitted form card's fields (question cards).
 		FormValue map[string]any `json:"form_value"`
 	}
 	var payload struct {
@@ -403,8 +424,7 @@ func (cp *ControlPlane) serveFeishuCardAction(c *gin.Context) {
 			Token string `json:"token"`
 		} `json:"header"`
 		Action cardAction `json:"action"`
-		// Card JSON 2.0 callbacks (card.action.trigger) nest the action.
-		Event struct {
+		Event  struct {
 			Action *cardAction `json:"action"`
 		} `json:"event"`
 	}
@@ -442,8 +462,8 @@ func (cp *ControlPlane) serveFeishuCardAction(c *gin.Context) {
 	reqCtx := tenant.WithPrincipal(r.Context(), cardOwner)
 	val.SessionID = cardRec.SessionID
 	if val.QuestionID != "" && cp.Agent != nil {
-		a, rerr := cp.ownedAction(reqCtx, cardOwner, val.QuestionID, api.ActionQuestion)
-		if rerr != nil {
+		a, herr := cp.ownedAction(reqCtx, cardOwner, val.QuestionID, api.ActionQuestion)
+		if herr != nil {
 			c.JSON(http.StatusOK, gin.H{"toast": gin.H{"type": "warning", "content": "无效的提问卡片参数"}})
 			return
 		}
@@ -452,9 +472,9 @@ func (cp *ControlPlane) serveFeishuCardAction(c *gin.Context) {
 			c.JSON(http.StatusOK, gin.H{"toast": gin.H{"type": "warning", "content": err.Error()}})
 			return
 		}
-		if rerr := cp.respondAction(reqCtx, val.QuestionID, agent.Decision{
+		if herr := cp.respondAction(reqCtx, val.QuestionID, agent.Decision{
 			Allow: true, Answers: answers, Via: api.ViaFeishu,
-		}); rerr != nil {
+		}); herr != nil {
 			c.JSON(http.StatusOK, gin.H{
 				"toast": gin.H{"type": "info", "content": "该问题已在桌面端或其他入口回答完毕"},
 			})
@@ -469,13 +489,13 @@ func (cp *ControlPlane) serveFeishuCardAction(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"toast": gin.H{"type": "warning", "content": "无效的审批卡片参数"}})
 		return
 	}
-	if _, rerr := cp.ownedAction(reqCtx, cardOwner, val.ApprovalID, api.ActionApproval); rerr != nil {
+	if _, herr := cp.ownedAction(reqCtx, cardOwner, val.ApprovalID, api.ActionApproval); herr != nil {
 		c.JSON(http.StatusOK, gin.H{"toast": gin.H{"type": "warning", "content": "无效的审批卡片参数"}})
 		return
 	}
-	if rerr := cp.respondAction(reqCtx, val.ApprovalID, agent.Decision{
+	if herr := cp.respondAction(reqCtx, val.ApprovalID, agent.Decision{
 		Allow: val.Decision != "deny", Via: api.ViaFeishu,
-	}); rerr != nil {
+	}); herr != nil {
 		c.JSON(http.StatusOK, gin.H{
 			"toast": gin.H{"type": "info", "content": "该事项已在桌面端或其他入口处理完毕"},
 		})

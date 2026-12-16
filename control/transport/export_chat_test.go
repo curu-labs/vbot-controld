@@ -32,16 +32,13 @@ func TestSessionExportMarkdown_AndBotShareWithChatTranscripts(t *testing.T) {
 	handler := cp.Handler()
 
 	// Create Alice's Bot
-	createResp := callRPC(t, handler, aliceTok, "bot.create", map[string]any{
+	createResp := doAPI(t, handler, aliceTok, http.MethodPost, "/api/v1/bots", map[string]any{
 		"name":         "架构顾问",
 		"avatar":       "🧭",
 		"instructions": "负责系统架构评审与文档输出。",
 	})
-	if createResp.Error != nil {
-		t.Fatalf("bot.create failed: %+v", createResp.Error)
-	}
 	var aliceBot bot.Bot
-	_ = json.Unmarshal(createResp.Result, &aliceBot)
+	createResp.Decode(t, &aliceBot)
 
 	// Configure Alice's BYOK key so we can verify chat share redacts it
 	const aliceBYOK = "my-custom-byok-secret-token-xyz987"
@@ -111,20 +108,15 @@ func TestSessionExportMarkdown_AndBotShareWithChatTranscripts(t *testing.T) {
 		t.Fatalf("exported markdown out of order:\n%s", md)
 	}
 
-	// Verify RPC `session.export_markdown` returns `<Bot 名>-<time>.md` filename
-	rpcExp := callRPC(t, handler, aliceTok, "session.export_markdown", map[string]any{
-		"session_id": aliceBot.SessionID,
-	})
-	if rpcExp.Error != nil {
-		t.Fatalf("session.export_markdown failed: %+v", rpcExp.Error)
-	}
-	var rpcExpOut struct {
+	// Verify JSON export returns `<Bot 名>-<time>.md` filename
+	expResp := doAPI(t, handler, aliceTok, http.MethodGet, "/api/v1/sessions/"+aliceBot.SessionID+"/export?format=json", nil)
+	var expOut struct {
 		Filename string `json:"filename"`
 		Markdown string `json:"markdown"`
 	}
-	_ = json.Unmarshal(rpcExp.Result, &rpcExpOut)
-	if !strings.HasPrefix(rpcExpOut.Filename, "架构顾问-") || !strings.HasSuffix(rpcExpOut.Filename, ".md") {
-		t.Fatalf("expected filename '<Bot 名>-<time>.md', got %q", rpcExpOut.Filename)
+	expResp.Decode(t, &expOut)
+	if !strings.HasPrefix(expOut.Filename, "架构顾问-") || !strings.HasSuffix(expOut.Filename, ".md") {
+		t.Fatalf("expected filename '<Bot 名>-<time>.md', got %q", expOut.Filename)
 	}
 
 	// Exporting another user's session MUST return HTTP 404!
@@ -137,16 +129,11 @@ func TestSessionExportMarkdown_AndBotShareWithChatTranscripts(t *testing.T) {
 	}
 
 	// --- VBOT-24: Selectable Redacted Chat Transcript Sharing & Bot Import/Export ---
-	chatsListResp := callRPC(t, handler, aliceTok, "bot.chats.list", map[string]any{
-		"bot_id": aliceBot.BotID,
-	})
-	if chatsListResp.Error != nil {
-		t.Fatalf("bot.chats.list failed: %+v", chatsListResp.Error)
-	}
+	chatsListResp := doAPI(t, handler, aliceTok, http.MethodGet, "/api/v1/bots/"+aliceBot.BotID+"/chats", nil)
 	var chatsListOut struct {
 		Sessions []bot.BotSharedChatSession `json:"sessions"`
 	}
-	_ = json.Unmarshal(chatsListResp.Result, &chatsListOut)
+	chatsListResp.Decode(t, &chatsListOut)
 	if len(chatsListOut.Sessions) != 1 || len(chatsListOut.Sessions[0].Messages) != 3 {
 		t.Fatalf("expected 1 session with 3 text messages, got %+v", chatsListOut.Sessions)
 	}
@@ -155,45 +142,34 @@ func TestSessionExportMarkdown_AndBotShareWithChatTranscripts(t *testing.T) {
 	}
 
 	// Publish share code with selected message IDs (`u1` and `a2`)
-	pubResp := callRPC(t, handler, aliceTok, "bot.share.publish", map[string]any{
-		"bot_id":      aliceBot.BotID,
+	pubResp := doAPI(t, handler, aliceTok, http.MethodPost, "/api/v1/bots/"+aliceBot.BotID+"/share", map[string]any{
 		"message_ids": []string{u1.ID, a2.ID},
 	})
-	if pubResp.Error != nil {
-		t.Fatalf("bot.share.publish with chats failed: %+v", pubResp.Error)
-	}
 	var pubOut struct {
 		Code         string `json:"code"`
 		ChatMessages int    `json:"chat_messages"`
 	}
-	_ = json.Unmarshal(pubResp.Result, &pubOut)
+	pubResp.Decode(t, &pubOut)
 	if pubOut.Code == "" || pubOut.ChatMessages != 2 {
 		t.Fatalf("expected share code with 2 chat messages, got %+v", pubOut)
 	}
 
 	// Bob previews & imports Alice's shared Bot WITH chat transcript
-	prevResp := callRPC(t, handler, bobTok, "bot.share.preview", map[string]any{"code": pubOut.Code})
-	if prevResp.Error != nil {
-		t.Fatalf("bot.share.preview failed: %+v", prevResp.Error)
-	}
+	prevResp := doAPI(t, handler, bobTok, http.MethodGet, "/api/v1/shares/"+pubOut.Code, nil)
 	var prevOut struct {
 		ChatMessages int                `json:"chat_messages"`
 		Package      bot.BotSpecPackage `json:"package"`
 	}
-	_ = json.Unmarshal(prevResp.Result, &prevOut)
+	prevResp.Decode(t, &prevOut)
 	if prevOut.ChatMessages != 2 || len(prevOut.Package.Chats) != 1 {
 		t.Fatalf("expected 2 chat messages in share preview, got %+v", prevOut)
 	}
 
-	impResp := callRPC(t, handler, bobTok, "bot.share.import", map[string]any{
-		"code":          pubOut.Code,
+	impResp := doAPI(t, handler, bobTok, http.MethodPost, "/api/v1/shares/"+pubOut.Code+"/import", map[string]any{
 		"include_chats": true,
 	})
-	if impResp.Error != nil {
-		t.Fatalf("bot.share.import failed: %+v", impResp.Error)
-	}
 	var bobBot bot.Bot
-	_ = json.Unmarshal(impResp.Result, &bobBot)
+	impResp.Decode(t, &bobBot)
 
 	bobMsgs, err := st.ListMessages(ctx, bobBot.SessionID, agent.SenderUser, "", 0, 50)
 	if err != nil {

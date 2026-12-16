@@ -3,6 +3,7 @@ package transport
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"sort"
 	"strings"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/policy"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/tenant"
+	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -111,25 +113,15 @@ func (cp *ControlPlane) saveAuthorizations(ctx context.Context, p tenant.Princip
 	})
 }
 
-func (cp *ControlPlane) handleAuthorizationsRPC(ctx context.Context, caller tenant.Principal, method string, params json.RawMessage) (any, *protocol.RpcError, bool) {
-	if method != "bot.authorizations.list" && method != "bot.authorizations.save" {
-		return nil, nil, false
-	}
-	var p struct {
-		BotID string          `json:"bot_id"`
-		Items []authorization `json:"authorizations"`
-	}
-	if json.Unmarshal(params, &p) != nil || p.BotID == "" {
-		return nil, invalidParams("missing bot_id"), true
-	}
+func (cp *ControlPlane) resolveBotAuthScopes(ctx context.Context, caller tenant.Principal, botID string) (map[authorization]bool, []availableScope, *httpError) {
 	st := cp.Bots
 	if st == nil || cp.Apps == nil {
-		return nil, mapDomainError(tenant.ErrForbidden), true
+		return nil, nil, domainHTTPError(tenant.ErrForbidden)
 	}
-	if _, err := st.GetBot(ctx, caller, p.BotID); err != nil {
-		return nil, mapDomainError(tenant.ErrForbidden), true
+	if _, err := st.GetBot(ctx, caller, botID); err != nil {
+		return nil, nil, domainHTTPError(tenant.ErrForbidden)
 	}
-	_, routes := cp.Apps.ResolveBotMcpTools(ctx, caller, p.BotID)
+	_, routes := cp.Apps.ResolveBotMcpTools(ctx, caller, botID)
 	allowed := map[authorization]bool{}
 	scopes := []availableScope{}
 	for _, rt := range routes {
@@ -141,102 +133,145 @@ func (cp *ControlPlane) handleAuthorizationsRPC(ctx context.Context, caller tena
 		scopes = append(scopes, availableScope{a, rt.ServerName + " / " + rt.RemoteTool})
 	}
 	sort.Slice(scopes, func(i, j int) bool { return scopes[i].Scope < scopes[j].Scope })
-	if method == "bot.authorizations.save" {
-		if p.Items == nil {
-			return nil, invalidParams("authorizations must be an array"), true
-		}
-		for _, a := range p.Items {
-			if !allowed[a] {
-				return nil, invalidParams("unavailable authorization scope"), true
-			}
-			delete(allowed, a)
-		}
-		if err := cp.saveAuthorizations(ctx, caller, p.BotID, p.Items); err != nil {
-			return nil, mapDomainError(err), true
-		}
-		return map[string]any{"authorizations": p.Items}, nil, true
+	return allowed, scopes, nil
+}
+
+func (cp *ControlPlane) handleBotAuthorizationsList(c *gin.Context) {
+	ctx, caller := requestContext(c)
+	botID := strings.TrimSpace(c.Param("botID"))
+	if botID == "" {
+		abortHTTPError(c, badRequestErr("missing bot_id"))
+		return
+	}
+	_, scopes, herr := cp.resolveBotAuthScopes(ctx, caller, botID)
+	if herr != nil {
+		abortHTTPError(c, herr)
+		return
 	}
 	gdb, ok := cp.gormDatabase()
 	if !ok {
-		return nil, mapDomainError(tenant.ErrForbidden), true
+		abortDomainError(c, tenant.ErrForbidden)
+		return
 	}
 	var rows []controldb.BotAuthorizationRecord
 	if err := gdb.WithContext(ctx).
-		Where("org_id = ? AND user_id = ? AND bot_id = ?", caller.OrgID, caller.UserID, p.BotID).
+		Where("org_id = ? AND user_id = ? AND bot_id = ?", caller.OrgID, caller.UserID, botID).
 		Order("action_kind ASC, scope ASC").
 		Find(&rows).Error; err != nil {
-		return nil, mapDomainError(err), true
+		abortDomainError(c, err)
+		return
 	}
 	items := make([]authorization, 0, len(rows))
 	for _, r := range rows {
 		items = append(items, authorization{Kind: r.ActionKind, Scope: r.Scope})
 	}
-	return map[string]any{"authorizations": items, "available_scopes": scopes}, nil, true
+	c.JSON(http.StatusOK, gin.H{"authorizations": items, "available_scopes": scopes})
 }
 
-func (cp *ControlPlane) rememberApproval(ctx context.Context, p tenant.Principal, a agent.Action, scope string) (agent.RememberApproval, *protocol.RpcError) {
+func (cp *ControlPlane) handleBotAuthorizationsSave(c *gin.Context) {
+	ctx, caller := requestContext(c)
+	botID := strings.TrimSpace(c.Param("botID"))
+	var p struct {
+		BotID string          `json:"bot_id"`
+		Items []authorization `json:"authorizations"`
+	}
+	if err := bindJSON(c, &p); err != nil {
+		abortHTTPError(c, badRequestErr("missing bot_id"))
+		return
+	}
+	if botID != "" {
+		p.BotID = botID
+	}
+	if p.BotID == "" {
+		abortHTTPError(c, badRequestErr("missing bot_id"))
+		return
+	}
+	allowed, _, herr := cp.resolveBotAuthScopes(ctx, caller, p.BotID)
+	if herr != nil {
+		abortHTTPError(c, herr)
+		return
+	}
+	if p.Items == nil {
+		abortHTTPError(c, badRequestErr("authorizations must be an array"))
+		return
+	}
+	for _, a := range p.Items {
+		if !allowed[a] {
+			abortHTTPError(c, badRequestErr("unavailable authorization scope"))
+			return
+		}
+		delete(allowed, a)
+	}
+	if err := cp.saveAuthorizations(ctx, caller, p.BotID, p.Items); err != nil {
+		abortDomainError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"authorizations": p.Items})
+}
+
+func (cp *ControlPlane) rememberApproval(ctx context.Context, p tenant.Principal, a agent.Action, scope string) (agent.RememberApproval, *httpError) {
 	pv := a.PreviewView()
 	if pv == nil || a.Tainted {
-		return nil, mapDomainError(tenant.ErrForbidden)
+		return nil, domainHTTPError(tenant.ErrForbidden)
 	}
 	s, err := cp.authorizedSession(ctx, p, a.SessionID)
 	if err != nil {
-		return nil, mapDomainError(err)
+		return nil, domainHTTPError(err)
 	}
 	if cp.Bots == nil {
-		return nil, mapDomainError(tenant.ErrForbidden)
+		return nil, domainHTTPError(tenant.ErrForbidden)
 	}
 	b, err := cp.Bots.GetBot(ctx, p, s.BotID)
 	if err != nil {
-		return nil, mapDomainError(tenant.ErrForbidden)
+		return nil, domainHTTPError(tenant.ErrForbidden)
 	}
 	rules := policy.Rules{RequireRules: b.RequireRules}
 	switch pv.Kind {
 	case "device_call":
 		if scope != "" && scope != api.RememberDeviceRule {
-			return nil, invalidParams("expected device_rule")
+			return nil, badRequestErr("expected device_rule")
 		}
 		op, ok := desktopOps[a.ToolName]
 		if !ok || pv.DeviceRunnerID == "" || pv.DeviceRevision == "" {
-			return nil, mapDomainError(tenant.ErrForbidden)
+			return nil, domainHTTPError(tenant.ErrForbidden)
 		}
 		// Even an all-granted device may not remember mandatory approvals.
 		d := &policy.Device{RunnerID: pv.DeviceRunnerID, Grant: policy.GrantAll}
 		if policy.Decide(policy.Call{Name: a.ToolName, Args: a.Arguments, Op: op, Device: d}, rules).Verdict != policy.VerdictAllow {
-			return nil, mapDomainError(tenant.ErrForbidden)
+			return nil, domainHTTPError(tenant.ErrForbidden)
 		}
 		rule := policy.DeviceRule(a.ToolName, a.Arguments)
 		if rule == "" {
-			return nil, invalidParams("invalid device arguments")
+			return nil, badRequestErr("invalid device arguments")
 		}
 		return func(ctx context.Context, tx *gorm.DB) error {
 			return devices.Remember(ctx, tx, p, d.RunnerID, pv.DeviceRevision, rule)
 		}, nil
 	case "mcp_call":
 		if scope != "" && scope != api.RememberBotAuthorization {
-			return nil, invalidParams("expected bot_authorization")
+			return nil, badRequestErr("expected bot_authorization")
 		}
 		var frozen struct {
 			ConnectionID string `json:"connection_id"`
 			BotID        string `json:"bot_id"`
 		}
 		if json.Unmarshal(a.Preview, &frozen) != nil || frozen.BotID != b.BotID {
-			return nil, mapDomainError(tenant.ErrForbidden)
+			return nil, domainHTTPError(tenant.ErrForbidden)
 		}
 		if cp.Apps == nil {
-			return nil, mapDomainError(tenant.ErrForbidden)
+			return nil, domainHTTPError(tenant.ErrForbidden)
 		}
 		_, routes := cp.Apps.ResolveBotMcpTools(ctx, p, b.BotID)
 		rt, ok := routes[a.ToolName]
 		if !ok || rt.ConnectionID != frozen.ConnectionID || rt.RemoteTool != pv.ToolName || rt.Mode != ecosystem.PermModeAsk {
-			return nil, mapDomainError(tenant.ErrForbidden)
+			return nil, domainHTTPError(tenant.ErrForbidden)
 		}
 		if policy.Decide(policy.Call{Name: a.ToolName, Args: a.Arguments, Effect: protocol.EffectSandbox}, rules).Verdict != policy.VerdictAllow {
-			return nil, mapDomainError(tenant.ErrForbidden)
+			return nil, domainHTTPError(tenant.ErrForbidden)
 		}
 		return func(ctx context.Context, tx *gorm.DB) error {
 			return writeAuthorization(ctx, tx, p, b.BotID, mcpScope(rt))
 		}, nil
 	}
-	return nil, invalidParams("this action cannot be remembered")
+	return nil, badRequestErr("this action cannot be remembered")
 }

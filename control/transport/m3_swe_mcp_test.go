@@ -163,18 +163,18 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndSWEReview(t *testing.T) {
 
 	handler := cp.Handler()
 
-	rpcCall := func(method string, params any) json.RawMessage {
+	apiCall := func(method, path string, body any) []byte {
 		t.Helper()
-		frame := callRPC(t, handler, "acme:swe-tester", method, params)
-		if frame.Error != nil {
-			t.Fatalf("rpc %s failed: [%d] %s", method, frame.Error.Code, frame.Error.Message)
+		res := doAPI(t, handler, "acme:swe-tester", method, path, body)
+		if !res.OK() {
+			t.Fatalf("%s %s failed: status=%d body=%s", method, path, res.Status, string(res.Body))
 		}
-		return frame.Result
+		return res.Body
 	}
 
 	// 5. Save encrypted GitHub connection & Streamable HTTP MCP connection; verify secret is masked!
 	pat := secretPAT
-	rawGH := rpcCall("ecosystem.connections.save", ecosystem.SaveConnectionInput{
+	rawGH := apiCall(http.MethodPut, "/api/v1/ecosystem/connections", ecosystem.SaveConnectionInput{
 		Name:        "GitHub Enterprise",
 		Slug:        "github",
 		Kind:        ecosystem.ConnKindGitHub,
@@ -187,7 +187,7 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndSWEReview(t *testing.T) {
 		t.Fatalf("expected encrypted masked secret ***9876 without raw leak, got %s", string(rawGH))
 	}
 
-	rawMCP := rpcCall("ecosystem.connections.save", ecosystem.SaveConnectionInput{
+	rawMCP := apiCall(http.MethodPut, "/api/v1/ecosystem/connections", ecosystem.SaveConnectionInput{
 		Name:        "Issue Tracker",
 		Slug:        "tracker",
 		Kind:        ecosystem.ConnKindMCPHTTP,
@@ -197,7 +197,7 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndSWEReview(t *testing.T) {
 	_ = json.Unmarshal(rawMCP, &mcpConn)
 
 	// Verify SSE `tools/list` discovery
-	rawTools := rpcCall("ecosystem.connections.tools", map[string]any{"connection_id": mcpConn.ConnectionID})
+	rawTools := apiCall(http.MethodGet, "/api/v1/ecosystem/connections/"+mcpConn.ConnectionID+"/tools", nil)
 	var toolsWrap struct {
 		Tools []ecosystem.RemoteMcpTool `json:"tools"`
 	}
@@ -207,19 +207,17 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndSWEReview(t *testing.T) {
 	}
 
 	// 6. Create SWE Bot on its cloud computer & grant both connections
-	rawBot := rpcCall("bot.create", map[string]any{"template_id": "swe-engineer"})
+	rawBot := apiCall(http.MethodPost, "/api/v1/bots", map[string]any{"template_id": "swe-engineer"})
 	var sweBot bot.Bot
 	_ = json.Unmarshal(rawBot, &sweBot)
 	if sweBot.Role != "swe" {
 		t.Fatalf("expected swe-engineer template, got %+v", sweBot)
 	}
-	rpcCall("bot.grants.save", map[string]any{
-		"bot_id":        sweBot.BotID,
+	apiCall(http.MethodPut, "/api/v1/bots/"+sweBot.BotID+"/grants", map[string]any{
 		"connection_id": ghConn.ConnectionID,
 		"enabled":       true,
 	})
-	rpcCall("bot.grants.save", map[string]any{
-		"bot_id":        sweBot.BotID,
+	apiCall(http.MethodPut, "/api/v1/bots/"+sweBot.BotID+"/grants", map[string]any{
 		"connection_id": mcpConn.ConnectionID,
 		"enabled":       true,
 	})
@@ -230,8 +228,8 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndSWEReview(t *testing.T) {
 		Items  []authorization  `json:"authorizations"`
 		Scopes []availableScope `json:"available_scopes"`
 	}
-	id := map[string]string{"bot_id": sweBot.BotID}
-	if err := json.Unmarshal(rpcCall("bot.authorizations.list", id), &auth); err != nil || len(auth.Scopes) != 1 || len(auth.Items) != 0 {
+	authPath := "/api/v1/bots/" + sweBot.BotID + "/authorizations"
+	if err := json.Unmarshal(apiCall(http.MethodGet, authPath, nil), &auth); err != nil || len(auth.Scopes) != 1 || len(auth.Items) != 0 {
 		t.Fatalf("scopes %+v: %v", auth, err)
 	}
 	scope := auth.Scopes[0].authorization
@@ -247,30 +245,29 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndSWEReview(t *testing.T) {
 		}
 	}
 	check(policy.VerdictAsk)
-	rpcCall("bot.authorizations.save", map[string]any{"bot_id": sweBot.BotID, "authorizations": []authorization{scope}})
-	if err := json.Unmarshal(rpcCall("bot.authorizations.list", id), &auth); err != nil || len(auth.Items) != 1 || auth.Items[0] != scope {
+	apiCall(http.MethodPut, authPath, map[string]any{"authorizations": []authorization{scope}})
+	if err := json.Unmarshal(apiCall(http.MethodGet, authPath, nil), &auth); err != nil || len(auth.Items) != 1 || auth.Items[0] != scope {
 		t.Fatalf("saved %+v: %v", auth, err)
 	}
 	check(policy.VerdictAllow)
-	rpcCall("bot.authorizations.save", map[string]any{"bot_id": sweBot.BotID, "authorizations": []authorization{}})
+	apiCall(http.MethodPut, authPath, map[string]any{"authorizations": []authorization{}})
 	check(policy.VerdictAsk)
 
-	rpcCall("bot.authorizations.save", map[string]any{"bot_id": sweBot.BotID, "authorizations": []authorization{scope}})
+	apiCall(http.MethodPut, authPath, map[string]any{"authorizations": []authorization{scope}})
 	for _, enabled := range []bool{false, true} {
-		rpcCall("bot.grants.save", map[string]any{"bot_id": sweBot.BotID, "connection_id": mcpConn.ConnectionID, "enabled": enabled})
+		apiCall(http.MethodPut, "/api/v1/bots/"+sweBot.BotID+"/grants", map[string]any{"connection_id": mcpConn.ConnectionID, "enabled": enabled})
 	}
 	check(policy.VerdictAsk)
 	// 7. A hallucinated legacy PR call cannot create an approval.
-	rpcCall("turn.submit", map[string]any{
-		"session_id": sweBot.SessionID,
-		"prompt":     "Check PR #7 and close ticket",
+	apiCall(http.MethodPost, "/api/v1/sessions/"+sweBot.SessionID+"/turns", map[string]any{
+		"prompt": "Check PR #7 and close ticket",
 	})
 	waitFor(t, "first run to sleep", func() bool { return len(sentToUser(t, cp, sweBot.SessionID)) == 1 })
 	waitSessionIdle(t, cp, sweBot.SessionID)
 
 	var inbox []api.PendingActionItem
 	{
-		res := rpcCall("pending.list", map[string]any{})
+		res := apiCall(http.MethodGet, "/api/v1/pending", nil)
 		var wrap struct {
 			Items []api.PendingActionItem `json:"items"`
 		}
@@ -294,9 +291,8 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndSWEReview(t *testing.T) {
 		t.Fatalf("expected MCP list_tickets and pr_fetch results in the next model call")
 	}
 	// 8. Approve with corrected ticket details.
-	approved := rpcCall("approval.respond", map[string]any{
-		"action_id": inbox[0].ActionID,
-		"decision":  "allow_with_patch",
+	approved := apiCall(http.MethodPost, "/api/v1/actions/"+inbox[0].ActionID+"/approve", map[string]any{
+		"decision": "allow_with_patch",
 		"modified_arguments": map[string]any{
 			"id": "TICKET-101", "reason": "approved",
 		},

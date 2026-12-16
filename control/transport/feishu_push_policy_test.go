@@ -54,17 +54,17 @@ func TestFeishuPushPolicy_DelayedTimeoutDisableAndAway(t *testing.T) {
 	tok, _ := authn.SignToken(tenant.Principal{OrgID: "org_a", UserID: "alice", ExpUnix: time.Now().Add(time.Hour).Unix()})
 	caller := tenant.Principal{OrgID: "org_a", UserID: "alice"}
 
-	mustRPC := func(method string, params any) json.RawMessage {
+	mustAPI := func(method, path string, body any) []byte {
 		t.Helper()
-		resp := callRPC(t, cp.Handler(), tok, method, params)
-		if resp.Error != nil {
-			t.Fatalf("%s failed: %+v", method, resp.Error)
+		resp := doAPI(t, cp.Handler(), tok, method, path, body)
+		if !resp.OK() {
+			t.Fatalf("%s %s failed: status=%d body=%s", method, path, resp.Status, string(resp.Body))
 		}
-		return resp.Result
+		return resp.Body
 	}
 
 	// Configure and bind Feishu
-	mustRPC("channel.feishu.configure", map[string]any{
+	mustAPI(http.MethodPut, "/api/v1/channels/feishu", map[string]any{
 		"app_id":       "cli_delay",
 		"app_secret":   "sec_delay",
 		"api_base_url": feishuAPI.URL,
@@ -72,14 +72,14 @@ func TestFeishuPushPolicy_DelayedTimeoutDisableAndAway(t *testing.T) {
 	var bind struct {
 		Code string `json:"code"`
 	}
-	_ = json.Unmarshal(mustRPC("channel.feishu.bind_code", map[string]any{}), &bind)
+	_ = json.Unmarshal(mustAPI(http.MethodPost, "/api/v1/channels/feishu/bind-code", nil), &bind)
 	if _, ok := cp.Feishu.RedeemBindCode(ctx, bind.Code, "ou_alice"); !ok {
 		t.Fatal("RedeemBindCode failed")
 	}
 
 	// Default policy: enabled=true, delay=180s
 	var st channel.FeishuConfig
-	_ = json.Unmarshal(mustRPC("channel.feishu.status", map[string]any{}), &st)
+	_ = json.Unmarshal(mustAPI(http.MethodGet, "/api/v1/channels/feishu", nil), &st)
 	if !st.PushEnabled || st.PushDelaySec != channel.DefaultFeishuPushDelaySec {
 		t.Fatalf("unexpected default push policy: enabled=%v delay=%d", st.PushEnabled, st.PushDelaySec)
 	}
@@ -106,8 +106,8 @@ func TestFeishuPushPolicy_DelayedTimeoutDisableAndAway(t *testing.T) {
 		return len(pushed)
 	}
 
-	// 1. Custom delay = 60s via RPC
-	_ = json.Unmarshal(mustRPC("channel.feishu.push_policy", map[string]any{"push_delay_sec": 60}), &st)
+	// 1. Custom delay = 60s via HTTP
+	_ = json.Unmarshal(mustAPI(http.MethodPut, "/api/v1/channels/feishu/push-policy", map[string]any{"push_delay_sec": 60}), &st)
 	if !st.PushEnabled || st.PushDelaySec != 60 {
 		t.Fatalf("expected delay=60, got %+v", st)
 	}
@@ -173,11 +173,11 @@ func TestFeishuPushPolicy_DelayedTimeoutDisableAndAway(t *testing.T) {
 	}
 
 	// 7. Disable Feishu push (`push_enabled: false`) -> never pushes even past timeout or in away mode
-	_ = json.Unmarshal(mustRPC("channel.feishu.push_policy", map[string]any{"push_enabled": false}), &st)
+	_ = json.Unmarshal(mustAPI(http.MethodPut, "/api/v1/channels/feishu/push-policy", map[string]any{"push_enabled": false}), &st)
 	if st.PushEnabled {
 		t.Fatalf("expected push_enabled=false, got %+v", st)
 	}
-	mustRPC("channel.feishu.set_away", map[string]any{"away": true})
+	mustAPI(http.MethodPut, "/api/v1/channels/feishu/away", map[string]any{"away": true})
 	act3, err := cp.Agent.Store().CreateAction(ctx, agent.Action{
 		SessionID: sess.SessionID, Kind: agent.ActionApproval, ToolCallID: "tc_3", ToolName: "Bash",
 		Arguments: json.RawMessage(`{"command":"uname -a"}`), Reason: "禁用推送测试",
@@ -192,7 +192,7 @@ func TestFeishuPushPolicy_DelayedTimeoutDisableAndAway(t *testing.T) {
 	}
 
 	// 8. Re-enable push while away=true -> ActionCreated pushes immediately
-	_ = json.Unmarshal(mustRPC("channel.feishu.push_policy", map[string]any{"push_enabled": true}), &st)
+	_ = json.Unmarshal(mustAPI(http.MethodPut, "/api/v1/channels/feishu/push-policy", map[string]any{"push_enabled": true}), &st)
 	act4, err := cp.Agent.Store().CreateAction(ctx, agent.Action{
 		SessionID: sess.SessionID, Kind: agent.ActionApproval, ToolCallID: "tc_4", ToolName: "Bash",
 		Arguments: json.RawMessage(`{"command":"whoami"}`), Reason: "外出模式立即推送",

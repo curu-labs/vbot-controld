@@ -75,7 +75,7 @@ func TestRunnerTaskTakeover(t *testing.T) {
 	for i := 1; i <= 3; i++ {
 		sid := client.createEmployee(t, fmt.Sprintf("SWE 工程师 %d", i), rid)
 		sids[i] = sid
-		client.call(t, "turn.submit", map[string]string{"session_id": sid, "prompt": "run jobs"}, nil)
+		client.do(t, http.MethodPost, "/api/v1/sessions/"+sid+"/turns", map[string]string{"prompt": "run jobs"}, nil)
 		for client.waitEvent(t, api.EventTurnCompleted, stderr).SessionID != sid {
 		}
 		jobs, err := store.ListTasks(ctx, sid, 10)
@@ -130,7 +130,7 @@ func TestRunnerTaskTakeover(t *testing.T) {
 		var res struct {
 			Cancelled bool `json:"cancelled"`
 		}
-		cli.call(t, "tasks.cancel", map[string]string{"session_id": sids[n], "handle": handles[fmt.Sprintf("bg_%d", n)]}, &res)
+		cli.do(t, http.MethodPost, "/api/v1/sessions/"+sids[n]+"/tasks/"+handles[fmt.Sprintf("bg_%d", n)]+"/cancel", nil, &res)
 		return res.Cancelled
 	}
 	if !cancel(1) || cancel(1) {

@@ -1,6 +1,7 @@
 # VBot 客户端 API 与事件流契约（契约 C2）
 
 - **版本**：`v3.0.0`（2026-12-16 升级为纯 HTTP REST `/api/v1/...` + SSE 事件流，完整映射见 [`docs/design/c2-rest-sse.md`](../docs/design/c2-rest-sse.md)；移除 `POST /rpc`、`/ws/client` 以及 `/api/*`、`/api/auth/*` 旧重复路由）
+- **机读契约**：[`api/openapi.yaml`](openapi.yaml)（OpenAPI 3.1.0，覆盖 `/api/v1/*`、`/auth/*` 与 `/healthz`，由 `control/transport/openapi_test.go` 与 Gin 路由表做双向一致性校验）
 - **唯一权威源**：`vbot-controld/api/`（对应 [`ARCHITECTURE.md`](../../ARCHITECTURE.md) §1.3 C2、[`docs/design/c2-rest-sse.md`](../docs/design/c2-rest-sse.md) 与 [`docs/design/digital-employee.md`](../docs/design/digital-employee.md) §7）
 - **服务端实现**：`vbot-controld`（Go / Gin）
 - **客户端消费**：`vbot-app`（TypeScript / React 19 工作台，通过 `fetch` + `Authorization: Bearer <jwt>` 消费 REST 与 SSE，并跑 `golden_vectors.json` 校验）
@@ -26,7 +27,7 @@
 
 ```json
 {
-  "code": "INVALID_ARGUMENT",
+  "code": "invalid_argument",
   "message": "human readable error message",
   "request_id": "req_..."
 }
@@ -34,99 +35,83 @@
 
 | HTTP 状态码 | `code` | 含义 |
 | ---: | :--- | :--- |
-| `400` | `INVALID_ARGUMENT` | 参数缺失、格式不合法或跨门禁类型误调（如对 `takeover` 调审批接口） |
-| `401` | `UNAUTHORIZED` | 未登录或令牌失效 |
-| `403` | `FORBIDDEN` | 跨租户/跨用户越权、账号禁用、非管理员调用管理接口或污点态下请求永久免审 |
-| `404` | `NOT_FOUND` | 路由、会话、员工、待办动作或设备不存在 |
-| `409` | `CONFLICT` | 状态冲突（待办已处理、乐观锁冲突、前置文件快照漂移、重复用户名等） |
-| `429` | `QUOTA_EXCEEDED` | 超出单员工日 Token 预算、单用户并发上限或 TPM 速率限制 |
-| `500` | `INTERNAL_ERROR` | 服务端内部错误 |
+| `400` | `invalid_argument` | 参数缺失、格式不合法或跨门禁类型误调（如对 `takeover` 调审批接口） |
+| `401` | `unauthorized` | 未登录或令牌失效 |
+| `403` | `forbidden` | 跨租户/跨用户越权、账号禁用、非管理员调用管理接口或污点态下请求永久免审 |
+| `404` | `not_found` | 路由、会话、员工、待办动作或设备不存在 |
+| `409` | `conflict` | 状态冲突（待办已处理、乐观锁冲突、前置文件快照漂移、设备离线、重复用户名等） |
+| `429` | `quota_exceeded` | 超出单员工日 Token 预算、单用户并发上限或 TPM 速率限制 |
+| `500` | `internal_error` | 服务端内部错误 |
 
-> **v3.0.0 路由总表**：原 v2 全部 138 个 RPC / WS 方法已完整映射至 `/api/v1/...` REST 与 SSE 端点，完整对照清单见 [`docs/design/c2-rest-sse.md`](../docs/design/c2-rest-sse.md) §3。下方 §2 保留按业务域的载荷语义说明。
+> **v3.0.0 路由总表**：全量 `/api/v1/...` REST 与 SSE 端点以 [`api/openapi.yaml`](openapi.yaml) 与 [`docs/design/c2-rest-sse.md`](../docs/design/c2-rest-sse.md) §3 为准。下方 §2 给出核心业务域的 HTTP 方法、路径、请求/响应载荷与契约约束。
 
 ---
 
-## 2. RPC 方法变更总表（`vbot-controld` × `vbot-app` 联调对账单）
+## 2. 核心业务域 REST / SSE 契约说明
 
-### 2.1 正式移除的方法（服务端返回 `-32601`，`vbot-app` 必须清理全部调用点）
+### 2.1 常驻会话、消息投递与展开详情
 
-| 已移除方法 | 移除原因 | 客户端替代行为 |
-| :--- | :--- | :--- |
-| `session.create` | 无独立裸编程会话；每个员工有且仅有一个常驻会话 | 由 `bot.create` / `bot.spec.import` / `bot.share.import` 自动创建 1:1 常驻会话 |
-| `session.delete` | 常驻会话生命周期与员工严格绑定 | 删除员工调用 `bot.delete` 级联清理 |
-| `session.fork` | 数字员工不做对话树分支 | 移除前端 Fork 按钮与处理分支 |
-| `session.rewind` | 数字员工不做历史回滚改写 | 移除历史消息回退编辑重跑逻辑 |
-| `session.set_mode` | 取消会话级权限模式（plan / bypass / auto） | 移除 `PermissionModePicker`；改用入职授权 + “我的电脑”4 档设备授权 |
-| `session.set_model` | 用户不手动选模型（控制面按 `main/compact/memory` 自动路由） | 移除对话框 `ModelPicker`；BYOK 用户统一在 `user.llm.save` 配置 |
-| `queue.steer` | 每步很短且步初一次性认领全部到期收件箱消息，无需插队调整顺序 | 移除排队区“立即插话”按钮；需中断当前长步骤时调用 `turn.cancel` |
-| `bot.handoff_fork` | 委派即同事间 `send` 消息，不再克隆用户前端会话 | 移除顶栏 Handoff Fork 交互（用户可直接切到目标同事对话，或让首席代为协调） |
-| `bot.wakeups.cancel` | 旧 `bot_wakeups` 表已由收件箱未来 `reminder` 统一取代 | 调用 `queue.remove({ session_id, inbox_id })` 取消待触发的 `reminders[]` 项 |
-
-### 2.2 新增与签名更新的核心 RPC
-
-#### (1) 常驻会话、消息投递与展开详情
-
-| 方法 | 请求参数 (`params`) | 响应 (`result`) | 说明 |
+| 端点 | 请求参数（Query / Body） | 响应（`200 OK`） | 说明 |
 | :--- | :--- | :--- | :--- |
-| `session.subscribe` *(仅 WS)* | `{ session_id: string, after_seq: number }` | `{ replayed: number, last_seq: number }` | 订阅 `session.event`；`after_seq = 9007199254740991` (`MAX_SAFE_INTEGER`) 时仅订阅实时流并返回当前 `last_seq` |
-| `session.get` | `{ session_id: string }` | `SessionView` | 返回常驻会话摘要（**不再含 `model` 与 `permission_mode`**） |
-| `session.list` | `{ limit?: number }` | `{ sessions: SessionView[] }` | 当前用户全部员工常驻会话列表 |
-| `session.history` | `{ session_id: string, before_ms?: number, limit?: number }` | `SessionHistoryResult` | 主聊天视图初始化快照（见 §3.1 结构定义） |
-| `session.notes` | `{ session_id: string }` | `{ notes: string, notes_version: number }` | 读取员工当前一页四节工作笔记 |
-| `session.stream` *(新增)* | `{ session_id: string, before_seq?: number, run_id?: string, limit?: number }` | `{ entries: StreamEntryView[], tasks: BackgroundTaskView[], window_start_seq: number }` | **按需展开查看详情**：拉取完整消息流（含模型私密思考、工具入参/结果、后台任务） |
-| `turn.submit` | `{ session_id: string, prompt: string, attachments?: AttachmentInput[], client_message_id?: string }` | `{ inbox_id: string, message_id: string, queued: true }` | 写入员工收件箱并唤醒 Loop；`client_message_id` 用作 `dedupe_key` 幂等去重 |
-| `turn.cancel` | `{ session_id: string }` | `{ cancelled: boolean }` | 取消当前运行步（跨 Pod 生效；收件箱中未消费消息保留） |
-| `queue.remove` | `{ session_id: string, inbox_id: string }` | `{ removed: boolean }` | 取消尚未被认领的排队用户消息或未来 `reminder` |
-| `queue.clear` | `{ session_id: string }` | `{ removed_ids: string[] }` | 清空待消费的用户排队消息 |
-| `queue.update` | `{ session_id: string, inbox_id: string, prompt: string }` | `{ updated: boolean }` | 修改尚未被认领的排队用户消息文本 |
-| `tasks.list` | `{ session_id: string }` | `{ tasks: BackgroundTaskView[] }` | 查询最近 50 条任务及已收集的输出。运行中优先。 |
-| `tasks.cancel` *(新增)* | `{ session_id: string, handle: string }` | `{ cancelled: boolean, task: BackgroundTaskView }` | 仅确认执行已停止后返回 `cancelled: true`。通过 `task.cancel_requested` 识别等待停止的请求，重连后使用会话快照核对。 |
+| `GET /api/v1/sessions/:id/events` | Header `Last-Event-ID` 或 Query `?after_seq=<n>&mode=live` | `text/event-stream`（`event: session.event`） | SSE 实时事件流；`mode=live` / `after_seq=latest` 仅订阅实时流；仅持久事件写 `id: <seq>` |
+| `GET /api/v1/sessions/:id` | Path `:id` | `SessionView` | 返回常驻会话摘要（不含 `model` 与 `permission_mode`） |
+| `GET /api/v1/sessions` | Query `?limit=` | `{ sessions: SessionView[] }` | 当前用户全部员工常驻会话列表 |
+| `GET /api/v1/sessions/:id/history` | Query `?before_ms=&limit=` | `SessionHistoryResult` | 主聊天视图初始化快照（见 §3.1 结构定义） |
+| `GET /api/v1/sessions/:id/notes` | Path `:id` | `{ notes: string, notes_version: number }` | 读取员工当前一页四节工作笔记 |
+| `GET /api/v1/sessions/:id/stream` | Query `?before_seq=&run_id=&limit=` | `{ entries: StreamEntryView[], tasks: BackgroundTaskView[], window_start_seq: number }` | **按需展开查看详情**：拉取完整消息流（含模型私密思考、工具入参/结果、后台任务） |
+| `POST /api/v1/sessions/:id/turns` | `{ prompt: string, attachments?: AttachmentInput[], client_message_id?: string }` | `{ inbox_id: string, message_id: string, queued: true }` | 写入员工收件箱并唤醒 Loop；`client_message_id` 用作 `dedupe_key` 幂等去重 |
+| `POST /api/v1/sessions/:id/turns/cancel` | Path `:id` | `{ cancelled: boolean }` | 取消当前运行步（跨 Pod 生效；收件箱中未消费消息保留） |
+| `DELETE /api/v1/sessions/:id/queue/:inboxID` | Path `:id`, `:inboxID` | `{ removed: boolean }` | 取消尚未被认领的排队用户消息或未来 `reminder` |
+| `DELETE /api/v1/sessions/:id/queue` | Path `:id` | `{ removed_ids: string[] }` | 清空待消费的用户排队消息 |
+| `PATCH /api/v1/sessions/:id/queue/:inboxID` | `{ prompt: string }` | `{ updated: boolean }` | 修改尚未被认领的排队用户消息文本 |
+| `GET /api/v1/sessions/:id/tasks` | Path `:id` | `{ tasks: BackgroundTaskView[] }` | 查询最近 50 条任务及已收集的输出，运行中优先 |
+| `POST /api/v1/sessions/:id/tasks/:handle/cancel` | Path `:id`, `:handle` | `{ cancelled: boolean, task: BackgroundTaskView }` | 仅确认执行已停止后返回 `cancelled: true`；通过 `task.cancel_requested` 识别等待停止的请求 |
 
-#### (2) 三态异步待办（审批 / 结构化提问 / 远程桌面接管严格分离）
+### 2.2 三态异步待办（审批 / 结构化提问 / 远程桌面接管严格分离）
 
-| 方法 | 适用 `kind` | 请求参数 (`params`) | 响应 (`result`) | 契约约束 |
+| 端点 | 适用 `kind` | 请求体（JSON） | 响应（`200 OK`） | 契约约束 |
 | :--- | :--- | :--- | :--- | :--- |
-| `pending.list` | 全部三类 | `{}` | `{ items: PendingActionItem[] }` | 聚合当前用户所有员工待处理的 `approval`、`question`、`takeover` |
-| `approval.respond` | 仅 `approval` | `{ action_id: string, decision: "allow_once" \| "allow_with_patch" \| "allow_always" \| "deny", modified_arguments?: object, feedback?: string, remember_scope?: "bot_authorization" \| "device_rule" }` | `{ ok: true, action_id: string, status: "approved" \| "denied" }` | • 对 `question` 或 `takeover` 调用返回 `-32602`<br>• `tainted=true` 时传 `allow_always` / `remember_scope` 返回 `-32003`<br>• 批准后服务端异步唤醒云电脑、加锁校验 `precondition_hash` 后执行，结果入收件箱 |
-| `question.respond` | 仅 `question` | `{ action_id: string, answers: Record<string, string>, feedback?: string }` | `{ ok: true, action_id: string, status: "answered" }` | 回答 `AskUserQuestion`（单选/多选以值字符串或 JSON 数组字符串表示，日期为 `YYYY-MM-DD`）<br>• `answers` 的键必须是该提问的 `QuestionSpec.id`；未知 id 或 `required` 问题未答返回 `-32602`<br>• `answers` 为空对象表示用户跳过提问（可附 `feedback` 说明），员工会收到“已跳过” |
-| `takeover.acquire` | `takeover` / 主动查看 | `{ bot_id: string, conn_id: string, target_url?: string }` | `TakeoverLeaseView` | 获取 DB 持久化的云电脑远程桌面接管租约；`conn_id` 必填（每个接管窗口唯一），同一员工再次 acquire 会替换旧租约；租约有效期间员工的 `browser_*` 工具让位于用户 |
-| `takeover.touch` | `takeover` | `{ bot_id: string, conn_id: string }` | `{ ok: boolean, lease_until_ms: number }` | 续期接管租约；`conn_id` 不是当前持有者或租约已闲置失效时 `ok=false` |
-| `takeover.release` | 仅 `takeover` 解锁入口 | `{ bot_id: string, conn_id: string, note?: string }` | `{ released: boolean, resolved_action_ids: string[] }` | **唯一合法的 `takeover` 待办完成入口**；交还控制权并将结果送回员工收件箱<br>• 缺 `conn_id` 返回 `-32602`<br>• 仅最近一次 acquire 的 `conn_id` 能交还（租约闲置失效后仍可交还）；不匹配时 `released=false`、不完成待办、不发 `desktop_released` |
+| `GET /api/v1/pending` | 全部三类 | — | `{ items: PendingActionItem[] }` | 聚合当前用户所有员工待处理的 `approval`、`question`、`takeover` |
+| `POST /api/v1/actions/:actionID/approve` | 仅 `approval` | `{ decision: "allow_once" \| "allow_with_patch" \| "allow_always" \| "deny", modified_arguments?: object, feedback?: string, remember_scope?: "bot_authorization" \| "device_rule" }` | `{ ok: true, action_id: string, status: "approved" \| "denied" }` | • 对 `question` 或 `takeover` 调用返回 `400 invalid_argument`<br>• `tainted=true` 时传 `allow_always` / `remember_scope` 返回 `403 forbidden`<br>• 批准后服务端异步唤醒云电脑、加锁校验 `precondition_hash` 后执行，结果入收件箱 |
+| `POST /api/v1/actions/:actionID/answer` | 仅 `question` | `{ answers: Record<string, string>, feedback?: string }` | `{ ok: true, action_id: string, status: "answered" }` | 回答 `AskUserQuestion`（单选/多选以值字符串或 JSON 数组字符串表示，日期为 `YYYY-MM-DD`）<br>• `answers` 的键必须是该提问的 `QuestionSpec.id`；未知 id 或 `required` 问题未答返回 `400 invalid_argument`<br>• `answers` 为空对象表示用户跳过提问（可附 `feedback` 说明） |
+| `POST /api/v1/bots/:botID/takeover/acquire` | `takeover` / 主动查看 | `{ conn_id: string, target_url?: string }` | `TakeoverLeaseView` | 获取 DB 持久化的云电脑远程桌面接管租约；`conn_id` 必填（每个接管窗口唯一），同一员工再次 acquire 会替换旧租约；租约有效期间员工的 `browser_*` 工具让位于用户 |
+| `POST /api/v1/bots/:botID/takeover/touch` | `takeover` | `{ conn_id: string }` | `{ ok: boolean, lease_until_ms: number }` | 续期接管租约；`conn_id` 不是当前持有者或租约已闲置失效时 `ok=false` |
+| `POST /api/v1/bots/:botID/takeover/release` | 仅 `takeover` 解锁入口 | `{ conn_id: string, note?: string }` | `{ released: boolean, resolved_action_ids: string[] }` | **唯一合法的 `takeover` 待办完成入口**；交还控制权并将结果送回员工收件箱<br>• 缺 `conn_id` 返回 `400 invalid_argument`<br>• 仅最近一次 acquire 的 `conn_id` 能交还；不匹配时 `released=false`、不完成待办、不发 `desktop_released` |
 
-#### (3) “我的电脑”设备管理与 4 档授权（新增，取代 `<RunnerSwitcher />`）
+### 2.3 “我的电脑”设备管理与 4 档授权
 
-| 方法 | 请求参数 (`params`) | 响应 (`result`) | 说明 |
+| 端点 | 请求参数 | 响应（`200 OK`） | 说明 |
 | :--- | :--- | :--- | :--- |
-| `device.list` | `{}` | `{ devices: DeviceView[] }` | 列出用户名下登记过的桌面端 `desktop_local` 设备、在线状态、当前授权档位与细粒度放行规则（首次接入自动初始化为 `grant: "ask"`） |
-| `device.set_grant` | `{ runner_id: string, grant: "never" \| "ask" \| "edit" \| "all", name?: string }` | `{ device: DeviceView }` | 修改设备授权档位或自定义设备显示名 |
-| `device.rules.delete` | `{ runner_id: string, rule: string }` | `{ runner_id: string, allow_rules: string[] }` | 删除某条审批时勾选沉淀的设备级“始终允许”规则 |
-| `device.delete` | `{ runner_id: string }` | `{ deleted: boolean }` | 解绑离线旧设备记录 |
+| `GET /api/v1/devices` | — | `{ devices: DeviceView[] }` | 列出用户名下登记过的桌面端 `desktop_local` 设备、在线状态、当前授权档位与细粒度放行规则（首次接入自动初始化为 `grant: "ask"`） |
+| `PUT /api/v1/devices/:runnerID/grant` | `{ grant: "never" \| "ask" \| "edit" \| "all", name?: string }` | `{ device: DeviceView }` | 修改设备授权档位或自定义设备显示名 |
+| `DELETE /api/v1/devices/:runnerID/rules` | Query `?rule=<string>` | `{ runner_id: string, allow_rules: string[] }` | 删除某条审批时勾选沉淀的设备级“始终允许”规则 |
+| `DELETE /api/v1/devices/:runnerID` | Path `:runnerID` | `{ deleted: boolean }` | 解绑离线旧设备记录 |
 
-> **硬约束**：`bot.create` 与 `bot.update` **不再接受将员工主 `runner_id` 设为 `desktop_local` 设备**；主工作区固定为云端持久办公电脑（`machine.status` / `machine.wake` 管理）。
+> **硬约束**：`POST /api/v1/bots` 与 `PATCH /api/v1/bots/:botID` 不接受将员工主 `runner_id` 设为 `desktop_local` 设备；主工作区固定为云端持久办公电脑（由 `GET /api/v1/machine` / `POST /api/v1/machine/wake` 管理）。
 
 首次注册绑定已登录用户和工作目录。本机设备使用 `desktop_local`，云电脑使用与 `runner_id` 一致的设备令牌。员工可调用 `local__read`、`local__glob`、`local__grep`、`local__write`、`local__edit` 和 `local__bash`。仅一台可用设备时可省略参数 `runner_id`，多台时必须明确选择。未连接或关闭访问的设备不出现在工具中。
 
 - `never` 关闭访问并清除已记住的规则。`ask` 默认放行读取，`edit` 增加普通文件编辑，`all` 增加普通命令。敏感操作和岗位强制审批始终优先。
-- `device_call` 预览包含 `device_runner_id`、`device_name`、`device_revision` 和 `can_remember`。权限版本由服务端核对。审批时设备离线则返回 `-32009`，保留待办。设备、授权或目标文件状态变化后，原审批无法继续执行。
+- `device_call` 预览包含 `device_runner_id`、`device_name`、`device_revision` 和 `can_remember`。权限版本由服务端核对。审批时设备离线则返回 `409 conflict`，保留待办。设备、授权或目标文件状态变化后，原审批无法继续执行。
 - `remember_scope` 仅与 `allow_always` 一起使用。设备规则只记住同一目录、同一操作及同一组参数。规则中的参数摘要避免保存命令明文。
 
-#### (4) 员工入职授权（新增，对齐 `bot_authorizations`）
+### 2.4 员工入职授权
 
-| 方法 | 请求参数 (`params`) | 响应 (`result`) | 说明 |
+| 端点 | 请求参数 | 响应（`200 OK`） | 说明 |
 | :--- | :--- | :--- | :--- |
-| `bot.authorizations.list` | `{ bot_id: string }` | `{ authorizations: BotAuthorizationItem[], available_scopes: AvailableAuthorizationScope[] }` | 查询该员工已勾选的入职免审外部动作范围，以及已连接应用声明的可授权范围清单 |
-| `bot.authorizations.save` | `{ bot_id: string, authorizations: Array<{ action_kind: string, scope: string }> }` | `{ authorizations: BotAuthorizationItem[] }` | 保存入职授权配置（污点态运行时仍强制降级为需人工审批） |
+| `GET /api/v1/bots/:botID/authorizations` | Path `:botID` | `{ authorizations: BotAuthorizationItem[], available_scopes: AvailableAuthorizationScope[] }` | 查询该员工已勾选的入职免审外部动作范围，以及已连接应用声明的可授权范围清单 |
+| `PUT /api/v1/bots/:botID/authorizations` | `{ authorizations: Array<{ action_kind: string, scope: string }> }` | `{ authorizations: BotAuthorizationItem[] }` | 保存入职授权配置（污点态运行时仍强制降级为需人工审批） |
 
 目前支持已连接应用声明的 MCP 操作。授权项为 `{action_kind: "mcp_call", scope: "<connection_id>:<remote_tool>"}`，可选项另含供界面展示的 `label`。仅接受本员工有权使用且需要询问的范围。保存用完整列表替换，空数组撤销全部。停用连接授权或删除连接同步撤销对应的免审范围。
 
-#### (5) 保持兼容沿用的业务域 RPC
+### 2.5 其他业务域端点总览
 
-以下业务域 RPC 保持既有方法名与语义不变（其中 `bot.schedules.list` 响应中的 `wakeups` 字段升级为 `reminders: ReminderView[]`；`bot.usage.get` 与 `user.usage.summary` 增加按 `purpose: "main" | "compact" | "memory"` 的分类统计）：
-- `user.llm.get` 和 `user.llm.save` 响应包含 `llm_ready: boolean`，表示已配置平台凭据或已启用可用的个人凭据。桌面端据此判断是否提示配置模型。
-- **身份与账户**：`auth.whoami`、`auth.password.change`、`user.facts.list`、`user.facts.set`、`user.llm.get`、`user.llm.probe_models`、`user.llm.save`、`user.usage.summary`
-- **员工花名册与日常治理**：`bot.templates`、`bot.list`、`bot.create`、`bot.update`、`bot.delete`、`bot.onboarding.start`、`bot.chats.list`、`session.export_markdown`
-- **记忆、技能、例行任务、交付物与账单**：`bot.memories.{list,save,replace,delete,journal,undo,tidy}`、`skills.{list,get,save,undo,delete}`、`bot.schedules.{list,save,delete,run_now}`、`bot.deliverables.{list,content,delete}`、`workspace.{files,read_file,upload_file}`、`bot.usage.{get,set_limit}`
-- **连接器、集市分享、飞书、云电脑、VCoder 派单与管理后台**：`apps.catalog.{list,connect}`、`apps.oauth.start`、`apps.device.{start,status,cancel}`、`ecosystem.connections.{list,save,test,delete,tools}`、`bot.grants.{list,save}`、`bot.spec.{export,import}`、`bot.share.{get,publish,revoke,preview,import}`、`market.templates.{list,import}`、`grok.{preview,import}`、`channel.feishu.{status,configure,bind_code,set_away,scan.start,scan.status}`、`machine.{status,wake}`、`coder.workspaces.{list,wake}`、`vcoder.tasks.{list,get,dispatch,steer,approve,cancel}`、`admin.*`
+完整端点、参数与响应 Schema 见 [`api/openapi.yaml`](openapi.yaml) 与 [`docs/design/c2-rest-sse.md`](../docs/design/c2-rest-sse.md) §3：
+- `GET /api/v1/user/llm` 与 `PUT /api/v1/user/llm` 响应包含 `llm_ready: boolean`，表示已配置平台凭据或已启用可用的个人凭据。
+- `GET /api/v1/bots/:botID/schedules` 响应包含 `reminders: ReminderView[]`；`GET /api/v1/bots/:botID/usage` 与 `GET /api/v1/user/usage` 包含按 `purpose: "main" | "compact" | "memory"` 的分类统计。
+- **身份与账户**：`/api/v1/auth/me`、`/api/v1/auth/password`、`/api/v1/user/{facts,llm,llm/probe,usage}`、`/api/v1/llm/models`
+- **员工花名册、记忆、技能、例行任务与交付物**：`/api/v1/bots/*`、`/api/v1/team-memories/*`、`/api/v1/memory-journal/:id/undo`、`/api/v1/skills/*`、`/api/v1/deliverables/:id/*`、`/api/v1/workspaces/{files,file}`
+- **连接器、集市分享、飞书、云电脑、VCoder 派单与管理后台**：`/api/v1/apps/*`、`/api/v1/ecosystem/connections/*`、`/api/v1/shares/:token*`、`/api/v1/market/templates/*`、`/api/v1/channels/feishu/*`、`/api/v1/integrations/cursor/*`、`/api/v1/imports/grok/*`、`/api/v1/machine*`、`/api/v1/sandboxes*`、`/api/v1/runners`、`/api/v1/coder/workspaces*`、`/api/v1/vcoder/tasks*`、`/api/v1/admin/*`
 
 ---
 
@@ -152,7 +137,7 @@ export interface AttachmentView {
   kind: 'file' | 'deliverable' | 'link';
   name: string;
   path?: string;           // 云工作区内路径
-  deliverable_id?: string; // 对应 /api/deliverables/{id}/content
+  deliverable_id?: string; // 对应 /api/v1/deliverables/{id}/content
   url?: string;
   mime_type?: string;
   size_bytes?: number;
@@ -384,6 +369,6 @@ data: {"session_id":"sess_01","turn_id":"run_01","seq":18,"timestamp_ms":1765435
 
 控制面为主循环、笔记整理、记忆整理分别选择 `main`、`compact`、`memory` 模型。平台主模型来自 `VBOT_DEFAULT_MODEL`，旧账户已保存且仍在目录内的默认模型继续生效。可用 `VBOT_COMPACT_MODEL` 和 `VBOT_MEMORY_MODEL` 指定平台目录内的模型，留空则跟随主模型。创建或更新员工时传入非空 `model` 会返回参数错误，旧库 Bot 和会话模型列保留但不参与路由。
 
-个人网关启用后，三种用途统一使用 `user.llm.save` 配置的 `default_model`。可选整数 `context_window` 以 Token 为单位，省略保留上次值，0 使用默认窗口。窗口预算按请求字节数估算，实际用量取网关返回值。缺少密钥或模型时，`llm_ready` 为 false。
+个人网关启用后，三种用途统一使用 `PUT /api/v1/user/llm` 配置的 `default_model`。可选整数 `context_window` 以 Token 为单位，省略保留上次值，0 使用默认窗口。窗口预算按请求字节数估算，实际用量取网关返回值。缺少密钥或模型时，`llm_ready` 为 false。
 
-`user.usage.summary` 返回 `by_purpose`，每个 `cells` 元素增加 `purpose`。历史未分类调用标为 `legacy`。输入已含缓存读取，总量等于输入与输出之和。流中断时也会记录网关已回报的用量。
+`GET /api/v1/user/usage` 返回 `by_purpose`，每个 `cells` 元素增加 `purpose`。历史未分类调用标为 `legacy`。输入已含缓存读取，总量等于输入与输出之和。流中断时也会记录网关已回报的用量。

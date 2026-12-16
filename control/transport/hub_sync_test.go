@@ -2,8 +2,8 @@ package transport
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -91,45 +91,35 @@ func TestHubSync_UnconfiguredEmptyStartupAndBootstrapFallback(t *testing.T) {
 	handler := cp.Handler()
 
 	// 1. Verify zero compiled-in templates, public skills, or MCP catalog apps
-	tplResp := callRPC(t, handler, aliceTok, "bot.templates", map[string]any{})
-	if tplResp.Error != nil {
-		t.Fatalf("bot.templates failed: %+v", tplResp.Error)
-	}
 	var tplOut struct {
 		Templates []bot.BotTemplate `json:"templates"`
 	}
-	_ = json.Unmarshal(tplResp.Result, &tplOut)
+	doAPI(t, handler, aliceTok, http.MethodGet, "/api/v1/bots/templates", nil).Decode(t, &tplOut)
 	if len(tplOut.Templates) != 0 {
 		t.Fatalf("expected 0 templates when hub is unconfigured, got %d", len(tplOut.Templates))
 	}
 
-	skResp := callRPC(t, handler, aliceTok, "skills.list", map[string]any{})
 	var skOut struct {
 		Skills []bot.Skill `json:"skills"`
 	}
-	_ = json.Unmarshal(skResp.Result, &skOut)
+	doAPI(t, handler, aliceTok, http.MethodGet, "/api/v1/skills", nil).Decode(t, &skOut)
 	if len(skOut.Skills) != 0 {
 		t.Fatalf("expected 0 public skills when hub is unconfigured, got %d", len(skOut.Skills))
 	}
 
-	catResp := callRPC(t, handler, aliceTok, "apps.catalog.list", map[string]any{})
 	var catOut struct {
 		Apps []ecosystem.CatalogApp `json:"apps"`
 	}
-	_ = json.Unmarshal(catResp.Result, &catOut)
+	doAPI(t, handler, aliceTok, http.MethodGet, "/api/v1/apps/catalog", nil).Decode(t, &catOut)
 	if len(catOut.Apps) != 0 {
 		t.Fatalf("expected 0 catalog apps when hub is unconfigured, got %d", len(catOut.Apps))
 	}
 
 	// 2. First-login `auto_bootstrap` still works cleanly using minimal assistant fallback (`bot-lite` `bootstrap.go` parity)
-	listResp := callRPC(t, handler, aliceTok, "bot.list", map[string]any{"auto_bootstrap": true})
-	if listResp.Error != nil {
-		t.Fatalf("bot.list(auto_bootstrap) without hub failed: %+v", listResp.Error)
-	}
 	var listOut struct {
 		Bots []bot.Bot `json:"bots"`
 	}
-	_ = json.Unmarshal(listResp.Result, &listOut)
+	doAPI(t, handler, aliceTok, http.MethodGet, "/api/v1/bots?auto_bootstrap=true", nil).Decode(t, &listOut)
 	if len(listOut.Bots) != 1 || !listOut.Bots[0].IsPrimary || listOut.Bots[0].Name != "首席助理" {
 		t.Fatalf("expected minimal primary assistant on unconfigured hub bootstrap, got %+v", listOut.Bots)
 	}
@@ -205,15 +195,14 @@ func TestHubSync_LiveHotReloadAndAdminOverrideProtection(t *testing.T) {
 	handler := cp.Handler()
 
 	// 1. Admin customizes Jira URL to real intranet endpoint (`source = 'admin'`)
-	saveJira := callRPC(t, handler, adminTok, "admin.mcp.catalog.save", map[string]any{
+	if saveJira := doAPI(t, handler, adminTok, http.MethodPut, "/api/v1/admin/mcp-catalog", map[string]any{
 		"slug":         "jira",
 		"title":        "内网 Jira",
 		"kind":         "mcp_http",
 		"auth_type":    "token",
 		"endpoint_url": "http://10.88.0.12:8080/mcp",
-	})
-	if saveJira.Error != nil {
-		t.Fatalf("admin.mcp.catalog.save failed: %+v", saveJira.Error)
+	}); !saveJira.OK() {
+		t.Fatalf("PUT /api/v1/admin/mcp-catalog failed: status=%d body=%s", saveJira.Status, string(saveJira.Body))
 	}
 
 	// 2. Edit Hub files on disk while `controld` is running (NO restart, NO rebuild!)
@@ -223,11 +212,10 @@ func TestHubSync_LiveHotReloadAndAdminOverrideProtection(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	hotLoaded := false
 	for time.Now().Before(deadline) {
-		tplResp := callRPC(t, handler, aliceTok, "bot.templates", map[string]any{})
 		var tplOut struct {
 			Templates []bot.BotTemplate `json:"templates"`
 		}
-		_ = json.Unmarshal(tplResp.Result, &tplOut)
+		doAPI(t, handler, aliceTok, http.MethodGet, "/api/v1/bots/templates", nil).Decode(t, &tplOut)
 		if len(tplOut.Templates) == 1 && tplOut.Templates[0].Tagline == "简介-v2-hot-updated" {
 			hotLoaded = true
 			break
@@ -235,35 +223,29 @@ func TestHubSync_LiveHotReloadAndAdminOverrideProtection(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	if !hotLoaded {
-		t.Fatalf("expected background hub hot-reload to update bot.templates automatically without restart")
+		t.Fatalf("expected background hub hot-reload to update templates automatically without restart")
 	}
 
 	// 3. Desktop user creates a new Bot from `chief-assistant` -> sees the hot-updated prompt!
-	createResp := callRPC(t, handler, aliceTok, "bot.create", map[string]any{
-		"template_id": "chief-assistant",
-	})
-	if createResp.Error != nil {
-		t.Fatalf("bot.create failed: %+v", createResp.Error)
-	}
 	var createdBot bot.Bot
-	_ = json.Unmarshal(createResp.Result, &createdBot)
+	doAPI(t, handler, aliceTok, http.MethodPost, "/api/v1/bots", map[string]any{
+		"template_id": "chief-assistant",
+	}).Decode(t, &createdBot)
 	if createdBot.Instructions != "系统提示词-v2-hot-updated" {
 		t.Fatalf("expected newly created Bot to have hot-updated instructions, got %q", createdBot.Instructions)
 	}
 
 	// 4. Public skill & Plane MCP endpoint hot-updated, while admin-customized Jira intranet URL was preserved!
-	skGet := callRPC(t, handler, aliceTok, "skills.get", map[string]any{"name": "assistant-getting-started"})
 	var gotSkill bot.Skill
-	_ = json.Unmarshal(skGet.Result, &gotSkill)
+	doAPI(t, handler, aliceTok, http.MethodGet, "/api/v1/skills/by-name/assistant-getting-started", nil).Decode(t, &gotSkill)
 	if !strings.Contains(gotSkill.Body, "引导步骤-v2-hot-skill") {
 		t.Fatalf("expected hot-updated skill body, got %q", gotSkill.Body)
 	}
 
-	catList := callRPC(t, handler, aliceTok, "apps.catalog.list", map[string]any{})
 	var gotCat struct {
 		Apps []ecosystem.CatalogApp `json:"apps"`
 	}
-	_ = json.Unmarshal(catList.Result, &gotCat)
+	doAPI(t, handler, aliceTok, http.MethodGet, "/api/v1/apps/catalog", nil).Decode(t, &gotCat)
 	urlsBySlug := map[string]string{}
 	for _, a := range gotCat.Apps {
 		urlsBySlug[a.Slug] = a.EndpointURL
@@ -354,15 +336,14 @@ func TestHubSync_TombstonesRemoveHubEntriesAndPreserveAdminOverrides(t *testing.
 	handler := cp.Handler()
 
 	// Admin overrides `admin-kept-mcp` (`source = 'admin'`), so hub tombstones must preserve it.
-	saveAdmin := callRPC(t, handler, adminTok, "admin.mcp.catalog.save", map[string]any{
+	if saveAdmin := doAPI(t, handler, adminTok, http.MethodPut, "/api/v1/admin/mcp-catalog", map[string]any{
 		"slug":         "admin-kept-mcp",
 		"title":        "内网保留 MCP",
 		"kind":         "mcp_http",
 		"auth_type":    "token",
 		"endpoint_url": "http://10.99.0.10:8080/mcp",
-	})
-	if saveAdmin.Error != nil {
-		t.Fatalf("admin.mcp.catalog.save failed: %+v", saveAdmin.Error)
+	}); !saveAdmin.OK() {
+		t.Fatalf("PUT /api/v1/admin/mcp-catalog failed: status=%d body=%s", saveAdmin.Status, string(saveAdmin.Body))
 	}
 
 	// Remove retired files from disk and publish catalog.json with tombstones.
@@ -391,29 +372,26 @@ func TestHubSync_TombstonesRemoveHubEntriesAndPreserveAdminOverrides(t *testing.
 	}
 
 	// `chief-assistant` is still active on disk -> survives even if listed in removed; `retired-bot` is gone.
-	tplResp := callRPC(t, handler, aliceTok, "bot.templates", map[string]any{})
 	var tplOut struct {
 		Templates []bot.BotTemplate `json:"templates"`
 	}
-	_ = json.Unmarshal(tplResp.Result, &tplOut)
+	doAPI(t, handler, aliceTok, http.MethodGet, "/api/v1/bots/templates", nil).Decode(t, &tplOut)
 	if len(tplOut.Templates) != 1 || tplOut.Templates[0].TemplateID != "chief-assistant" {
 		t.Fatalf("expected only chief-assistant template remaining, got %+v", tplOut.Templates)
 	}
 
-	skResp := callRPC(t, handler, aliceTok, "skills.list", map[string]any{})
 	var skOut struct {
 		Skills []bot.Skill `json:"skills"`
 	}
-	_ = json.Unmarshal(skResp.Result, &skOut)
+	doAPI(t, handler, aliceTok, http.MethodGet, "/api/v1/skills", nil).Decode(t, &skOut)
 	if len(skOut.Skills) != 1 || skOut.Skills[0].Name != "keep-skill" {
 		t.Fatalf("expected only keep-skill remaining, got %+v", skOut.Skills)
 	}
 
-	catResp := callRPC(t, handler, aliceTok, "apps.catalog.list", map[string]any{})
 	var catOut struct {
 		Apps []ecosystem.CatalogApp `json:"apps"`
 	}
-	_ = json.Unmarshal(catResp.Result, &catOut)
+	doAPI(t, handler, aliceTok, http.MethodGet, "/api/v1/apps/catalog", nil).Decode(t, &catOut)
 	if len(catOut.Apps) != 1 || catOut.Apps[0].Slug != "admin-kept-mcp" || catOut.Apps[0].EndpointURL != "http://10.99.0.10:8080/mcp" {
 		t.Fatalf("expected admin-overridden MCP to survive tombstone and retired-mcp to be deleted, got %+v", catOut.Apps)
 	}

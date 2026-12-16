@@ -5,16 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
-	"github.com/curu-labs/vbot-controld/control/agent/office"
-
 	"github.com/curu-labs/vbot-controld/control/agent"
+	"github.com/curu-labs/vbot-controld/control/agent/office"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/policy"
-	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/tenant"
+	"github.com/gin-gonic/gin"
 )
 
 func (cp *ControlPlane) importBotPackage(
@@ -29,11 +29,10 @@ func (cp *ControlPlane) importBotPackage(
 		return bot.Bot{}, bot.ErrBotNotFound
 	}
 	created, err := cp.createBotWithPrimarySession(ctx, caller, bot.CreateBotInput{
-		Name:         pkg.Name,
-		Avatar:       pkg.Avatar,
-		Role:         pkg.Role,
-		Instructions: pkg.Instructions,
-
+		Name:           pkg.Name,
+		Avatar:         pkg.Avatar,
+		Role:           pkg.Role,
+		Instructions:   pkg.Instructions,
 		RunnerID:       strings.TrimSpace(runnerOverride),
 		ToolsAllowlist: pkg.ToolsAllowlist,
 		RequireRules:   pkg.RequireRules,
@@ -90,7 +89,6 @@ func (cp *ControlPlane) importBotPackage(
 				}
 			}
 		}
-		// The employee learns the imported conversation through its notes.
 		if importedChatMsgs > 0 {
 			notes := []rune("导入的历史对话：\n" + transcript.String())
 			if len(notes) > 4000 {
@@ -100,7 +98,6 @@ func (cp *ControlPlane) importBotPackage(
 		}
 	}
 
-	// Match `bot-lite`: when shared chat history is imported, user continues that conversation directly without onboarding.
 	if importedChatMsgs == 0 {
 		if gs := strings.TrimSpace(pkg.GettingStarted); gs != "" {
 			if savedGS, _ := st.SetFirstSkill(ctx, caller, created.BotID, gs); savedGS != "" {
@@ -240,11 +237,10 @@ func (cp *ControlPlane) executeMarketShareTool(
 			}
 		}
 		created, cerr := cp.createBotWithPrimarySession(ctx, caller, bot.CreateBotInput{
-			Name:         strings.TrimSpace(p.Name),
-			Avatar:       avatar,
-			Role:         role,
-			Instructions: strings.TrimSpace(p.Instructions),
-
+			Name:           strings.TrimSpace(p.Name),
+			Avatar:         avatar,
+			Role:           role,
+			Instructions:   strings.TrimSpace(p.Instructions),
 			RunnerID:       creator.RunnerID,
 			ToolsAllowlist: childAllow,
 			RequireRules:   append([]string(nil), creator.RequireRules...),
@@ -260,200 +256,268 @@ func (cp *ControlPlane) executeMarketShareTool(
 	return false, "", false, false, nil
 }
 
-func (cp *ControlPlane) handleMarketShareRPC(ctx context.Context, caller tenant.Principal, method string, params json.RawMessage) (any, *protocol.RpcError, bool) {
+func (cp *ControlPlane) handleBotExportDraftCreate(c *gin.Context) {
+	ctx, caller := requestContext(c)
 	bots := cp.Bots
-
-	switch method {
-	case "bot.export_draft":
-		if bots == nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "bot store unavailable"}, true
-		}
-		var p struct {
-			BotID          string   `json:"bot_id"`
-			Memories       []string `json:"memories"`
-			Skills         []string `json:"skills"`
-			GettingStarted string   `json:"getting_started"`
-		}
-		if err := json.Unmarshal(params, &p); err != nil || p.BotID == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "missing bot_id"}, true
-		}
-		draft, err := bots.CreateExportDraft(ctx, caller, p.BotID, p.Memories, p.Skills, p.GettingStarted)
-		if err != nil {
-			return nil, mapDomainError(err), true
-		}
-		return draft, nil, true
-
-	case "bot.export_draft.get":
-		if bots == nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "bot store unavailable"}, true
-		}
-		var p struct {
-			DraftID string `json:"draft_id"`
-		}
-		if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.DraftID) == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "missing draft_id"}, true
-		}
-		draft, err := bots.GetExportDraft(ctx, caller, p.DraftID)
-		if err != nil {
-			return nil, mapDomainError(err), true
-		}
-		return draft, nil, true
-
-	case "bot.share.get":
-		if bots == nil {
-			return map[string]any{"code": "", "published": false, "chat_sessions": 0, "chat_messages": 0}, nil, true
-		}
-		var p struct {
-			BotID string `json:"bot_id"`
-		}
-		if err := json.Unmarshal(params, &p); err != nil || p.BotID == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "missing bot_id"}, true
-		}
-		code, chatSess, chatMsgs, err := bots.GetBotShareStatus(ctx, caller, p.BotID)
-		if err != nil {
-			return nil, mapDomainError(err), true
-		}
-		return map[string]any{
-			"code":          code,
-			"published":     code != "",
-			"chat_sessions": chatSess,
-			"chat_messages": chatMsgs,
-		}, nil, true
-
-	case "bot.share.publish":
-		if bots == nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "bot store unavailable"}, true
-		}
-		var p struct {
-			BotID        string   `json:"bot_id"`
-			DraftID      string   `json:"draft_id"`
-			IncludeChats bool     `json:"include_chats"`
-			MessageIDs   []string `json:"message_ids"`
-		}
-		if err := json.Unmarshal(params, &p); err != nil || (p.BotID == "" && p.DraftID == "") {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "bot_id or draft_id is required"}, true
-		}
-		var sharedChats []bot.BotSharedChatSession
-		if p.IncludeChats || len(p.MessageIDs) > 0 {
-			targetBotID := strings.TrimSpace(p.BotID)
-			if targetBotID != "" {
-				chats, cerr := cp.collectRedactedBotChats(ctx, caller, targetBotID, p.MessageIDs)
-				if cerr != nil {
-					return nil, mapDomainError(cerr), true
-				}
-				if len(p.MessageIDs) > 0 && len(chats) == 0 {
-					return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "勾选的聊天记录已不存在，请重新勾选"}, true
-				}
-				sharedChats = chats
-			}
-		}
-		code, pkg, chatSess, chatMsgs, err := bots.PublishBotShareWithChats(ctx, caller, p.BotID, p.DraftID, sharedChats)
-		if err != nil {
-			return nil, mapDomainError(err), true
-		}
-		return map[string]any{
-			"code":          code,
-			"published":     true,
-			"package":       pkg,
-			"chat_sessions": chatSess,
-			"chat_messages": chatMsgs,
-		}, nil, true
-
-	case "bot.share.revoke":
-		if bots == nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "bot store unavailable"}, true
-		}
-		var p struct {
-			BotID string `json:"bot_id"`
-		}
-		if err := json.Unmarshal(params, &p); err != nil || p.BotID == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "missing bot_id"}, true
-		}
-		if err := bots.RevokeBotShare(ctx, caller, p.BotID); err != nil {
-			return nil, mapDomainError(err), true
-		}
-		return map[string]any{"revoked": true}, nil, true
-
-	case "bot.share.preview":
-		if bots == nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "bot store unavailable"}, true
-		}
-		var p struct {
-			Code string `json:"code"`
-		}
-		if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.Code) == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "code is required"}, true
-		}
-		pkg, err := bots.ResolveSharePackage(ctx, p.Code)
-		if err != nil {
-			return nil, mapDomainError(err), true
-		}
-		chatMsgs := 0
-		for _, cs := range pkg.Chats {
-			chatMsgs += len(cs.Messages)
-		}
-		return map[string]any{
-			"code":          bot.FormatShareCode(p.Code),
-			"package":       pkg,
-			"chat_sessions": len(pkg.Chats),
-			"chat_messages": chatMsgs,
-		}, nil, true
-
-	case "bot.share.import":
-		if bots == nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "bot store unavailable"}, true
-		}
-		var p struct {
-			Code string `json:"code"`
-
-			RunnerID     string `json:"runner_id"`
-			IncludeChats *bool  `json:"include_chats"`
-		}
-		if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.Code) == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "code is required"}, true
-		}
-		pkg, err := bots.ResolveSharePackage(ctx, p.Code)
-		if err != nil {
-			return nil, mapDomainError(err), true
-		}
-		includeChats := p.IncludeChats == nil || *p.IncludeChats
-		created, err := cp.importBotPackage(ctx, caller, pkg, p.RunnerID, includeChats)
-		if err != nil {
-			return nil, mapDomainError(err), true
-		}
-		return created, nil, true
-
-	case "market.templates.list":
-		if bots == nil {
-			return map[string]any{"templates": []bot.MarketTemplate{}}, nil, true
-		}
-		list, err := bots.ListMarketTemplates(ctx, false)
-		if err != nil {
-			return nil, mapDomainError(err), true
-		}
-		return map[string]any{"templates": list}, nil, true
-
-	case "market.templates.import":
-		if bots == nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "bot store unavailable"}, true
-		}
-		var p struct {
-			TemplateID string `json:"template_id"`
-
-			RunnerID string `json:"runner_id"`
-		}
-		if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.TemplateID) == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "template_id is required"}, true
-		}
-		tpl, err := bots.GetMarketTemplate(ctx, p.TemplateID)
-		if err != nil || !tpl.Enabled {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "market template not found"}, true
-		}
-		created, err := cp.importBotPackage(ctx, caller, tpl.Package, p.RunnerID, false)
-		if err != nil {
-			return nil, mapDomainError(err), true
-		}
-		return created, nil, true
+	if bots == nil {
+		abortHTTPError(c, internalErr("bot store unavailable"))
+		return
 	}
-	return nil, nil, false
+	var p struct {
+		BotID          string   `json:"bot_id"`
+		Memories       []string `json:"memories"`
+		Skills         []string `json:"skills"`
+		GettingStarted string   `json:"getting_started"`
+	}
+	if err := bindJSON(c, &p); err != nil {
+		abortHTTPError(c, badRequestErr("missing bot_id"))
+		return
+	}
+	if botID := strings.TrimSpace(c.Param("botID")); botID != "" {
+		p.BotID = botID
+	}
+	if p.BotID == "" {
+		abortHTTPError(c, badRequestErr("missing bot_id"))
+		return
+	}
+	draft, err := bots.CreateExportDraft(ctx, caller, p.BotID, p.Memories, p.Skills, p.GettingStarted)
+	if err != nil {
+		abortDomainError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, draft)
+}
+
+func (cp *ControlPlane) handleBotExportDraftGet(c *gin.Context) {
+	ctx, caller := requestContext(c)
+	bots := cp.Bots
+	if bots == nil {
+		abortHTTPError(c, internalErr("bot store unavailable"))
+		return
+	}
+	draftID := strings.TrimSpace(c.Query("draft_id"))
+	if draftID == "" {
+		abortHTTPError(c, badRequestErr("missing draft_id"))
+		return
+	}
+	draft, err := bots.GetExportDraft(ctx, caller, draftID)
+	if err != nil {
+		abortDomainError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, draft)
+}
+
+func (cp *ControlPlane) handleBotShareGet(c *gin.Context) {
+	ctx, caller := requestContext(c)
+	bots := cp.Bots
+	if bots == nil {
+		c.JSON(http.StatusOK, gin.H{"code": "", "published": false, "chat_sessions": 0, "chat_messages": 0})
+		return
+	}
+	botID := strings.TrimSpace(c.Param("botID"))
+	if botID == "" {
+		abortHTTPError(c, badRequestErr("missing bot_id"))
+		return
+	}
+	code, chatSess, chatMsgs, err := bots.GetBotShareStatus(ctx, caller, botID)
+	if err != nil {
+		abortDomainError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"code":          code,
+		"published":     code != "",
+		"chat_sessions": chatSess,
+		"chat_messages": chatMsgs,
+	})
+}
+
+func (cp *ControlPlane) handleBotSharePublish(c *gin.Context) {
+	ctx, caller := requestContext(c)
+	bots := cp.Bots
+	if bots == nil {
+		abortHTTPError(c, internalErr("bot store unavailable"))
+		return
+	}
+	var p struct {
+		BotID        string   `json:"bot_id"`
+		DraftID      string   `json:"draft_id"`
+		IncludeChats bool     `json:"include_chats"`
+		MessageIDs   []string `json:"message_ids"`
+	}
+	if err := bindJSON(c, &p); err != nil {
+		abortHTTPError(c, badRequestErr("bot_id or draft_id is required"))
+		return
+	}
+	if botID := strings.TrimSpace(c.Param("botID")); botID != "" {
+		p.BotID = botID
+	}
+	if p.BotID == "" && p.DraftID == "" {
+		abortHTTPError(c, badRequestErr("bot_id or draft_id is required"))
+		return
+	}
+	var sharedChats []bot.BotSharedChatSession
+	if p.IncludeChats || len(p.MessageIDs) > 0 {
+		targetBotID := strings.TrimSpace(p.BotID)
+		if targetBotID != "" {
+			chats, cerr := cp.collectRedactedBotChats(ctx, caller, targetBotID, p.MessageIDs)
+			if cerr != nil {
+				abortDomainError(c, cerr)
+				return
+			}
+			if len(p.MessageIDs) > 0 && len(chats) == 0 {
+				abortHTTPError(c, badRequestErr("勾选的聊天记录已不存在，请重新勾选"))
+				return
+			}
+			sharedChats = chats
+		}
+	}
+	code, pkg, chatSess, chatMsgs, err := bots.PublishBotShareWithChats(ctx, caller, p.BotID, p.DraftID, sharedChats)
+	if err != nil {
+		abortDomainError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"code":          code,
+		"published":     true,
+		"package":       pkg,
+		"chat_sessions": chatSess,
+		"chat_messages": chatMsgs,
+	})
+}
+
+func (cp *ControlPlane) handleBotShareRevoke(c *gin.Context) {
+	ctx, caller := requestContext(c)
+	bots := cp.Bots
+	if bots == nil {
+		abortHTTPError(c, internalErr("bot store unavailable"))
+		return
+	}
+	botID := strings.TrimSpace(c.Param("botID"))
+	if botID == "" {
+		abortHTTPError(c, badRequestErr("missing bot_id"))
+		return
+	}
+	if err := bots.RevokeBotShare(ctx, caller, botID); err != nil {
+		abortDomainError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"revoked": true})
+}
+
+func (cp *ControlPlane) handleBotSharePreview(c *gin.Context) {
+	ctx, _ := requestContext(c)
+	bots := cp.Bots
+	if bots == nil {
+		abortHTTPError(c, internalErr("bot store unavailable"))
+		return
+	}
+	code := strings.TrimSpace(c.Param("token"))
+	if code == "" {
+		abortHTTPError(c, badRequestErr("code is required"))
+		return
+	}
+	pkg, err := bots.ResolveSharePackage(ctx, code)
+	if err != nil {
+		abortDomainError(c, err)
+		return
+	}
+	chatMsgs := 0
+	for _, cs := range pkg.Chats {
+		chatMsgs += len(cs.Messages)
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"code":          bot.FormatShareCode(code),
+		"package":       pkg,
+		"chat_sessions": len(pkg.Chats),
+		"chat_messages": chatMsgs,
+	})
+}
+
+func (cp *ControlPlane) handleBotShareImport(c *gin.Context) {
+	ctx, caller := requestContext(c)
+	bots := cp.Bots
+	if bots == nil {
+		abortHTTPError(c, internalErr("bot store unavailable"))
+		return
+	}
+	var p struct {
+		Code         string `json:"code"`
+		RunnerID     string `json:"runner_id"`
+		IncludeChats *bool  `json:"include_chats"`
+	}
+	if err := bindJSON(c, &p); err != nil {
+		abortHTTPError(c, badRequestErr("code is required"))
+		return
+	}
+	if token := strings.TrimSpace(c.Param("token")); token != "" {
+		p.Code = token
+	}
+	if strings.TrimSpace(p.Code) == "" {
+		abortHTTPError(c, badRequestErr("code is required"))
+		return
+	}
+	pkg, err := bots.ResolveSharePackage(ctx, p.Code)
+	if err != nil {
+		abortDomainError(c, err)
+		return
+	}
+	includeChats := p.IncludeChats == nil || *p.IncludeChats
+	created, err := cp.importBotPackage(ctx, caller, pkg, p.RunnerID, includeChats)
+	if err != nil {
+		abortDomainError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, created)
+}
+
+func (cp *ControlPlane) handleMarketTemplatesList(c *gin.Context) {
+	ctx, _ := requestContext(c)
+	bots := cp.Bots
+	if bots == nil {
+		c.JSON(http.StatusOK, gin.H{"templates": []bot.MarketTemplate{}})
+		return
+	}
+	list, err := bots.ListMarketTemplates(ctx, false)
+	if err != nil {
+		abortDomainError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"templates": list})
+}
+
+func (cp *ControlPlane) handleMarketTemplatesImport(c *gin.Context) {
+	ctx, caller := requestContext(c)
+	bots := cp.Bots
+	if bots == nil {
+		abortHTTPError(c, internalErr("bot store unavailable"))
+		return
+	}
+	var p struct {
+		TemplateID string `json:"template_id"`
+		RunnerID   string `json:"runner_id"`
+	}
+	if err := bindJSON(c, &p); err != nil {
+		abortHTTPError(c, badRequestErr("template_id is required"))
+		return
+	}
+	if id := strings.TrimSpace(c.Param("id")); id != "" {
+		p.TemplateID = id
+	}
+	if strings.TrimSpace(p.TemplateID) == "" {
+		abortHTTPError(c, badRequestErr("template_id is required"))
+		return
+	}
+	tpl, err := bots.GetMarketTemplate(ctx, p.TemplateID)
+	if err != nil || !tpl.Enabled {
+		abortHTTPError(c, badRequestErr("market template not found"))
+		return
+	}
+	created, err := cp.importBotPackage(ctx, caller, tpl.Package, p.RunnerID, false)
+	if err != nil {
+		abortDomainError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, created)
 }

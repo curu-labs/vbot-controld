@@ -1,13 +1,13 @@
 // Package api holds the wire shapes of the VBot client API, contract C2
-// (api/README.md). It is the Go side of that contract: every RPC result and
-// session.event payload the server sends to clients is one of these types, and
-// golden_test.go checks them against api/golden_vectors.json.
+// (api/README.md). It is the Go side of that contract: every REST request/response
+// and SSE session.event payload the server exchanges with clients is one of these
+// types, and golden_test.go checks them against api/golden_vectors.json.
 package api
 
 import "encoding/json"
 
 // Version of the C2 contract implemented by this server.
-const Version = "2.0.2"
+const Version = "3.0.0"
 
 // ── Session events (C2 §4) ──────────────────────────────────────────────────
 

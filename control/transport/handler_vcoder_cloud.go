@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
@@ -13,9 +14,9 @@ import (
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	"github.com/curu-labs/vbot-controld/control/policy"
-	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/control/vcoder"
 	"github.com/curu-labs/vbot-controld/tenant"
+	"github.com/gin-gonic/gin"
 )
 
 func (cp *ControlPlane) withCoderCredentials(
@@ -165,7 +166,6 @@ func (cp *ControlPlane) buildDispatchRequestWithVaultSecrets(
 	if err != nil {
 		return in, err
 	}
-	// User and model input may select work, never the callback or credentials.
 	in.WebhookURL, in.WebhookSecret = cp.vcoderWebhookURL, cp.vcoderWebhookSecret
 	in.LLMProvider, in.LLMBaseURL, in.LLMAPIKey = "", "", ""
 	in.ForgeKind, in.ForgeURL, in.ForgeToken = "", "", ""
@@ -173,7 +173,6 @@ func (cp *ControlPlane) buildDispatchRequestWithVaultSecrets(
 	in.CoderToken = coderTok
 
 	if ms := cp.Models; ms != nil {
-		// Delegate optional per-user BYOK model config securely over internal service link
 		if cfg, apiKey, found, lerr := ms.ResolveUserLLMSecret(ctx, caller); lerr == nil && found && cfg.Enabled && apiKey != "" {
 			in.LLMProvider = cfg.ProviderKind
 			in.LLMBaseURL = cfg.BaseURL
@@ -342,146 +341,185 @@ func (cp *ControlPlane) executeVCoderCloudTool(
 	return false, "", false, false, nil
 }
 
-func (cp *ControlPlane) handleVCoderCloudRPC(
-	ctx context.Context,
-	caller tenant.Principal,
-	method string,
-	params json.RawMessage,
-) (any, *protocol.RpcError, bool) {
-	switch method {
-	case "coder.workspaces.list":
-		var p struct {
-			BotID string `json:"bot_id"`
-		}
-		_ = json.Unmarshal(params, &p)
-		coderURL, coderTok, err := cp.resolveCoderCredentials(ctx, caller, p.BotID)
-		if err != nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: err.Error()}, true
-		}
-		list, err := cp.VCoderCloud.ListCoderWorkspaces(ctx, caller, coderURL, coderTok)
-		if err != nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: err.Error()}, true
-		}
-		return map[string]any{
-			"workspaces":         list,
-			"vcoder_cloud_ready": cp.VCoderCloud.Enabled(),
-		}, nil, true
-
-	case "coder.workspaces.wake":
-		var p struct {
-			BotID          string `json:"bot_id"`
-			WorkspaceOwner string `json:"workspace_owner"`
-			WorkspaceName  string `json:"workspace_name"`
-		}
-		if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.WorkspaceName) == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "workspace_name is required"}, true
-		}
-		coderURL, coderTok, err := cp.resolveCoderCredentials(ctx, caller, p.BotID)
-		if err != nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: err.Error()}, true
-		}
-		res, err := cp.VCoderCloud.WakeCoderWorkspace(ctx, caller, coderURL, coderTok, p.WorkspaceOwner, p.WorkspaceName)
-		if err != nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: err.Error()}, true
-		}
-		return res, nil, true
-
-	case "vcoder.tasks.list":
-		list, err := cp.VCoderCloud.ListTasks(ctx, caller)
-		if err != nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: err.Error()}, true
-		}
-		return map[string]any{
-			"tasks":              list,
-			"vcoder_cloud_ready": cp.VCoderCloud.Enabled(),
-		}, nil, true
-
-	case "vcoder.tasks.get":
-		var p struct {
-			TaskID string `json:"task_id"`
-		}
-		if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.TaskID) == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "task_id is required"}, true
-		}
-		detail, err := cp.VCoderCloud.GetTask(ctx, caller, p.TaskID)
-		if err != nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: err.Error()}, true
-		}
-		return detail, nil, true
-
-	case "vcoder.tasks.dispatch":
-		var p struct {
-			BotID string `json:"bot_id"`
-			vcoder.DispatchTaskRequest
-		}
-		if err := json.Unmarshal(params, &p); err != nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: err.Error()}, true
-		}
-		var sessionID string
-		if p.BotID != "" {
-			b, err := cp.Bots.GetBot(ctx, caller, p.BotID)
-			if err != nil {
-				return nil, mapDomainError(err), true
-			}
-			sessionID = b.SessionID
-		}
-		req, err := cp.buildDispatchRequestWithVaultSecrets(ctx, caller, p.BotID, p.DispatchTaskRequest)
-		if err != nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: err.Error()}, true
-		}
-		detail, err := cp.VCoderCloud.DispatchTask(ctx, caller, req)
-		if err != nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: err.Error()}, true
-		}
-		if sessionID != "" {
-			if err := cp.trackCodingTask(ctx, sessionID, detail.Task); err != nil {
-				return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: err.Error()}, true
-			}
-		}
-		return detail, nil, true
-
-	case "vcoder.tasks.steer":
-		var p struct {
-			TaskID   string `json:"task_id"`
-			Prompt   string `json:"prompt"`
-			Priority string `json:"priority"`
-		}
-		if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.TaskID) == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "task_id and prompt are required"}, true
-		}
-		res, err := cp.VCoderCloud.SteerTask(ctx, caller, p.TaskID, p.Prompt, p.Priority)
-		if err != nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: err.Error()}, true
-		}
-		return res, nil, true
-
-	case "vcoder.tasks.approve":
-		var p map[string]any
-		if err := json.Unmarshal(params, &p); err != nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: err.Error()}, true
-		}
-		taskID, _ := p["task_id"].(string)
-		if strings.TrimSpace(taskID) == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "task_id is required"}, true
-		}
-		res, err := cp.VCoderCloud.ApproveTaskGate(ctx, caller, taskID, p)
-		if err != nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: err.Error()}, true
-		}
-		return res, nil, true
-
-	case "vcoder.tasks.cancel":
-		var p struct {
-			TaskID string `json:"task_id"`
-		}
-		if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.TaskID) == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "task_id is required"}, true
-		}
-		res, err := cp.VCoderCloud.CancelTask(ctx, caller, p.TaskID)
-		if err != nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: err.Error()}, true
-		}
-		return res, nil, true
+func (cp *ControlPlane) handleCoderWorkspacesList(c *gin.Context) {
+	ctx, caller := requestContext(c)
+	botID := strings.TrimSpace(c.Query("bot_id"))
+	coderURL, coderTok, err := cp.resolveCoderCredentials(ctx, caller, botID)
+	if err != nil {
+		abortHTTPError(c, badRequestErr(err.Error()))
+		return
 	}
-	return nil, nil, false
+	list, err := cp.VCoderCloud.ListCoderWorkspaces(ctx, caller, coderURL, coderTok)
+	if err != nil {
+		abortHTTPError(c, internalErr(err.Error()))
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"workspaces":         list,
+		"vcoder_cloud_ready": cp.VCoderCloud.Enabled(),
+	})
+}
+
+func (cp *ControlPlane) handleCoderWorkspacesWake(c *gin.Context) {
+	ctx, caller := requestContext(c)
+	var p struct {
+		BotID          string `json:"bot_id"`
+		WorkspaceOwner string `json:"workspace_owner"`
+		WorkspaceName  string `json:"workspace_name"`
+	}
+	if err := bindJSON(c, &p); err != nil {
+		abortHTTPError(c, badRequestErr("workspace_name is required"))
+		return
+	}
+	if id := strings.TrimSpace(c.Param("id")); id != "" {
+		p.WorkspaceName = id
+	}
+	if strings.TrimSpace(p.WorkspaceName) == "" {
+		abortHTTPError(c, badRequestErr("workspace_name is required"))
+		return
+	}
+	coderURL, coderTok, err := cp.resolveCoderCredentials(ctx, caller, p.BotID)
+	if err != nil {
+		abortHTTPError(c, badRequestErr(err.Error()))
+		return
+	}
+	res, err := cp.VCoderCloud.WakeCoderWorkspace(ctx, caller, coderURL, coderTok, p.WorkspaceOwner, p.WorkspaceName)
+	if err != nil {
+		abortHTTPError(c, internalErr(err.Error()))
+		return
+	}
+	c.JSON(http.StatusOK, res)
+}
+
+func (cp *ControlPlane) handleVCoderTasksList(c *gin.Context) {
+	ctx, caller := requestContext(c)
+	list, err := cp.VCoderCloud.ListTasks(ctx, caller)
+	if err != nil {
+		abortHTTPError(c, internalErr(err.Error()))
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"tasks":              list,
+		"vcoder_cloud_ready": cp.VCoderCloud.Enabled(),
+	})
+}
+
+func (cp *ControlPlane) handleVCoderTasksGet(c *gin.Context) {
+	ctx, caller := requestContext(c)
+	taskID := strings.TrimSpace(c.Param("id"))
+	if taskID == "" {
+		abortHTTPError(c, badRequestErr("task_id is required"))
+		return
+	}
+	detail, err := cp.VCoderCloud.GetTask(ctx, caller, taskID)
+	if err != nil {
+		abortHTTPError(c, internalErr(err.Error()))
+		return
+	}
+	c.JSON(http.StatusOK, detail)
+}
+
+func (cp *ControlPlane) handleVCoderTasksDispatch(c *gin.Context) {
+	ctx, caller := requestContext(c)
+	var p struct {
+		BotID string `json:"bot_id"`
+		vcoder.DispatchTaskRequest
+	}
+	if err := bindJSON(c, &p); err != nil {
+		abortHTTPError(c, badRequestErr(err.Error()))
+		return
+	}
+	var sessionID string
+	if p.BotID != "" {
+		b, err := cp.Bots.GetBot(ctx, caller, p.BotID)
+		if err != nil {
+			abortDomainError(c, err)
+			return
+		}
+		sessionID = b.SessionID
+	}
+	req, err := cp.buildDispatchRequestWithVaultSecrets(ctx, caller, p.BotID, p.DispatchTaskRequest)
+	if err != nil {
+		abortHTTPError(c, badRequestErr(err.Error()))
+		return
+	}
+	detail, err := cp.VCoderCloud.DispatchTask(ctx, caller, req)
+	if err != nil {
+		abortHTTPError(c, internalErr(err.Error()))
+		return
+	}
+	if sessionID != "" {
+		if err := cp.trackCodingTask(ctx, sessionID, detail.Task); err != nil {
+			abortHTTPError(c, internalErr(err.Error()))
+			return
+		}
+	}
+	c.JSON(http.StatusOK, detail)
+}
+
+func (cp *ControlPlane) handleVCoderTasksSteer(c *gin.Context) {
+	ctx, caller := requestContext(c)
+	var p struct {
+		TaskID   string `json:"task_id"`
+		Prompt   string `json:"prompt"`
+		Priority string `json:"priority"`
+	}
+	if err := bindJSON(c, &p); err != nil {
+		abortHTTPError(c, badRequestErr("task_id and prompt are required"))
+		return
+	}
+	if id := strings.TrimSpace(c.Param("id")); id != "" {
+		p.TaskID = id
+	}
+	if strings.TrimSpace(p.TaskID) == "" {
+		abortHTTPError(c, badRequestErr("task_id and prompt are required"))
+		return
+	}
+	res, err := cp.VCoderCloud.SteerTask(ctx, caller, p.TaskID, p.Prompt, p.Priority)
+	if err != nil {
+		abortHTTPError(c, internalErr(err.Error()))
+		return
+	}
+	c.JSON(http.StatusOK, res)
+}
+
+func (cp *ControlPlane) handleVCoderTasksApprove(c *gin.Context) {
+	ctx, caller := requestContext(c)
+	var p map[string]any
+	if err := bindJSON(c, &p); err != nil {
+		abortHTTPError(c, badRequestErr(err.Error()))
+		return
+	}
+	if p == nil {
+		p = map[string]any{}
+	}
+	if id := strings.TrimSpace(c.Param("id")); id != "" {
+		p["task_id"] = id
+	}
+	taskID, _ := p["task_id"].(string)
+	if strings.TrimSpace(taskID) == "" {
+		abortHTTPError(c, badRequestErr("task_id is required"))
+		return
+	}
+	res, err := cp.VCoderCloud.ApproveTaskGate(ctx, caller, taskID, p)
+	if err != nil {
+		abortHTTPError(c, internalErr(err.Error()))
+		return
+	}
+	c.JSON(http.StatusOK, res)
+}
+
+func (cp *ControlPlane) handleVCoderTasksCancel(c *gin.Context) {
+	ctx, caller := requestContext(c)
+	taskID := strings.TrimSpace(c.Param("id"))
+	if taskID == "" {
+		abortHTTPError(c, badRequestErr("task_id is required"))
+		return
+	}
+	res, err := cp.VCoderCloud.CancelTask(ctx, caller, taskID)
+	if err != nil {
+		abortHTTPError(c, internalErr(err.Error()))
+		return
+	}
+	c.JSON(http.StatusOK, res)
 }
