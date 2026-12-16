@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -14,8 +14,12 @@ import (
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/storage/jobs"
+	"github.com/curu-labs/vbot-controld/telemetry"
 	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -85,7 +89,7 @@ func (cp *ControlPlane) schedulePrivateAutoTidy(ctx context.Context, sessionID s
 		return
 	}
 	if err := cp.jobQueue().Schedule(ctx, jobs.Memory, sessionID, uuid.NewString(), time.Now().Add(delay), false); err != nil {
-		log.Printf("[memory-tidy] enqueue: %v", err)
+		slog.ErrorContext(ctx, "memory-tidy enqueue failed", "session_id", sessionID, "error", err)
 	}
 }
 
@@ -98,14 +102,14 @@ func (cp *ControlPlane) RunMemoryJobs(ctx context.Context, interval time.Duratio
 		if on, _ := cp.autoTidyConfig(); on {
 			targets, err := cp.jobQueue().Due(ctx, jobs.Memory, time.Now(), 16)
 			if err != nil && ctx.Err() == nil {
-				log.Printf("[memory-tidy] find jobs: %v", err)
+				slog.ErrorContext(ctx, "memory-tidy find jobs failed", "error", err)
 			}
 			var workers sync.WaitGroup
 			for i := 0; i < min(4, len(targets)); i++ {
 				workers.Go(func() {
 					for k := i; k < len(targets) && ctx.Err() == nil; k += 4 {
 						if _, err := cp.runTidy(ctx, targets[k]); err != nil && ctx.Err() == nil {
-							log.Printf("[memory-tidy] %v", err)
+							slog.ErrorContext(ctx, "memory-tidy run failed", "session_id", targets[k], "error", err)
 						}
 					}
 				})
@@ -120,7 +124,19 @@ func (cp *ControlPlane) RunMemoryJobs(ctx context.Context, interval time.Duratio
 	}
 }
 
-func (cp *ControlPlane) runTidy(ctx context.Context, sid string) (int, error) {
+func (cp *ControlPlane) runTidy(ctx context.Context, sid string) (_ int, retErr error) {
+	ctx = telemetry.WithAttrs(ctx, telemetry.SessionID(sid))
+	ctx, span := telemetry.Tracer("control/service").Start(ctx, "job.memory_tidy",
+		trace.WithNewRoot(),
+		trace.WithAttributes(attribute.String("session_id", sid)),
+	)
+	defer func() {
+		if retErr != nil {
+			span.RecordError(retErr)
+			span.SetStatus(codes.Error, retErr.Error())
+		}
+		span.End()
+	}()
 	q := cp.jobQueue()
 	j, ok, err := q.Claim(ctx, jobs.Memory, sid, time.Now())
 	if !ok || err != nil {
@@ -129,6 +145,7 @@ func (cp *ControlPlane) runTidy(ctx context.Context, sid string) (int, error) {
 	ctx, cancel := context.WithTimeout(ctx, jobs.Timeout)
 	defer cancel()
 	n, err := cp.tidySession(ctx, sid)
+	span.SetAttributes(attribute.Int("actions_applied", n))
 	finishCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer stop()
 	release := q.Finish(finishCtx, j, time.Now(), "", err != nil)

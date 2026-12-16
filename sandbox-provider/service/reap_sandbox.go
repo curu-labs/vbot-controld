@@ -6,6 +6,9 @@ import (
 	"time"
 
 	"github.com/curu-labs/vbot-controld/sandbox-provider/model"
+	"github.com/curu-labs/vbot-controld/telemetry"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Hibernate stops a persistent Machine while preserving its `/workspace` storage (`StatusStopped`).
@@ -65,6 +68,9 @@ func (m *Manager) ReapExpired(ctx context.Context, now time.Time) int {
 	if m == nil || m.driver == nil {
 		return 0
 	}
+	ctx, span := telemetry.Tracer("sandbox-provider/service").Start(ctx, "job.sandbox_reaper", trace.WithNewRoot())
+	defer span.End()
+
 	nowMs := now.UnixMilli()
 	ttlMs := m.cfg.IdleTTL.Milliseconds()
 	seen := make(map[string]bool)
@@ -167,6 +173,10 @@ func (m *Manager) ReapExpired(ctx context.Context, now time.Time) int {
 		hibernated++
 	}
 
+	span.SetAttributes(
+		attribute.Int("reaped_ephemeral", len(expiredEphemeralIDs)),
+		attribute.Int("hibernated_persistent", hibernated),
+	)
 	return len(expiredEphemeralIDs) + hibernated
 }
 

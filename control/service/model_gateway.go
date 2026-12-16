@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -143,7 +143,7 @@ func (g *ModelGateway) StreamTurn(ctx context.Context, req llm.StreamRequest, cb
 	defer cancel()
 	u := res.Usage
 	if e := reservation.Settle(logCtx, u.InputTokens+u.OutputTokens); e != nil {
-		log.Printf("model quota settlement failed: %v", e)
+		slog.ErrorContext(logCtx, "model quota settlement failed", "error", e)
 	}
 	if err != nil && u == (llm.Usage{}) {
 		return res, err

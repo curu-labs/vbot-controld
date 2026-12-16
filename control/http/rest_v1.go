@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -16,6 +17,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/http/response"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	providermodel "github.com/curu-labs/vbot-controld/sandbox-provider/model"
+	"github.com/curu-labs/vbot-controld/telemetry"
 	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/gin-gonic/gin"
 )
@@ -355,6 +357,19 @@ func (cp *Server) serveSessionEventsSSE(c *gin.Context) {
 		return
 	}
 
+	ctx = telemetry.WithAttrs(ctx, telemetry.SessionID(sessionID))
+	sseStart := time.Now()
+	eventsSent := 0
+	disconnectReason := "completed"
+	slog.InfoContext(ctx, "sse connected", "after_seq", afterSeq)
+	defer func() {
+		slog.InfoContext(ctx, "sse disconnected",
+			"duration_ms", time.Since(sseStart).Milliseconds(),
+			"events_sent", eventsSent,
+			"reason", disconnectReason,
+		)
+	}()
+
 	h := c.Writer.Header()
 	h.Set("Content-Type", "text/event-stream; charset=utf-8")
 	h.Set("Cache-Control", "no-cache, no-transform")
@@ -369,8 +384,10 @@ func (cp *Server) serveSessionEventsSSE(c *gin.Context) {
 			minSeq = evt.Seq
 		}
 		if err := writeSSEEvent(c.Writer, flusher, evt); err != nil {
+			disconnectReason = "write_error"
 			return
 		}
+		eventsSent++
 	}
 
 	pingTicker := time.NewTicker(ssePingInterval)
@@ -379,21 +396,26 @@ func (cp *Server) serveSessionEventsSSE(c *gin.Context) {
 	for {
 		select {
 		case <-ctx.Done():
+			disconnectReason = "client_closed"
 			return
 		case <-pingTicker.C:
 			if _, err := io.WriteString(c.Writer, ": ping\n\n"); err != nil {
+				disconnectReason = "ping_error"
 				return
 			}
 			flusher.Flush()
 		case evt, ok := <-liveCh:
 			if !ok {
+				disconnectReason = "channel_closed"
 				return
 			}
 			if evt.Seq > minSeq {
 				minSeq = evt.Seq
 				if err := writeSSEEvent(c.Writer, flusher, evt); err != nil {
+					disconnectReason = "write_error"
 					return
 				}
+				eventsSent++
 			}
 		}
 	}

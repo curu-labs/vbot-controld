@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -207,12 +207,12 @@ func (s *AppStore) SyncCatalogFromDir(dir string) (int, error) {
 		}
 		raw, rerr := os.ReadFile(filepath.Join(cleanDir, ent.Name()))
 		if rerr != nil {
-			log.Printf("[ecosystem] hub mcp read error (%s): %v", ent.Name(), rerr)
+			slog.Warn("hub mcp read error", "file", ent.Name(), "error", rerr)
 			continue
 		}
 		var in SaveCatalogAppInput
 		if jerr := json.Unmarshal(raw, &in); jerr != nil {
-			log.Printf("[ecosystem] skipping invalid hub mcp %s: %v", ent.Name(), jerr)
+			slog.Warn("skipping invalid hub mcp", "file", ent.Name(), "error", jerr)
 			continue
 		}
 		in.Slug = strings.TrimSpace(in.Slug)
@@ -225,7 +225,7 @@ func (s *AppStore) SyncCatalogFromDir(dir string) (int, error) {
 		}
 		icon, ierr := loadHubCatalogIcon(cleanDir, in.Icon)
 		if ierr != nil {
-			log.Printf("[ecosystem] hub mcp %s: ignoring icon: %v", ent.Name(), ierr)
+			slog.Warn("hub mcp ignoring icon", "file", ent.Name(), "error", ierr)
 		}
 		in.Icon = icon
 		changed, uerr := s.upsertHubCatalogApp(context.Background(), in, nowMs)

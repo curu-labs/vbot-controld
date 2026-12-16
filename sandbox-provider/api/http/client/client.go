@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/curu-labs/vbot-controld/sandbox-provider/model"
+	"github.com/curu-labs/vbot-controld/telemetry"
 )
 
 const (
@@ -45,7 +46,10 @@ var (
 // New constructs an HTTP client to `provisionerd`.
 func New(baseURL, authToken string, httpClient *http.Client) *Client {
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 60 * time.Second}
+		httpClient = &http.Client{
+			Timeout:   60 * time.Second,
+			Transport: telemetry.NewHTTPTransport(nil),
+		}
 	}
 	return &Client{
 		baseURL:    strings.TrimRight(strings.TrimSpace(baseURL), "/"),

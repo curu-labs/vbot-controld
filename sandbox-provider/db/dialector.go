@@ -6,10 +6,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/telemetry/gormotel"
 	"github.com/ncruces/go-sqlite3/gormlite"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 	_ "modernc.org/sqlite"
 )
 
@@ -47,13 +47,9 @@ func DetectDialect(dsn string) Dialect {
 	return DialectSQLite
 }
 
-func gormConfig(logQueries bool) *gorm.Config {
-	lvl := logger.Silent
-	if logQueries {
-		lvl = logger.Info
-	}
+func gormConfig(dbSystem string, logQueries bool) *gorm.Config {
 	return &gorm.Config{
-		Logger:                 logger.Default.LogMode(lvl),
+		Logger:                 gormotel.NewLogger(dbSystem, logQueries, 0),
 		SkipDefaultTransaction: true,
 		PrepareStmt:            false,
 	}
@@ -69,10 +65,11 @@ func OpenDialector(cfg Config) (*gorm.DB, Dialect, error) {
 		gdb, err := gorm.Open(postgres.New(postgres.Config{
 			DSN:                  dsn,
 			PreferSimpleProtocol: true,
-		}), gormConfig(cfg.LogQueries))
+		}), gormConfig("postgresql", cfg.LogQueries))
 		if err != nil {
 			return nil, dialect, err
 		}
+		_ = gdb.Use(gormotel.NewPlugin("postgresql"))
 		rawDB, err := gdb.DB()
 		if err != nil {
 			return nil, dialect, err
@@ -102,11 +99,12 @@ func OpenDialector(cfg Config) (*gorm.DB, Dialect, error) {
 	}
 	rawDB.SetMaxOpenConns(maxOpen)
 
-	gdb, err := gorm.Open(gormlite.OpenDB(rawDB), gormConfig(cfg.LogQueries))
+	gdb, err := gorm.Open(gormlite.OpenDB(rawDB), gormConfig("sqlite", cfg.LogQueries))
 	if err != nil {
 		_ = rawDB.Close()
 		return nil, dialect, err
 	}
+	_ = gdb.Use(gormotel.NewPlugin("sqlite"))
 	return gdb, dialect, nil
 }
 
@@ -119,9 +117,15 @@ func WrapSQLDB(rawDB *sql.DB, isPostgres bool) (*gorm.DB, Dialect, error) {
 		gdb, err := gorm.Open(postgres.New(postgres.Config{
 			Conn:                 rawDB,
 			PreferSimpleProtocol: true,
-		}), gormConfig(false))
+		}), gormConfig("postgresql", false))
+		if err == nil {
+			_ = gdb.Use(gormotel.NewPlugin("postgresql"))
+		}
 		return gdb, DialectPostgres, err
 	}
-	gdb, err := gorm.Open(gormlite.OpenDB(rawDB), gormConfig(false))
+	gdb, err := gorm.Open(gormlite.OpenDB(rawDB), gormConfig("sqlite", false))
+	if err == nil {
+		_ = gdb.Use(gormotel.NewPlugin("sqlite"))
+	}
 	return gdb, DialectSQLite, err
 }

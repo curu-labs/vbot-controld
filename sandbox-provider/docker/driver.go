@@ -20,6 +20,9 @@ import (
 	"time"
 
 	"github.com/curu-labs/vbot-controld/sandbox-provider/model"
+	"github.com/curu-labs/vbot-controld/telemetry"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 )
 
 // Config configures the remote Docker Engine TCP/HTTPS API Driver.
@@ -158,7 +161,7 @@ func parseEndpoint(raw string, tlsCfg *tls.Config, overrideClient *http.Client, 
 		return dockerEndpoint{
 			raw:     trimmed,
 			baseURL: "http://docker",
-			client:  &http.Client{Transport: tr, Timeout: timeout},
+			client:  &http.Client{Transport: telemetry.NewHTTPTransport(tr), Timeout: timeout},
 		}, nil
 	}
 
@@ -195,7 +198,7 @@ func parseEndpoint(raw string, tlsCfg *tls.Config, overrideClient *http.Client, 
 			tr.TLSClientConfig = tlsCfg.Clone()
 		}
 		hc = &http.Client{
-			Transport: tr,
+			Transport: telemetry.NewHTTPTransport(tr),
 			Timeout:   timeout,
 		}
 	}
@@ -466,7 +469,16 @@ func (d *Driver) pullImage(ctx context.Context, ep dockerEndpoint, img string) e
 	return err
 }
 
-func (d *Driver) CreateSandbox(ctx context.Context, spec model.SandboxSpec) (string, error) {
+func (d *Driver) CreateSandbox(ctx context.Context, spec model.SandboxSpec) (_ string, retErr error) {
+	ctx, span := telemetry.Tracer("sandbox-provider/docker").Start(ctx, "docker.create")
+	span.SetAttributes(attribute.String("sandbox_id", spec.SandboxID))
+	defer func() {
+		if retErr != nil {
+			span.RecordError(retErr)
+			span.SetStatus(codes.Error, retErr.Error())
+		}
+		span.End()
+	}()
 	if err := model.ValidateSandboxID(spec.SandboxID); err != nil {
 		return "", err
 	}
@@ -524,7 +536,16 @@ func (d *Driver) CreateSandbox(ctx context.Context, spec model.SandboxSpec) (str
 // StartSandbox implements `model.HibernatableDriver`:
 // if the stopped container exists on a Docker node and its token matches, `POST /containers/{name}/start` is used directly;
 // if the token rotated or only the persistent Named Volume remains, the container is recreated attached to `vbot-ws-<id>`.
-func (d *Driver) StartSandbox(ctx context.Context, spec model.SandboxSpec) (string, error) {
+func (d *Driver) StartSandbox(ctx context.Context, spec model.SandboxSpec) (_ string, retErr error) {
+	ctx, span := telemetry.Tracer("sandbox-provider/docker").Start(ctx, "docker.start")
+	span.SetAttributes(attribute.String("sandbox_id", spec.SandboxID))
+	defer func() {
+		if retErr != nil {
+			span.RecordError(retErr)
+			span.SetStatus(codes.Error, retErr.Error())
+		}
+		span.End()
+	}()
 	if err := model.ValidateSandboxID(spec.SandboxID); err != nil {
 		return "", err
 	}
@@ -569,7 +590,16 @@ func (d *Driver) startContainerOn(ctx context.Context, ep dockerEndpoint, sandbo
 }
 
 // StopSandbox stops the running container (`POST /containers/{name}/stop?t=5`) while keeping the container & Named Volume intact.
-func (d *Driver) StopSandbox(ctx context.Context, sandboxID string) error {
+func (d *Driver) StopSandbox(ctx context.Context, sandboxID string) (retErr error) {
+	ctx, span := telemetry.Tracer("sandbox-provider/docker").Start(ctx, "docker.stop")
+	span.SetAttributes(attribute.String("sandbox_id", sandboxID))
+	defer func() {
+		if retErr != nil {
+			span.RecordError(retErr)
+			span.SetStatus(codes.Error, retErr.Error())
+		}
+		span.End()
+	}()
 	if err := model.ValidateSandboxID(sandboxID); err != nil {
 		return err
 	}
@@ -601,7 +631,16 @@ func (d *Driver) DestroySandbox(ctx context.Context, sandboxID string) error {
 // DestroySandboxWithOptions implements `model.StoragePreservingDestroyer`:
 // when `purgeStorage=false` (persistent user Machine), only the container is deleted and `vbot-ws-<id>` is preserved;
 // when `purgeStorage=true` (ephemeral sandbox), both container and `vbot-ws-<id>` Named Volume are deleted.
-func (d *Driver) DestroySandboxWithOptions(ctx context.Context, sandboxID string, purgeStorage bool) error {
+func (d *Driver) DestroySandboxWithOptions(ctx context.Context, sandboxID string, purgeStorage bool) (retErr error) {
+	ctx, span := telemetry.Tracer("sandbox-provider/docker").Start(ctx, "docker.destroy")
+	span.SetAttributes(attribute.String("sandbox_id", sandboxID), attribute.Bool("purge_storage", purgeStorage))
+	defer func() {
+		if retErr != nil {
+			span.RecordError(retErr)
+			span.SetStatus(codes.Error, retErr.Error())
+		}
+		span.End()
+	}()
 	if err := model.ValidateSandboxID(sandboxID); err != nil {
 		return err
 	}
@@ -638,7 +677,16 @@ func (d *Driver) removeContainerOn(ctx context.Context, ep dockerEndpoint, sandb
 }
 
 // StatusSandbox queries the remote Docker Engine API for live container & volume state.
-func (d *Driver) StatusSandbox(ctx context.Context, sandboxID string) (model.RuntimeStatus, error) {
+func (d *Driver) StatusSandbox(ctx context.Context, sandboxID string) (_ model.RuntimeStatus, retErr error) {
+	ctx, span := telemetry.Tracer("sandbox-provider/docker").Start(ctx, "docker.status")
+	span.SetAttributes(attribute.String("sandbox_id", sandboxID))
+	defer func() {
+		if retErr != nil {
+			span.RecordError(retErr)
+			span.SetStatus(codes.Error, retErr.Error())
+		}
+		span.End()
+	}()
 	if err := model.ValidateSandboxID(sandboxID); err != nil {
 		return model.RuntimeStatus{}, err
 	}

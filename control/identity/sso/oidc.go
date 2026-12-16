@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
+	"github.com/curu-labs/vbot-controld/telemetry"
 	"github.com/curu-labs/vbot-controld/tenant"
 	"gorm.io/gorm"
 	"io"
@@ -188,7 +189,10 @@ func NewOIDCProvider(cfg OIDCConfig, authn *tenant.Authenticator) *OIDCProvider 
 
 func buildOIDCHTTPClient(caCertPath string, insecureSkipVerify bool) *http.Client {
 	if strings.TrimSpace(caCertPath) == "" && !insecureSkipVerify {
-		return &http.Client{Timeout: 15 * time.Second}
+		return &http.Client{
+			Timeout:   15 * time.Second,
+			Transport: telemetry.NewHTTPTransport(nil),
+		}
 	}
 	tlsCfg := &tls.Config{
 		MinVersion:         tls.VersionTLS12,
@@ -207,9 +211,9 @@ func buildOIDCHTTPClient(caCertPath string, insecureSkipVerify bool) *http.Clien
 	}
 	return &http.Client{
 		Timeout: 15 * time.Second,
-		Transport: &http.Transport{
+		Transport: telemetry.NewHTTPTransport(&http.Transport{
 			TLSClientConfig: tlsCfg,
-		},
+		}),
 	}
 }
 

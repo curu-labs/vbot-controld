@@ -1,16 +1,23 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"flag"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/curu-labs/vbot-controld/sandbox"
+	"github.com/curu-labs/vbot-controld/telemetry"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func main() {
@@ -23,6 +30,15 @@ func main() {
 	maxDesktops := flag.Int("max-desktops", 4, "Maximum concurrent per-Bot Xvnc desktops inside the Machine")
 	idleTTL := flag.Duration("desktop-idle-ttl", 30*time.Minute, "Idle TTL before unviewed Bot desktops are reaped")
 	flag.Parse()
+
+	appCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	shutdownTelemetry, err := telemetry.Init(appCtx, telemetry.ConfigFromEnv("sandboxd"))
+	if err != nil {
+		slog.Error("init telemetry failed", "error", err)
+		os.Exit(1)
+	}
 
 	var deskMgr *sandbox.DesktopManager
 	if *manageDesktops {
@@ -96,6 +112,13 @@ func main() {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		ctx := telemetry.WithAttrs(r.Context(), telemetry.BotID(req.BotID))
+		if span := trace.SpanFromContext(ctx); span.IsRecording() {
+			span.SetAttributes(
+				attribute.String("bot_id", req.BotID),
+				attribute.String("op", req.Op),
+			)
+		}
 		ctrl, err := resolveController(req.BotID)
 		w.Header().Set("Content-Type", "application/json")
 		if err != nil {
@@ -103,7 +126,7 @@ func main() {
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 			return
 		}
-		res, err := ctrl.Execute(r.Context(), req.Op, req.Args)
+		res, err := ctrl.Execute(ctx, req.Op, req.Args)
 		if err != nil {
 			w.WriteHeader(http.StatusBadGateway)
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
@@ -121,6 +144,9 @@ func main() {
 			View  bool   `json:"view"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
+		if span := trace.SpanFromContext(r.Context()); span.IsRecording() {
+			span.SetAttributes(attribute.String("bot_id", req.BotID))
+		}
 		d, err := deskMgr.Ensure(req.BotID, req.View)
 		w.Header().Set("Content-Type", "application/json")
 		if err != nil {
@@ -144,13 +170,33 @@ func main() {
 			BotID string `json:"bot_id"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
+		if span := trace.SpanFromContext(r.Context()); span.IsRecording() {
+			span.SetAttributes(attribute.String("bot_id", req.BotID))
+		}
 		deskMgr.Release(req.BotID)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	})
 
-	log.Printf("[sandboxd] listening on %s (manage_desktops=%v, workspace=%s)", *addr, *manageDesktops, *workspace)
-	if err := http.ListenAndServe(*addr, mux); err != nil {
-		log.Fatalf("sandboxd exited: %v", err)
+	httpSrv := &http.Server{
+		Addr:              *addr,
+		Handler:           telemetry.HTTPMiddleware("sandboxd", mux),
+		ReadHeaderTimeout: 15 * time.Second,
 	}
+	go func() {
+		<-appCtx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shutCtx)
+	}()
+
+	slog.Info("sandboxd listening", "addr", *addr, "manage_desktops", *manageDesktops, "workspace", *workspace)
+	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		slog.Error("sandboxd exited", "error", err)
+		os.Exit(1)
+	}
+	flushCtx, flushCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer flushCancel()
+	_ = shutdownTelemetry(flushCtx)
+	slog.Info("sandboxd shutdown complete")
 }

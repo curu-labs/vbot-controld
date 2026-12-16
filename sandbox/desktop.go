@@ -9,7 +9,7 @@ package sandbox
 import (
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net"
 	"os"
 	"os/exec"
@@ -123,7 +123,7 @@ func (m *DesktopManager) Ensure(key string, view bool) (*Desktop, error) {
 			return nil, err
 		}
 		m.desk[key] = d
-		log.Printf("[sandboxd] desktop started for %s on :%d (vnc=%s, cdp=%d)", key, n, d.VNCAddr(), d.CDPPort())
+		slog.Info("desktop started", "bot_key", key, "display", n, "vnc", d.VNCAddr(), "cdp_port", d.CDPPort())
 	}
 	d.lastUse = time.Now()
 	if view {
@@ -201,7 +201,7 @@ func (m *DesktopManager) evictLocked() error {
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].lastUse.Before(list[j].lastUse) })
 	victim := list[0]
-	log.Printf("[sandboxd] evicting idle desktop %s (:%d)", victim.Key, victim.N)
+	slog.Info("evicting idle desktop", "bot_key", victim.Key, "display", victim.N)
 	victim.stop()
 	delete(m.desk, victim.Key)
 	return nil
@@ -218,7 +218,7 @@ func (m *DesktopManager) reaper() {
 			m.mu.Lock()
 			for k, d := range m.desk {
 				if d.viewers == 0 && time.Since(d.lastUse) > m.idle {
-					log.Printf("[sandboxd] reaping idle desktop %s (:%d)", k, d.N)
+					slog.Info("reaping idle desktop", "bot_key", k, "display", d.N)
 					d.stop()
 					delete(m.desk, k)
 				}

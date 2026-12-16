@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"strings"
@@ -151,7 +151,7 @@ func (cp *ControlPlane) initSubsystems() {
 		if tk, err := devices.NewCoordinator(gdb, devices.DefaultIdleTimeout); err == nil {
 			cp.Takeovers = tk
 		} else {
-			log.Printf("[controld] desktop takeovers: %v", err)
+			slog.Error("desktop takeovers init failed", "error", err)
 		}
 	}
 	if apps, err := ecosystem.NewAppStore(gdb, cp.vault, cp.AllowPrivateEndpoints); err == nil {

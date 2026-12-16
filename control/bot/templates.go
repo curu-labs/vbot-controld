@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -127,12 +127,12 @@ func (s *SQLStore) SyncTemplatesFromDir(ctx context.Context, dir string) (int, e
 		}
 		rawBytes, rerr := os.ReadFile(filepath.Join(cleanDir, ent.Name()))
 		if rerr != nil {
-			log.Printf("[bot] hub template read error (%s): %v", ent.Name(), rerr)
+			slog.WarnContext(ctx, "hub template read error", "file", ent.Name(), "error", rerr)
 			continue
 		}
 		pkg, perr := ParseBotSpecPackage(rawBytes)
 		if perr != nil {
-			log.Printf("[bot] skipping invalid hub template %s: %v", ent.Name(), perr)
+			slog.WarnContext(ctx, "skipping invalid hub template", "file", ent.Name(), "error", perr)
 			continue
 		}
 		normalizedBytes, merr := json.Marshal(pkg)

@@ -4,12 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"strings"
 	"time"
 
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/llm"
+	"github.com/curu-labs/vbot-controld/telemetry"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func roleOf(s string) llm.Role {
@@ -39,6 +43,8 @@ type runState struct {
 	nudged bool
 	// usage sums the model calls of this run.
 	usage api.Usage
+	// stepLinks holds W3C Span Links extracted from inbox items claimed for the upcoming step.
+	stepLinks []trace.Link
 }
 
 // run is one wake of the employee's loop: it drains the inbox step by step and
@@ -48,9 +54,31 @@ func (r *Runtime) run(ctx context.Context, cancel context.CancelFunc, sessionID 
 	if err != nil {
 		return
 	}
+	st := &runState{sess: sess, runID: newID("run_")}
+
+	ctx = telemetry.WithAttrs(ctx,
+		telemetry.OrgID(sess.OrgID),
+		telemetry.UserID(sess.UserID),
+		telemetry.SessionID(sessionID),
+		telemetry.BotID(sess.BotID),
+		telemetry.RunID(st.runID),
+		telemetry.RunnerID(sess.RunnerID),
+	)
+	ctx, span := telemetry.Tracer("control/agent").Start(ctx, "agent.run",
+		trace.WithNewRoot(),
+		trace.WithAttributes(
+			attribute.String("org_id", sess.OrgID),
+			attribute.String("user_id", sess.UserID),
+			attribute.String("session_id", sessionID),
+			attribute.String("bot_id", sess.BotID),
+			attribute.String("run_id", st.runID),
+			attribute.String("runner_id", sess.RunnerID),
+		),
+	)
+	defer span.End()
+
 	go r.keepLease(ctx, cancel, sessionID)
 
-	st := &runState{sess: sess, runID: newID("run_")}
 	// Items a dead run claimed but never committed get delivered again; input
 	// it did commit is already in the stream and the first step resumes it.
 	if err := r.store.ReleaseClaims(ctx, sessionID); err != nil {
@@ -78,7 +106,7 @@ func (r *Runtime) run(ctx context.Context, cancel context.CancelFunc, sessionID 
 	calledTools := true
 	for step := 0; ; step++ {
 		if ctx.Err() != nil {
-			r.endRun(st, api.EventTurnCancelled, api.TurnCancelled{TurnID: st.runID, Reason: "cancelled"})
+			r.endRun(ctx, st, api.EventTurnCancelled, api.TurnCancelled{TurnID: st.runID, Reason: "cancelled"})
 			return
 		}
 		if err := r.runApproved(ctx, st); err != nil {
@@ -112,10 +140,10 @@ func (r *Runtime) run(ctx context.Context, cancel context.CancelFunc, sessionID 
 			r.failRun(ctx, st, err)
 			return
 		}
-		calledTools, err = r.step(ctx, st)
+		calledTools, err = r.step(ctx, st, step)
 		if err != nil {
 			if ctx.Err() != nil {
-				r.endRun(st, api.EventTurnCancelled, api.TurnCancelled{TurnID: st.runID, Reason: "cancelled"})
+				r.endRun(ctx, st, api.EventTurnCancelled, api.TurnCancelled{TurnID: st.runID, Reason: "cancelled"})
 				return
 			}
 			r.failRun(ctx, st, err)
@@ -123,18 +151,25 @@ func (r *Runtime) run(ctx context.Context, cancel context.CancelFunc, sessionID 
 		}
 	}
 	usage := st.usage
-	r.endRun(st, api.EventTurnCompleted, api.TurnCompleted{TurnID: st.runID, Spoke: st.spoke, Usage: &usage})
+	span.SetAttributes(
+		attribute.Int("input_tokens", usage.InputTokens),
+		attribute.Int("output_tokens", usage.OutputTokens),
+		attribute.Int("cache_read_tokens", usage.CacheReadTokens),
+		attribute.Bool("spoke", st.spoke),
+	)
+	r.endRun(ctx, st, api.EventTurnCompleted, api.TurnCompleted{TurnID: st.runID, Spoke: st.spoke, Usage: &usage})
 }
 
 func (r *Runtime) keepLease(ctx context.Context, cancel context.CancelFunc, sessionID string) {
 	t := time.NewTicker(time.Duration(r.cfg.LeaseMs/3) * time.Millisecond)
 	defer t.Stop()
+	renewCtx := context.WithoutCancel(ctx)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			held, stop, err := r.store.Renew(context.Background(), sessionID, r.cfg.Owner, r.cfg.LeaseMs)
+			held, stop, err := r.store.Renew(renewCtx, sessionID, r.cfg.Owner, r.cfg.LeaseMs)
 			if err == nil && (!held || stop) {
 				cancel()
 				return
@@ -146,29 +181,34 @@ func (r *Runtime) keepLease(ctx context.Context, cancel context.CancelFunc, sess
 // failRun ends a failed run. The input stays in the stream and the session
 // resumes after a backoff, until MaxFailures in a row make it give up.
 func (r *Runtime) failRun(ctx context.Context, st *runState, err error) {
-	log.Printf("agent: session %s run %s: %v", st.sess.SessionID, st.runID, err)
-	count, backoff, gaveUp, nerr := r.store.NoteFailure(context.Background(), st.sess.SessionID, r.cfg.Owner, r.cfg.MaxFailures)
+	if span := trace.SpanFromContext(ctx); span.IsRecording() {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+	}
+	slog.ErrorContext(ctx, "agent run failed", "error", err)
+	cleanCtx := context.WithoutCancel(ctx)
+	count, backoff, gaveUp, nerr := r.store.NoteFailure(cleanCtx, st.sess.SessionID, r.cfg.Owner, r.cfg.MaxFailures)
 	if nerr != nil {
-		log.Printf("agent: session %s: record failure: %v", st.sess.SessionID, nerr)
+		slog.ErrorContext(cleanCtx, "agent record failure failed", "error", nerr)
 	}
 	failed := api.TurnFailed{TurnID: st.runID, Error: err.Error(), RetryAfterMs: backoff.Milliseconds()}
 	if gaveUp {
 		failed.Code = codeRetryExhausted
 		failed.Error = fmt.Sprintf("%s（已连续失败 %d 次，停止自动重试；发一条新消息即可重新开始）", err.Error(), count)
 	}
-	r.endRun(st, api.EventTurnFailed, failed)
+	r.endRun(cleanCtx, st, api.EventTurnFailed, failed)
 }
 
 // codeRetryExhausted marks the turn_failed that ends automatic retries.
 const codeRetryExhausted = "retry_exhausted"
 
-func (r *Runtime) endRun(st *runState, kind string, payload any) {
-	ctx := context.Background()
+func (r *Runtime) endRun(parentCtx context.Context, st *runState, kind string, payload any) {
+	ctx := context.WithoutCancel(parentCtx)
 	id := st.sess.SessionID
 	if kind == api.EventTurnCompleted || kind == api.EventTurnCancelled {
 		// Clean end, or the user stopped it: nothing left to resume.
 		if err := r.store.ClearResume(ctx, id, r.cfg.Owner); err != nil {
-			log.Printf("agent: session %s: clear resume: %v", id, err)
+			slog.ErrorContext(ctx, "agent clear resume failed", "error", err)
 		}
 	}
 	status, phase := SessionIdle, api.PhaseIdle
@@ -188,10 +228,17 @@ func (r *Runtime) takeInbox(ctx context.Context, st *runState) (bool, error) {
 	if err != nil || len(items) == 0 {
 		return false, err
 	}
+	span := trace.SpanFromContext(ctx)
 	var b strings.Builder
 	ids := make([]string, 0, len(items))
 	for i, it := range items {
 		ids = append(ids, it.ID)
+		if link, ok := telemetry.LinkFromTraceparent(it.Traceparent); ok {
+			if span.IsRecording() {
+				span.AddLink(link)
+			}
+			st.stepLinks = append(st.stepLinks, link)
+		}
 		if i > 0 {
 			b.WriteString("\n\n")
 		}
@@ -268,8 +315,20 @@ func (r *Runtime) appendText(ctx context.Context, st *runState, kind, text strin
 }
 
 // step is one model call plus the tools it asked for.
-func (r *Runtime) step(ctx context.Context, st *runState) (bool, error) {
+func (r *Runtime) step(ctx context.Context, st *runState, stepIndex int) (bool, error) {
+	stepOpts := []trace.SpanStartOption{
+		trace.WithAttributes(attribute.Int("step_index", stepIndex)),
+	}
+	if len(st.stepLinks) > 0 {
+		stepOpts = append(stepOpts, trace.WithLinks(st.stepLinks...))
+		st.stepLinks = nil
+	}
+	ctx, span := telemetry.Tracer("control/agent").Start(ctx, "agent.step", stepOpts...)
+	defer span.End()
+
 	if err := r.slideWindow(ctx, st); err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
 		return false, err
 	}
 	entries, err := r.store.ListEntries(ctx, st.sess.SessionID, st.sess.WindowStartSeq, 0, 0)
@@ -346,14 +405,28 @@ func (r *Runtime) step(ctx context.Context, st *runState) (bool, error) {
 		if ctx.Err() != nil {
 			out = Result{Output: "已取消。", IsError: true}
 		} else {
-			out = r.dispatch(ctx, st, c)
+			spanName := "tool.execute"
+			if strings.HasPrefix(c.Name, "mcp__") {
+				spanName = "mcp.call"
+			}
+			tctx, tspan := telemetry.Tracer("control/agent").Start(ctx, spanName,
+				trace.WithAttributes(
+					attribute.String("tool_name", c.Name),
+					attribute.String("tool_call_id", c.ID),
+				),
+			)
+			out = r.dispatch(tctx, st, c)
+			if out.IsError {
+				tspan.SetStatus(codes.Error, "tool returned error")
+			}
+			tspan.End()
 		}
 		if out.Taint {
 			st.tainted = true
 		}
 		results = append(results, llm.ContentBlock{Type: "tool_result", ToolCallID: c.ID, Content: out.Output, IsError: out.IsError})
 	}
-	if _, err := r.store.AppendEntry(context.Background(), Entry{SessionID: id, RunID: runID, Role: llm.RoleUser, Kind: "tool_result", Blocks: results}); err != nil {
+	if _, err := r.store.AppendEntry(context.WithoutCancel(ctx), Entry{SessionID: id, RunID: runID, Role: llm.RoleUser, Kind: "tool_result", Blocks: results}); err != nil {
 		return true, err
 	}
 	return true, ctx.Err()
@@ -361,8 +434,19 @@ func (r *Runtime) step(ctx context.Context, st *runState) (bool, error) {
 
 // stream calls the model, retrying transient failures a few times.
 func (r *Runtime) stream(ctx context.Context, st *runState, req llm.StreamRequest, cb llm.StreamCallbacks) (llm.StreamResult, error) {
+	ctx, span := telemetry.Tracer("control/agent").Start(ctx, "llm.generate",
+		trace.WithAttributes(
+			attribute.String("llm.purpose", string(req.Purpose)),
+			attribute.String("llm.model", req.Model),
+		),
+	)
+	defer span.End()
+
 	if st.emp.Provider == nil {
-		return llm.StreamResult{}, errors.New("no model provider configured")
+		err := errors.New("no model provider configured")
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return llm.StreamResult{}, err
 	}
 	var lastErr error
 	for attempt := 0; attempt < 4; attempt++ {
@@ -371,6 +455,12 @@ func (r *Runtime) stream(ctx context.Context, st *runState, req llm.StreamReques
 		st.usage.OutputTokens += res.Usage.OutputTokens
 		st.usage.CacheReadTokens += res.Usage.CacheReadTokens
 		if err == nil {
+			span.SetAttributes(
+				attribute.Int("llm.input_tokens", res.Usage.InputTokens),
+				attribute.Int("llm.output_tokens", res.Usage.OutputTokens),
+				attribute.Int("llm.cache_read_tokens", res.Usage.CacheReadTokens),
+				attribute.String("llm.stop_reason", res.StopReason),
+			)
 			return res, nil
 		}
 		lastErr = err
@@ -384,9 +474,15 @@ func (r *Runtime) stream(ctx context.Context, st *runState, req llm.StreamReques
 		r.emit(st.sess.SessionID, st.runID, api.EventModelRetry, api.ModelRetry{Attempt: attempt + 1, Error: err.Error()})
 		select {
 		case <-ctx.Done():
+			span.RecordError(ctx.Err())
+			span.SetStatus(codes.Error, ctx.Err().Error())
 			return llm.StreamResult{}, ctx.Err()
 		case <-time.After(after):
 		}
+	}
+	if lastErr != nil {
+		span.RecordError(lastErr)
+		span.SetStatus(codes.Error, lastErr.Error())
 	}
 	return llm.StreamResult{}, lastErr
 }

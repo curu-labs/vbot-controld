@@ -71,8 +71,11 @@ func TestDependencyDirection(t *testing.T) {
 			if under(rel, "control/service") && under(dir, "control") && !under(dir, "control/service") && !under(dir, "control/http") {
 				t.Errorf("%s imports %s: domain packages must not depend on control/service", path, rel)
 			}
-			if under(dir, "control/http/middleware") && !under(rel, "control/http/response") && rel != "tenant" {
-				t.Errorf("%s imports %s: control/http/middleware may only depend on control/http/response or tenant", path, rel)
+			if under(dir, "telemetry") && !under(rel, "telemetry") {
+				t.Errorf("%s imports %s: telemetry is a dependency-free observability leaf", path, rel)
+			}
+			if under(dir, "control/http/middleware") && !under(rel, "control/http/response") && rel != "tenant" && !under(rel, "telemetry") {
+				t.Errorf("%s imports %s: control/http/middleware may only depend on control/http/response, tenant, or telemetry", path, rel)
 			}
 		}
 		return nil

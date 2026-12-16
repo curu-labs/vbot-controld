@@ -6,7 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
-	"log"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -176,7 +176,7 @@ func (r *Runtime) targetHash(ctx context.Context, st *runState, c Call) (hash st
 	// A fresh call id each time: the runner caches results by idempotency key.
 	out, err := r.runOnComputer(rctx, st.sess, st.runID, newID(c.ID+"_pre_"), "fs.read_raw", args, 30*time.Second)
 	if err != nil {
-		log.Printf("agent: precondition of %s: %v", c.ID, err)
+		slog.WarnContext(rctx, "agent precondition failed", "tool_call_id", c.ID, "error", err)
 		return "", false
 	}
 	if out.Status != protocol.ToolStatusOk {

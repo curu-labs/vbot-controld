@@ -6,6 +6,7 @@ import (
 
 	"github.com/curu-labs/vbot-controld/control/http/middleware"
 	"github.com/curu-labs/vbot-controld/control/http/response"
+	"github.com/curu-labs/vbot-controld/telemetry/ginmw"
 	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/gin-gonic/gin"
 )
@@ -25,7 +26,9 @@ func (cp *Server) Engine() *gin.Engine {
 	_ = engine.SetTrustedProxies(nil)
 
 	engine.Use(
+		ginmw.Trace("controld"),
 		middleware.RequestID(),
+		ginmw.AccessLog(),
 		middleware.Recovery(),
 		middleware.CORS(cp.originAllowed),
 	)

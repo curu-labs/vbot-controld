@@ -19,6 +19,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/api"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/vault"
+	"github.com/curu-labs/vbot-controld/telemetry"
 	"github.com/curu-labs/vbot-controld/tenant"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -111,7 +112,10 @@ func NewFeishuBridge(gdb *gorm.DB, v *vault.Vault, client *http.Client) (*Feishu
 		v = vault.New("")
 	}
 	if client == nil {
-		client = &http.Client{Timeout: 15 * time.Second}
+		client = &http.Client{
+			Timeout:   15 * time.Second,
+			Transport: telemetry.NewHTTPTransport(nil),
+		}
 	}
 	return &FeishuBridge{
 		gdb:        gdb,

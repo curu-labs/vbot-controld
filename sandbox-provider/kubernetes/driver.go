@@ -8,6 +8,9 @@ import (
 	"strings"
 
 	"github.com/curu-labs/vbot-controld/sandbox-provider/model"
+	"github.com/curu-labs/vbot-controld/telemetry"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -292,7 +295,16 @@ func (d *Driver) ensureOfficePVC(ctx context.Context, cs kubernetes.Interface, s
 	return nil
 }
 
-func (d *Driver) CreateSandbox(ctx context.Context, spec model.SandboxSpec) (string, error) {
+func (d *Driver) CreateSandbox(ctx context.Context, spec model.SandboxSpec) (_ string, retErr error) {
+	ctx, span := telemetry.Tracer("sandbox-provider/kubernetes").Start(ctx, "k8s.create")
+	span.SetAttributes(attribute.String("sandbox_id", spec.SandboxID), attribute.String("k8s.namespace", d.cfg.Namespace))
+	defer func() {
+		if retErr != nil {
+			span.RecordError(retErr)
+			span.SetStatus(codes.Error, retErr.Error())
+		}
+		span.End()
+	}()
 	if err := model.ValidateSandboxID(spec.SandboxID); err != nil {
 		return "", err
 	}
@@ -331,7 +343,16 @@ func (d *Driver) StartSandbox(ctx context.Context, spec model.SandboxSpec) (stri
 
 // StopSandbox implements `model.HibernatableDriver` by deleting only the compute Pod while keeping
 // the user's persistent Office PVC (`vcoder-ws-<sandboxID>`) intact on cluster storage.
-func (d *Driver) StopSandbox(ctx context.Context, sandboxID string) error {
+func (d *Driver) StopSandbox(ctx context.Context, sandboxID string) (retErr error) {
+	ctx, span := telemetry.Tracer("sandbox-provider/kubernetes").Start(ctx, "k8s.stop")
+	span.SetAttributes(attribute.String("sandbox_id", sandboxID), attribute.String("k8s.namespace", d.cfg.Namespace))
+	defer func() {
+		if retErr != nil {
+			span.RecordError(retErr)
+			span.SetStatus(codes.Error, retErr.Error())
+		}
+		span.End()
+	}()
 	cs, err := d.ensureClient()
 	if err != nil {
 		return err
@@ -358,7 +379,20 @@ func (d *Driver) DestroySandbox(ctx context.Context, sandboxID string) error {
 // DestroySandboxWithOptions implements `model.StoragePreservingDestroyer`:
 // when `purgeStorage=false` (persistent user Machine), only the compute Pod is deleted and the PVC is preserved;
 // when `purgeStorage=true` (ephemeral sandbox), both Pod and PVC (if any) are deleted.
-func (d *Driver) DestroySandboxWithOptions(ctx context.Context, sandboxID string, purgeStorage bool) error {
+func (d *Driver) DestroySandboxWithOptions(ctx context.Context, sandboxID string, purgeStorage bool) (retErr error) {
+	ctx, span := telemetry.Tracer("sandbox-provider/kubernetes").Start(ctx, "k8s.destroy")
+	span.SetAttributes(
+		attribute.String("sandbox_id", sandboxID),
+		attribute.String("k8s.namespace", d.cfg.Namespace),
+		attribute.Bool("purge_storage", purgeStorage),
+	)
+	defer func() {
+		if retErr != nil {
+			span.RecordError(retErr)
+			span.SetStatus(codes.Error, retErr.Error())
+		}
+		span.End()
+	}()
 	cs, err := d.ensureClient()
 	if err != nil {
 		return err
@@ -376,7 +410,16 @@ func (d *Driver) DestroySandboxWithOptions(ctx context.Context, sandboxID string
 }
 
 // StatusSandbox queries `kube-apiserver` via `client-go` for live Pod & PVC state.
-func (d *Driver) StatusSandbox(ctx context.Context, sandboxID string) (model.RuntimeStatus, error) {
+func (d *Driver) StatusSandbox(ctx context.Context, sandboxID string) (_ model.RuntimeStatus, retErr error) {
+	ctx, span := telemetry.Tracer("sandbox-provider/kubernetes").Start(ctx, "k8s.status")
+	span.SetAttributes(attribute.String("sandbox_id", sandboxID), attribute.String("k8s.namespace", d.cfg.Namespace))
+	defer func() {
+		if retErr != nil {
+			span.RecordError(retErr)
+			span.SetStatus(codes.Error, retErr.Error())
+		}
+		span.End()
+	}()
 	cs, err := d.ensureClient()
 	if err != nil {
 		return model.RuntimeStatus{}, err

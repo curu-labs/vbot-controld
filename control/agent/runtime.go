@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -153,7 +153,7 @@ func (r *Runtime) CloudOnline(orgID, userID, runnerID string) {
 	defer cancel()
 	ids, err := r.store.ResumeWaiting(ctx, orgID, userID, runnerID)
 	if err != nil {
-		log.Printf("agent: resume waiting sessions: %v", err)
+		slog.ErrorContext(ctx, "agent resume waiting sessions failed", "org_id", orgID, "user_id", userID, "runner_id", runnerID, "error", err)
 		return
 	}
 	for _, id := range ids {
@@ -179,7 +179,7 @@ func (r *Runtime) tryRun(sessionID string) {
 
 		ok, err := r.store.TryAcquireLimited(ctx, sessionID, r.cfg.Owner, r.cfg.LeaseMs, r.cfg.MaxTurnsPerUser)
 		if err != nil && ctx.Err() == nil {
-			log.Printf("agent: acquire %s: %v", sessionID, err)
+			slog.ErrorContext(ctx, "agent acquire session lease failed", "session_id", sessionID, "error", err)
 		}
 		if err == nil && ok {
 			r.run(ctx, cancel, sessionID)
@@ -443,7 +443,7 @@ func (r *Runtime) ResolvePendingTool(ctx context.Context, sessionID, toolName, m
 
 func (r *Runtime) emit(sessionID, runID, kind string, payload any) {
 	if _, err := r.store.AppendEvent(context.Background(), sessionID, runID, kind, payload); err != nil {
-		log.Printf("agent: event %s for %s: %v", kind, sessionID, err)
+		slog.Error("agent append event failed", "kind", kind, "session_id", sessionID, "run_id", runID, "error", err)
 	}
 }
 

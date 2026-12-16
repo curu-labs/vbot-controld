@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"regexp"
 	"strings"
 	"time"
@@ -138,7 +138,7 @@ func (r *Runtime) runShell(ctx context.Context, st *runState, c Call, b backgrou
 	if err == nil && match != nil {
 		t.RemoteID = match[1]
 		if e := r.store.saveProgress(context.WithoutCancel(ctx), t, t.pollUntil); e != nil {
-			log.Printf("agent: save launch %s: %v", t.Handle, e)
+			slog.ErrorContext(ctx, "agent save launch failed", "handle", t.Handle, "error", e)
 		}
 		seq := uint64(0)
 		for !explicit && ctx.Err() == nil && time.Now().Before(deadline) {
@@ -233,7 +233,7 @@ func (r *Runtime) pollShell(ctx context.Context, sess Session, t Task, now time.
 		r.finishTaskTainted(ctx, t, status, t.Result, t.desktopKey != "")
 	default:
 		if e := r.store.saveProgress(ctx, t, nowMs()); e != nil {
-			log.Printf("agent: poll %s: %v", t.Handle, e)
+			slog.ErrorContext(ctx, "agent poll task failed", "handle", t.Handle, "error", e)
 		}
 	}
 }

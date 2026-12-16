@@ -16,6 +16,7 @@ import (
 	"unicode"
 
 	"github.com/curu-labs/vbot-controld/control/llm"
+	"github.com/curu-labs/vbot-controld/telemetry"
 )
 
 const (
@@ -106,6 +107,8 @@ func New(cfg Config) *Search {
 	var client http.Client
 	if cfg.Client != nil {
 		client = *cfg.Client
+	} else {
+		client.Transport = telemetry.NewHTTPTransport(nil)
 	}
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return errors.New("web search refuses redirects") }
 	return &Search{cfg: cfg, client: &client}

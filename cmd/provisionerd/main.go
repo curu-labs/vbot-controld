@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -16,6 +16,7 @@ import (
 	"github.com/curu-labs/vbot-controld/sandbox-provider/docker"
 	"github.com/curu-labs/vbot-controld/sandbox-provider/kubernetes"
 	providermodel "github.com/curu-labs/vbot-controld/sandbox-provider/model"
+	"github.com/curu-labs/vbot-controld/telemetry"
 )
 
 func envOrDefault(key, fallback string) string {
@@ -53,6 +54,15 @@ func main() {
 	dockerTLSSkipVerify := flag.Bool("docker-tls-skip-verify", envBool("DOCKER_TLS_SKIP_VERIFY"), "Skip TLS server verification for remote Docker endpoints (dev/testing only)")
 	flag.Parse()
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	shutdownTelemetry, err := telemetry.Init(ctx, telemetry.ConfigFromEnv("provisionerd"))
+	if err != nil {
+		slog.Error("init telemetry failed", "error", err)
+		os.Exit(1)
+	}
+
 	var drv providermodel.Driver
 	switch strings.ToLower(strings.TrimSpace(*driverKind)) {
 	case "k8s", "kubernetes":
@@ -75,7 +85,8 @@ func main() {
 			TLSSkipVerify:  *dockerTLSSkipVerify,
 		})
 	default:
-		log.Fatalf("[provisionerd] unsupported -driver %q: want k8s or docker", *driverKind)
+		slog.Error("unsupported driver", "driver", *driverKind, "want", "k8s or docker")
+		os.Exit(1)
 	}
 
 	srv, err := providerhttp.NewServer(providerhttp.ServerConfig{
@@ -84,7 +95,8 @@ func main() {
 		AccessLog: true,
 	})
 	if err != nil {
-		log.Fatalf("[provisionerd] init error: %v", err)
+		slog.Error("provisionerd init error", "error", err)
+		os.Exit(1)
 	}
 
 	httpSrv := &http.Server{
@@ -93,8 +105,6 @@ func main() {
 		ReadHeaderTimeout: 15 * time.Second,
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	go func() {
 		<-ctx.Done()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -102,8 +112,13 @@ func main() {
 		_ = httpSrv.Shutdown(shutCtx)
 	}()
 
-	log.Printf("[provisionerd] listening on %s (driver=%s, image=%s)", *addr, drv.Name(), *defaultImage)
+	slog.Info("provisionerd listening", "addr", *addr, "driver", drv.Name(), "image", *defaultImage)
 	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Fatalf("[provisionerd] server exited: %v", err)
+		slog.Error("provisionerd server exited", "error", err)
+		os.Exit(1)
 	}
+	flushCtx, flushCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer flushCancel()
+	_ = shutdownTelemetry(flushCtx)
+	slog.Info("provisionerd shutdown complete")
 }

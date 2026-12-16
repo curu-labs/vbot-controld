@@ -17,6 +17,7 @@ import (
 	"time"
 
 	controldb "github.com/curu-labs/vbot-controld/control/db"
+	"github.com/curu-labs/vbot-controld/telemetry"
 	"github.com/curu-labs/vbot-controld/tenant"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -132,7 +133,7 @@ func (s *AppStore) resolveCursorEndpoints() CursorEndpoints {
 		tr.TLSHandshakeTimeout = 15 * time.Second
 		ep.HTTPClient = &http.Client{
 			Timeout:   30 * time.Second,
-			Transport: tr,
+			Transport: telemetry.NewHTTPTransport(tr),
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},

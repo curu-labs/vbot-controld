@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/curu-labs/vbot-controld/control/connectors/ssrf"
+	"github.com/curu-labs/vbot-controld/telemetry"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
 
@@ -128,7 +129,10 @@ type Client struct {
 func NewClient(cfg ClientConfig) *Client {
 	hc := cfg.HTTPClient
 	if hc == nil {
-		hc = &http.Client{Timeout: 95 * time.Second}
+		hc = &http.Client{
+			Timeout:   95 * time.Second,
+			Transport: telemetry.NewHTTPTransport(nil),
+		}
 	}
 	safeHC := cfg.HTTPClient
 	if safeHC == nil {
