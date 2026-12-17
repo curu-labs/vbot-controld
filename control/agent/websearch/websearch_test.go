@@ -26,12 +26,12 @@ func TestFromEnv(t *testing.T) {
 	}{
 		{"nothing configured", nil, "", "", false},
 		{"anthropic key", map[string]string{"ANTHROPIC_API_KEY": "k"}, "", BackendAnthropic, false},
-		{"gateway token wins", map[string]string{"ANTHROPIC_API_KEY": "k", "VCODER_WEBSEARCH_AUTH_TOKEN": "t"}, "", BackendAnthropic, true},
+		{"gateway token wins", map[string]string{"ANTHROPIC_API_KEY": "k", "VBOT_WEBSEARCH_AUTH_TOKEN": "t"}, "", BackendAnthropic, true},
 		{"brave only", map[string]string{"BRAVE_SEARCH_API_KEY": "b"}, "", BackendBrave, false},
 		{"anthropic preferred", map[string]string{"BRAVE_SEARCH_API_KEY": "b", "ANTHROPIC_API_KEY": "k"}, "", BackendAnthropic, false},
 		{"brave requested", map[string]string{"BRAVE_SEARCH_API_KEY": "b", "ANTHROPIC_API_KEY": "k"}, "brave", BackendBrave, false},
 		{"brave requested without key", map[string]string{"ANTHROPIC_API_KEY": "k"}, "brave", "", false},
-		{"disabled", map[string]string{"ANTHROPIC_API_KEY": "k", "VCODER_WEBSEARCH_ENABLED": "false"}, "", "", false},
+		{"disabled", map[string]string{"ANTHROPIC_API_KEY": "k", "VBOT_WEBSEARCH_ENABLED": "false"}, "", "", false},
 	}
 	for _, c := range cases {
 		s := FromEnv(env(c.env), Config{Backend: c.backend})

@@ -51,8 +51,8 @@ type Search struct {
 }
 
 // FromEnv picks the backend from explicit settings and the environment:
-// VCODER_WEBSEARCH_ENABLED=false turns search off; Anthropic credentials come
-// from VCODER_WEBSEARCH_AUTH_TOKEN / _API_KEY or ANTHROPIC_AUTH_TOKEN / _API_KEY;
+// VBOT_WEBSEARCH_ENABLED=false turns search off; Anthropic credentials come
+// from VBOT_WEBSEARCH_AUTH_TOKEN / _API_KEY or ANTHROPIC_AUTH_TOKEN / _API_KEY;
 // Brave from BRAVE_SEARCH_API_KEY. With no backend named, Anthropic wins when
 // both are configured. It returns nil when nothing usable is configured.
 func FromEnv(getenv func(string) string, cfg Config) *Search {
@@ -64,13 +64,13 @@ func FromEnv(getenv func(string) string, cfg Config) *Search {
 		}
 		return ""
 	}
-	switch strings.ToLower(env("VCODER_WEBSEARCH_ENABLED")) {
+	switch strings.ToLower(env("VBOT_WEBSEARCH_ENABLED")) {
 	case "false", "0", "no", "off":
 		return nil
 	}
 	backend := strings.ToLower(strings.TrimSpace(cfg.Backend))
-	token := env("VCODER_WEBSEARCH_AUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN")
-	key := env("VCODER_WEBSEARCH_API_KEY", "ANTHROPIC_API_KEY")
+	token := env("VBOT_WEBSEARCH_AUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN")
+	key := env("VBOT_WEBSEARCH_API_KEY", "ANTHROPIC_API_KEY")
 	brave := env("BRAVE_SEARCH_API_KEY")
 	switch {
 	case (backend == "" || backend == BackendAnthropic) && (token != "" || key != ""):
