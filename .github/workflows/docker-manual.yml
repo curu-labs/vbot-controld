@@ -17,9 +17,14 @@ on:
           - all
           - controld
           - provisionerd
-          - sandboxd
+          - sandbox
       tag:
         description: "Optional extra Docker tag (e.g. dev, test-1)"
+        required: false
+        default: ""
+        type: string
+      vbot_runner_version:
+        description: "Optional vbot-runner release tag override for sandbox image (defaults to Dockerfile ARG)"
         required: false
         default: ""
         type: string
@@ -42,6 +47,7 @@ jobs:
       tag_prefix: ${{ steps.meta.outputs.tag_prefix }}
       version_tag: ${{ steps.meta.outputs.version_tag }}
       extra_tag: ${{ steps.meta.outputs.extra_tag }}
+      build_args: ${{ steps.meta.outputs.build_args }}
       matrix: ${{ steps.meta.outputs.matrix }}
     steps:
       - name: Checkout ref
@@ -56,6 +62,7 @@ jobs:
           TARGET_REF: ${{ inputs.branch || github.ref_name }}
           TARGET: ${{ inputs.target }}
           EXTRA_TAG: ${{ inputs.tag }}
+          RUNNER_VERSION: ${{ inputs.vbot_runner_version }}
           REPO_OWNER: ${{ github.repository_owner }}
         run: |
           OWNER=$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')
@@ -81,9 +88,9 @@ jobs:
 
           case "$TARGET" in
             all)
-              MATRIX="{\"include\":[{\"target\":\"controld\",\"image\":\"ghcr.io/${OWNER}/vbot-controld\"},{\"target\":\"provisionerd\",\"image\":\"ghcr.io/${OWNER}/vbot-provisionerd\"},{\"target\":\"sandboxd\",\"image\":\"ghcr.io/${OWNER}/vbot-sandboxd\"}]}"
+              MATRIX="{\"include\":[{\"target\":\"controld\",\"image\":\"ghcr.io/${OWNER}/vbot-controld\"},{\"target\":\"provisionerd\",\"image\":\"ghcr.io/${OWNER}/vbot-provisionerd\"},{\"target\":\"sandbox\",\"image\":\"ghcr.io/${OWNER}/vbot-sandbox\"}]}"
               ;;
-            controld|provisionerd|sandboxd)
+            controld|provisionerd|sandbox)
               MATRIX="{\"include\":[{\"target\":\"${TARGET}\",\"image\":\"ghcr.io/${OWNER}/vbot-${TARGET}\"}]}"
               ;;
             *)
@@ -97,6 +104,11 @@ jobs:
           echo "tag_prefix=${TAG_PREFIX}" >> "$GITHUB_OUTPUT"
           echo "version_tag=${VERSION_TAG}" >> "$GITHUB_OUTPUT"
           echo "extra_tag=${EXTRA_TAG}" >> "$GITHUB_OUTPUT"
+          if [ -n "$RUNNER_VERSION" ]; then
+            echo "build_args=VBOT_RUNNER_VERSION=${RUNNER_VERSION}" >> "$GITHUB_OUTPUT"
+          else
+            echo "build_args=" >> "$GITHUB_OUTPUT"
+          fi
           echo "matrix=${MATRIX}" >> "$GITHUB_OUTPUT"
 
   publish:
@@ -150,6 +162,7 @@ jobs:
           target: ${{ matrix.target }}
           platforms: linux/amd64
           push: true
+          build-args: ${{ needs.prepare.outputs.build_args }}
           tags: ${{ steps.tags.outputs.list }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}

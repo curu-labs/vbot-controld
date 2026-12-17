@@ -35,7 +35,7 @@ func main() {
 	addr := flag.String("addr", envOrDefault("PROVISIONER_ADDR", ":8795"), "HTTP listen address for provisionerd")
 	token := flag.String("token", os.Getenv("PROVISIONER_TOKEN"), "Mandatory shared Bearer secret between controld and provisionerd")
 	driverKind := flag.String("driver", envOrDefault("PROVISIONER_DRIVER", "k8s"), "Sandbox compute backend channel: k8s | docker")
-	defaultImage := flag.String("image", envOrDefault("VBOT_MACHINE_IMAGE", "ghcr.io/curu-labs/vbot-runner:latest"), "Default sandbox container image")
+	defaultImage := flag.String("image", envOrDefault("VBOT_MACHINE_IMAGE", "ghcr.io/curu-labs/vbot-sandbox:latest"), "Default sandbox container image")
 
 	// Channel 1: Kubernetes Pod + PVC via client-go
 	k8sKubeconfig := flag.String("kubeconfig", os.Getenv("KUBECONFIG"), "Optional kubeconfig path (defaults to in-cluster ServiceAccount)")

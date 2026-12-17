@@ -1,58 +1,82 @@
 # syntax=docker/dockerfile:1
-# Pure-Go VBot Control Plane & Provisioner multi-target build
 # Targets:
 #   - controld      -> ghcr.io/curu-labs/vbot-controld
 #   - provisionerd  -> ghcr.io/curu-labs/vbot-provisionerd
-#   - sandboxd      -> ghcr.io/curu-labs/vbot-sandboxd
+#   - sandbox       -> ghcr.io/curu-labs/vbot-sandbox
 
-FROM --platform=$BUILDPLATFORM golang:1.26.2-alpine AS build-base
-ARG GOPROXY=https://proxy.golang.org,direct
-ENV GOPROXY="${GOPROXY}"
+FROM --platform=$BUILDPLATFORM golang:1.26.2-alpine AS builder
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod \
     go mod download
 COPY . .
-
-FROM build-base AS build-controld
-ARG TARGETOS=linux
-ARG TARGETARCH=amd64
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" go build -trimpath -ldflags="-s -w" -o /out/controld ./cmd/controld
-
-FROM build-base AS build-provisionerd
-ARG TARGETOS=linux
-ARG TARGETARCH=amd64
-RUN --mount=type=cache,target=/go/pkg/mod \
-    --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" go build -trimpath -ldflags="-s -w" -o /out/provisionerd ./cmd/provisionerd
-
-FROM build-base AS build-sandboxd
-ARG TARGETOS=linux
-ARG TARGETARCH=amd64
-RUN --mount=type=cache,target=/go/pkg/mod \
-    --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" go build -trimpath -ldflags="-s -w" -o /out/sandboxd ./cmd/sandboxd
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+    sh -eu -c 'for cmd in controld provisionerd sandboxd; do go build -trimpath -ldflags="-s -w" -o "/out/${cmd}" "./cmd/${cmd}"; done'
 
 FROM alpine:3.20 AS runtime-base
-ARG ALPINE_MIRROR=""
-RUN if [ -n "${ALPINE_MIRROR}" ]; then \
-      sed -i "s|dl-cdn.alpinelinux.org|${ALPINE_MIRROR}|g" /etc/apk/repositories; \
-    fi && \
-    apk add --no-cache ca-certificates tzdata
+RUN apk add --no-cache ca-certificates tzdata
 
 FROM runtime-base AS controld
-COPY --from=build-controld /out/controld /usr/local/bin/controld
+COPY --from=builder /out/controld /usr/local/bin/controld
 EXPOSE 8787
 ENTRYPOINT ["controld"]
 
 FROM runtime-base AS provisionerd
-COPY --from=build-provisionerd /out/provisionerd /usr/local/bin/provisionerd
+COPY --from=builder /out/provisionerd /usr/local/bin/provisionerd
 EXPOSE 8795
 ENTRYPOINT ["provisionerd"]
 
-FROM runtime-base AS sandboxd
-COPY --from=build-sandboxd /out/sandboxd /usr/local/bin/sandboxd
-EXPOSE 9330
-ENTRYPOINT ["sandboxd"]
+FROM debian:bookworm-slim AS sandbox
+RUN DEBIAN_FRONTEND=noninteractive apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      ca-certificates tzdata curl git jq ripgrep python3 bash \
+      chromium tigervnc-standalone-server xfwm4 websockify novnc && \
+    rm -rf /var/lib/apt/lists/* && \
+    useradd -m -u 1000 -s /bin/bash box && \
+    mkdir -p /workspace && chown box:box /workspace
+
+ARG TARGETARCH
+ARG VBOT_RUNNER_VERSION=v0.4.0
+ARG VBOT_RUNNER_DOWNLOAD_BASE=https://github.com/curu-labs/agent-core/releases/download
+LABEL io.curu-labs.vbot-runner.version="${VBOT_RUNNER_VERSION}"
+RUN set -eu; \
+    asset="vbot-runner-${VBOT_RUNNER_VERSION}-linux-${TARGETARCH}"; \
+    base="${VBOT_RUNNER_DOWNLOAD_BASE}/${VBOT_RUNNER_VERSION}"; \
+    curl -fsSL --retry 3 -o "/tmp/${asset}" "${base}/${asset}"; \
+    curl -fsSL --retry 3 -o "/tmp/${asset}.sha256" "${base}/${asset}.sha256"; \
+    (cd /tmp && sha256sum -c "${asset}.sha256"); \
+    install -m 0755 "/tmp/${asset}" /usr/local/bin/vbot-runner; \
+    rm -f "/tmp/${asset}" "/tmp/${asset}.sha256"
+
+COPY --from=builder /out/sandboxd /usr/local/bin/sandboxd
+
+COPY --chmod=0755 <<'SCRIPT' /usr/local/bin/machine-entrypoint
+#!/bin/bash
+set -eu
+# Kubernetes supplies Runner arguments. The Docker driver uses environment variables.
+if [ "$#" -eq 0 ]; then
+  set -- --connect "$VCODER_CONTROL_WS" --runner-id "$VCODER_RUNNER_ID" --workspace /workspace --mode vm
+  if [ -n "${VCODER_DEVICE_TOKEN:-}" ]; then
+    set -- "$@" --token "$VCODER_DEVICE_TOKEN"
+  fi
+fi
+# Keep device credentials out of the environment inherited by desktop processes.
+unset VCODER_DEVICE_TOKEN VCODER_RUNNER_TOKEN
+Xvnc :10 -rfbport 5910 -geometry 1280x800 -SecurityTypes None -localhost yes >/tmp/xvnc.log 2>&1 &
+xfwm4 >/tmp/xfwm4.log 2>&1 &
+websockify --web=/usr/share/novnc 127.0.0.1:6080 127.0.0.1:5910 >/tmp/novnc.log 2>&1 &
+sandboxd -addr 127.0.0.1:9330 -workspace /workspace -display :10 >/tmp/sandboxd.log 2>&1 &
+exec vbot-runner "$@"
+SCRIPT
+
+USER box
+WORKDIR /workspace
+ENV HOME=/home/box \
+    DISPLAY=:10 \
+    VBOT_AUTO_CHROMIUM=1
+
+ENTRYPOINT ["/usr/local/bin/machine-entrypoint"]

@@ -58,7 +58,7 @@ type Manager struct {
 
 func NewManager(driver model.Driver, authn *tenant.Authenticator, waiter RunnerWaiter, cfg ManagerConfig) *Manager {
 	if cfg.DefaultRunnerImage == "" {
-		cfg.DefaultRunnerImage = "ghcr.io/curu-labs/vbot-runner:latest"
+		cfg.DefaultRunnerImage = "ghcr.io/curu-labs/vbot-sandbox:latest"
 	}
 	if cfg.DefaultCPULimit == "" {
 		cfg.DefaultCPULimit = "2000m"

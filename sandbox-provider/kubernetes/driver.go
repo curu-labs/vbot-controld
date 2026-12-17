@@ -114,7 +114,7 @@ func (d *Driver) BuildPod(spec model.SandboxSpec) *corev1.Pod {
 
 	img := strings.TrimSpace(spec.Image)
 	if img == "" {
-		img = "ghcr.io/curu-labs/vbot-runner:latest"
+		img = "ghcr.io/curu-labs/vbot-sandbox:latest"
 	}
 
 	args := []string{

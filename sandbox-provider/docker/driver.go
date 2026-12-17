@@ -76,7 +76,7 @@ func SplitEndpoints(raw string) []string {
 
 func NewDriver(cfg Config) *Driver {
 	if strings.TrimSpace(cfg.DefaultImage) == "" {
-		cfg.DefaultImage = "ghcr.io/curu-labs/vbot-runner:latest"
+		cfg.DefaultImage = "ghcr.io/curu-labs/vbot-sandbox:latest"
 	}
 	timeout := cfg.Timeout
 	if timeout <= 0 {
