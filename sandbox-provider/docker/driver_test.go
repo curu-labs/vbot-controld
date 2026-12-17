@@ -277,15 +277,15 @@ func TestRemoteDockerDriverMultiNodeAffinityFastWakeAndVolumeRetention(t *testin
 	}
 
 	targetDaemon.mu.Lock()
-	c := targetDaemon.containers["vbot-m-alice-001"]
-	hasVol := targetDaemon.volumes["vbot-ws-m-alice-001"]
+	c := targetDaemon.containers["m-alice-001"]
+	hasVol := targetDaemon.volumes["m-alice-001"]
 	pulls := targetDaemon.pulled["ghcr.io/curu-labs/vbot-runner:needs-pull"]
 	targetDaemon.mu.Unlock()
 	if c == nil || !hasVol || pulls != 1 {
 		t.Fatalf("expected container + named volume + auto image pull on %s (c=%v vol=%v pulls=%d)", st.Node, c, hasVol, pulls)
 	}
-	if len(c.Binds) != 1 || c.Binds[0] != "vbot-ws-m-alice-001:/workspace" {
-		t.Fatalf("expected Named Volume bind vbot-ws-m-alice-001:/workspace, got %+v", c.Binds)
+	if len(c.Binds) != 1 || c.Binds[0] != "m-alice-001:/workspace" {
+		t.Fatalf("expected Named Volume bind m-alice-001:/workspace, got %+v", c.Binds)
 	}
 
 	// Stop (hibernate) -> Start with UNCHANGED token reuses existing container without recreating
@@ -300,7 +300,7 @@ func TestRemoteDockerDriverMultiNodeAffinityFastWakeAndVolumeRetention(t *testin
 		t.Fatalf("StartSandbox fast wake: %v", err)
 	}
 	targetDaemon.mu.Lock()
-	startRuns := targetDaemon.containers["vbot-m-alice-001"].StartRuns
+	startRuns := targetDaemon.containers["m-alice-001"].StartRuns
 	targetDaemon.mu.Unlock()
 	if startRuns != 2 {
 		t.Fatalf("expected existing container started a 2nd time without recreate, got StartRuns=%d", startRuns)
@@ -361,7 +361,7 @@ func TestRemoteDockerDriverMTLSAndHostDirBind(t *testing.T) {
 	})
 
 	ws, err := drv.CreateSandbox(context.Background(), model.SandboxSpec{
-		SandboxID:         "vm-mtls-01",
+		SandboxID:         "vbot-sandbox-mtls-01",
 		ControlPlaneWSURL: "ws://controld:8787/ws/runner",
 	})
 	if err != nil || ws != "/workspace" {
@@ -369,9 +369,9 @@ func TestRemoteDockerDriverMTLSAndHostDirBind(t *testing.T) {
 	}
 
 	daemon.mu.Lock()
-	c := daemon.containers["vbot-vm-mtls-01"]
+	c := daemon.containers["vbot-sandbox-mtls-01"]
 	daemon.mu.Unlock()
-	if c == nil || len(c.Binds) != 1 || c.Binds[0] != "/srv/vbot-workspaces/vm-mtls-01:/workspace" {
+	if c == nil || len(c.Binds) != 1 || c.Binds[0] != "/srv/vbot-workspaces/vbot-sandbox-mtls-01:/workspace" {
 		t.Fatalf("expected HostDir bind-mount, got %+v", c)
 	}
 }

@@ -280,6 +280,7 @@ func (p *OIDCProvider) mintPrincipalFromIdentity(id ExternalIdentity) (tenant.Pr
 	prin := tenant.Principal{
 		OrgID:       id.OrgID,
 		UserID:      id.PreferredUserID,
+		Username:    id.Username,
 		Email:       id.Email,
 		DisplayName: id.DisplayName,
 		Department:  id.Department,

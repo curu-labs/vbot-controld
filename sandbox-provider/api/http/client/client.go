@@ -47,7 +47,7 @@ var (
 func New(baseURL, authToken string, httpClient *http.Client) *Client {
 	if httpClient == nil {
 		httpClient = &http.Client{
-			Timeout:   60 * time.Second,
+			Timeout:   90 * time.Second,
 			Transport: telemetry.NewHTTPTransport(nil),
 		}
 	}

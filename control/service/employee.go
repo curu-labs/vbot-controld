@@ -16,6 +16,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/policy"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
+	providermodel "github.com/curu-labs/vbot-controld/sandbox-provider/model"
 	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
@@ -251,7 +252,7 @@ func (cp *ControlPlane) BeforeRun(ctx context.Context, s agent.Session, runID st
 }
 
 func (cp *ControlPlane) EnsureRunnerAwake(ctx context.Context, sessionID, runID, runnerID string) error {
-	if cp.Sandboxes == nil || !strings.HasPrefix(runnerID, "vm-") {
+	if cp.Sandboxes == nil || !providermodel.IsCloudSandboxID(runnerID) {
 		return nil
 	}
 	_, didWake, err := cp.Sandboxes.WakeIfStopped(ctx, runnerID)

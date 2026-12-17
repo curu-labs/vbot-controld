@@ -15,6 +15,7 @@ type SandboxRecord struct {
 	SandboxID    string `gorm:"column:sandbox_id;type:varchar(128);primaryKey"`
 	OrgID        string `gorm:"column:org_id;type:varchar(128);not null;index:idx_cloud_sandboxes_owner,priority:1"`
 	OwnerUserID  string `gorm:"column:owner_user_id;type:varchar(128);not null;index:idx_cloud_sandboxes_owner,priority:2"`
+	Username     string `gorm:"column:username;type:varchar(128);not null;default:''"`
 	Driver       string `gorm:"column:driver;type:varchar(64);not null"`
 	Status       string `gorm:"column:status;type:varchar(32);not null;index:idx_cloud_sandboxes_reap,priority:2"`
 	Persistent   bool   `gorm:"column:persistent;not null;default:false;index:idx_cloud_sandboxes_reap,priority:1"`
@@ -51,6 +52,7 @@ func toRecord(inst model.SandboxInstance) SandboxRecord {
 		SandboxID:    inst.SandboxID,
 		OrgID:        inst.OrgID,
 		OwnerUserID:  inst.OwnerUserID,
+		Username:     inst.Username,
 		Driver:       inst.Driver,
 		Status:       string(inst.Status),
 		Persistent:   inst.Persistent,
@@ -68,6 +70,7 @@ func (r SandboxRecord) toDomain() model.SandboxInstance {
 		SandboxID:    r.SandboxID,
 		OrgID:        r.OrgID,
 		OwnerUserID:  r.OwnerUserID,
+		Username:     r.Username,
 		Driver:       r.Driver,
 		Status:       model.SandboxStatus(r.Status),
 		Persistent:   r.Persistent,

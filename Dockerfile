@@ -59,13 +59,13 @@ COPY --chmod=0755 <<'SCRIPT' /usr/local/bin/machine-entrypoint
 set -eu
 # Kubernetes supplies Runner arguments. The Docker driver uses environment variables.
 if [ "$#" -eq 0 ]; then
-  set -- --connect "$VCODER_CONTROL_WS" --runner-id "$VCODER_RUNNER_ID" --workspace /workspace --mode vm
-  if [ -n "${VCODER_DEVICE_TOKEN:-}" ]; then
-    set -- "$@" --token "$VCODER_DEVICE_TOKEN"
+  set -- --connect "$VBOT_CONTROL_WS" --runner-id "$VBOT_RUNNER_ID" --workspace /workspace --mode vm
+  if [ -n "${VBOT_RUNNER_TOKEN:-}" ]; then
+    set -- "$@" --token "$VBOT_RUNNER_TOKEN"
   fi
 fi
 # Keep device credentials out of the environment inherited by desktop processes.
-unset VCODER_DEVICE_TOKEN VCODER_RUNNER_TOKEN
+unset VBOT_RUNNER_TOKEN
 Xvnc :10 -rfbport 5910 -geometry 1280x800 -SecurityTypes None -localhost yes >/tmp/xvnc.log 2>&1 &
 xfwm4 >/tmp/xfwm4.log 2>&1 &
 websockify --web=/usr/share/novnc 127.0.0.1:6080 127.0.0.1:5910 >/tmp/novnc.log 2>&1 &

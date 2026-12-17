@@ -16,6 +16,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/policy"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
+	providermodel "github.com/curu-labs/vbot-controld/sandbox-provider/model"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
 
@@ -48,7 +49,7 @@ func (cp *ControlPlane) ResolveBotCloudTools(ctx context.Context, caller tenant.
 			out = append(out, office.BotVCoderCloudToolSpecs()...)
 		}
 	}
-	if strings.HasPrefix(runnerID, "vm-") || cp.BrowserExecutor != nil {
+	if providermodel.IsCloudSandboxID(runnerID) || cp.BrowserExecutor != nil {
 		out = append(out, office.BotBrowserToolSpecs()...)
 	}
 	if prof.Role == "feishu" || prof.Role == "chief" {

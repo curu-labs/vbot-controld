@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"os"
 	"strings"
+	"time"
 
 	"github.com/curu-labs/vbot-controld/sandbox-provider/model"
 	"github.com/curu-labs/vbot-controld/telemetry"
@@ -19,21 +19,39 @@ import (
 	"k8s.io/client-go/kubernetes"
 )
 
+const (
+	defaultSandboxNamespace      = "vbot-sandboxes"
+	defaultSandboxImage          = "ghcr.io/curu-labs/vbot-sandbox:latest"
+	defaultGitInitImage          = "alpine/git:2.47.2"
+	defaultOfficePVCSize         = "5Gi"
+	defaultCPURequest            = "250m"
+	defaultMemoryRequest         = "512Mi"
+	defaultEphemeralStorageLimit = "10Gi"
+)
+
 type Config struct {
-	Clientset        kubernetes.Interface // Optional pre-built client-go Clientset (e.g. `fake.NewSimpleClientset()` in unit tests)
-	KubeconfigPath   string
-	APIServerURL     string
-	Namespace        string
-	BearerToken      string
-	CACertPath       string
-	RuntimeClassName string // e.g. "kata" or "gvisor" for hardware/kernel VM isolation
-	GitInitImage     string
-	OfficePVCSize    string // default "5Gi" for persistent lightweight Office VM `/workspace`
-	StorageClassName string
-	HTTPClient       *http.Client
+	Clientset             kubernetes.Interface // Optional pre-built client-go Clientset (e.g. `fake.NewSimpleClientset()` in unit tests)
+	KubeconfigPath        string
+	APIServerURL          string
+	Namespace             string
+	BearerToken           string
+	CACertPath            string
+	DefaultImage          string
+	ImagePullPolicy       corev1.PullPolicy
+	ImagePullSecrets      []string
+	RuntimeClassName      string // e.g. "kata" or "gvisor" for hardware/kernel VM isolation
+	NodeSelector          map[string]string
+	Tolerations           []corev1.Toleration
+	GitInitImage          string
+	OfficePVCSize         string // default "5Gi" for persistent lightweight Office VM `/workspace`
+	StorageClassName      string
+	CPURequest            string
+	MemoryRequest         string
+	EphemeralStorageLimit string
+	HTTPClient            *http.Client
 }
 
-// Driver provisions isolated K8s Sandbox Pods (`vcoder-runner --mode vm`) via `k8s.io/client-go`
+// Driver provisions isolated K8s Sandbox Pods (`vbot-runner --mode vm`) via `k8s.io/client-go`
 // talking to `kube-apiserver`.
 type Driver struct {
 	cfg     Config
@@ -46,22 +64,35 @@ var (
 	_ model.HibernatableDriver         = (*Driver)(nil)
 	_ model.StatusProvider             = (*Driver)(nil)
 	_ model.StoragePreservingDestroyer = (*Driver)(nil)
+	_ model.ReadinessChecker           = (*Driver)(nil)
 )
 
 func NewDriver(cfg Config) *Driver {
+	cfg.Namespace = strings.TrimSpace(cfg.Namespace)
 	if cfg.Namespace == "" {
-		if nsBytes, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/namespace"); err == nil {
-			cfg.Namespace = strings.TrimSpace(string(nsBytes))
-		}
-		if cfg.Namespace == "" {
-			cfg.Namespace = "vbot-sandboxes"
-		}
+		cfg.Namespace = defaultSandboxNamespace
 	}
-	if cfg.GitInitImage == "" {
-		cfg.GitInitImage = "alpine/git:2.47.2"
+	cfg.DefaultImage = strings.TrimSpace(cfg.DefaultImage)
+	if cfg.DefaultImage == "" {
+		cfg.DefaultImage = defaultSandboxImage
+	}
+	if cfg.ImagePullPolicy == "" {
+		cfg.ImagePullPolicy = corev1.PullIfNotPresent
+	}
+	if strings.TrimSpace(cfg.GitInitImage) == "" {
+		cfg.GitInitImage = defaultGitInitImage
 	}
 	if strings.TrimSpace(cfg.OfficePVCSize) == "" {
-		cfg.OfficePVCSize = "5Gi"
+		cfg.OfficePVCSize = defaultOfficePVCSize
+	}
+	if strings.TrimSpace(cfg.CPURequest) == "" {
+		cfg.CPURequest = defaultCPURequest
+	}
+	if strings.TrimSpace(cfg.MemoryRequest) == "" {
+		cfg.MemoryRequest = defaultMemoryRequest
+	}
+	if strings.TrimSpace(cfg.EphemeralStorageLimit) == "" {
+		cfg.EphemeralStorageLimit = defaultEphemeralStorageLimit
 	}
 
 	cs := cfg.Clientset
@@ -86,12 +117,32 @@ func (d *Driver) Name() string {
 	return "kubernetes"
 }
 
+func (d *Driver) CheckReady(_ context.Context) error {
+	_, err := d.ensureClient()
+	return err
+}
+
 func podNameFor(sandboxID string) string {
-	return "vcoder-" + sandboxID
+	return sandboxID
 }
 
 func officePVCName(sandboxID string) string {
-	return "vcoder-ws-" + sandboxID
+	return sandboxID
+}
+
+func isQuotaExceededErr(err error) bool {
+	if !apierrors.IsForbidden(err) {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "exceeded quota") || strings.Contains(msg, "forbidden: exceeded")
+}
+
+func wrapK8sCreateErr(op, name string, err error) error {
+	if isQuotaExceededErr(err) {
+		return fmt.Errorf("%w: %s %s: %v", model.ErrSandboxQuotaExceeded, op, name, err)
+	}
+	return fmt.Errorf("%s %s: %w", op, name, err)
 }
 
 func parseQuantityOrDefault(raw, fallback string) resource.Quantity {
@@ -104,7 +155,7 @@ func parseQuantityOrDefault(raw, fallback string) resource.Quantity {
 	return resource.MustParse(fallback)
 }
 
-// BuildPod constructs a hardened, tenant-labeled typed `corev1.Pod` for `vcoder-runner --mode vm`.
+// BuildPod constructs a hardened, PodSecurity-restricted typed `corev1.Pod` for `vbot-runner --mode vm`.
 func (d *Driver) BuildPod(spec model.SandboxSpec) *corev1.Pod {
 	podName := podNameFor(spec.SandboxID)
 	automountSA := false
@@ -114,7 +165,15 @@ func (d *Driver) BuildPod(spec model.SandboxSpec) *corev1.Pod {
 
 	img := strings.TrimSpace(spec.Image)
 	if img == "" {
-		img = "ghcr.io/curu-labs/vbot-sandbox:latest"
+		img = d.cfg.DefaultImage
+	}
+
+	containerSecCtx := &corev1.SecurityContext{
+		RunAsNonRoot:             &nonRoot,
+		AllowPrivilegeEscalation: &allowPrivEsc,
+		Capabilities: &corev1.Capabilities{
+			Drop: []corev1.Capability{"ALL"},
+		},
 	}
 
 	args := []string{
@@ -124,14 +183,13 @@ func (d *Driver) BuildPod(spec model.SandboxSpec) *corev1.Pod {
 		"--mode", "vm",
 	}
 	envList := []corev1.EnvVar{
-		{Name: "VCODER_CONTROL_WS", Value: spec.ControlPlaneWSURL},
-		{Name: "VCODER_RUNNER_ID", Value: spec.SandboxID},
+		{Name: "VBOT_CONTROL_WS", Value: spec.ControlPlaneWSURL},
+		{Name: "VBOT_RUNNER_ID", Value: spec.SandboxID},
 	}
 	if spec.DeviceToken != "" {
-		args = append(args, "--token", "$(VCODER_RUNNER_TOKEN)")
+		args = append(args, "--token", "$(VBOT_RUNNER_TOKEN)")
 		envList = append(envList,
-			corev1.EnvVar{Name: "VCODER_RUNNER_TOKEN", Value: spec.DeviceToken},
-			corev1.EnvVar{Name: "VCODER_DEVICE_TOKEN", Value: spec.DeviceToken},
+			corev1.EnvVar{Name: "VBOT_RUNNER_TOKEN", Value: spec.DeviceToken},
 		)
 	}
 
@@ -143,16 +201,29 @@ func (d *Driver) BuildPod(spec model.SandboxSpec) *corev1.Pod {
 		}
 		cloneArgs = append(cloneArgs, "--", spec.RepoURL, "/workspace")
 		initContainers = append(initContainers, corev1.Container{
-			Name:  "git-bootstrap",
-			Image: d.cfg.GitInitImage,
-			Args:  cloneArgs,
+			Name:            "git-bootstrap",
+			Image:           d.cfg.GitInitImage,
+			ImagePullPolicy: d.cfg.ImagePullPolicy,
+			Args:            cloneArgs,
+			SecurityContext: containerSecCtx.DeepCopy(),
+			Resources: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("50m"),
+					corev1.ResourceMemory: resource.MustParse("64Mi"),
+				},
+				Limits: corev1.ResourceList{
+					corev1.ResourceCPU:              resource.MustParse("500m"),
+					corev1.ResourceMemory:           resource.MustParse("256Mi"),
+					corev1.ResourceEphemeralStorage: resource.MustParse("1Gi"),
+				},
+			},
 			VolumeMounts: []corev1.VolumeMount{
 				{Name: "workspace", MountPath: "/workspace"},
 			},
 		})
 	}
 
-	ephemeralLimit := resource.MustParse("10Gi")
+	ephemeralLimit := parseQuantityOrDefault(d.cfg.EphemeralStorageLimit, defaultEphemeralStorageLimit)
 	workspaceVolSource := corev1.VolumeSource{
 		EmptyDir: &corev1.EmptyDirVolumeSource{
 			SizeLimit: &ephemeralLimit,
@@ -166,12 +237,24 @@ func (d *Driver) BuildPod(spec model.SandboxSpec) *corev1.Pod {
 		}
 	}
 
+	cpuReq := parseQuantityOrDefault(d.cfg.CPURequest, defaultCPURequest)
+	memReq := parseQuantityOrDefault(d.cfg.MemoryRequest, defaultMemoryRequest)
 	cpuLimit := parseQuantityOrDefault(spec.CPULimit, "2000m")
 	memLimit := parseQuantityOrDefault(spec.MemoryLimit, "4Gi")
+
+	var pullSecrets []corev1.LocalObjectReference
+	for _, s := range d.cfg.ImagePullSecrets {
+		if trimmed := strings.TrimSpace(s); trimmed != "" {
+			pullSecrets = append(pullSecrets, corev1.LocalObjectReference{Name: trimmed})
+		}
+	}
 
 	podSpec := corev1.PodSpec{
 		AutomountServiceAccountToken: &automountSA,
 		RestartPolicy:                corev1.RestartPolicyNever,
+		ImagePullSecrets:             pullSecrets,
+		NodeSelector:                 d.cfg.NodeSelector,
+		Tolerations:                  d.cfg.Tolerations,
 		SecurityContext: &corev1.PodSecurityContext{
 			RunAsNonRoot: &nonRoot,
 			RunAsUser:    &uid,
@@ -191,24 +274,18 @@ func (d *Driver) BuildPod(spec model.SandboxSpec) *corev1.Pod {
 			{
 				Name:            "vbot-runner",
 				Image:           img,
-				ImagePullPolicy: corev1.PullIfNotPresent,
+				ImagePullPolicy: d.cfg.ImagePullPolicy,
 				Args:            args,
 				Env:             envList,
 				WorkingDir:      "/workspace",
 				VolumeMounts: []corev1.VolumeMount{
 					{Name: "workspace", MountPath: "/workspace"},
 				},
-				SecurityContext: &corev1.SecurityContext{
-					RunAsNonRoot:             &nonRoot,
-					AllowPrivilegeEscalation: &allowPrivEsc,
-					Capabilities: &corev1.Capabilities{
-						Drop: []corev1.Capability{"ALL"},
-					},
-				},
+				SecurityContext: containerSecCtx,
 				Resources: corev1.ResourceRequirements{
 					Requests: corev1.ResourceList{
-						corev1.ResourceCPU:    resource.MustParse("250m"),
-						corev1.ResourceMemory: resource.MustParse("512Mi"),
+						corev1.ResourceCPU:    cpuReq,
+						corev1.ResourceMemory: memReq,
 					},
 					Limits: corev1.ResourceList{
 						corev1.ResourceCPU:              cpuLimit,
@@ -228,18 +305,22 @@ func (d *Driver) BuildPod(spec model.SandboxSpec) *corev1.Pod {
 		persistentVal = "true"
 	}
 
+	labels := map[string]string{
+		"app.kubernetes.io/name":       "vbot-sandbox-vm",
+		"app.kubernetes.io/managed-by": "provisionerd",
+		"vbot.dev/runner-id":           spec.SandboxID,
+		"vbot.dev/persistent":          persistentVal,
+		"vbot.dev/owner":               sanitizeK8sLabel(spec.OwnerUserID),
+	}
+	if strings.TrimSpace(spec.Username) != "" {
+		labels["vbot.dev/username"] = sanitizeK8sLabel(spec.Username)
+	}
+
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      podName,
 			Namespace: d.cfg.Namespace,
-			Labels: map[string]string{
-				"app.kubernetes.io/name":       "vbot-sandbox-vm",
-				"app.kubernetes.io/managed-by": "provisionerd",
-				"vbot.dev/runner-id":           spec.SandboxID,
-				"vbot.dev/persistent":          persistentVal,
-				"vbot.dev/org":                 sanitizeK8sLabel(spec.OrgID),
-				"vbot.dev/owner":               sanitizeK8sLabel(spec.OwnerUserID),
-			},
+			Labels:    labels,
 		},
 		Spec: podSpec,
 	}
@@ -263,18 +344,22 @@ func (d *Driver) ensureOfficePVC(ctx context.Context, cs kubernetes.Interface, s
 		return fmt.Errorf("get office pvc %s: %w", pvcName, err)
 	}
 
-	storageQty := parseQuantityOrDefault(d.cfg.OfficePVCSize, "5Gi")
+	pvcLabels := map[string]string{
+		"app.kubernetes.io/name":       "vbot-office-pvc",
+		"app.kubernetes.io/managed-by": "provisionerd",
+		"vbot.dev/runner-id":           spec.SandboxID,
+		"vbot.dev/owner":               sanitizeK8sLabel(spec.OwnerUserID),
+	}
+	if strings.TrimSpace(spec.Username) != "" {
+		pvcLabels["vbot.dev/username"] = sanitizeK8sLabel(spec.Username)
+	}
+
+	storageQty := parseQuantityOrDefault(d.cfg.OfficePVCSize, defaultOfficePVCSize)
 	pvc := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      pvcName,
 			Namespace: d.cfg.Namespace,
-			Labels: map[string]string{
-				"app.kubernetes.io/name":       "vbot-office-pvc",
-				"app.kubernetes.io/managed-by": "provisionerd",
-				"vbot.dev/runner-id":           spec.SandboxID,
-				"vbot.dev/org":                 sanitizeK8sLabel(spec.OrgID),
-				"vbot.dev/owner":               sanitizeK8sLabel(spec.OwnerUserID),
-			},
+			Labels:    pvcLabels,
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{
 			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
@@ -291,9 +376,32 @@ func (d *Driver) ensureOfficePVC(ctx context.Context, cs kubernetes.Interface, s
 
 	_, err := cs.CoreV1().PersistentVolumeClaims(d.cfg.Namespace).Create(ctx, pvc, metav1.CreateOptions{})
 	if err != nil && !apierrors.IsAlreadyExists(err) {
-		return fmt.Errorf("create office pvc %s: %w", pvcName, err)
+		return wrapK8sCreateErr("create office pvc", pvcName, err)
 	}
 	return nil
+}
+
+func (d *Driver) waitForPodDeleted(ctx context.Context, cs kubernetes.Interface, podName string) error {
+	waitCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	backoff := 100 * time.Millisecond
+	for {
+		_, err := cs.CoreV1().Pods(d.cfg.Namespace).Get(waitCtx, podName, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("wait for stale pod %s deletion: %w", podName, err)
+		}
+		select {
+		case <-waitCtx.Done():
+			return fmt.Errorf("timed out waiting for stale pod %s deletion: %w", podName, waitCtx.Err())
+		case <-time.After(backoff):
+			if backoff < time.Second {
+				backoff *= 2
+			}
+		}
+	}
 }
 
 func (d *Driver) CreateSandbox(ctx context.Context, spec model.SandboxSpec) (_ string, retErr error) {
@@ -325,28 +433,33 @@ func (d *Driver) CreateSandbox(ctx context.Context, spec model.SandboxSpec) (_ s
 	pod := d.BuildPod(spec)
 	_, err = cs.CoreV1().Pods(d.cfg.Namespace).Create(ctx, pod, metav1.CreateOptions{})
 	if apierrors.IsAlreadyExists(err) {
-		// Replace exited/stale Pod while keeping PVC intact
+		// Replace exited/stale Pod while keeping PVC intact; wait for old Pod termination to avoid AlreadyExists race.
 		slog.WarnContext(ctx, "k8s pod already exists, replacing stale pod", "sandbox_id", spec.SandboxID, "namespace", d.cfg.Namespace, "pod", pod.Name)
-		_ = d.deletePodOnly(ctx, cs, spec.SandboxID)
+		if delErr := d.deletePodOnly(ctx, cs, spec.SandboxID); delErr != nil {
+			return "", delErr
+		}
+		if waitErr := d.waitForPodDeleted(ctx, cs, pod.Name); waitErr != nil {
+			return "", waitErr
+		}
 		_, err = cs.CoreV1().Pods(d.cfg.Namespace).Create(ctx, pod, metav1.CreateOptions{})
 	}
 	if err != nil {
 		slog.ErrorContext(ctx, "k8s pod create failed", "sandbox_id", spec.SandboxID, "namespace", d.cfg.Namespace, "pod", pod.Name, "error", err)
-		return "", fmt.Errorf("k8s create pod %s: %w", pod.Name, err)
+		return "", wrapK8sCreateErr("k8s create pod", pod.Name, err)
 	}
 	slog.InfoContext(ctx, "k8s pod created", "sandbox_id", spec.SandboxID, "namespace", d.cfg.Namespace, "pod", pod.Name, "persistent", spec.Persistent)
 	return "/workspace", nil
 }
 
 // StartSandbox implements `model.HibernatableDriver` by recreating the Office VM Pod mounted onto
-// the existing persistent Office PVC (`vcoder-ws-<sandboxID>`).
+// the existing persistent Office PVC (`<sandboxID>`).
 func (d *Driver) StartSandbox(ctx context.Context, spec model.SandboxSpec) (string, error) {
 	spec.Persistent = true
 	return d.CreateSandbox(ctx, spec)
 }
 
 // StopSandbox implements `model.HibernatableDriver` by deleting only the compute Pod while keeping
-// the user's persistent Office PVC (`vcoder-ws-<sandboxID>`) intact on cluster storage.
+// the user's persistent Office PVC (`<sandboxID>`) intact on cluster storage.
 func (d *Driver) StopSandbox(ctx context.Context, sandboxID string) (retErr error) {
 	ctx, span := telemetry.Tracer("sandbox-provider/kubernetes").Start(ctx, "k8s.stop")
 	span.SetAttributes(attribute.String("sandbox_id", sandboxID), attribute.String("k8s.namespace", d.cfg.Namespace))

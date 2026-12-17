@@ -26,8 +26,6 @@ import (
 	"github.com/curu-labs/vbot-controld/control/vault"
 	providerclient "github.com/curu-labs/vbot-controld/sandbox-provider/api/http/client"
 	providerdb "github.com/curu-labs/vbot-controld/sandbox-provider/db"
-	"github.com/curu-labs/vbot-controld/sandbox-provider/docker"
-	"github.com/curu-labs/vbot-controld/sandbox-provider/kubernetes"
 	providermodel "github.com/curu-labs/vbot-controld/sandbox-provider/model"
 	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
 	"github.com/curu-labs/vbot-controld/telemetry"
@@ -78,20 +76,17 @@ func main() {
 	adminUsername := flag.String("admin-username", "", "Bootstrap local admin username (ADMIN_USERNAME)")
 	adminPassword := flag.String("admin-password", "", "Bootstrap local admin password (ADMIN_PASSWORD)")
 
-	// Cloud Sandbox VM Pool flags
-	sandboxDriverName := flag.String("sandbox-driver", "", "Cloud sandbox VM driver: provisioner | k8s | docker | none")
-	sandboxK8sNS := flag.String("sandbox-k8s-ns", "", "Kubernetes namespace for sandbox runner Pods")
-	sandboxRuntimeClass := flag.String("sandbox-runtime-class", "", "K8s RuntimeClassName (e.g. kata | gvisor)")
+	// Cloud Sandbox VM Pool flags (controld delegates all sandbox compute to standalone provisionerd)
+	sandboxDriverName := flag.String("sandbox-driver", "", "Cloud sandbox VM driver: provisioner | none")
 	sandboxRunnerImage := flag.String("sandbox-runner-image", "", "Container image for Cloud VM vbot-runner")
-	sandboxDockerHosts := flag.String("sandbox-docker-hosts", "", "Comma-separated remote Docker Engine IP:Port endpoints when -sandbox-driver=docker")
 	provisionerURL := flag.String("provisioner-url", "", "HTTP base URL of standalone provisionerd when -sandbox-driver=provisioner")
 	provisionerToken := flag.String("provisioner-token", "", "Bearer secret for standalone provisionerd")
 	sandboxWSURL := flag.String("sandbox-ws-url", "", "Control plane /ws/runner URL injected into sandbox VMs")
 	maxTurns := flag.Int("max-turns-per-user", 5, "Active employee loops per user")
 	maxUserTPM := flag.Int("max-tpm-per-user", 250000, "Model tokens per user per UTC minute")
 	maxOrgTPM := flag.Int("max-tpm-per-org", 2500000, "Model tokens per organization per UTC minute")
-	maxSandboxesPerUser := flag.Int("max-sandboxes-per-user", 3, "Maximum concurrent Cloud Sandbox VMs per user")
 	sandboxIdleTTL := flag.Duration("sandbox-idle-ttl", 30*time.Minute, "Idle TTL before Cloud Sandbox VMs are reaped")
+	sandboxReadyTimeout := flag.Duration("sandbox-ready-timeout", 90*time.Second, "Timeout waiting for a newly created/woken sandbox runner to connect")
 
 	// Trusted Cloud WebSearch flags (Anthropic Messages WebSearch or Brave Search)
 	webSearchBackend := flag.String("websearch-backend", "", "WebSearch backend: anthropic | brave (auto-detected from env if unset)")
@@ -171,65 +166,64 @@ func main() {
 	quotaLimit("max-tpm-per-user", "VBOT_MAX_TPM_PER_USER", maxUserTPM)
 	quotaLimit("max-tpm-per-org", "VBOT_MAX_TPM_PER_ORG", maxOrgTPM)
 
-	applyEnvString("pg-dsn", pgDSN, "VBOT_PG_DSN", "VCODER_PG_DSN")
-	applyEnvString("db", dbPath, "VBOT_DB_PATH", "VCODER_DB_PATH")
-	applyEnvString("redis-addr", redisAddr, "VBOT_REDIS_ADDR", "VCODER_REDIS_ADDR")
-	applyEnvString("redis-pass", redisPass, "VBOT_REDIS_PASS", "VCODER_REDIS_PASS")
+	applyEnvString("pg-dsn", pgDSN, "VBOT_PG_DSN")
+	applyEnvString("db", dbPath, "VBOT_DB_PATH")
+	applyEnvString("redis-addr", redisAddr, "VBOT_REDIS_ADDR")
+	applyEnvString("redis-pass", redisPass, "VBOT_REDIS_PASS")
 	applyEnvString("pod-id", podID, "POD_NAME")
-	applyEnvString("pod-peer-url", podPeerURL, "VBOT_POD_PEER_URL", "VCODER_POD_PEER_URL")
-	applyEnvString("jwt-secret", jwtSecret, "VBOT_JWT_SECRET", "VCODER_JWT_SECRET")
+	applyEnvString("pod-peer-url", podPeerURL, "VBOT_POD_PEER_URL")
+	applyEnvString("jwt-secret", jwtSecret, "VBOT_JWT_SECRET")
 	applyEnvString("oidc-state-secret", oidcStateSecret, "VBOT_OIDC_STATE_SECRET")
-	applyEnvString("internal-secret", internalSecret, "VBOT_INTERNAL_SECRET", "VCODER_INTERNAL_SECRET")
-	applyEnvString("runner-token", runnerToken, "VBOT_RUNNER_TOKEN", "VCODER_RUNNER_TOKEN")
-	applyEnvString("llm-base-url", baseURL, "VBOT_LLM_BASE_URL", "VCODER_LLM_BASE_URL")
+	applyEnvString("internal-secret", internalSecret, "VBOT_INTERNAL_SECRET")
+	applyEnvString("runner-token", runnerToken, "VBOT_RUNNER_TOKEN")
+	applyEnvString("llm-base-url", baseURL, "VBOT_LLM_BASE_URL")
 	providerChosen := explicit["provider"] || strings.TrimSpace(getenv("VBOT_LLM_PROVIDER")) != ""
 	applyEnvString("provider", providerKind, "VBOT_LLM_PROVIDER")
-	applyEnvString("org-id", enterpriseOrgID, "VBOT_ORG_ID", "VBOT_OIDC_DEFAULT_ORG", "VCODER_OIDC_DEFAULT_ORG", "OIDC_DEFAULT_ORG")
+	applyEnvString("org-id", enterpriseOrgID, "VBOT_ORG_ID", "VBOT_OIDC_DEFAULT_ORG", "OIDC_DEFAULT_ORG")
 	applyEnvDuration("access-token-ttl", accessTokenTTL, "VBOT_ACCESS_TOKEN_TTL")
 	applyEnvDuration("refresh-token-ttl", refreshTokenTTL, "VBOT_REFRESH_TOKEN_TTL")
-	applyEnvString("oidc-issuer", oidcIssuer, "VBOT_OIDC_ISSUER", "VCODER_OIDC_ISSUER", "OIDC_ISSUER", "OIDC_ISSUER_URL")
-	applyEnvString("oidc-client-id", oidcClientID, "VBOT_OIDC_CLIENT_ID", "VCODER_OIDC_CLIENT_ID", "OIDC_CLIENT_ID")
-	applyEnvString("oidc-client-secret", oidcClientSecret, "VBOT_OIDC_CLIENT_SECRET", "VCODER_OIDC_CLIENT_SECRET", "OIDC_CLIENT_SECRET")
-	applyEnvString("oidc-redirect-url", oidcRedirectURL, "VBOT_OIDC_REDIRECT_URL", "VCODER_OIDC_REDIRECT_URL", "OIDC_REDIRECT_URL", "OIDC_REDIRECT_URI")
-	applyEnvString("oidc-provider-name", oidcProviderName, "VBOT_OIDC_PROVIDER_NAME", "VCODER_OIDC_PROVIDER_NAME", "OIDC_PROVIDER_NAME")
-	applyEnvString("oidc-auth-url", oidcAuthURL, "VBOT_OIDC_AUTH_URL", "VCODER_OIDC_AUTH_URL", "OIDC_AUTH_URL")
-	applyEnvString("oidc-token-url", oidcTokenURL, "VBOT_OIDC_TOKEN_URL", "VCODER_OIDC_TOKEN_URL", "OIDC_TOKEN_URL")
-	applyEnvString("oidc-userinfo-url", oidcUserinfoURL, "VBOT_OIDC_USERINFO_URL", "VCODER_OIDC_USERINFO_URL", "OIDC_USERINFO_URL")
-	applyEnvString("oidc-jwks-url", oidcJWKSURL, "VBOT_OIDC_JWKS_URL", "VCODER_OIDC_JWKS_URL", "OIDC_JWKS_URL")
-	applyEnvString("oidc-scopes", oidcScopes, "VBOT_OIDC_SCOPES", "VCODER_OIDC_SCOPES", "OIDC_SCOPES")
-	applyEnvString("oidc-token-auth-method", oidcTokenAuth, "VBOT_OIDC_TOKEN_AUTH_METHOD", "VCODER_OIDC_TOKEN_AUTH_METHOD", "OIDC_TOKEN_AUTH_METHOD")
-	applyEnvString("oidc-token-body-format", oidcTokenBodyFormat, "VBOT_OIDC_TOKEN_BODY_FORMAT", "VCODER_OIDC_TOKEN_BODY_FORMAT", "OIDC_TOKEN_BODY_FORMAT")
-	applyEnvString("oidc-default-org", oidcDefaultOrg, "VBOT_OIDC_DEFAULT_ORG", "VCODER_OIDC_DEFAULT_ORG", "OIDC_DEFAULT_ORG")
-	applyEnvString("oidc-user-claim", oidcUserClaim, "VBOT_OIDC_USER_CLAIM", "VCODER_OIDC_USER_CLAIM", "OIDC_USER_CLAIM")
-	applyEnvString("oidc-org-claim", oidcOrgClaim, "VBOT_OIDC_ORG_CLAIM", "VCODER_OIDC_ORG_CLAIM", "OIDC_ORG_CLAIM")
-	applyEnvString("oidc-dept-claim", oidcDeptClaim, "VBOT_OIDC_DEPT_CLAIM", "VCODER_OIDC_DEPT_CLAIM", "OIDC_DEPT_CLAIM")
-	applyEnvBool("oidc-disable-pkce", oidcDisablePKCE, "VBOT_OIDC_DISABLE_PKCE", "VCODER_OIDC_DISABLE_PKCE", "OIDC_DISABLE_PKCE")
-	applyEnvBool("oidc-skip-issuer-check", oidcSkipIssuerCheck, "VBOT_OIDC_SKIP_ISSUER_CHECK", "VCODER_OIDC_SKIP_ISSUER_CHECK", "OIDC_SKIP_ISSUER_CHECK")
-	applyEnvBool("oidc-skip-aud-check", oidcSkipAudCheck, "VBOT_OIDC_SKIP_AUD_CHECK", "VCODER_OIDC_SKIP_AUD_CHECK", "OIDC_SKIP_AUD_CHECK")
-	applyEnvString("oidc-ca-cert", oidcCACert, "VBOT_OIDC_CA_CERT", "VCODER_OIDC_CA_CERT", "OIDC_CA_CERT")
-	applyEnvBool("oidc-insecure-skip-verify", oidcInsecureTLS, "VBOT_OIDC_INSECURE_SKIP_VERIFY", "VCODER_OIDC_INSECURE_SKIP_VERIFY", "OIDC_INSECURE_SKIP_VERIFY")
-	applyEnvString("allowed-origins", allowedOriginsFlag, "VBOT_ALLOWED_ORIGINS", "VCODER_ALLOWED_ORIGINS")
+	applyEnvString("oidc-issuer", oidcIssuer, "VBOT_OIDC_ISSUER", "OIDC_ISSUER", "OIDC_ISSUER_URL")
+	applyEnvString("oidc-client-id", oidcClientID, "VBOT_OIDC_CLIENT_ID", "OIDC_CLIENT_ID")
+	applyEnvString("oidc-client-secret", oidcClientSecret, "VBOT_OIDC_CLIENT_SECRET", "OIDC_CLIENT_SECRET")
+	applyEnvString("oidc-redirect-url", oidcRedirectURL, "VBOT_OIDC_REDIRECT_URL", "OIDC_REDIRECT_URL", "OIDC_REDIRECT_URI")
+	applyEnvString("oidc-provider-name", oidcProviderName, "VBOT_OIDC_PROVIDER_NAME", "OIDC_PROVIDER_NAME")
+	applyEnvString("oidc-auth-url", oidcAuthURL, "VBOT_OIDC_AUTH_URL", "OIDC_AUTH_URL")
+	applyEnvString("oidc-token-url", oidcTokenURL, "VBOT_OIDC_TOKEN_URL", "OIDC_TOKEN_URL")
+	applyEnvString("oidc-userinfo-url", oidcUserinfoURL, "VBOT_OIDC_USERINFO_URL", "OIDC_USERINFO_URL")
+	applyEnvString("oidc-jwks-url", oidcJWKSURL, "VBOT_OIDC_JWKS_URL", "OIDC_JWKS_URL")
+	applyEnvString("oidc-scopes", oidcScopes, "VBOT_OIDC_SCOPES", "OIDC_SCOPES")
+	applyEnvString("oidc-token-auth-method", oidcTokenAuth, "VBOT_OIDC_TOKEN_AUTH_METHOD", "OIDC_TOKEN_AUTH_METHOD")
+	applyEnvString("oidc-token-body-format", oidcTokenBodyFormat, "VBOT_OIDC_TOKEN_BODY_FORMAT", "OIDC_TOKEN_BODY_FORMAT")
+	applyEnvString("oidc-default-org", oidcDefaultOrg, "VBOT_OIDC_DEFAULT_ORG", "OIDC_DEFAULT_ORG")
+	applyEnvString("oidc-user-claim", oidcUserClaim, "VBOT_OIDC_USER_CLAIM", "OIDC_USER_CLAIM")
+	applyEnvString("oidc-org-claim", oidcOrgClaim, "VBOT_OIDC_ORG_CLAIM", "OIDC_ORG_CLAIM")
+	applyEnvString("oidc-dept-claim", oidcDeptClaim, "VBOT_OIDC_DEPT_CLAIM", "OIDC_DEPT_CLAIM")
+	applyEnvBool("oidc-disable-pkce", oidcDisablePKCE, "VBOT_OIDC_DISABLE_PKCE", "OIDC_DISABLE_PKCE")
+	applyEnvBool("oidc-skip-issuer-check", oidcSkipIssuerCheck, "VBOT_OIDC_SKIP_ISSUER_CHECK", "OIDC_SKIP_ISSUER_CHECK")
+	applyEnvBool("oidc-skip-aud-check", oidcSkipAudCheck, "VBOT_OIDC_SKIP_AUD_CHECK", "OIDC_SKIP_AUD_CHECK")
+	applyEnvString("oidc-ca-cert", oidcCACert, "VBOT_OIDC_CA_CERT", "OIDC_CA_CERT")
+	applyEnvBool("oidc-insecure-skip-verify", oidcInsecureTLS, "VBOT_OIDC_INSECURE_SKIP_VERIFY", "OIDC_INSECURE_SKIP_VERIFY")
+	applyEnvString("allowed-origins", allowedOriginsFlag, "VBOT_ALLOWED_ORIGINS")
 	applyEnvString("admin-username", adminUsername, "ADMIN_USERNAME", "VBOT_ADMIN_USERNAME")
 	applyEnvString("admin-password", adminPassword, "ADMIN_PASSWORD", "VBOT_ADMIN_PASSWORD")
-	applyEnvString("sandbox-driver", sandboxDriverName, "VBOT_SANDBOX_DRIVER", "VCODER_SANDBOX_DRIVER")
-	applyEnvString("sandbox-k8s-ns", sandboxK8sNS, "VBOT_SANDBOX_K8S_NS", "VCODER_SANDBOX_K8S_NS")
-	applyEnvString("sandbox-runtime-class", sandboxRuntimeClass, "VBOT_SANDBOX_RUNTIME_CLASS", "VCODER_SANDBOX_RUNTIME_CLASS")
-	applyEnvString("sandbox-runner-image", sandboxRunnerImage, "VBOT_SANDBOX_IMAGE", "VCODER_SANDBOX_IMAGE")
-	applyEnvString("sandbox-docker-hosts", sandboxDockerHosts, "VBOT_DOCKER_HOSTS", "VCODER_DOCKER_HOSTS", "DOCKER_HOSTS")
-	applyEnvString("provisioner-url", provisionerURL, "VBOT_PROVISIONER_URL", "VCODER_PROVISIONER_URL")
-	applyEnvString("provisioner-token", provisionerToken, "VBOT_PROVISIONER_TOKEN", "VCODER_PROVISIONER_TOKEN")
-	applyEnvString("sandbox-ws-url", sandboxWSURL, "VBOT_SANDBOX_WS_URL", "VCODER_SANDBOX_WS_URL")
-	applyEnvString("websearch-backend", webSearchBackend, "VBOT_WEBSEARCH_BACKEND", "VCODER_WEBSEARCH_BACKEND")
-	applyEnvString("websearch-base-url", webSearchBaseURL, "VBOT_WEBSEARCH_BASE_URL", "VCODER_WEBSEARCH_BASE_URL")
-	applyEnvString("websearch-model", webSearchModel, "VBOT_WEBSEARCH_MODEL", "VCODER_WEBSEARCH_MODEL")
-	applyEnvString("vault-key", vaultMasterKey, "VBOT_VAULT_KEY", "VCODER_MASTER_KEY")
+	applyEnvString("sandbox-driver", sandboxDriverName, "VBOT_SANDBOX_DRIVER")
+	applyEnvString("sandbox-runner-image", sandboxRunnerImage, "VBOT_SANDBOX_IMAGE")
+	applyEnvString("provisioner-url", provisionerURL, "VBOT_PROVISIONER_URL")
+	applyEnvString("provisioner-token", provisionerToken, "VBOT_PROVISIONER_TOKEN")
+	applyEnvString("sandbox-ws-url", sandboxWSURL, "VBOT_SANDBOX_WS_URL")
+	applyEnvDuration("sandbox-idle-ttl", sandboxIdleTTL, "VBOT_SANDBOX_IDLE_TTL")
+	applyEnvDuration("sandbox-ready-timeout", sandboxReadyTimeout, "VBOT_SANDBOX_READY_TIMEOUT")
+	applyEnvString("websearch-backend", webSearchBackend, "VBOT_WEBSEARCH_BACKEND")
+	applyEnvString("websearch-base-url", webSearchBaseURL, "VBOT_WEBSEARCH_BASE_URL")
+	applyEnvString("websearch-model", webSearchModel, "VBOT_WEBSEARCH_MODEL")
+	applyEnvString("vault-key", vaultMasterKey, "VBOT_VAULT_KEY")
 	applyEnvString("vcoder-cloud-url", vcoderCloudURL, "VBOT_VCODER_CLOUD_URL")
-	applyEnvString("vcoder-service-token", vcoderServiceToken, "VBOT_VCODER_SERVICE_TOKEN", "VCODER_SERVICE_TOKEN")
-	applyEnvString("coder-url", trustedCoderURL, "VBOT_CODER_URL", "VCODER_CODER_URL")
+	applyEnvString("vcoder-service-token", vcoderServiceToken, "VBOT_VCODER_SERVICE_TOKEN")
+	applyEnvString("coder-url", trustedCoderURL, "VBOT_CODER_URL")
 	applyEnvString("hub-dir", hubDir, "VBOT_HUB_DIR")
 	applyEnvString("hub-mcp-dir", hubMCPDir, "VBOT_HUB_MCP_DIR")
 	applyEnvDuration("hub-sync-interval", hubSyncInterval, "VBOT_HUB_SYNC_INTERVAL")
-	applyEnvBool("allow-private-mcp", allowPrivateMCP, "VBOT_ALLOW_PRIVATE_MCP", "VCODER_ALLOW_PRIVATE_MCP")
+	applyEnvBool("allow-private-mcp", allowPrivateMCP, "VBOT_ALLOW_PRIVATE_MCP")
 
 	appCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
@@ -411,25 +405,24 @@ func main() {
 	}
 	var drv providermodel.Driver
 	switch strings.ToLower(strings.TrimSpace(*sandboxDriverName)) {
-	case "k8s", "kubernetes":
-		drv = kubernetes.NewDriver(kubernetes.Config{
-			Namespace:        *sandboxK8sNS,
-			RuntimeClassName: *sandboxRuntimeClass,
-		})
-	case "docker":
-		drv = docker.NewDriver(docker.Config{
-			Endpoints:    docker.SplitEndpoints(*sandboxDockerHosts),
-			DefaultImage: *sandboxRunnerImage,
-		})
+	case "", "none":
+		// Cloud sandboxes disabled.
 	case "provisioner", "provisionerd":
+		if strings.TrimSpace(*provisionerURL) == "" {
+			slog.Error("provisioner driver requires -provisioner-url / VBOT_PROVISIONER_URL")
+			os.Exit(1)
+		}
 		drv = providerclient.New(*provisionerURL, *provisionerToken, nil)
+	default:
+		slog.Error("unsupported sandbox-driver for controld (use standalone vbot-provisionerd via -sandbox-driver=provisioner)", "driver", *sandboxDriverName)
+		os.Exit(1)
 	}
 	if drv != nil {
 		sandboxMgr = providersvc.NewManager(drv, authn, hub, providersvc.ManagerConfig{
 			ControlPlaneWSURL:   wsTarget,
 			DefaultRunnerImage:  *sandboxRunnerImage,
-			MaxSandboxesPerUser: *maxSandboxesPerUser,
 			IdleTTL:             *sandboxIdleTTL,
+			ReadyTimeout:        *sandboxReadyTimeout,
 			WaitForRunnerOnline: true,
 		})
 		metaSt, merr := providerdb.NewFromGORM(appCtx, gdb)

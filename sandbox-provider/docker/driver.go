@@ -217,11 +217,11 @@ func (d *Driver) Name() string {
 }
 
 func containerNameFor(sandboxID string) string {
-	return "vbot-" + sandboxID
+	return sandboxID
 }
 
 func volumeNameFor(sandboxID string) string {
-	return "vbot-ws-" + sandboxID
+	return sandboxID
 }
 
 // NormalizeCPUs converts K8s-style CPU strings (e.g. `2000m`, `1.5`, `2`) into Docker `NanoCPUs` (`1e9` = 1 core).
@@ -395,21 +395,18 @@ func (d *Driver) buildContainerPayload(spec model.SandboxSpec) containerCreatePa
 		"--mode", "vm",
 	}
 	envs := []string{
-		"VCODER_CONTROL_WS=" + spec.ControlPlaneWSURL,
-		"VCODER_RUNNER_ID=" + spec.SandboxID,
+		"VBOT_CONTROL_WS=" + spec.ControlPlaneWSURL,
+		"VBOT_RUNNER_ID=" + spec.SandboxID,
 	}
 	if spec.DeviceToken != "" {
 		cmd = append(cmd, "--token", spec.DeviceToken)
-		envs = append(envs,
-			"VCODER_RUNNER_TOKEN="+spec.DeviceToken,
-			"VCODER_DEVICE_TOKEN="+spec.DeviceToken,
-		)
+		envs = append(envs, "VBOT_RUNNER_TOKEN="+spec.DeviceToken)
 	}
 	if spec.RepoURL != "" {
-		envs = append(envs, "VCODER_GIT_REPO="+spec.RepoURL)
+		envs = append(envs, "VBOT_GIT_REPO="+spec.RepoURL)
 	}
 	if spec.GitBranch != "" {
-		envs = append(envs, "VCODER_GIT_BRANCH="+spec.GitBranch)
+		envs = append(envs, "VBOT_GIT_BRANCH="+spec.GitBranch)
 	}
 
 	mountSource := volumeNameFor(spec.SandboxID)
@@ -431,8 +428,10 @@ func (d *Driver) buildContainerPayload(spec model.SandboxSpec) containerCreatePa
 		"app.kubernetes.io/managed-by": "provisionerd",
 		"vbot.dev/runner-id":           spec.SandboxID,
 		"vbot.dev/persistent":          persistentLabel,
-		"vbot.dev/org":                 spec.OrgID,
 		"vbot.dev/owner":               spec.OwnerUserID,
+	}
+	if strings.TrimSpace(spec.Username) != "" {
+		p.Labels["vbot.dev/username"] = spec.Username
 	}
 	p.HostConfig.Binds = []string{mountSource + ":/workspace"}
 	p.HostConfig.NanoCPUs = NormalizeCPUs(spec.CPULimit)
@@ -451,14 +450,17 @@ func (d *Driver) ensureNamedVolume(ctx context.Context, ep dockerEndpoint, spec 
 	if strings.TrimSpace(d.cfg.HostDir) != "" {
 		return nil
 	}
+	volLabels := map[string]string{
+		"app.kubernetes.io/managed-by": "provisionerd",
+		"vbot.dev/runner-id":           spec.SandboxID,
+		"vbot.dev/owner":               spec.OwnerUserID,
+	}
+	if strings.TrimSpace(spec.Username) != "" {
+		volLabels["vbot.dev/username"] = spec.Username
+	}
 	volReq := map[string]any{
-		"Name": volumeNameFor(spec.SandboxID),
-		"Labels": map[string]string{
-			"app.kubernetes.io/managed-by": "provisionerd",
-			"vbot.dev/runner-id":           spec.SandboxID,
-			"vbot.dev/org":                 spec.OrgID,
-			"vbot.dev/owner":               spec.OwnerUserID,
-		},
+		"Name":   volumeNameFor(spec.SandboxID),
+		"Labels": volLabels,
 	}
 	_, err := d.doJSON(ctx, ep, http.MethodPost, "/volumes/create", volReq, nil)
 	return err
@@ -497,8 +499,8 @@ func (d *Driver) CreateSandbox(ctx context.Context, spec model.SandboxSpec) (_ s
 
 	// Fast path: if container already exists and its device token & WS URL match, ensure it's started without recreating
 	if found && spec.RepoURL == "" {
-		sameToken := spec.DeviceToken == "" || envValue(existing.Config.Env, "VCODER_DEVICE_TOKEN") == spec.DeviceToken
-		sameWS := spec.ControlPlaneWSURL == "" || envValue(existing.Config.Env, "VCODER_CONTROL_WS") == spec.ControlPlaneWSURL
+		sameToken := spec.DeviceToken == "" || envValue(existing.Config.Env, "VBOT_RUNNER_TOKEN") == spec.DeviceToken
+		sameWS := spec.ControlPlaneWSURL == "" || envValue(existing.Config.Env, "VBOT_CONTROL_WS") == spec.ControlPlaneWSURL
 		if sameToken && sameWS {
 			if existing.State.Running {
 				return "/workspace", nil
@@ -565,8 +567,8 @@ func (d *Driver) StartSandbox(ctx context.Context, spec model.SandboxSpec) (_ st
 		return "", err
 	}
 	if found {
-		sameToken := spec.DeviceToken == "" || envValue(existing.Config.Env, "VCODER_DEVICE_TOKEN") == spec.DeviceToken
-		sameWS := spec.ControlPlaneWSURL == "" || envValue(existing.Config.Env, "VCODER_CONTROL_WS") == spec.ControlPlaneWSURL
+		sameToken := spec.DeviceToken == "" || envValue(existing.Config.Env, "VBOT_RUNNER_TOKEN") == spec.DeviceToken
+		sameWS := spec.ControlPlaneWSURL == "" || envValue(existing.Config.Env, "VBOT_CONTROL_WS") == spec.ControlPlaneWSURL
 		if sameToken && sameWS {
 			if existing.State.Running {
 				return "/workspace", nil

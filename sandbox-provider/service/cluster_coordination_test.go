@@ -3,7 +3,6 @@ package service_test
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -76,8 +75,7 @@ func openSharedManagers(t *testing.T, drv model.Driver, maxPerUser int) (*servic
 	}
 
 	cfg := service.ManagerConfig{
-		IdleTTL:             5 * time.Minute,
-		MaxSandboxesPerUser: maxPerUser,
+		IdleTTL: 5 * time.Minute,
 	}
 	authn := tenant.NewAuthenticator("cluster-sandbox-secret-32-bytes!!")
 	podA := service.NewManager(drv, authn, nil, cfg)
@@ -176,29 +174,29 @@ func TestMultiReplica_ConcurrentEnsureWakeReapAndQuota(t *testing.T) {
 		t.Fatalf("expected exactly 1 StartSandbox across concurrent wakeups, got starts=%d woke=%d", drv.starts.Load(), wokeCount.Load())
 	}
 
-	// 4. Concurrent Provision with MaxSandboxesPerUser=1 across Pod A & Pod B strictly enforces quota.
-	bob := tenant.Principal{OrgID: "org_acme", UserID: "bob"}
-	var provOK, provQuota atomic.Int32
+	// 4. Concurrent Provision across Pod A & Pod B converges to a single per-user sandbox.
+	bob := tenant.Principal{OrgID: "org_acme", UserID: "bob", Username: "bob"}
+	bobIDs := make([]string, 4)
 	for i := 0; i < 4; i++ {
 		mgr := podA
 		if i%2 == 1 {
 			mgr = podB
 		}
 		wg.Add(1)
-		go func(m *service.Manager) {
+		go func(idx int, m *service.Manager) {
 			defer wg.Done()
-			_, err := m.Provision(ctx, bob, model.ProvisionRequest{ForceNew: true})
-			if err == nil {
-				provOK.Add(1)
-			} else if errors.Is(err, model.ErrSandboxQuotaExceeded) {
-				provQuota.Add(1)
-			} else {
+			inst, err := m.Provision(ctx, bob, model.ProvisionRequest{})
+			if err != nil {
 				t.Errorf("unexpected Provision error: %v", err)
+				return
 			}
-		}(mgr)
+			bobIDs[idx] = inst.SandboxID
+		}(i, mgr)
 	}
 	wg.Wait()
-	if provOK.Load() != 1 || provQuota.Load() != 3 {
-		t.Fatalf("expected strictly 1 Provision allowed and 3 quota-rejected across pods, got ok=%d quota=%d", provOK.Load(), provQuota.Load())
+	for i, id := range bobIDs {
+		if id != "vbot-sandbox-bob" {
+			t.Fatalf("bob[%d] expected single per-user sandbox vbot-sandbox-bob, got %q", i, id)
+		}
 	}
 }
