@@ -1,4 +1,4 @@
-name: Build & Push Dev Images (Manual)
+name: Manual Build & Push Images
 
 on:
   workflow_dispatch:
