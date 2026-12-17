@@ -9,6 +9,11 @@ on:
         description: "Release tag to publish (e.g. v0.4.0)"
         required: true
         type: string
+      vbot_runner_version:
+        description: "Optional vbot-runner release tag override for sandbox image (defaults to Dockerfile ARG)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -50,8 +55,8 @@ jobs:
             image: ghcr.io/curu-labs/vbot-controld
           - target: provisionerd
             image: ghcr.io/curu-labs/vbot-provisionerd
-          - target: sandboxd
-            image: ghcr.io/curu-labs/vbot-sandboxd
+          - target: sandbox
+            image: ghcr.io/curu-labs/vbot-sandbox
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-qemu-action@v3
@@ -63,9 +68,16 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Resolve image tag
         id: meta
+        env:
+          RUNNER_VERSION: ${{ github.event.inputs.vbot_runner_version }}
         run: |
           tag="${{ github.event.inputs.tag || github.ref_name }}"
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          if [ -n "$RUNNER_VERSION" ]; then
+            echo "build_args=VBOT_RUNNER_VERSION=${RUNNER_VERSION}" >> "$GITHUB_OUTPUT"
+          else
+            echo "build_args=" >> "$GITHUB_OUTPUT"
+          fi
       - uses: docker/build-push-action@v6
         with:
           context: .
@@ -73,6 +85,7 @@ jobs:
           target: ${{ matrix.target }}
           platforms: linux/amd64,linux/arm64
           push: true
+          build-args: ${{ steps.meta.outputs.build_args }}
           tags: |
             ${{ matrix.image }}:${{ steps.meta.outputs.tag }}
           labels: |
