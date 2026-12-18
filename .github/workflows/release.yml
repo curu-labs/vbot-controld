@@ -1,4 +1,4 @@
-name: Release GHCR Images
+name: Release Images
 
 on:
   push:
@@ -45,7 +45,7 @@ jobs:
         run: go test -count=1 -race ./...
 
   publish:
-    name: Build & Push ${{ matrix.image }}
+    name: Build & Push ${{ matrix.target }}
     needs: verify
     runs-on: ubuntu-latest
     strategy:
@@ -66,18 +66,53 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Resolve image tag
+      - name: Resolve image tag & ACR config
         id: meta
         env:
+          IMAGE: ${{ matrix.image }}
+          TARGET: ${{ matrix.target }}
           RUNNER_VERSION: ${{ github.event.inputs.vbot_runner_version }}
+          ACR_REGISTRY: ${{ vars.ACR_REGISTRY }}
+          ACR_NAMESPACE: ${{ vars.ACR_NAMESPACE }}
+          ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
+          ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
         run: |
           tag="${{ github.event.inputs.tag || github.ref_name }}"
-          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
-          if [ -n "$RUNNER_VERSION" ]; then
-            echo "build_args=VBOT_RUNNER_VERSION=${RUNNER_VERSION}" >> "$GITHUB_OUTPUT"
-          else
-            echo "build_args=" >> "$GITHUB_OUTPUT"
+          ACR_REGISTRY="${ACR_REGISTRY#https://}"
+          ACR_REGISTRY="${ACR_REGISTRY#http://}"
+          ACR_REGISTRY="${ACR_REGISTRY%/}"
+          ACR_ENABLED=false
+          if [ -n "$ACR_REGISTRY" ] && [ -n "$ACR_NAMESPACE" ] && [ -n "$ACR_USERNAME" ] && [ -n "$ACR_PASSWORD" ]; then
+            ACR_ENABLED=true
+          elif [ -n "$ACR_REGISTRY" ] || [ -n "$ACR_NAMESPACE" ] || [ -n "$ACR_USERNAME" ] || [ -n "$ACR_PASSWORD" ]; then
+            echo "::warning::Incomplete Aliyun ACR configuration (requires vars ACR_REGISTRY/ACR_NAMESPACE and secrets ACR_USERNAME/ACR_PASSWORD); skipping ACR push"
           fi
+
+          {
+            echo "tag=${tag}"
+            if [ -n "$RUNNER_VERSION" ]; then
+              echo "build_args=VBOT_RUNNER_VERSION=${RUNNER_VERSION}"
+            else
+              echo "build_args="
+            fi
+            echo "acr_enabled=${ACR_ENABLED}"
+            echo "acr_registry=${ACR_REGISTRY}"
+            echo "tags<<EOF"
+            echo "${IMAGE}:${tag}"
+            if [ "$ACR_ENABLED" = "true" ]; then
+              echo "${ACR_REGISTRY}/${ACR_NAMESPACE}/vbot-${TARGET}:${tag}"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Log in to Aliyun ACR
+        if: steps.meta.outputs.acr_enabled == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ steps.meta.outputs.acr_registry }}
+          username: ${{ secrets.ACR_USERNAME }}
+          password: ${{ secrets.ACR_PASSWORD }}
+
       - uses: docker/build-push-action@v6
         with:
           context: .
@@ -85,9 +120,10 @@ jobs:
           target: ${{ matrix.target }}
           platforms: linux/amd64,linux/arm64
           push: true
+          provenance: false
+          sbom: false
           build-args: ${{ steps.meta.outputs.build_args }}
-          tags: |
-            ${{ matrix.image }}:${{ steps.meta.outputs.tag }}
+          tags: ${{ steps.meta.outputs.tags }}
           labels: |
             org.opencontainers.image.source=https://github.com/curu-labs/vbot-controld
             org.opencontainers.image.revision=${{ github.sha }}

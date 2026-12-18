@@ -135,23 +135,59 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Compose image tags
+      - name: Compose image tags & ACR config
         id: tags
         env:
           IMAGE: ${{ matrix.image }}
+          TARGET: ${{ matrix.target }}
           TAG_PREFIX: ${{ needs.prepare.outputs.tag_prefix }}
           VERSION_TAG: ${{ needs.prepare.outputs.version_tag }}
           EXTRA_TAG: ${{ needs.prepare.outputs.extra_tag }}
+          ACR_REGISTRY: ${{ vars.ACR_REGISTRY }}
+          ACR_NAMESPACE: ${{ vars.ACR_NAMESPACE }}
+          ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
+          ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
         run: |
-          {
-            echo "list<<EOF"
-            echo "${IMAGE}:${TAG_PREFIX}"
-            echo "${IMAGE}:${VERSION_TAG}"
+          ACR_REGISTRY="${ACR_REGISTRY#https://}"
+          ACR_REGISTRY="${ACR_REGISTRY#http://}"
+          ACR_REGISTRY="${ACR_REGISTRY%/}"
+          ACR_ENABLED=false
+          ACR_IMAGE=""
+          if [ -n "$ACR_REGISTRY" ] && [ -n "$ACR_NAMESPACE" ] && [ -n "$ACR_USERNAME" ] && [ -n "$ACR_PASSWORD" ]; then
+            ACR_ENABLED=true
+            ACR_IMAGE="${ACR_REGISTRY}/${ACR_NAMESPACE}/vbot-${TARGET}"
+          elif [ -n "$ACR_REGISTRY" ] || [ -n "$ACR_NAMESPACE" ] || [ -n "$ACR_USERNAME" ] || [ -n "$ACR_PASSWORD" ]; then
+            echo "::warning::Incomplete Aliyun ACR configuration (requires vars ACR_REGISTRY/ACR_NAMESPACE and secrets ACR_USERNAME/ACR_PASSWORD); skipping ACR push"
+          fi
+
+          emit_tags() {
+            local img="$1"
+            echo "${img}:${TAG_PREFIX}"
+            echo "${img}:${VERSION_TAG}"
             if [ -n "$EXTRA_TAG" ] && [ "$EXTRA_TAG" != "$TAG_PREFIX" ] && [ "$EXTRA_TAG" != "$VERSION_TAG" ]; then
-              echo "${IMAGE}:${EXTRA_TAG}"
+              echo "${img}:${EXTRA_TAG}"
+            fi
+          }
+
+          {
+            echo "acr_enabled=${ACR_ENABLED}"
+            echo "acr_registry=${ACR_REGISTRY}"
+            echo "acr_image=${ACR_IMAGE}"
+            echo "list<<EOF"
+            emit_tags "$IMAGE"
+            if [ "$ACR_ENABLED" = "true" ]; then
+              emit_tags "$ACR_IMAGE"
             fi
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
+
+      - name: Log in to Aliyun ACR
+        if: steps.tags.outputs.acr_enabled == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ steps.tags.outputs.acr_registry }}
+          username: ${{ secrets.ACR_USERNAME }}
+          password: ${{ secrets.ACR_PASSWORD }}
 
       - name: Build & push image
         id: build
@@ -162,6 +198,8 @@ jobs:
           target: ${{ matrix.target }}
           platforms: linux/amd64
           push: true
+          provenance: false
+          sbom: false
           build-args: ${{ needs.prepare.outputs.build_args }}
           tags: ${{ steps.tags.outputs.list }}
           labels: |
@@ -180,13 +218,17 @@ jobs:
           SHA: ${{ needs.prepare.outputs.sha }}
           TARGET: ${{ matrix.target }}
           IMAGE: ${{ matrix.image }}
+          ACR_IMAGE: ${{ steps.tags.outputs.acr_image }}
         run: |
           {
             echo "### ${TARGET} (linux/amd64)"
             echo ""
             echo "- **Ref**: \`${REF}\`"
             echo "- **Commit**: \`${SHA}\`"
-            echo "- **Digest**: \`${IMAGE}@${DIGEST}\`"
+            echo "- **Digest (GHCR)**: \`${IMAGE}@${DIGEST}\`"
+            if [ -n "$ACR_IMAGE" ]; then
+              echo "- **Digest (ACR)**: \`${ACR_IMAGE}@${DIGEST}\`"
+            fi
             echo ""
             echo '```text'
             printf '%s\n' "$TAGS"
