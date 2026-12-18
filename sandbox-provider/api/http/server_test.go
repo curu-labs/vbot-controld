@@ -3,6 +3,7 @@ package http_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	nethttp "net/http"
 	"net/http/httptest"
 	"strings"
@@ -200,4 +201,34 @@ func TestProvisionerdGinAuthAndEndToEndClientProtocol(t *testing.T) {
 		t.Fatalf("expected 200 on /readyz, got resp=%v err=%v", readyResp, err)
 	}
 	_ = readyResp.Body.Close()
+}
+
+type unreadyStubDriver struct {
+	*stubBackendDriver
+	readyErr error
+}
+
+func (d *unreadyStubDriver) CheckReady(_ context.Context) error {
+	return d.readyErr
+}
+
+func TestProvisionerdReadyzReflectsDriverReadiness(t *testing.T) {
+	srv, err := providerhttp.NewServer(providerhttp.ServerConfig{
+		Token:  "cluster-provisioner-secret",
+		Driver: &unreadyStubDriver{stubBackendDriver: newStubBackendDriver(), readyErr: errors.New("k8s client init failed")},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	resp, err := nethttp.Get(ts.URL + "/readyz")
+	if err != nil {
+		t.Fatalf("GET /readyz: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != nethttp.StatusServiceUnavailable {
+		t.Fatalf("expected 503 on /readyz when driver is unready, got %d", resp.StatusCode)
+	}
 }

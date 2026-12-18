@@ -47,6 +47,7 @@ func (cp *Server) serveLocalLoginHTTP(c *gin.Context) {
 	prin := tenant.Principal{
 		OrgID:       acc.OrgID,
 		UserID:      acc.Username,
+		Username:    acc.Username,
 		DisplayName: acc.Username,
 	}
 	isAdmin := acc.IsAdmin || cp.IsAdminPrincipal(r.Context(), prin)

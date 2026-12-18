@@ -246,6 +246,7 @@ func (cp *Server) resolveExternalUserPrincipal(ctx context.Context, extID sso.Ex
 		return tenant.Principal{
 			OrgID:       extID.OrgID,
 			UserID:      extID.PreferredUserID,
+			Username:    extID.Username,
 			Email:       extID.Email,
 			DisplayName: extID.DisplayName,
 			Department:  extID.Department,
@@ -267,6 +268,7 @@ func (cp *Server) resolveExternalUserPrincipal(ctx context.Context, extID sso.Ex
 	return tenant.Principal{
 		OrgID:       rec.OrgID,
 		UserID:      rec.UserID,
+		Username:    rec.Username,
 		Email:       rec.Email,
 		DisplayName: rec.DisplayName,
 		Department:  rec.Department,
@@ -300,6 +302,7 @@ func (cp *Server) serveAuthRefresh(c *gin.Context) {
 	prin := tenant.Principal{
 		OrgID:       userRec.OrgID,
 		UserID:      userRec.UserID,
+		Username:    userRec.Username,
 		Email:       userRec.Email,
 		DisplayName: userRec.DisplayName,
 		Department:  userRec.Department,

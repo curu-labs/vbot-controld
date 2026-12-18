@@ -53,7 +53,6 @@ func cpTestPodCP(t *testing.T, gdb *gorm.DB, hub *runner.Hub, authn *tenant.Auth
 func cpTestSandboxes(t *testing.T, authn *tenant.Authenticator, hub *runner.Hub) *providersvc.Manager {
 	return providersvc.NewManager(inMemorySandboxDriver{baseDir: t.TempDir()}, authn, hub, providersvc.ManagerConfig{
 		ControlPlaneWSURL:   "ws://127.0.0.1:8787/ws/runner",
-		MaxSandboxesPerUser: 2,
 		IdleTTL:             15 * time.Minute,
 		WaitForRunnerOnline: false,
 	})
@@ -230,8 +229,8 @@ func TestControlPlaneLocalLoginAndDynamicSandboxVMProvisioning(t *testing.T) {
 
 	var sessMeta api.SessionView
 	doAPI(t, h, ssoJWT, http.MethodGet, "/api/v1/sessions/"+created.SessionID, nil).Decode(t, &sessMeta)
-	if !strings.HasPrefix(sessMeta.RunnerID, "vm-") || sessMeta.BotID != created.BotID {
-		t.Fatalf("expected auto:vm employee session to bind vm-* sandbox, got %+v", sessMeta)
+	if !strings.HasPrefix(sessMeta.RunnerID, "vbot-sandbox-") || sessMeta.BotID != created.BotID {
+		t.Fatalf("expected auto:vm employee session to bind vbot-sandbox-* sandbox, got %+v", sessMeta)
 	}
 
 	// 5. GET /api/v1/sandboxes & DELETE /api/v1/sandboxes/:id.
@@ -296,8 +295,8 @@ func TestControlPlaneDeviceTokenRejectionOriginAllowlistAndVMOwnership(t *testin
 	// 3. Alice's employee gets her Cloud Machine; Bob in the same org cannot bind an employee to it or read its files.
 	var created bot.Bot
 	doAPI(t, h, aliceTok, http.MethodPost, "/api/v1/bots", map[string]any{"name": "Alice 助理", "runner_id": "auto:vm"}).Decode(t, &created)
-	if !strings.HasPrefix(created.RunnerID, "vm-") {
-		t.Fatalf("expected Alice's employee on a vm-* machine, got %q", created.RunnerID)
+	if !strings.HasPrefix(created.RunnerID, "vbot-sandbox-") {
+		t.Fatalf("expected Alice's employee on a vbot-sandbox-* machine, got %q", created.RunnerID)
 	}
 
 	bobSteal := doAPI(t, h, bobTok, http.MethodPost, "/api/v1/bots", map[string]any{"name": "Bob 助理", "runner_id": created.RunnerID})

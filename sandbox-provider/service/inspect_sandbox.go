@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/curu-labs/vbot-controld/sandbox-provider/model"
@@ -84,7 +83,7 @@ func (m *Manager) ListForUser(caller tenant.Principal) []model.SandboxInstance {
 
 // Touch refreshes the idle TTL lease whenever a turn runs against `runnerID`.
 func (m *Manager) Touch(runnerID string) {
-	if m == nil || !strings.HasPrefix(runnerID, "vm-") {
+	if m == nil || !model.IsCloudSandboxID(runnerID) {
 		return
 	}
 	nowMs := time.Now().UnixMilli()
@@ -101,10 +100,10 @@ func (m *Manager) Touch(runnerID string) {
 	}
 }
 
-// AuthorizeSandbox verifies that a `vm-*` sandbox belongs to `(caller.OrgID, caller.UserID)`
+// AuthorizeSandbox verifies that a cloud sandbox belongs to `(caller.OrgID, caller.UserID)`
 // across shared SQL (`MetadataStore`), local cache, and shared cluster `RunnerDirectory`.
 func (m *Manager) AuthorizeSandbox(ctx context.Context, caller tenant.Principal, runnerID string) error {
-	if m == nil || !strings.HasPrefix(runnerID, "vm-") {
+	if m == nil || !model.IsCloudSandboxID(runnerID) {
 		return nil
 	}
 	if metaStore := m.getMetaStore(); metaStore != nil {

@@ -34,6 +34,7 @@ type SandboxSpec struct {
 	SandboxID         string `json:"sandbox_id"`
 	OrgID             string `json:"org_id"`
 	OwnerUserID       string `json:"owner_user_id"`
+	Username          string `json:"username,omitempty"`
 	Persistent        bool   `json:"persistent"`
 	RepoURL           string `json:"repo_url,omitempty"`
 	GitBranch         string `json:"git_branch,omitempty"`
@@ -48,6 +49,7 @@ type SandboxInstance struct {
 	SandboxID    string        `json:"sandbox_id"`
 	OrgID        string        `json:"org_id"`
 	OwnerUserID  string        `json:"owner_user_id"`
+	Username     string        `json:"username,omitempty"`
 	Driver       string        `json:"driver"`
 	Status       SandboxStatus `json:"status"`
 	Persistent   bool          `json:"persistent"`
@@ -98,6 +100,11 @@ type StatusProvider interface {
 	StatusSandbox(ctx context.Context, sandboxID string) (RuntimeStatus, error)
 }
 
+// ReadinessChecker is optionally implemented by Drivers to report backend connectivity/initialization readiness.
+type ReadinessChecker interface {
+	CheckReady(ctx context.Context) error
+}
+
 // StoragePreservingDestroyer is optionally implemented by Drivers that distinguish between
 // destroying compute while keeping persistent `/workspace` storage (`purgeStorage=false`) vs.
 // purging both compute and underlying storage (`purgeStorage=true`).
@@ -121,6 +128,15 @@ type MetadataStore interface {
 type DistributedLocker interface {
 	TryAcquireLock(ctx context.Context, key, leaseID string, nowMs, ttlMs int64) (bool, error)
 	ReleaseLock(ctx context.Context, key, leaseID string) error
+}
+
+const (
+	SandboxIDPrefix = "vbot-sandbox-"
+)
+
+// IsCloudSandboxID reports whether `id` identifies a VBot-managed cloud sandbox (`vbot-sandbox-*`).
+func IsCloudSandboxID(id string) bool {
+	return strings.HasPrefix(id, SandboxIDPrefix)
 }
 
 var validSandboxIDRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{1,62}$`)

@@ -24,6 +24,7 @@ type ctxKey struct{}
 type Principal struct {
 	OrgID       string `json:"org_id"`
 	UserID      string `json:"user_id"`
+	Username    string `json:"username,omitempty"`
 	Email       string `json:"email,omitempty"`
 	DisplayName string `json:"name,omitempty"`
 	Department  string `json:"dept,omitempty"`

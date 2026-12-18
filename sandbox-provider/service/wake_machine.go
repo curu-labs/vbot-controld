@@ -14,11 +14,65 @@ import (
 	"github.com/curu-labs/vbot-controld/tenant"
 )
 
-// UserMachineID derives the deterministic persistent Cloud Machine ID (`vm-user-<12hex>`) for `(org_id, user_id)`.
+const (
+	sandboxIDPrefix  = "vbot-sandbox-"
+	maxK8sObjectName = 63
+)
+
+func sanitizeDNSLabelPart(raw string) string {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	var b strings.Builder
+	b.Grow(len(lower))
+	prevDash := false
+	for _, r := range lower {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			prevDash = false
+		} else if !prevDash && b.Len() > 0 {
+			b.WriteByte('-')
+			prevDash = true
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
+// UserMachineID derives the deterministic per-user Cloud Sandbox ID (`vbot-sandbox-<username>-<userid>`)
+// compliant with Kubernetes DNS-1123 label naming (lowercase a-z0-9-, <= 63 chars).
 func UserMachineID(caller tenant.Principal) string {
-	raw := strings.TrimSpace(caller.OrgID) + "::" + strings.TrimSpace(caller.UserID)
-	sum := sha256.Sum256([]byte(raw))
-	return "vm-user-" + hex.EncodeToString(sum[:6])
+	userPart := sanitizeDNSLabelPart(caller.Username)
+	idPart := sanitizeDNSLabelPart(caller.UserID)
+
+	var body string
+	switch {
+	case userPart != "" && idPart != "" && userPart != idPart:
+		body = userPart + "-" + idPart
+	case idPart != "":
+		body = idPart
+	case userPart != "":
+		body = userPart
+	default:
+		body = "user"
+	}
+
+	full := sandboxIDPrefix + body
+	if len(full) <= maxK8sObjectName {
+		return full
+	}
+
+	maxBody := maxK8sObjectName - len(sandboxIDPrefix)
+	if userPart != "" && idPart != "" && userPart != idPart && len(idPart)+2 <= maxBody {
+		keepUser := strings.TrimRight(userPart[:maxBody-len(idPart)-1], "-")
+		if keepUser != "" {
+			return sandboxIDPrefix + keepUser + "-" + idPart
+		}
+	}
+	sum := sha256.Sum256([]byte(strings.TrimSpace(caller.Username) + ":" + strings.TrimSpace(caller.UserID)))
+	hashSuffix := hex.EncodeToString(sum[:3])
+	trimmed := strings.TrimRight(body[:maxBody-len(hashSuffix)-1], "-")
+	if trimmed == "" {
+		return sandboxIDPrefix + hashSuffix
+	}
+	return sandboxIDPrefix + trimmed + "-" + hashSuffix
 }
 
 // EnsureUserMachine allocates or wakes the caller's dedicated persistent Cloud Machine (`G1: 电脑是持久的`),
@@ -80,6 +134,7 @@ func (m *Manager) ensureUserMachineOnce(ctx context.Context, caller tenant.Princ
 		SandboxID:    machineID,
 		OrgID:        caller.OrgID,
 		OwnerUserID:  caller.UserID,
+		Username:     caller.Username,
 		Driver:       m.driver.Name(),
 		Status:       model.StatusProvisioning,
 		Persistent:   true,
@@ -105,6 +160,7 @@ func (m *Manager) ensureUserMachineOnce(ctx context.Context, caller tenant.Princ
 		SandboxID:         machineID,
 		OrgID:             caller.OrgID,
 		OwnerUserID:       caller.UserID,
+		Username:          caller.Username,
 		Persistent:        true,
 		Image:             m.cfg.DefaultRunnerImage,
 		ControlPlaneWSURL: m.cfg.ControlPlaneWSURL,
@@ -161,7 +217,7 @@ func (m *Manager) ensureUserMachineOnce(ctx context.Context, caller tenant.Princ
 // WakeIfStopped wakes a hibernated (`stopped`) persistent Machine before dispatching a Turn.
 // Concurrent wake calls on the same `sandboxID` across pods are serialized via distributed lock.
 func (m *Manager) WakeIfStopped(ctx context.Context, sandboxID string) (model.SandboxInstance, bool, error) {
-	if m == nil || m.driver == nil || !strings.HasPrefix(sandboxID, "vm-") {
+	if m == nil || m.driver == nil || !model.IsCloudSandboxID(sandboxID) {
 		return model.SandboxInstance{}, false, nil
 	}
 	unlock, err := m.acquireKeyLock(ctx, "sandbox:"+sandboxID)
@@ -218,6 +274,7 @@ func (m *Manager) wakeInstance(ctx context.Context, inst model.SandboxInstance) 
 		SandboxID:         inst.SandboxID,
 		OrgID:             inst.OrgID,
 		OwnerUserID:       inst.OwnerUserID,
+		Username:          inst.Username,
 		Persistent:        inst.Persistent,
 		RepoURL:           inst.RepoURL,
 		GitBranch:         inst.GitBranch,

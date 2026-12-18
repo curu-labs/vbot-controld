@@ -114,7 +114,7 @@ func (cp *Server) handleAdminOverview(c *gin.Context) {
 	}
 	enriched := make([]adminUserWithMachine, 0, len(users))
 	for _, u := range users {
-		p := tenant.Principal{OrgID: u.OrgID, UserID: u.UserID}
+		p := tenant.Principal{OrgID: u.OrgID, UserID: u.UserID, Username: u.Username}
 		u.IsAdmin = u.IsAdmin || cp.IsAdminPrincipal(ctx, p)
 		mid := providersvc.UserMachineID(p)
 		mStatus := "absent"
@@ -220,7 +220,11 @@ func (cp *Server) handleAdminUsersUpdate(c *gin.Context) {
 	}
 	if p.Disabled != nil && *p.Disabled {
 		if cp.Sandboxes != nil {
-			mid := providersvc.UserMachineID(tenant.Principal{OrgID: p.OrgID, UserID: p.UserID})
+			target := tenant.Principal{OrgID: p.OrgID, UserID: p.UserID}
+			if urec, ok, _ := local.GetUser(ctx, p.OrgID, p.UserID); ok {
+				target.Username = urec.Username
+			}
+			mid := providersvc.UserMachineID(target)
 			_ = cp.Sandboxes.Hibernate(ctx, mid)
 		}
 		if cp.Runners != nil {
@@ -323,14 +327,20 @@ func (cp *Server) handleAdminMachinesControl(c *gin.Context) {
 		return
 	}
 	p.OrgID = caller.OrgID
+	target := tenant.Principal{OrgID: caller.OrgID, UserID: p.UserID}
+	if p.UserID != "" && cp.LocalAuth != nil {
+		if urec, ok, _ := cp.LocalAuth.GetUser(ctx, caller.OrgID, p.UserID); ok {
+			target.Username = urec.Username
+		}
+	}
 	mid := strings.TrimSpace(p.MachineID)
 	if mid == "" && p.UserID != "" {
-		mid = providersvc.UserMachineID(tenant.Principal{OrgID: caller.OrgID, UserID: p.UserID})
+		mid = providersvc.UserMachineID(target)
 	}
 	switch strings.ToLower(strings.TrimSpace(p.Action)) {
 	case "start":
 		if p.UserID != "" {
-			inst, err := cp.Sandboxes.EnsureUserMachine(ctx, tenant.Principal{OrgID: caller.OrgID, UserID: p.UserID})
+			inst, err := cp.Sandboxes.EnsureUserMachine(ctx, target)
 			if err != nil {
 				abortDomainError(c, err)
 				return

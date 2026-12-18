@@ -29,7 +29,6 @@ type ManagerConfig struct {
 	DefaultRunnerImage  string
 	DefaultCPULimit     string
 	DefaultMemoryLimit  string
-	MaxSandboxesPerUser int
 	IdleTTL             time.Duration
 	ReadyTimeout        time.Duration
 	WaitForRunnerOnline bool
@@ -66,14 +65,11 @@ func NewManager(driver model.Driver, authn *tenant.Authenticator, waiter RunnerW
 	if cfg.DefaultMemoryLimit == "" {
 		cfg.DefaultMemoryLimit = "4Gi"
 	}
-	if cfg.MaxSandboxesPerUser <= 0 {
-		cfg.MaxSandboxesPerUser = 3
-	}
 	if cfg.IdleTTL <= 0 {
 		cfg.IdleTTL = 30 * time.Minute
 	}
 	if cfg.ReadyTimeout <= 0 {
-		cfg.ReadyTimeout = 20 * time.Second
+		cfg.ReadyTimeout = 90 * time.Second
 	}
 	if cfg.ReconnectGrace <= 0 {
 		cfg.ReconnectGrace = 3 * time.Second

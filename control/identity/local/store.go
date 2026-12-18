@@ -62,6 +62,7 @@ type LocalAccount struct {
 type AdminUserSummary struct {
 	OrgID            string `json:"org_id"`
 	UserID           string `json:"user_id"`
+	Username         string `json:"username,omitempty"`
 	DisplayName      string `json:"display_name,omitempty"`
 	Email            string `json:"email,omitempty"`
 	Department       string `json:"department,omitempty"`
@@ -261,7 +262,7 @@ func (s *Store) AuthenticateLocalAccount(ctx context.Context, orgID, username, p
 	if !VerifyLocalPassword(rec.PassHash, password) {
 		return LocalAccount{}, ErrLocalAuthFailed
 	}
-	prin := tenant.Principal{OrgID: rec.OrgID, UserID: rec.Username}
+	prin := tenant.Principal{OrgID: rec.OrgID, UserID: rec.Username, Username: rec.Username}
 	if s.IsUserDisabled(ctx, prin) {
 		return LocalAccount{}, ErrLocalAuthFailed
 	}
@@ -421,6 +422,7 @@ func (s *Store) ListTenantUsersAdmin(ctx context.Context) ([]AdminUserSummary, e
 type adminUserRow struct {
 	OrgID            string `gorm:"column:org_id"`
 	UserID           string `gorm:"column:user_id"`
+	Username         string `gorm:"column:username"`
 	DisplayName      string `gorm:"column:display_name"`
 	Email            string `gorm:"column:email"`
 	Department       string `gorm:"column:department"`
@@ -447,6 +449,7 @@ func (s *Store) ListUsersForOrgAdmin(ctx context.Context, orgID string) ([]Admin
 		args = append(args, orgFilter)
 	}
 	query := `SELECT u.org_id, u.user_id,
+			COALESCE(usr.username, '') AS username,
 			COALESCE(usr.display_name, '') AS display_name,
 			COALESCE(usr.email, '') AS email,
 			COALESCE(usr.department, '') AS department,
@@ -488,6 +491,7 @@ func (s *Store) ListUsersForOrgAdmin(ctx context.Context, orgID string) ([]Admin
 		out = append(out, AdminUserSummary{
 			OrgID:            r.OrgID,
 			UserID:           r.UserID,
+			Username:         r.Username,
 			DisplayName:      r.DisplayName,
 			Email:            r.Email,
 			Department:       r.Department,
