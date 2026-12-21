@@ -166,6 +166,26 @@ func (r *Runtime) Wake(sessionID string) {
 	go r.tryRun(sessionID)
 }
 
+// MaxTurnsPerUser returns the current per-user concurrent turn limit.
+func (r *Runtime) MaxTurnsPerUser() int {
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.cfg.MaxTurnsPerUser
+}
+
+// SetMaxTurnsPerUser updates the per-user concurrent turn limit at runtime.
+func (r *Runtime) SetMaxTurnsPerUser(n int) {
+	if r == nil || n <= 0 {
+		return
+	}
+	r.mu.Lock()
+	r.cfg.MaxTurnsPerUser = n
+	r.mu.Unlock()
+}
+
 func (r *Runtime) tryRun(sessionID string) {
 	for {
 		r.mu.Lock()
@@ -175,9 +195,10 @@ func (r *Runtime) tryRun(sessionID string) {
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		r.running[sessionID] = cancel
+		maxTurns := r.cfg.MaxTurnsPerUser
 		r.mu.Unlock()
 
-		ok, err := r.store.TryAcquireLimited(ctx, sessionID, r.cfg.Owner, r.cfg.LeaseMs, r.cfg.MaxTurnsPerUser)
+		ok, err := r.store.TryAcquireLimited(ctx, sessionID, r.cfg.Owner, r.cfg.LeaseMs, maxTurns)
 		if err != nil && ctx.Err() == nil {
 			slog.ErrorContext(ctx, "agent acquire session lease failed", "session_id", sessionID, "error", err)
 		}

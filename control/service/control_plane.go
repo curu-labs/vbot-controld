@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -87,6 +88,17 @@ type ControlPlane struct {
 	RefreshTokenTTL       time.Duration
 	AdminUsers            []string
 	AllowedOrigins        []string
+
+	// Read-only runtime metadata populated at startup for admin status/settings views.
+	StartedAtMs      int64
+	RedisEnabled     bool
+	ProviderKind     string
+	LLMBaseURL       string
+	OIDCProviderName string
+	DevSSO           bool
+	WebHosted        bool
+
+	settingsMu sync.RWMutex
 }
 
 // NewAuthenticatedControlPlane wires the control plane as the runtime's host.
@@ -107,6 +119,7 @@ func NewAuthenticatedControlPlane(rt *agent.Runtime, runners *runner.Hub, provid
 		CompactModel: strings.TrimSpace(os.Getenv("VBOT_COMPACT_MODEL")),
 		MemoryModel:  strings.TrimSpace(os.Getenv("VBOT_MEMORY_MODEL")),
 		vault:        vault.New(""),
+		StartedAtMs:  time.Now().UnixMilli(),
 	}
 	if rt != nil {
 		rt.SetHost(cp)

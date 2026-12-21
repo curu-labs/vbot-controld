@@ -583,6 +583,12 @@ func (cp *Server) registerV1Routes(engine *gin.Engine, reqAuthJSON, reqAdminJSON
 	admin := v1.Group("/admin", reqAdminJSON, cp.requireActiveUser())
 	{
 		admin.GET("/overview", cp.handleAdminOverview)
+		admin.GET("/system/status", cp.handleAdminSystemStatus)
+		admin.GET("/machines", cp.handleAdminMachinesList)
+		admin.GET("/settings", cp.handleAdminSettingsGet)
+		admin.PUT("/settings", cp.handleAdminSettingsSave)
+		admin.GET("/operations", cp.handleAdminOperationsList)
+		admin.GET("/audit-logs", cp.handleAdminAuditLogsList)
 		admin.GET("/hub", cp.handleAdminHubStatus)
 		admin.POST("/hub/sync", cp.handleAdminHubSync)
 		admin.POST("/users", cp.serveAdminUsersHTTP)

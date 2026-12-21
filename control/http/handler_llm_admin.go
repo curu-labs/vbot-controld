@@ -159,12 +159,17 @@ func (cp *Server) handleAdminHubStatus(c *gin.Context) {
 }
 
 func (cp *Server) handleAdminHubSync(c *gin.Context) {
-	ctx, _ := requestContext(c)
+	ctx, caller := requestContext(c)
 	st, err := cp.SyncHub(ctx, true)
 	if err != nil {
 		abortDomainError(c, err)
 		return
 	}
+	cp.RecordAdminAudit(ctx, caller.OrgID, caller.UserID, "hub.sync", "hub", "default", map[string]any{
+		"templates_updated": st.TemplatesUpdated,
+		"skills_updated":    st.SkillsUpdated,
+		"apps_updated":      st.AppsUpdated,
+	})
 	c.JSON(http.StatusOK, st)
 }
 
@@ -231,6 +236,17 @@ func (cp *Server) handleAdminUsersUpdate(c *gin.Context) {
 			cp.Runners.DisconnectUserRunners(p.OrgID, p.UserID)
 		}
 	}
+	detail := map[string]any{}
+	if p.Disabled != nil {
+		detail["disabled"] = *p.Disabled
+	}
+	if p.IsAdmin != nil {
+		detail["is_admin"] = *p.IsAdmin
+	}
+	if p.Password != nil && *p.Password != "" {
+		detail["password_reset"] = true
+	}
+	cp.RecordAdminAudit(ctx, caller.OrgID, caller.UserID, "user.update", "user", p.UserID, detail)
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
@@ -255,6 +271,9 @@ func (cp *Server) handleAdminUsersRevokeSessions(c *gin.Context) {
 	if cp.Runners != nil {
 		cp.Runners.DisconnectUserRunners(org, uid)
 	}
+	cp.RecordAdminAudit(ctx, org, caller.UserID, "user.revoke_sessions", "user", uid, map[string]any{
+		"revoked_sessions": n,
+	})
 	c.JSON(http.StatusOK, gin.H{"ok": true, "revoked_sessions": n})
 }
 
@@ -300,6 +319,7 @@ func (cp *Server) handleAdminUsersDelete(c *gin.Context) {
 		abortDomainError(c, err)
 		return
 	}
+	cp.RecordAdminAudit(ctx, caller.OrgID, caller.UserID, "user.delete", "user", target.UserID, nil)
 	c.JSON(http.StatusOK, gin.H{"deleted": true})
 }
 
@@ -345,6 +365,7 @@ func (cp *Server) handleAdminMachinesControl(c *gin.Context) {
 				abortDomainError(c, err)
 				return
 			}
+			cp.RecordAdminAudit(ctx, caller.OrgID, caller.UserID, "machine.start", "machine", inst.SandboxID, map[string]any{"user_id": p.UserID})
 			c.JSON(http.StatusOK, inst)
 			return
 		}
@@ -353,12 +374,14 @@ func (cp *Server) handleAdminMachinesControl(c *gin.Context) {
 			abortDomainError(c, err)
 			return
 		}
+		cp.RecordAdminAudit(ctx, caller.OrgID, caller.UserID, "machine.start", "machine", inst.SandboxID, nil)
 		c.JSON(http.StatusOK, inst)
 	case "stop":
 		if err := cp.Sandboxes.Hibernate(ctx, mid); err != nil {
 			abortDomainError(c, err)
 			return
 		}
+		cp.RecordAdminAudit(ctx, caller.OrgID, caller.UserID, "machine.stop", "machine", mid, nil)
 		c.JSON(http.StatusOK, gin.H{"machine_id": mid, "status": "stopped"})
 	default:
 		abortHTTPError(c, badRequestErr("action must be start or stop"))
@@ -381,7 +404,7 @@ func (cp *Server) handleAdminSkillsList(c *gin.Context) {
 }
 
 func (cp *Server) handleAdminSkillsSave(c *gin.Context) {
-	ctx, _ := requestContext(c)
+	ctx, caller := requestContext(c)
 	bots := cp.Bots
 	if bots == nil {
 		abortHTTPError(c, internalErr("bot store unavailable"))
@@ -397,11 +420,12 @@ func (cp *Server) handleAdminSkillsSave(c *gin.Context) {
 		abortDomainError(c, err)
 		return
 	}
+	cp.RecordAdminAudit(ctx, caller.OrgID, caller.UserID, "skill.save", "skill", sk.SkillID, map[string]any{"name": sk.Name})
 	c.JSON(http.StatusOK, sk)
 }
 
 func (cp *Server) handleAdminSkillsToggle(c *gin.Context) {
-	ctx, _ := requestContext(c)
+	ctx, caller := requestContext(c)
 	bots := cp.Bots
 	if bots == nil {
 		abortHTTPError(c, internalErr("bot store unavailable"))
@@ -427,20 +451,23 @@ func (cp *Server) handleAdminSkillsToggle(c *gin.Context) {
 		abortDomainError(c, err)
 		return
 	}
+	cp.RecordAdminAudit(ctx, caller.OrgID, caller.UserID, "skill.toggle", "skill", p.SkillID, map[string]any{"enabled": p.Enabled})
 	c.JSON(http.StatusOK, sk)
 }
 
 func (cp *Server) handleAdminSkillsDelete(c *gin.Context) {
-	ctx, _ := requestContext(c)
+	ctx, caller := requestContext(c)
 	bots := cp.Bots
 	if bots == nil {
 		abortHTTPError(c, internalErr("bot store unavailable"))
 		return
 	}
-	if err := bots.DeletePublicSkillAdmin(ctx, strings.TrimSpace(c.Param("id"))); err != nil {
+	id := strings.TrimSpace(c.Param("id"))
+	if err := bots.DeletePublicSkillAdmin(ctx, id); err != nil {
 		abortDomainError(c, err)
 		return
 	}
+	cp.RecordAdminAudit(ctx, caller.OrgID, caller.UserID, "skill.delete", "skill", id, nil)
 	c.JSON(http.StatusOK, gin.H{"deleted": true})
 }
 
@@ -460,7 +487,7 @@ func (cp *Server) handleAdminMCPCatalogList(c *gin.Context) {
 }
 
 func (cp *Server) handleAdminMCPCatalogSave(c *gin.Context) {
-	ctx, _ := requestContext(c)
+	ctx, caller := requestContext(c)
 	apps := cp.Apps
 	if apps == nil {
 		abortHTTPError(c, internalErr("ecosystem store unavailable"))
@@ -476,11 +503,12 @@ func (cp *Server) handleAdminMCPCatalogSave(c *gin.Context) {
 		abortDomainError(c, err)
 		return
 	}
+	cp.RecordAdminAudit(ctx, caller.OrgID, caller.UserID, "mcp_catalog.save", "mcp_catalog", saved.AppID, map[string]any{"title": saved.Title})
 	c.JSON(http.StatusOK, saved)
 }
 
 func (cp *Server) handleAdminMCPCatalogToggle(c *gin.Context) {
-	ctx, _ := requestContext(c)
+	ctx, caller := requestContext(c)
 	apps := cp.Apps
 	if apps == nil {
 		abortHTTPError(c, internalErr("ecosystem store unavailable"))
@@ -506,20 +534,23 @@ func (cp *Server) handleAdminMCPCatalogToggle(c *gin.Context) {
 		abortDomainError(c, err)
 		return
 	}
+	cp.RecordAdminAudit(ctx, caller.OrgID, caller.UserID, "mcp_catalog.toggle", "mcp_catalog", p.AppID, map[string]any{"enabled": p.Enabled})
 	c.JSON(http.StatusOK, saved)
 }
 
 func (cp *Server) handleAdminMCPCatalogDelete(c *gin.Context) {
-	ctx, _ := requestContext(c)
+	ctx, caller := requestContext(c)
 	apps := cp.Apps
 	if apps == nil {
 		abortHTTPError(c, internalErr("ecosystem store unavailable"))
 		return
 	}
-	if err := apps.DeleteCatalogAppAdmin(ctx, strings.TrimSpace(c.Param("id"))); err != nil {
+	id := strings.TrimSpace(c.Param("id"))
+	if err := apps.DeleteCatalogAppAdmin(ctx, id); err != nil {
 		abortDomainError(c, err)
 		return
 	}
+	cp.RecordAdminAudit(ctx, caller.OrgID, caller.UserID, "mcp_catalog.delete", "mcp_catalog", id, nil)
 	c.JSON(http.StatusOK, gin.H{"deleted": true})
 }
 
@@ -576,11 +607,12 @@ func (cp *Server) handleAdminMarketSave(c *gin.Context) {
 		abortDomainError(c, err)
 		return
 	}
+	cp.RecordAdminAudit(ctx, caller.OrgID, caller.UserID, "market.save", "market_template", saved.TemplateID, map[string]any{"name": saved.Name, "enabled": enabled})
 	c.JSON(http.StatusOK, saved)
 }
 
 func (cp *Server) handleAdminMarketToggle(c *gin.Context) {
-	ctx, _ := requestContext(c)
+	ctx, caller := requestContext(c)
 	bots := cp.Bots
 	if bots == nil {
 		abortHTTPError(c, internalErr("bot store unavailable"))
@@ -606,6 +638,7 @@ func (cp *Server) handleAdminMarketToggle(c *gin.Context) {
 		abortDomainError(c, err)
 		return
 	}
+	cp.RecordAdminAudit(ctx, caller.OrgID, caller.UserID, "market.toggle", "market_template", p.TemplateID, map[string]any{"enabled": p.Enabled})
 	c.JSON(http.StatusOK, saved)
 }
 
@@ -674,6 +707,10 @@ func (cp *Server) handleAdminMarketImportBatch(c *gin.Context) {
 			Name:       saved.Name,
 		})
 	}
+	cp.RecordAdminAudit(ctx, caller.OrgID, caller.UserID, "market.import_batch", "market_template", "batch", map[string]any{
+		"total":    len(p.Files),
+		"imported": imported,
+	})
 	c.JSON(http.StatusOK, gin.H{
 		"imported": imported,
 		"results":  results,
@@ -681,15 +718,17 @@ func (cp *Server) handleAdminMarketImportBatch(c *gin.Context) {
 }
 
 func (cp *Server) handleAdminMarketDelete(c *gin.Context) {
-	ctx, _ := requestContext(c)
+	ctx, caller := requestContext(c)
 	bots := cp.Bots
 	if bots == nil {
 		abortHTTPError(c, internalErr("bot store unavailable"))
 		return
 	}
-	if err := bots.DeleteMarketTemplateAdmin(ctx, strings.TrimSpace(c.Param("id"))); err != nil {
+	id := strings.TrimSpace(c.Param("id"))
+	if err := bots.DeleteMarketTemplateAdmin(ctx, id); err != nil {
 		abortDomainError(c, err)
 		return
 	}
+	cp.RecordAdminAudit(ctx, caller.OrgID, caller.UserID, "market.delete", "market_template", id, nil)
 	c.JSON(http.StatusOK, gin.H{"deleted": true})
 }
