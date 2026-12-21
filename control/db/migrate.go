@@ -78,6 +78,8 @@ var schemaModels = []any{
 	&FeishuQRScanRecord{},
 	&VBotJobRecord{},
 	&VBotTokenLimitRecord{},
+	&PlatformSettingRecord{},
+	&AdminAuditLogRecord{},
 }
 
 // Migrate synchronizes the control-plane database schema with all registered GORM models

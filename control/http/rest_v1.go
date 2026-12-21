@@ -428,6 +428,11 @@ func (cp *Server) registerV1Routes(engine *gin.Engine, reqAuthJSON, reqAdminJSON
 	// 3.1 Auth whoami (accessible even when account is disabled)
 	v1.GET("/auth/me", reqAuthJSON, cp.restAuthWhoami)
 
+	// 3.5 Cloud desktop noVNC iframe launch & authenticated reverse proxy
+	v1.GET("/machine/desktop/launch", cp.handleMachineDesktopLaunch)
+	v1.GET("/machine/desktop/proxy/*filepath", cp.handleMachineDesktopProxy)
+	v1.HEAD("/machine/desktop/proxy/*filepath", cp.handleMachineDesktopProxy)
+
 	// Authenticated active-user routes
 	authed := v1.Group("", reqAuthJSON, cp.requireActiveUser())
 	{
@@ -511,6 +516,7 @@ func (cp *Server) registerV1Routes(engine *gin.Engine, reqAuthJSON, reqAdminJSON
 		// 3.5 Cloud machine, sandboxes, runners, workspaces, takeover & devices
 		authed.GET("/machine", cp.handleMachineStatus)
 		authed.POST("/machine/wake", cp.handleMachineWake)
+		authed.POST("/machine/desktop/session", cp.handleMachineDesktopSession)
 		authed.POST("/sandboxes", cp.restSandboxProvision)
 		authed.GET("/sandboxes", cp.restSandboxList)
 		authed.DELETE("/sandboxes/:sandboxID", cp.restSandboxRelease)
@@ -577,6 +583,12 @@ func (cp *Server) registerV1Routes(engine *gin.Engine, reqAuthJSON, reqAdminJSON
 	admin := v1.Group("/admin", reqAdminJSON, cp.requireActiveUser())
 	{
 		admin.GET("/overview", cp.handleAdminOverview)
+		admin.GET("/system/status", cp.handleAdminSystemStatus)
+		admin.GET("/machines", cp.handleAdminMachinesList)
+		admin.GET("/settings", cp.handleAdminSettingsGet)
+		admin.PUT("/settings", cp.handleAdminSettingsSave)
+		admin.GET("/operations", cp.handleAdminOperationsList)
+		admin.GET("/audit-logs", cp.handleAdminAuditLogsList)
 		admin.GET("/hub", cp.handleAdminHubStatus)
 		admin.POST("/hub/sync", cp.handleAdminHubSync)
 		admin.POST("/users", cp.serveAdminUsersHTTP)

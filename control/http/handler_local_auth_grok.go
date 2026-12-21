@@ -103,6 +103,10 @@ func (cp *Server) serveAdminUsersHTTP(c *gin.Context) {
 		}
 		return
 	}
+	cp.RecordAdminAudit(r.Context(), org, caller.UserID, "user.create", "user", created.Username, map[string]any{
+		"username": created.Username,
+		"is_admin": req.IsAdmin,
+	})
 	c.JSON(http.StatusCreated, created)
 }
 

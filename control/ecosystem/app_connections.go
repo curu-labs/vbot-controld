@@ -170,6 +170,20 @@ func (s *AppStore) SetTrustedCoderURL(raw string) {
 	s.trustedCoderURL = strings.TrimRight(strings.TrimSpace(raw), "/")
 }
 
+// SetAllowPrivate updates the private-network MCP endpoint policy at runtime.
+func (s *AppStore) SetAllowPrivate(allow bool) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.allowPrivate == allow {
+		return
+	}
+	s.allowPrivate = allow
+	s.httpClient = ssrf.NewSafeHTTPClient(45*time.Second, allow)
+}
+
 type streamableMcpSession struct {
 	mu           sync.Mutex
 	connectionID string

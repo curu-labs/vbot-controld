@@ -34,8 +34,13 @@ FROM debian:bookworm-slim AS sandbox
 RUN DEBIAN_FRONTEND=noninteractive apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       ca-certificates tzdata curl git jq ripgrep python3 bash \
-      chromium tigervnc-standalone-server xfwm4 websockify novnc && \
+      chromium tigervnc-standalone-server websockify novnc \
+      dbus-x11 xfwm4 xfce4-session xfce4-panel xfdesktop4 xfce4-terminal thunar \
+      adwaita-icon-theme fonts-wqy-zenhei && \
     rm -rf /var/lib/apt/lists/* && \
+    if [ -f /usr/share/applications/chromium.desktop ]; then \
+      sed -i 's|^Exec=/usr/bin/chromium |Exec=/usr/bin/chromium --no-sandbox --disable-dev-shm-usage |g' /usr/share/applications/chromium.desktop; \
+    fi && \
     useradd -m -u 1000 -s /bin/bash box && \
     mkdir -p /workspace && chown box:box /workspace
 
@@ -67,8 +72,13 @@ fi
 # Keep device credentials out of the environment inherited by desktop processes.
 unset VBOT_RUNNER_TOKEN
 Xvnc :10 -rfbport 5910 -geometry 1280x800 -SecurityTypes None -localhost yes >/tmp/xvnc.log 2>&1 &
-xfwm4 >/tmp/xfwm4.log 2>&1 &
-websockify --web=/usr/share/novnc 127.0.0.1:6080 127.0.0.1:5910 >/tmp/novnc.log 2>&1 &
+for _ in $(seq 1 50); do
+  [ -S /tmp/.X11-unix/X10 ] && break
+  sleep 0.1
+done
+unset SESSION_MANAGER DBUS_SESSION_BUS_ADDRESS
+dbus-run-session -- startxfce4 >/tmp/xfce4.log 2>&1 &
+websockify --web=/usr/share/novnc 0.0.0.0:6080 127.0.0.1:5910 >/tmp/novnc.log 2>&1 &
 sandboxd -addr 127.0.0.1:9330 -workspace /workspace -display :10 >/tmp/sandboxd.log 2>&1 &
 exec vbot-runner "$@"
 SCRIPT

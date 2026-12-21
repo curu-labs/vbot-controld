@@ -461,10 +461,17 @@ func main() {
 	cp.AllowedOrigins = allowedOrigins
 	cp.Sandboxes = sandboxMgr
 	cp.AllowPrivateEndpoints = *allowPrivateMCP
+	cp.RedisEnabled = strings.TrimSpace(*redisAddr) != ""
+	cp.ProviderKind = strings.TrimSpace(*providerKind)
+	cp.LLMBaseURL = resolvedBaseURL
+	cp.OIDCProviderName = strings.TrimSpace(*oidcProviderName)
 	cp.VCoderCloudURL = strings.TrimSpace(*vcoderCloudURL)
 	cp.VCoderServiceToken = strings.TrimSpace(*vcoderServiceToken)
 	cp.TrustedCoderURL = strings.TrimSpace(*trustedCoderURL)
 	cp.SetVault(vault.New(strings.TrimSpace(*vaultMasterKey)))
+	if err := cp.LoadPlatformSettings(appCtx, resolvedOrgID); err != nil {
+		slog.Warn("load platform settings failed", "error", err)
+	}
 	if strings.TrimSpace(*adminUsername) != "" && *adminPassword != "" {
 		if created, berr := cp.BootstrapAdminFromEnv(appCtx, *adminUsername, *adminPassword); berr != nil {
 			slog.Warn("bootstrap local admin failed", "username", *adminUsername, "error", berr)

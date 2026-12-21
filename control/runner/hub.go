@@ -208,6 +208,51 @@ func (h *Hub) LookupRunnerOwner(ctx context.Context, runnerID string) (orgID, ow
 	return h.owner(ctx, runnerID)
 }
 
+// AdminRunnerSummary is an online runner returned to platform administrators.
+type AdminRunnerSummary struct {
+	RunnerID      string              `json:"runner_id"`
+	OrgID         string              `json:"org_id"`
+	OwnerUserID   string              `json:"owner_user_id"`
+	Mode          protocol.RunnerMode `json:"mode"`
+	Hostname      string              `json:"hostname,omitempty"`
+	OS            string              `json:"os,omitempty"`
+	Arch          string              `json:"arch,omitempty"`
+	WorkspaceRoot string              `json:"workspace_root,omitempty"`
+	Sandboxed     bool                `json:"sandboxed"`
+	RunnerVersion string              `json:"runner_version,omitempty"`
+	LastSeenMs    int64               `json:"last_seen_ms"`
+}
+
+// ListRunnersForOrg lists online runners connected to this pod belonging to `orgID`
+// (or all orgs when `orgID == ""`).
+func (h *Hub) ListRunnersForOrg(orgID string) []AdminRunnerSummary {
+	if h == nil {
+		return []AdminRunnerSummary{}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make([]AdminRunnerSummary, 0, len(h.runners))
+	for _, c := range h.runners {
+		if orgID != "" && c.reg.OrgID != "" && c.reg.OrgID != orgID {
+			continue
+		}
+		out = append(out, AdminRunnerSummary{
+			RunnerID:      c.reg.RunnerID,
+			OrgID:         c.reg.OrgID,
+			OwnerUserID:   c.reg.OwnerUserID,
+			Mode:          c.reg.Mode,
+			Hostname:      c.reg.Hostname,
+			OS:            c.reg.OS,
+			Arch:          c.reg.Arch,
+			WorkspaceRoot: c.reg.WorkspaceRoot,
+			Sandboxed:     c.info.Sandboxed,
+			RunnerVersion: c.reg.RunnerVersion,
+			LastSeenMs:    c.lastSeen.UnixMilli(),
+		})
+	}
+	return out
+}
+
 // ListRunners lists the caller's runners connected to this pod.
 func (h *Hub) ListRunners(_ context.Context, caller tenant.Principal) []RunnerSummary {
 	h.mu.Lock()

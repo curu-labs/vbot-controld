@@ -1,9 +1,9 @@
 openapi: 3.1.0
 info:
   title: VBot Control Plane Client API (C2)
-  version: 3.0.0
+  version: 3.1.0
   description: |
-    VBot 控制面客户端契约（C2 v3.0.0），覆盖 `/api/v1/*` REST API、`/api/v1/sessions/{id}/events` SSE 实时事件流、
+    VBot 控制面客户端契约（C2 v3.1.0），覆盖 `/api/v1/*` REST API、`/api/v1/sessions/{id}/events` SSE 实时事件流、
     `/auth/*` 认证与 OIDC 端点以及 `/healthz` 健康探针。
 
     - 所有 2xx 响应直接返回业务 JSON（无外层 Envelope）。
@@ -2084,6 +2084,51 @@ paths:
         default:
           $ref: "#/components/responses/Error"
 
+  /api/v1/machine/desktop/session:
+    post:
+      tags: [Infrastructure]
+      operationId: createMachineDesktopSession
+      summary: 签发云电脑 noVNC 远程桌面启动会话
+      responses:
+        "200":
+          description: 短时效远程桌面 iframe 启动地址
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [vnc_url]
+                properties:
+                  vnc_url:
+                    type: string
+                    description: 相对路径形式的 noVNC 启动地址（含短时效 ticket）
+        "409":
+          description: 云电脑尚未就绪（code=machine_not_ready）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/machine/desktop/launch:
+    get:
+      tags: [Infrastructure]
+      operationId: launchMachineDesktop
+      summary: 校验桌面启动票据、下发会话 Cookie 并重定向至 noVNC 页面
+      security: []
+      parameters:
+        - name: ticket
+          in: query
+          required: true
+          schema:
+            type: string
+          description: 由 POST /api/v1/machine/desktop/session 签发的短时效桌面票据
+      responses:
+        "302":
+          description: 下发 HttpOnly 会话 Cookie 并重定向至代理后的 noVNC 页面
+        default:
+          $ref: "#/components/responses/Error"
+
   /api/v1/sandboxes:
     get:
       tags: [Infrastructure]
@@ -3398,6 +3443,109 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AdminOverviewResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/admin/system/status:
+    get:
+      tags: [Admin]
+      operationId: getAdminSystemStatus
+      summary: 获取系统运行状态、配额、汇总指标与用量排行
+      responses:
+        "200":
+          description: 系统状态
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminSystemStatusResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/admin/machines:
+    get:
+      tags: [Admin]
+      operationId: listAdminMachines
+      summary: 获取全平台云电脑与在线 Runner 列表
+      responses:
+        "200":
+          description: 云电脑与 Runner 列表
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminMachinesResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/admin/settings:
+    get:
+      tags: [Admin]
+      operationId: getAdminSettings
+      summary: 读取平台配额与运行时配置
+      responses:
+        "200":
+          description: 平台配置
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminSettingsResponse"
+        default:
+          $ref: "#/components/responses/Error"
+    put:
+      tags: [Admin]
+      operationId: saveAdminSettings
+      summary: 保存平台配额配置并立即生效
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminSettingsSaveRequest"
+      responses:
+        "200":
+          description: 更新后的平台配置
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminSettingsResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/admin/operations:
+    get:
+      tags: [Admin]
+      operationId: listAdminOperations
+      summary: 获取全平台定时任务、后台任务与待处理动作列表
+      responses:
+        "200":
+          description: 运维操作只读总览
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminOperationsResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/admin/audit-logs:
+    get:
+      tags: [Admin]
+      operationId: listAdminAuditLogs
+      summary: 查询管理后台审计日志
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          description: 返回条数上限（默认 100，最大 500）
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+      responses:
+        "200":
+          description: 审计日志列表（按时间倒序）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminAuditLogsResponse"
         default:
           $ref: "#/components/responses/Error"
 
@@ -6505,3 +6653,488 @@ components:
                 type: string
               error:
                 type: string
+
+    AdminQuotasInfo:
+      type: object
+      required:
+        - max_tpm_per_org
+        - max_tpm_per_user
+        - max_turns_per_user
+        - allow_private_mcp
+        - updated_by
+        - updated_at_ms
+      properties:
+        max_tpm_per_org:
+          type: integer
+        max_tpm_per_user:
+          type: integer
+        max_turns_per_user:
+          type: integer
+        allow_private_mcp:
+          type: boolean
+        updated_by:
+          type: string
+        updated_at_ms:
+          type: integer
+          format: int64
+
+    AdminRuntimeInfo:
+      type: object
+      required:
+        - started_at_ms
+        - uptime_sec
+        - db_driver
+        - redis_enabled
+        - sandbox_driver
+        - sandbox_idle_ttl_sec
+        - max_sandboxes_per_user
+        - provider_kind
+        - llm_base_url
+        - default_model
+        - compact_model
+        - memory_model
+        - catalog_models
+        - oidc_enabled
+        - oidc_provider_name
+        - dev_sso
+        - single_org_id
+        - websearch_enabled
+        - allow_private_mcp
+        - web_hosted
+        - hub_dir
+      properties:
+        started_at_ms:
+          type: integer
+          format: int64
+        uptime_sec:
+          type: integer
+          format: int64
+        db_driver:
+          type: string
+        redis_enabled:
+          type: boolean
+        sandbox_driver:
+          type: string
+        sandbox_idle_ttl_sec:
+          type: integer
+          format: int64
+        max_sandboxes_per_user:
+          type: integer
+        provider_kind:
+          type: string
+        llm_base_url:
+          type: string
+        default_model:
+          type: string
+        compact_model:
+          type: string
+        memory_model:
+          type: string
+        catalog_models:
+          type: array
+          items:
+            type: string
+        oidc_enabled:
+          type: boolean
+        oidc_provider_name:
+          type: string
+        dev_sso:
+          type: boolean
+        single_org_id:
+          type: string
+        websearch_enabled:
+          type: boolean
+        allow_private_mcp:
+          type: boolean
+        web_hosted:
+          type: boolean
+        hub_dir:
+          type: string
+        hub_status:
+          $ref: "#/components/schemas/HubSyncStatus"
+
+    AdminMetricsInfo:
+      type: object
+      required:
+        - total_users
+        - disabled_users
+        - admin_users
+        - total_bots
+        - total_sessions
+        - active_sessions
+        - online_runners
+        - online_cloud_vms
+        - online_desktops
+        - pending_actions
+        - running_tasks
+        - enabled_schedules
+        - today_tokens
+        - tokens_7d
+        - today_turns
+      properties:
+        total_users:
+          type: integer
+          format: int64
+        disabled_users:
+          type: integer
+          format: int64
+        admin_users:
+          type: integer
+          format: int64
+        total_bots:
+          type: integer
+          format: int64
+        total_sessions:
+          type: integer
+          format: int64
+        active_sessions:
+          type: integer
+          format: int64
+        online_runners:
+          type: integer
+          format: int64
+        online_cloud_vms:
+          type: integer
+          format: int64
+        online_desktops:
+          type: integer
+          format: int64
+        pending_actions:
+          type: integer
+          format: int64
+        running_tasks:
+          type: integer
+          format: int64
+        enabled_schedules:
+          type: integer
+          format: int64
+        today_tokens:
+          type: integer
+          format: int64
+        tokens_7d:
+          type: integer
+          format: int64
+        today_turns:
+          type: integer
+          format: int64
+
+    AdminTopUserItem:
+      type: object
+      required:
+        - user_id
+        - today_tokens
+        - tokens_7d
+        - turns_7d
+        - bot_count
+      properties:
+        user_id:
+          type: string
+        today_tokens:
+          type: integer
+          format: int64
+        tokens_7d:
+          type: integer
+          format: int64
+        turns_7d:
+          type: integer
+          format: int64
+        bot_count:
+          type: integer
+          format: int64
+
+    AdminSystemStatusResponse:
+      type: object
+      required: [runtime, quotas, metrics, top_users]
+      properties:
+        runtime:
+          $ref: "#/components/schemas/AdminRuntimeInfo"
+        quotas:
+          $ref: "#/components/schemas/AdminQuotasInfo"
+        metrics:
+          $ref: "#/components/schemas/AdminMetricsInfo"
+        top_users:
+          type: array
+          items:
+            $ref: "#/components/schemas/AdminTopUserItem"
+
+    AdminMachineItem:
+      type: object
+      required:
+        - sandbox_id
+        - org_id
+        - owner_user_id
+        - driver
+        - status
+        - persistent
+        - workspace_dir
+        - created_at_ms
+        - last_active_ms
+        - expires_at_ms
+        - online
+      properties:
+        sandbox_id:
+          type: string
+        org_id:
+          type: string
+        owner_user_id:
+          type: string
+        driver:
+          type: string
+        status:
+          type: string
+        persistent:
+          type: boolean
+        workspace_dir:
+          type: string
+        created_at_ms:
+          type: integer
+          format: int64
+        last_active_ms:
+          type: integer
+          format: int64
+        expires_at_ms:
+          type: integer
+          format: int64
+        online:
+          type: boolean
+
+    AdminRunnerItem:
+      type: object
+      required:
+        - runner_id
+        - org_id
+        - owner_user_id
+        - mode
+        - sandboxed
+        - last_seen_ms
+      properties:
+        runner_id:
+          type: string
+        org_id:
+          type: string
+        owner_user_id:
+          type: string
+        mode:
+          type: string
+        hostname:
+          type: string
+        os:
+          type: string
+        arch:
+          type: string
+        workspace_root:
+          type: string
+        sandboxed:
+          type: boolean
+        runner_version:
+          type: string
+        last_seen_ms:
+          type: integer
+          format: int64
+
+    AdminMachinesResponse:
+      type: object
+      required: [driver, machines, runners]
+      properties:
+        driver:
+          type: string
+        machines:
+          type: array
+          items:
+            $ref: "#/components/schemas/AdminMachineItem"
+        runners:
+          type: array
+          items:
+            $ref: "#/components/schemas/AdminRunnerItem"
+
+    AdminSettingsResponse:
+      type: object
+      required: [quotas, runtime]
+      properties:
+        quotas:
+          $ref: "#/components/schemas/AdminQuotasInfo"
+        runtime:
+          $ref: "#/components/schemas/AdminRuntimeInfo"
+
+    AdminSettingsSaveRequest:
+      type: object
+      required:
+        - max_tpm_per_org
+        - max_tpm_per_user
+        - max_turns_per_user
+        - allow_private_mcp
+      properties:
+        max_tpm_per_org:
+          type: integer
+          minimum: 1000
+        max_tpm_per_user:
+          type: integer
+          minimum: 1000
+        max_turns_per_user:
+          type: integer
+          minimum: 1
+          maximum: 100
+        allow_private_mcp:
+          type: boolean
+
+    AdminOperationSchedule:
+      type: object
+      required:
+        - schedule_id
+        - bot_id
+        - bot_name
+        - user_id
+        - name
+        - enabled
+        - next_run_ms
+        - last_run_ms
+        - last_status
+      properties:
+        schedule_id:
+          type: string
+        bot_id:
+          type: string
+        bot_name:
+          type: string
+        user_id:
+          type: string
+        name:
+          type: string
+        cron_expr:
+          type: string
+        interval_minutes:
+          type: integer
+        once_at_ms:
+          type: integer
+          format: int64
+        enabled:
+          type: boolean
+        next_run_ms:
+          type: integer
+          format: int64
+        last_run_ms:
+          type: integer
+          format: int64
+        last_status:
+          type: string
+
+    AdminOperationTask:
+      type: object
+      required:
+        - handle
+        - session_id
+        - bot_name
+        - user_id
+        - kind
+        - title
+        - status
+        - started_at_ms
+        - ended_at_ms
+      properties:
+        handle:
+          type: string
+        session_id:
+          type: string
+        bot_name:
+          type: string
+        user_id:
+          type: string
+        kind:
+          type: string
+        title:
+          type: string
+        status:
+          type: string
+        started_at_ms:
+          type: integer
+          format: int64
+        ended_at_ms:
+          type: integer
+          format: int64
+
+    AdminOperationPendingAction:
+      type: object
+      required:
+        - action_id
+        - session_id
+        - bot_name
+        - user_id
+        - kind
+        - tool_name
+        - reason
+        - created_at_ms
+      properties:
+        action_id:
+          type: string
+        session_id:
+          type: string
+        bot_name:
+          type: string
+        user_id:
+          type: string
+        kind:
+          type: string
+        tool_name:
+          type: string
+        reason:
+          type: string
+        created_at_ms:
+          type: integer
+          format: int64
+
+    AdminOperationsResponse:
+      type: object
+      required: [schedules, tasks, pending_actions]
+      properties:
+        schedules:
+          type: array
+          items:
+            $ref: "#/components/schemas/AdminOperationSchedule"
+        tasks:
+          type: array
+          items:
+            $ref: "#/components/schemas/AdminOperationTask"
+        pending_actions:
+          type: array
+          items:
+            $ref: "#/components/schemas/AdminOperationPendingAction"
+
+    AdminAuditLogItem:
+      type: object
+      required:
+        - id
+        - org_id
+        - actor_user_id
+        - action
+        - target_type
+        - target_id
+        - detail
+        - created_at_ms
+      properties:
+        id:
+          type: string
+        org_id:
+          type: string
+        actor_user_id:
+          type: string
+        action:
+          type: string
+        target_type:
+          type: string
+        target_id:
+          type: string
+        detail:
+          type: object
+          additionalProperties: true
+        created_at_ms:
+          type: integer
+          format: int64
+
+    AdminAuditLogsResponse:
+      type: object
+      required: [logs]
+      properties:
+        logs:
+          type: array
+          items:
+            $ref: "#/components/schemas/AdminAuditLogItem"

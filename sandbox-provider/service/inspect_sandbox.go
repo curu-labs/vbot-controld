@@ -81,6 +81,48 @@ func (m *Manager) ListForUser(caller tenant.Principal) []model.SandboxInstance {
 	return out
 }
 
+// ListForOrg returns all non-terminated sandboxes belonging to `orgID` (or all orgs if `orgID == ""`).
+func (m *Manager) ListForOrg(orgID string) []model.SandboxInstance {
+	if m == nil {
+		return []model.SandboxInstance{}
+	}
+	if metaStore := m.getMetaStore(); metaStore != nil {
+		if list, err := metaStore.ListSandboxesForOrg(context.Background(), orgID); err == nil {
+			return list
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	out := make([]model.SandboxInstance, 0)
+	for _, inst := range m.sandboxes {
+		if inst.Status == model.StatusTerminated {
+			continue
+		}
+		if orgID != "" && inst.OrgID != orgID {
+			continue
+		}
+		out = append(out, *inst)
+	}
+	return out
+}
+
+// DriverName returns the active compute driver name, or empty string when unconfigured.
+func (m *Manager) DriverName() string {
+	if m == nil || m.driver == nil {
+		return ""
+	}
+	return m.driver.Name()
+}
+
+// IdleTTL returns the configured idle hibernation TTL.
+func (m *Manager) IdleTTL() time.Duration {
+	if m == nil {
+		return 0
+	}
+	return m.cfg.IdleTTL
+}
+
 // Touch refreshes the idle TTL lease whenever a turn runs against `runnerID`.
 func (m *Manager) Touch(runnerID string) {
 	if m == nil || !model.IsCloudSandboxID(runnerID) {

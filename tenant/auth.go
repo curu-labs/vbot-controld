@@ -108,12 +108,81 @@ func (a *Authenticator) VerifyBearer(rawAuthHeaderOrToken string) (Principal, er
 	if err != nil {
 		return Principal{}, ErrUnauthorized
 	}
-	var p Principal
-	if err := json.Unmarshal(payloadBytes, &p); err != nil || p.OrgID == "" || p.UserID == "" {
+	var envelope struct {
+		Principal
+		Aud string `json:"aud,omitempty"`
+	}
+	if err := json.Unmarshal(payloadBytes, &envelope); err != nil || envelope.OrgID == "" || envelope.UserID == "" {
 		return Principal{}, ErrUnauthorized
 	}
+	if envelope.Aud != "" {
+		return Principal{}, ErrUnauthorized
+	}
+	p := envelope.Principal
 	if p.ExpUnix > 0 && time.Now().Unix() > p.ExpUnix {
 		return Principal{}, fmt.Errorf("%w: token expired", ErrUnauthorized)
 	}
 	return p, nil
+}
+
+// SignScopedToken signs an HMAC-SHA256 JWT carrying arbitrary JSON claims with a required `aud`
+// scope and `exp` unix timestamp. Tokens with non-empty `aud` are rejected by `VerifyBearer`.
+func (a *Authenticator) SignScopedToken(claims any) (string, error) {
+	if a == nil || len(a.secret) == 0 {
+		return "", errors.New("authenticator secret is empty")
+	}
+	hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+	bodyBytes, err := json.Marshal(claims)
+	if err != nil {
+		return "", err
+	}
+	payload := base64.RawURLEncoding.EncodeToString(bodyBytes)
+	signingInput := hdr + "." + payload
+	mac := hmac.New(sha256.New, a.secret)
+	mac.Write([]byte(signingInput))
+	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	return signingInput + "." + sig, nil
+}
+
+// VerifyScopedToken verifies an HMAC-SHA256 JWT signed by `SignScopedToken`, checks that `aud`
+// equals `expectedAud` and `exp` is present and unexpired, then unmarshals claims into `dst`.
+func (a *Authenticator) VerifyScopedToken(rawToken, expectedAud string, dst any) error {
+	tok := strings.TrimSpace(rawToken)
+	if a == nil || !a.Enabled() || tok == "" || expectedAud == "" {
+		return ErrUnauthorized
+	}
+	segs := strings.Split(tok, ".")
+	if len(segs) != 3 {
+		return ErrUnauthorized
+	}
+	signingInput := segs[0] + "." + segs[1]
+	mac := hmac.New(sha256.New, a.secret)
+	mac.Write([]byte(signingInput))
+	expectedSig := mac.Sum(nil)
+
+	gotSig, err := base64.RawURLEncoding.DecodeString(segs[2])
+	if err != nil || !hmac.Equal(gotSig, expectedSig) {
+		return ErrUnauthorized
+	}
+
+	payloadBytes, err := base64.RawURLEncoding.DecodeString(segs[1])
+	if err != nil {
+		return ErrUnauthorized
+	}
+	var meta struct {
+		Aud     string `json:"aud"`
+		ExpUnix int64  `json:"exp"`
+	}
+	if err := json.Unmarshal(payloadBytes, &meta); err != nil {
+		return ErrUnauthorized
+	}
+	if meta.Aud != expectedAud || meta.ExpUnix <= 0 || time.Now().Unix() > meta.ExpUnix {
+		return ErrUnauthorized
+	}
+	if dst != nil {
+		if err := json.Unmarshal(payloadBytes, dst); err != nil {
+			return ErrUnauthorized
+		}
+	}
+	return nil
 }

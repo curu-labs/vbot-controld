@@ -92,6 +92,7 @@ type RuntimeStatus struct {
 	State        RuntimeState `json:"state"`
 	WorkspaceDir string       `json:"workspace_dir,omitempty"`
 	Node         string       `json:"node,omitempty"`
+	PodIP        string       `json:"pod_ip,omitempty"`
 	Error        string       `json:"error,omitempty"`
 }
 
@@ -117,6 +118,7 @@ type MetadataStore interface {
 	SaveSandbox(ctx context.Context, inst SandboxInstance) error
 	GetSandbox(ctx context.Context, sandboxID string) (SandboxInstance, bool, error)
 	ListSandboxesForUser(ctx context.Context, orgID, userID string) ([]SandboxInstance, error)
+	ListSandboxesForOrg(ctx context.Context, orgID string) ([]SandboxInstance, error)
 	TouchSandbox(ctx context.Context, sandboxID string, lastActiveMs, expiresAtMs int64) error
 	DeleteSandbox(ctx context.Context, sandboxID string) error
 	TakeExpiredSandboxes(ctx context.Context, nowMs int64) ([]string, error)
