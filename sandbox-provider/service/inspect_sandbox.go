@@ -30,36 +30,6 @@ func (m *Manager) View(sandboxID string) func() {
 	}
 }
 
-// Status queries the live runtime state of `sandboxID` when the underlying Driver implements `StatusProvider`.
-func (m *Manager) Status(ctx context.Context, sandboxID string) (model.RuntimeStatus, error) {
-	if m == nil || m.driver == nil {
-		return model.RuntimeStatus{SandboxID: sandboxID, State: model.RuntimeStateAbsent}, nil
-	}
-	if sp, ok := m.driver.(model.StatusProvider); ok {
-		return sp.StatusSandbox(ctx, sandboxID)
-	}
-	m.mu.Lock()
-	inst := m.sandboxes[sandboxID]
-	var snap model.SandboxInstance
-	if inst != nil {
-		snap = *inst
-	}
-	m.mu.Unlock()
-	if snap.SandboxID == "" {
-		return model.RuntimeStatus{SandboxID: sandboxID, State: model.RuntimeStateAbsent}, nil
-	}
-	switch snap.Status {
-	case model.StatusReady:
-		return model.RuntimeStatus{SandboxID: sandboxID, State: model.RuntimeStateRunning, WorkspaceDir: snap.WorkspaceDir}, nil
-	case model.StatusProvisioning:
-		return model.RuntimeStatus{SandboxID: sandboxID, State: model.RuntimeStateStarting, WorkspaceDir: snap.WorkspaceDir}, nil
-	case model.StatusStopped:
-		return model.RuntimeStatus{SandboxID: sandboxID, State: model.RuntimeStateStopped, WorkspaceDir: snap.WorkspaceDir}, nil
-	default:
-		return model.RuntimeStatus{SandboxID: sandboxID, State: model.RuntimeStateAbsent}, nil
-	}
-}
-
 func (m *Manager) ListForUser(caller tenant.Principal) []model.SandboxInstance {
 	if m == nil {
 		return nil

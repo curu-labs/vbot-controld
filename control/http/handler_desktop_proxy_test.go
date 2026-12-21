@@ -3,53 +3,33 @@ package controlhttp
 import (
 	"context"
 	"encoding/json"
-	"net"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/curu-labs/vbot-controld/control/runner"
+	"github.com/curu-labs/vbot-controld/control/storage/cluster"
 	providermodel "github.com/curu-labs/vbot-controld/sandbox-provider/model"
 	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
 	"github.com/curu-labs/vbot-controld/tenant"
+	"github.com/curu-labs/vbot-controld/tunnel"
 	"github.com/gorilla/websocket"
 )
 
-type fakeDesktopDriver struct {
-	mu    sync.Mutex
-	podIP string
-	state providermodel.RuntimeState
-}
+type fakeDesktopDriver struct{}
 
 func (d *fakeDesktopDriver) Name() string { return "fake-desktop" }
 func (d *fakeDesktopDriver) CreateSandbox(_ context.Context, _ providermodel.SandboxSpec) (string, error) {
 	return "/workspace", nil
 }
 func (d *fakeDesktopDriver) DestroySandbox(_ context.Context, _ string) error { return nil }
-func (d *fakeDesktopDriver) StatusSandbox(_ context.Context, id string) (providermodel.RuntimeStatus, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return providermodel.RuntimeStatus{
-		SandboxID:    id,
-		State:        d.state,
-		WorkspaceDir: "/workspace",
-		PodIP:        d.podIP,
-	}, nil
-}
 
-func (d *fakeDesktopDriver) setRuntime(state providermodel.RuntimeState, podIP string) {
-	d.mu.Lock()
-	d.state = state
-	d.podIP = podIP
-	d.mu.Unlock()
-}
-
-func startFakeNoVNCServer(t *testing.T, onReq func(*http.Request)) (host string, port int, closeFn func()) {
+func startFakeNoVNCServer(t *testing.T, onReq func(*http.Request)) (addr string, closeFn func()) {
 	t.Helper()
 	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -84,37 +64,42 @@ func startFakeNoVNCServer(t *testing.T, onReq func(*http.Request)) (host string,
 	if err != nil {
 		t.Fatalf("parse fake noVNC url: %v", err)
 	}
-	h, pStr, err := net.SplitHostPort(u.Host)
-	if err != nil {
-		t.Fatalf("split host port: %v", err)
-	}
-	p, err := strconv.Atoi(pStr)
-	if err != nil {
-		t.Fatalf("atoi port: %v", err)
-	}
-	return h, p, srv.Close
+	return u.Host, srv.Close
 }
 
-func TestMachineDesktopProxyEndToEndAndRetry(t *testing.T) {
+func waitForTunnelState(t *testing.T, hub *runner.Hub, sandboxID string, want bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if hub.DesktopTunnelOnline(context.Background(), sandboxID) == want {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for desktop tunnel online=%v for %s", want, sandboxID)
+}
+
+func TestMachineDesktopReverseTunnelEndToEnd(t *testing.T) {
+	origWait := desktopTunnelWaitTimeout
+	desktopTunnelWaitTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { desktopTunnelWaitTimeout = origWait })
+
 	var (
 		seenMu      sync.Mutex
 		seenCookies []string
 		seenAuths   []string
 	)
-	vncHost, vncPort, _ := startFakeNoVNCServer(t, func(r *http.Request) {
+	vncAddr, _ := startFakeNoVNCServer(t, func(r *http.Request) {
 		seenMu.Lock()
 		seenCookies = append(seenCookies, r.Header.Get("Cookie"))
 		seenAuths = append(seenAuths, r.Header.Get("Authorization"))
 		seenMu.Unlock()
 	})
 
-	origPort := desktopVNCPort
-	desktopVNCPort = vncPort
-	t.Cleanup(func() { desktopVNCPort = origPort })
-
 	authn := tenant.NewAuthenticator("desktop-proxy-test-secret")
-	drv := &fakeDesktopDriver{state: providermodel.RuntimeStateRunning, podIP: vncHost}
-	cp := newTestCP(t, nil, runner.NewHub(""), nil, authn)
+	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
+	drv := &fakeDesktopDriver{}
+	cp := newTestCP(t, nil, hub, nil, authn)
 	cp.Sandboxes = providersvc.NewManager(drv, authn, nil, providersvc.ManagerConfig{
 		ControlPlaneWSURL: "ws://127.0.0.1:8787/ws/runner",
 		IdleTTL:           10 * time.Minute,
@@ -156,17 +141,65 @@ func TestMachineDesktopProxyEndToEndAndRetry(t *testing.T) {
 		t.Fatalf("expected 409 %s before wake, got %d %q", codeMachineNotReady, resp.StatusCode, errBody.Code)
 	}
 
-	// 2. Wake user's persistent machine.
+	// 2. Wake user's persistent machine, but without reverse tunnel connected -> still 409 machine_not_ready.
 	if _, err := cp.Sandboxes.EnsureUserMachine(context.Background(), alice); err != nil {
 		t.Fatalf("EnsureUserMachine: %v", err)
 	}
+	machineID := providersvc.UserMachineID(alice)
 
-	// 3. Issue desktop session ticket.
 	req, _ = http.NewRequest(http.MethodPost, httpSrv.URL+"/api/v1/machine/desktop/session", nil)
 	req.Header.Set("Authorization", "Bearer "+aliceBearer)
 	resp, err = noRedirectClient.Do(req)
 	if err != nil {
-		t.Fatalf("session after wake: %v", err)
+		t.Fatalf("session before tunnel: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 before desktop tunnel connects, got %d", resp.StatusCode)
+	}
+
+	// 3. Reject tunnel dial with invalid or mismatched token.
+	tunnelWSURL := "ws" + strings.TrimPrefix(httpSrv.URL, "http") + tunnel.DefaultDesktopTunnelPath
+	wrongTok, _ := authn.SignToken(tenant.Principal{
+		OrgID:    "acme",
+		UserID:   "u_alice",
+		RunnerID: "other-sandbox",
+		ExpUnix:  time.Now().Add(time.Hour).Unix(),
+	})
+	_, badResp, err := websocket.DefaultDialer.Dial(tunnelWSURL+"?sandbox_id="+url.QueryEscape(machineID), http.Header{
+		"Authorization": []string{"Bearer " + wrongTok},
+	})
+	if err == nil || badResp == nil || badResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for mismatched sandbox_id token, got err=%v resp=%v", err, badResp)
+	}
+
+	// 4. Connect reverse desktop tunnel using the sandbox device token (same as VBOT_RUNNER_TOKEN).
+	deviceTok, err := authn.SignToken(tenant.Principal{
+		OrgID:    "acme",
+		UserID:   "u_alice",
+		RunnerID: machineID,
+		ExpUnix:  time.Now().Add(time.Hour).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("SignToken device: %v", err)
+	}
+
+	tunnelCtx, cancelTunnel := context.WithCancel(context.Background())
+	defer cancelTunnel()
+	go tunnel.RunClient(tunnelCtx, tunnel.ClientConfig{
+		TunnelURL:  tunnelWSURL,
+		SandboxID:  machineID,
+		Token:      deviceTok,
+		TargetAddr: vncAddr,
+	})
+	waitForTunnelState(t, hub, machineID, true)
+
+	// 5. Issue desktop session ticket.
+	req, _ = http.NewRequest(http.MethodPost, httpSrv.URL+"/api/v1/machine/desktop/session", nil)
+	req.Header.Set("Authorization", "Bearer "+aliceBearer)
+	resp, err = noRedirectClient.Do(req)
+	if err != nil {
+		t.Fatalf("session after tunnel: %v", err)
 	}
 	var sessBody struct {
 		VNCURL string `json:"vnc_url"`
@@ -179,7 +212,7 @@ func TestMachineDesktopProxyEndToEndAndRetry(t *testing.T) {
 		t.Fatalf("unexpected session response: status=%d body=%+v", resp.StatusCode, sessBody)
 	}
 
-	// 4. Launch with ticket (simulate HTTPS proxy) -> sets HttpOnly Secure SameSite=None cookie and 302s.
+	// 6. Launch with ticket -> sets HttpOnly Secure SameSite=None cookie and 302s.
 	req, _ = http.NewRequest(http.MethodGet, httpSrv.URL+sessBody.VNCURL, nil)
 	req.Header.Set("X-Forwarded-Proto", "https")
 	resp, err = noRedirectClient.Do(req)
@@ -191,8 +224,8 @@ func TestMachineDesktopProxyEndToEndAndRetry(t *testing.T) {
 		t.Fatalf("expected 302 from launch, got %d", resp.StatusCode)
 	}
 	loc := resp.Header.Get("Location")
-	if !strings.HasPrefix(loc, desktopProxyPrefix+"/vnc.html?") || !strings.Contains(loc, "autoconnect=1") {
-		t.Fatalf("unexpected redirect location: %q", loc)
+	if !strings.Contains(loc, "autoconnect=1") || !strings.Contains(loc, "reconnect=1") {
+		t.Fatalf("expected autoconnect & reconnect params in redirect location, got %q", loc)
 	}
 	var sessionCookie *http.Cookie
 	for _, ck := range resp.Cookies() {
@@ -205,7 +238,7 @@ func TestMachineDesktopProxyEndToEndAndRetry(t *testing.T) {
 		t.Fatalf("unexpected desktop session cookie: %+v", sessionCookie)
 	}
 
-	// 5. Unauthenticated access to proxy returns 401.
+	// 7. Unauthenticated access to proxy returns 401.
 	resp, err = noRedirectClient.Get(httpSrv.URL + desktopProxyPrefix + "/vnc.html")
 	if err != nil {
 		t.Fatalf("proxy without cookie: %v", err)
@@ -215,7 +248,7 @@ func TestMachineDesktopProxyEndToEndAndRetry(t *testing.T) {
 		t.Fatalf("expected 401 without cookie, got %d", resp.StatusCode)
 	}
 
-	// 6. Authenticated HTTP asset request succeeds and strips Cookie/Authorization headers upstream.
+	// 8. Authenticated HTTP asset request over reverse tunnel succeeds and strips Cookie/Authorization.
 	req, _ = http.NewRequest(http.MethodGet, httpSrv.URL+desktopProxyPrefix+"/vnc.html", nil)
 	req.AddCookie(sessionCookie)
 	req.Header.Set("Authorization", "Bearer should-be-stripped")
@@ -223,14 +256,13 @@ func TestMachineDesktopProxyEndToEndAndRetry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("proxy http: %v", err)
 	}
-	buf := make([]byte, 64)
-	n, _ := resp.Body.Read(buf)
+	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || !strings.Contains(string(buf[:n]), "noVNC-ok") {
-		t.Fatalf("unexpected proxied vnc.html: status=%d body=%q", resp.StatusCode, string(buf[:n]))
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "noVNC-ok") {
+		t.Fatalf("unexpected proxied vnc.html: status=%d body=%q", resp.StatusCode, string(body))
 	}
 
-	// 7. Authenticated WebSocket upgrade succeeds and echoes messages.
+	// 9. Authenticated WebSocket upgrade over reverse tunnel succeeds and echoes messages.
 	wsURL := "ws" + strings.TrimPrefix(httpSrv.URL, "http") + desktopProxyPrefix + "/websockify"
 	wsHdr := http.Header{}
 	wsHdr.Set("Cookie", sessionCookie.Name+"="+sessionCookie.Value)
@@ -263,20 +295,213 @@ func TestMachineDesktopProxyEndToEndAndRetry(t *testing.T) {
 	}
 	seenMu.Unlock()
 
-	// 8. Stale cached PodIP triggers cache invalidation and retry against fresh PodIP.
-	machineID := providersvc.UserMachineID(alice)
-	// Point cache to 127.0.0.2 (fake server only binds to 127.0.0.1:vncPort, so dial fails).
-	cp.desktopPodCache.set(machineID, "127.0.0.2")
-	drv.setRuntime(providermodel.RuntimeStateRunning, vncHost)
+	// 10. Closing the tunnel makes proxy return 502; reconnecting restores 200.
+	cancelTunnel()
+	waitForTunnelState(t, hub, machineID, false)
 
 	req, _ = http.NewRequest(http.MethodGet, httpSrv.URL+desktopProxyPrefix+"/vnc.html", nil)
 	req.AddCookie(sessionCookie)
 	resp, err = noRedirectClient.Do(req)
 	if err != nil {
-		t.Fatalf("proxy retry: %v", err)
+		t.Fatalf("proxy when tunnel offline: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 when tunnel offline, got %d", resp.StatusCode)
+	}
+
+	// 11. Request arriving just before reconnect waits within desktopTunnelWaitTimeout and succeeds.
+	tunnelCtx2, cancelTunnel2 := context.WithCancel(context.Background())
+	defer cancelTunnel2()
+	go func() {
+		time.Sleep(80 * time.Millisecond)
+		tunnel.RunClient(tunnelCtx2, tunnel.ClientConfig{
+			TunnelURL:  tunnelWSURL,
+			SandboxID:  machineID,
+			Token:      deviceTok,
+			TargetAddr: vncAddr,
+		})
+	}()
+
+	req, _ = http.NewRequest(http.MethodGet, httpSrv.URL+desktopProxyPrefix+"/vnc.html", nil)
+	req.AddCookie(sessionCookie)
+	resp, err = noRedirectClient.Do(req)
+	if err != nil {
+		t.Fatalf("proxy waiting for reconnect: %v", err)
 	}
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 after stale podIP cache retry, got %d", resp.StatusCode)
+		t.Fatalf("expected 200 while waiting for tunnel reconnect, got %d", resp.StatusCode)
 	}
+}
+
+func TestMachineDesktopPeerPodForwarding(t *testing.T) {
+	var (
+		seenMu         sync.Mutex
+		seenSecretHdrs []string
+	)
+	vncAddr, _ := startFakeNoVNCServer(t, func(r *http.Request) {
+		seenMu.Lock()
+		seenSecretHdrs = append(seenSecretHdrs, r.Header.Get(runner.InternalSecretHeader()))
+		seenMu.Unlock()
+	})
+
+	const internalSecret = "peer-secret-test-value"
+	authn := tenant.NewAuthenticator("desktop-peer-test-secret")
+	dir := cluster.NewMemoryRunnerDirectory()
+
+	// Pod A holds the reverse tunnel; Pod B receives browser requests and forwards to Pod A.
+	podASrv := httptest.NewUnstartedServer(nil)
+	hubA := runner.NewClusterHub("", runner.HubOptions{
+		PodID:          "pod-a",
+		PodPeerURL:     "http://" + podASrv.Listener.Addr().String(),
+		Directory:      dir,
+		Authenticator:  authn,
+		InternalSecret: internalSecret,
+	})
+	cpA := newTestCP(t, nil, hubA, nil, authn)
+	podASrv.Config.Handler = cpA.Handler()
+	podASrv.Start()
+	t.Cleanup(podASrv.Close)
+
+	hubB := runner.NewClusterHub("", runner.HubOptions{
+		PodID:          "pod-b",
+		PodPeerURL:     "http://pod-b.invalid",
+		Directory:      dir,
+		Authenticator:  authn,
+		InternalSecret: internalSecret,
+	})
+	cpB := newTestCP(t, nil, hubB, nil, authn)
+	drv := &fakeDesktopDriver{}
+	cpB.Sandboxes = providersvc.NewManager(drv, authn, nil, providersvc.ManagerConfig{
+		ControlPlaneWSURL: "ws://127.0.0.1:8787/ws/runner",
+		IdleTTL:           10 * time.Minute,
+	})
+	podBSrv := httptest.NewServer(cpB.Handler())
+	t.Cleanup(podBSrv.Close)
+
+	alice := tenant.Principal{
+		OrgID:    "acme",
+		UserID:   "u_alice",
+		Username: "alice",
+		ExpUnix:  time.Now().Add(time.Hour).Unix(),
+	}
+	aliceBearer, _ := authn.SignToken(alice)
+	if _, err := cpB.Sandboxes.EnsureUserMachine(context.Background(), alice); err != nil {
+		t.Fatalf("EnsureUserMachine: %v", err)
+	}
+	machineID := providersvc.UserMachineID(alice)
+	deviceTok, _ := authn.SignToken(tenant.Principal{
+		OrgID:    "acme",
+		UserID:   "u_alice",
+		RunnerID: machineID,
+		ExpUnix:  time.Now().Add(time.Hour).Unix(),
+	})
+
+	// Connect sandboxd tunnel to Pod A only.
+	tunnelCtx, cancelTunnel := context.WithCancel(context.Background())
+	defer cancelTunnel()
+	go tunnel.RunClient(tunnelCtx, tunnel.ClientConfig{
+		TunnelURL:  "ws" + strings.TrimPrefix(podASrv.URL, "http") + tunnel.DefaultDesktopTunnelPath,
+		SandboxID:  machineID,
+		Token:      deviceTok,
+		TargetAddr: vncAddr,
+	})
+	waitForTunnelState(t, hubB, machineID, true)
+
+	noRedirectClient := &http.Client{
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	// Internal endpoint rejects requests without valid secret.
+	unauthResp, err := noRedirectClient.Get(podASrv.URL + desktopInternalPath + "/" + machineID + "/vnc.html")
+	if err != nil {
+		t.Fatalf("internal endpoint unauth: %v", err)
+	}
+	unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on internal endpoint without secret, got %d", unauthResp.StatusCode)
+	}
+
+	// Issue session & launch on Pod B (which does not hold the tunnel locally).
+	req, _ := http.NewRequest(http.MethodPost, podBSrv.URL+"/api/v1/machine/desktop/session", nil)
+	req.Header.Set("Authorization", "Bearer "+aliceBearer)
+	resp, err := noRedirectClient.Do(req)
+	if err != nil {
+		t.Fatalf("podB session: %v", err)
+	}
+	var sessBody struct {
+		VNCURL string `json:"vnc_url"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&sessBody)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 from podB session, got %d", resp.StatusCode)
+	}
+
+	req, _ = http.NewRequest(http.MethodGet, podBSrv.URL+sessBody.VNCURL, nil)
+	resp, err = noRedirectClient.Do(req)
+	if err != nil {
+		t.Fatalf("podB launch: %v", err)
+	}
+	resp.Body.Close()
+	var sessionCookie *http.Cookie
+	for _, ck := range resp.Cookies() {
+		if ck.Name == desktopCookieName {
+			sessionCookie = ck
+			break
+		}
+	}
+	if sessionCookie == nil {
+		t.Fatal("missing session cookie from podB launch")
+	}
+
+	// HTTP asset request to Pod B -> forwarded to Pod A -> yamux -> fake noVNC.
+	req, _ = http.NewRequest(http.MethodGet, podBSrv.URL+desktopProxyPrefix+"/vnc.html", nil)
+	req.AddCookie(sessionCookie)
+	resp, err = noRedirectClient.Do(req)
+	if err != nil {
+		t.Fatalf("podB http proxy: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "noVNC-ok") {
+		t.Fatalf("unexpected peer-forwarded vnc.html: status=%d body=%q", resp.StatusCode, string(body))
+	}
+
+	// WebSocket upgrade to Pod B -> forwarded to Pod A -> yamux -> fake noVNC.
+	wsURL := "ws" + strings.TrimPrefix(podBSrv.URL, "http") + desktopProxyPrefix + "/websockify"
+	wsConn, wsResp, err := websocket.DefaultDialer.Dial(wsURL, http.Header{
+		"Cookie": []string{sessionCookie.Name + "=" + sessionCookie.Value},
+	})
+	if err != nil {
+		status := 0
+		if wsResp != nil {
+			status = wsResp.StatusCode
+		}
+		t.Fatalf("podB ws dial failed (status=%d): %v", status, err)
+	}
+	if err := wsConn.WriteMessage(websocket.TextMessage, []byte("peer-rfb")); err != nil {
+		t.Fatalf("ws write: %v", err)
+	}
+	_, reply, err := wsConn.ReadMessage()
+	if err != nil {
+		t.Fatalf("ws read: %v", err)
+	}
+	_ = wsConn.Close()
+	if string(reply) != "echo:peer-rfb" {
+		t.Fatalf("unexpected peer ws reply: %q", string(reply))
+	}
+
+	// Ensure internal secret was stripped before reaching the sandbox noVNC upstream.
+	seenMu.Lock()
+	for _, s := range seenSecretHdrs {
+		if s != "" {
+			seenMu.Unlock()
+			t.Fatalf("internal secret leaked to sandbox upstream: %q", s)
+		}
+	}
+	seenMu.Unlock()
 }

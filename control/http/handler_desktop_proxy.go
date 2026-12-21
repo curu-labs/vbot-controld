@@ -3,18 +3,16 @@ package controlhttp
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
-	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/curu-labs/vbot-controld/control/http/response"
+	"github.com/curu-labs/vbot-controld/control/runner"
 	providermodel "github.com/curu-labs/vbot-controld/sandbox-provider/model"
 	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
 	"github.com/curu-labs/vbot-controld/telemetry"
@@ -28,14 +26,14 @@ const (
 	desktopCookieName    = "vbot_desktop_session"
 	desktopProxyPrefix   = "/api/v1/machine/desktop/proxy"
 	desktopLaunchPath    = "/api/v1/machine/desktop/launch"
+	desktopInternalPath  = "/internal/desktop-proxy"
 	desktopTicketTTL     = 2 * time.Minute
 	desktopSessionTTL    = 12 * time.Hour
-	desktopPodIPCacheTTL = 8 * time.Second
 	desktopTouchInterval = 1 * time.Minute
 	codeMachineNotReady  = "machine_not_ready"
 )
 
-var desktopVNCPort = 6080
+var desktopTunnelWaitTimeout = 3 * time.Second
 
 type desktopTokenClaims struct {
 	Aud       string `json:"aud"`
@@ -43,47 +41,6 @@ type desktopTokenClaims struct {
 	UserID    string `json:"user_id"`
 	SandboxID string `json:"sandbox_id"`
 	ExpUnix   int64  `json:"exp"`
-}
-
-type cachedPodIP struct {
-	ip        string
-	expiresAt time.Time
-}
-
-type desktopPodIPCache struct {
-	mu      sync.RWMutex
-	entries map[string]cachedPodIP
-}
-
-func (c *desktopPodIPCache) get(sandboxID string) (string, bool) {
-	c.mu.RLock()
-	entry, ok := c.entries[sandboxID]
-	c.mu.RUnlock()
-	if !ok || entry.ip == "" || time.Now().After(entry.expiresAt) {
-		return "", false
-	}
-	return entry.ip, true
-}
-
-func (c *desktopPodIPCache) set(sandboxID, ip string) {
-	if sandboxID == "" || ip == "" {
-		return
-	}
-	c.mu.Lock()
-	if c.entries == nil {
-		c.entries = make(map[string]cachedPodIP)
-	}
-	c.entries[sandboxID] = cachedPodIP{
-		ip:        ip,
-		expiresAt: time.Now().Add(desktopPodIPCacheTTL),
-	}
-	c.mu.Unlock()
-}
-
-func (c *desktopPodIPCache) delete(sandboxID string) {
-	c.mu.Lock()
-	delete(c.entries, sandboxID)
-	c.mu.Unlock()
 }
 
 func isHTTPSRequest(r *http.Request) bool {
@@ -115,27 +72,9 @@ func isWebSocketUpgrade(r *http.Request) bool {
 	return false
 }
 
-func (cp *Server) resolveDesktopPodIP(ctx context.Context, sandboxID string, bypassCache bool) (ip string, fromCache bool, err error) {
-	if !bypassCache {
-		if cached, ok := cp.desktopPodCache.get(sandboxID); ok {
-			return cached, true, nil
-		}
-	}
-	st, err := cp.Sandboxes.Status(ctx, sandboxID)
-	if err != nil {
-		return "", false, err
-	}
-	if st.State != providermodel.RuntimeStateRunning || strings.TrimSpace(st.PodIP) == "" {
-		return "", false, fmt.Errorf("sandbox %s is not running (state=%s, pod_ip=%q)", sandboxID, st.State, st.PodIP)
-	}
-	ip = strings.TrimSpace(st.PodIP)
-	cp.desktopPodCache.set(sandboxID, ip)
-	return ip, false, nil
-}
-
 // handleMachineDesktopSession handles `POST /api/v1/machine/desktop/session`.
-// It verifies that the caller's dedicated cloud machine is online and issues a short-lived
-// desktop launch ticket URL for the frontend iframe.
+// It verifies that the caller's dedicated cloud machine is online and its reverse
+// desktop tunnel is connected, then issues a short-lived launch ticket URL.
 func (cp *Server) handleMachineDesktopSession(c *gin.Context) {
 	ctx, caller := requestContext(c)
 	if cp.Sandboxes == nil {
@@ -172,10 +111,9 @@ func (cp *Server) handleMachineDesktopSession(c *gin.Context) {
 	ctx = telemetry.WithAttrs(ctx, telemetry.SandboxID(readyInst.SandboxID))
 	c.Request = c.Request.WithContext(ctx)
 
-	podIP, _, err := cp.resolveDesktopPodIP(ctx, readyInst.SandboxID, true)
-	if err != nil {
-		slog.WarnContext(ctx, "desktop session rejected: pod ip unavailable", "error", err)
-		response.AbortCodeJSON(c, http.StatusConflict, codeMachineNotReady, "云电脑运行实例尚未就绪，请稍后重试")
+	if cp.Runners == nil || !cp.Runners.WaitDesktopTunnelOnline(ctx, readyInst.SandboxID, desktopTunnelWaitTimeout) {
+		slog.WarnContext(ctx, "desktop session rejected: desktop tunnel offline")
+		response.AbortCodeJSON(c, http.StatusConflict, codeMachineNotReady, "云电脑桌面通道尚未就绪，请稍后重试")
 		return
 	}
 
@@ -193,7 +131,6 @@ func (cp *Server) handleMachineDesktopSession(c *gin.Context) {
 	}
 
 	slog.InfoContext(ctx, "desktop session issued",
-		"pod_ip", podIP,
 		"ticket_ttl_s", int(desktopTicketTTL.Seconds()),
 	)
 	c.JSON(http.StatusOK, gin.H{
@@ -264,13 +201,14 @@ func (cp *Server) handleMachineDesktopLaunch(c *gin.Context) {
 
 	slog.InfoContext(ctx, "desktop session launched", "secure_cookie", secure)
 	wsPath := strings.TrimPrefix(desktopProxyPrefix, "/") + "/websockify"
-	redirectTarget := desktopProxyPrefix + "/vnc.html?autoconnect=1&resize=scale&path=" + url.QueryEscape(wsPath)
+	redirectTarget := desktopProxyPrefix + "/vnc.html?autoconnect=1&reconnect=1&reconnect_delay=2000&resize=scale&path=" + url.QueryEscape(wsPath)
 	c.Redirect(http.StatusFound, redirectTarget)
 }
 
 // handleMachineDesktopProxy handles `GET/HEAD /api/v1/machine/desktop/proxy/*filepath`.
-// It authenticates the desktop session cookie, resolves the user's sandbox Pod IP, keeps the
-// sandbox alive during active sessions, and reverse-proxies both HTTP assets and WebSocket traffic.
+// It authenticates the desktop session cookie, keeps the sandbox alive during active sessions,
+// and forwards both HTTP assets and WebSocket traffic over the sandbox's reverse yamux tunnel
+// (either locally on this pod or via peer pod forwarding in multi-replica deployments).
 func (cp *Server) handleMachineDesktopProxy(c *gin.Context) {
 	ctx := c.Request.Context()
 	if cp.Authn == nil || !cp.Authn.Enabled() {
@@ -304,16 +242,9 @@ func (cp *Server) handleMachineDesktopProxy(c *gin.Context) {
 		abortHTTPError(c, forbiddenErr("账号已被管理员禁用"))
 		return
 	}
-	if cp.Sandboxes == nil {
-		slog.WarnContext(ctx, "desktop proxy rejected: sandbox pool unavailable")
+	if cp.Sandboxes == nil || cp.Runners == nil {
+		slog.WarnContext(ctx, "desktop proxy rejected: sandbox pool or runner hub unavailable")
 		response.AbortCodeJSON(c, http.StatusServiceUnavailable, codeMachineNotReady, "cloud machine pool is not enabled")
-		return
-	}
-
-	podIP, fromCache, err := cp.resolveDesktopPodIP(ctx, claims.SandboxID, false)
-	if err != nil {
-		slog.WarnContext(ctx, "desktop proxy failed to resolve pod ip", "error", err)
-		response.AbortCodeJSON(c, http.StatusBadGateway, codeMachineNotReady, "云电脑实例不可达，请重试或重新唤醒")
 		return
 	}
 
@@ -322,17 +253,29 @@ func (cp *Server) handleMachineDesktopProxy(c *gin.Context) {
 		upstreamPath = "/"
 	}
 
+	routeMode, peerURL, ok := cp.resolveDesktopRoute(ctx, claims.SandboxID)
+	if !ok {
+		slog.WarnContext(ctx, "desktop proxy rejected: tunnel offline", "path", upstreamPath)
+		response.AbortCodeJSON(c, http.StatusBadGateway, codeMachineNotReady, "云电脑桌面通道不可达，请重试或重新唤醒")
+		return
+	}
+
 	if isWebSocketUpgrade(c.Request) {
 		releaseView := cp.Sandboxes.View(claims.SandboxID)
 		defer releaseView()
 		cp.Sandboxes.Touch(claims.SandboxID)
 
 		wsStart := time.Now()
-		slog.InfoContext(ctx, "desktop vnc ws connected", "pod_ip", podIP, "path", upstreamPath)
+		slog.InfoContext(ctx, "desktop vnc ws connected",
+			"path", upstreamPath,
+			"route", routeMode,
+			"peer_url", peerURL,
+		)
 		defer func() {
 			slog.InfoContext(ctx, "desktop vnc ws disconnected",
-				"pod_ip", podIP,
 				"path", upstreamPath,
+				"route", routeMode,
+				"peer_url", peerURL,
 				"duration_ms", time.Since(wsStart).Milliseconds(),
 			)
 		}()
@@ -357,30 +300,81 @@ func (cp *Server) handleMachineDesktopProxy(c *gin.Context) {
 		cp.Sandboxes.Touch(claims.SandboxID)
 	}
 
-	if retry := cp.serveDesktopReverseProxy(c, podIP, upstreamPath, fromCache); retry {
-		cp.desktopPodCache.delete(claims.SandboxID)
-		freshIP, _, err := cp.resolveDesktopPodIP(ctx, claims.SandboxID, true)
-		if err != nil {
-			slog.WarnContext(ctx, "desktop proxy retry failed to resolve pod ip", "stale_pod_ip", podIP, "error", err)
-			response.AbortCodeJSON(c, http.StatusBadGateway, codeMachineNotReady, "云电脑实例不可达，请重试或重新唤醒")
-			return
-		}
-		slog.WarnContext(ctx, "desktop proxy retrying with refreshed pod ip",
-			"stale_pod_ip", podIP,
-			"fresh_pod_ip", freshIP,
-			"path", upstreamPath,
-		)
-		podIP = freshIP
-		cp.serveDesktopReverseProxy(c, freshIP, upstreamPath, false)
+	if routeMode == "peer" {
+		cp.serveDesktopPeerProxy(c, peerURL, claims.SandboxID, upstreamPath)
+		return
 	}
+	cp.serveDesktopTunnelProxy(c, claims.SandboxID, upstreamPath)
 }
 
-func (cp *Server) serveDesktopReverseProxy(c *gin.Context, podIP, upstreamPath string, allowRetry bool) (shouldRetry bool) {
+// handleInternalDesktopProxy handles `GET/HEAD /internal/desktop-proxy/:sandbox_id/*filepath`.
+// It accepts requests forwarded by another controld pod (authenticated by the shared internal
+// secret) and proxies them directly over this pod's local yamux tunnel.
+func (cp *Server) handleInternalDesktopProxy(c *gin.Context) {
+	ctx := c.Request.Context()
+	if cp.Runners == nil || !cp.Runners.VerifyInternalSecret(c.Request) {
+		slog.WarnContext(ctx, "internal desktop proxy rejected: invalid secret",
+			"path", c.Request.URL.Path,
+			"remote_addr", c.Request.RemoteAddr,
+		)
+		http.Error(c.Writer, "unauthorized peer call", http.StatusUnauthorized)
+		return
+	}
+	sandboxID := strings.TrimSpace(c.Param("sandbox_id"))
+	if sandboxID == "" {
+		slog.WarnContext(ctx, "internal desktop proxy rejected: missing sandbox_id", "path", c.Request.URL.Path)
+		http.Error(c.Writer, "missing sandbox_id", http.StatusBadRequest)
+		return
+	}
+	upstreamPath := c.Param("filepath")
+	if upstreamPath == "" {
+		upstreamPath = "/"
+	}
+	if !cp.Runners.HasLocalDesktopTunnel(sandboxID) {
+		slog.WarnContext(ctx, "internal desktop proxy rejected: local tunnel offline",
+			"sandbox_id", sandboxID,
+			"path", upstreamPath,
+		)
+		response.AbortCodeJSON(c, http.StatusBadGateway, codeMachineNotReady, "云电脑桌面通道不可达")
+		return
+	}
+	cp.serveDesktopTunnelProxy(c, sandboxID, upstreamPath)
+}
+
+func (cp *Server) lookupDesktopRoute(ctx context.Context, sandboxID string) (routeMode, peerURL string, ok bool) {
+	if cp.Runners.HasLocalDesktopTunnel(sandboxID) {
+		return "local", "", true
+	}
+	if peer, remote := cp.Runners.DesktopTunnelPeerURL(ctx, sandboxID); remote {
+		return "peer", peer, true
+	}
+	return "", "", false
+}
+
+func (cp *Server) resolveDesktopRoute(ctx context.Context, sandboxID string) (routeMode, peerURL string, ok bool) {
+	if mode, peer, found := cp.lookupDesktopRoute(ctx, sandboxID); found {
+		return mode, peer, true
+	}
+	if !cp.Runners.WaitDesktopTunnelOnline(ctx, sandboxID, desktopTunnelWaitTimeout) {
+		return "", "", false
+	}
+	return cp.lookupDesktopRoute(ctx, sandboxID)
+}
+
+func (cp *Server) serveDesktopTunnelProxy(c *gin.Context, sandboxID, upstreamPath string) {
 	target := &url.URL{
 		Scheme: "http",
-		Host:   net.JoinHostPort(podIP, strconv.Itoa(desktopVNCPort)),
+		Host:   "127.0.0.1:6080",
 	}
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return cp.Runners.DialDesktopTunnel(ctx, sandboxID)
+		},
+		DisableKeepAlives: true,
+	}
+	defer tr.CloseIdleConnections()
 	proxy := &httputil.ReverseProxy{
+		Transport: tr,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
 			pr.Out.URL.Path = upstreamPath
@@ -388,19 +382,50 @@ func (cp *Server) serveDesktopReverseProxy(c *gin.Context, podIP, upstreamPath s
 			pr.Out.Host = target.Host
 			pr.Out.Header.Del("Cookie")
 			pr.Out.Header.Del("Authorization")
+			pr.Out.Header.Del(runner.InternalSecretHeader())
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			if allowRetry && !errors.Is(err, context.Canceled) {
-				shouldRetry = true
-				return
-			}
 			if errors.Is(err, context.Canceled) {
 				return
 			}
-			slog.WarnContext(r.Context(), "desktop reverse proxy upstream error", "target", target.Host, "path", upstreamPath, "error", err)
+			slog.WarnContext(r.Context(), "desktop tunnel proxy error", "sandbox_id", sandboxID, "path", upstreamPath, "error", err)
 			response.WriteErrorJSON(w, http.StatusBadGateway, "无法连接到云电脑桌面服务")
 		},
 	}
 	proxy.ServeHTTP(c.Writer, c.Request)
-	return shouldRetry
+}
+
+func (cp *Server) serveDesktopPeerProxy(c *gin.Context, peerURL, sandboxID, upstreamPath string) {
+	secret := cp.Runners.InternalSecret()
+	if secret == "" {
+		slog.WarnContext(c.Request.Context(), "desktop peer proxy rejected: internal secret not configured", "peer_url", peerURL)
+		response.AbortCodeJSON(c, http.StatusBadGateway, codeMachineNotReady, "内部跨节点转发未配置密钥")
+		return
+	}
+	target, err := url.Parse(strings.TrimRight(peerURL, "/"))
+	if err != nil || target.Host == "" {
+		slog.WarnContext(c.Request.Context(), "desktop peer proxy invalid peer url", "peer_url", peerURL, "error", err)
+		response.AbortCodeJSON(c, http.StatusBadGateway, codeMachineNotReady, "云电脑桌面通道不可达")
+		return
+	}
+	peerPath := desktopInternalPath + "/" + url.PathEscape(sandboxID) + upstreamPath
+	proxy := &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(target)
+			pr.Out.URL.Path = peerPath
+			pr.Out.URL.RawPath = ""
+			pr.Out.Host = target.Host
+			pr.Out.Header.Del("Cookie")
+			pr.Out.Header.Del("Authorization")
+			pr.Out.Header.Set(runner.InternalSecretHeader(), secret)
+		},
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			if errors.Is(err, context.Canceled) {
+				return
+			}
+			slog.WarnContext(r.Context(), "desktop peer proxy upstream error", "peer_url", peerURL, "sandbox_id", sandboxID, "path", upstreamPath, "error", err)
+			response.WriteErrorJSON(w, http.StatusBadGateway, "无法连接到云电脑桌面服务")
+		},
+	}
+	proxy.ServeHTTP(c.Writer, c.Request)
 }

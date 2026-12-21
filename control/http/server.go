@@ -10,7 +10,6 @@ import (
 // REST v1 + SSE handlers, authentication flows, and webhooks.
 type Server struct {
 	*service.ControlPlane
-	desktopPodCache desktopPodIPCache
 }
 
 // NewServer wraps an existing `service.ControlPlane` as an HTTP Server.

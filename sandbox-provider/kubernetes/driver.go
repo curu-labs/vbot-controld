@@ -564,7 +564,6 @@ func (d *Driver) StatusSandbox(ctx context.Context, sandboxID string) (_ model.R
 		SandboxID:    sandboxID,
 		WorkspaceDir: "/workspace",
 		Node:         pod.Spec.NodeName,
-		PodIP:        pod.Status.PodIP,
 	}
 	switch pod.Status.Phase {
 	case corev1.PodRunning:

@@ -86,6 +86,8 @@ type Hub struct {
 	mu              sync.Mutex
 	runners         map[string]*conn
 	waiters         map[string][]chan struct{}
+	desktopTunnels  map[string]*desktopTunnelConn
+	desktopWaiters  map[string][]chan struct{}
 }
 
 // SetCloudOnline wakes durable work after a machine becomes routable.
@@ -154,8 +156,10 @@ func NewClusterHub(staticToken string, o HubOptions) *Hub {
 				return strings.TrimSpace(r.Header.Get("Origin")) == ""
 			},
 		},
-		runners: map[string]*conn{},
-		waiters: map[string][]chan struct{}{},
+		runners:        map[string]*conn{},
+		waiters:        map[string][]chan struct{}{},
+		desktopTunnels: map[string]*desktopTunnelConn{},
+		desktopWaiters: map[string][]chan struct{}{},
 	}
 }
 
