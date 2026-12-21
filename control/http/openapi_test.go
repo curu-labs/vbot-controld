@@ -26,6 +26,9 @@ func ginPathToOpenAPI(path string) string {
 }
 
 func isOpenAPIScopedRoute(path string) bool {
+	if strings.HasPrefix(path, "/api/v1/machine/desktop/proxy/") {
+		return false
+	}
 	return path == "/healthz" || strings.HasPrefix(path, "/auth/") || strings.HasPrefix(path, "/api/v1/")
 }
 

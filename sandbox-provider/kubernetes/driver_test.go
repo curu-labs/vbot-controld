@@ -151,12 +151,13 @@ func TestKubernetesDriverPersistentOfficePVCHibernationStatusAndStorageRetention
 		t.Fatalf("expected pod %s to exist: %v", podName, err)
 	}
 	podObj.Status.Phase = corev1.PodRunning
+	podObj.Status.PodIP = "10.244.1.23"
 	podObj.Spec.NodeName = "node-worker-01"
 	_, _ = cs.CoreV1().Pods("vbot-sandboxes").Update(context.Background(), podObj, metav1.UpdateOptions{})
 
 	st, err := driver.StatusSandbox(context.Background(), inst.SandboxID)
-	if err != nil || st.State != model.RuntimeStateRunning || st.Node != "node-worker-01" {
-		t.Fatalf("expected running status on node-worker-01, got %+v (err=%v)", st, err)
+	if err != nil || st.State != model.RuntimeStateRunning || st.Node != "node-worker-01" || st.PodIP != "10.244.1.23" {
+		t.Fatalf("expected running status on node-worker-01 with pod_ip=10.244.1.23, got %+v (err=%v)", st, err)
 	}
 
 	// Verify sandbox container env vars (`VBOT_CONTROL_WS`, `VBOT_RUNNER_ID`, `VBOT_RUNNER_TOKEN`)

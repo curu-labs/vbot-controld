@@ -2084,6 +2084,51 @@ paths:
         default:
           $ref: "#/components/responses/Error"
 
+  /api/v1/machine/desktop/session:
+    post:
+      tags: [Infrastructure]
+      operationId: createMachineDesktopSession
+      summary: 签发云电脑 noVNC 远程桌面启动会话
+      responses:
+        "200":
+          description: 短时效远程桌面 iframe 启动地址
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [vnc_url]
+                properties:
+                  vnc_url:
+                    type: string
+                    description: 相对路径形式的 noVNC 启动地址（含短时效 ticket）
+        "409":
+          description: 云电脑尚未就绪（code=machine_not_ready）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/machine/desktop/launch:
+    get:
+      tags: [Infrastructure]
+      operationId: launchMachineDesktop
+      summary: 校验桌面启动票据、下发会话 Cookie 并重定向至 noVNC 页面
+      security: []
+      parameters:
+        - name: ticket
+          in: query
+          required: true
+          schema:
+            type: string
+          description: 由 POST /api/v1/machine/desktop/session 签发的短时效桌面票据
+      responses:
+        "302":
+          description: 下发 HttpOnly 会话 Cookie 并重定向至代理后的 noVNC 页面
+        default:
+          $ref: "#/components/responses/Error"
+
   /api/v1/sandboxes:
     get:
       tags: [Infrastructure]

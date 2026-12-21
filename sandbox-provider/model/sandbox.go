@@ -92,6 +92,7 @@ type RuntimeStatus struct {
 	State        RuntimeState `json:"state"`
 	WorkspaceDir string       `json:"workspace_dir,omitempty"`
 	Node         string       `json:"node,omitempty"`
+	PodIP        string       `json:"pod_ip,omitempty"`
 	Error        string       `json:"error,omitempty"`
 }
 
