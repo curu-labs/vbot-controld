@@ -42,7 +42,10 @@ func (cp *Server) Engine() *gin.Engine {
 
 	if cp.Runners != nil {
 		engine.Any("/ws/runner", gin.WrapF(cp.Runners.ServeWS))
+		engine.Any("/ws/desktop-tunnel", gin.WrapF(cp.Runners.ServeDesktopTunnelWS))
 		engine.Any("/internal/runner-rpc", gin.WrapF(cp.Runners.ServeInternalForward))
+		engine.GET("/internal/desktop-proxy/:sandbox_id/*filepath", cp.handleInternalDesktopProxy)
+		engine.HEAD("/internal/desktop-proxy/:sandbox_id/*filepath", cp.handleInternalDesktopProxy)
 	}
 
 	// Authentication & Enterprise Identity endpoints (consolidated under /auth/*)
@@ -107,7 +110,8 @@ func isSafeCustomCallbackPath(customCb string) bool {
 		return false
 	}
 	reserved := map[string]bool{
-		"/": true, "/healthz": true, "/ws/runner": true, "/internal/runner-rpc": true,
+		"/": true, "/healthz": true, "/ws/runner": true, "/ws/desktop-tunnel": true,
+		"/internal/runner-rpc": true, "/internal/desktop-proxy": true,
 		"/auth/config": true, "/auth/login": true, "/auth/oidc/login": true,
 		"/auth/local/login": true, "/auth/refresh": true,
 		"/auth/logout": true, "/auth/logout-all": true,

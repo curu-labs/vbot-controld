@@ -53,6 +53,7 @@ func (m *Manager) Hibernate(ctx context.Context, sandboxID string) error {
 	}
 	if found {
 		inst.Status = model.StatusStopped
+		inst.TokenID = ""
 		m.mu.Lock()
 		cp := inst
 		m.sandboxes[sandboxID] = &cp

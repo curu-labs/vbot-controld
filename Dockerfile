@@ -64,12 +64,15 @@ COPY --chmod=0755 <<'SCRIPT' /usr/local/bin/machine-entrypoint
 set -eu
 # Kubernetes supplies Runner arguments. The Docker driver uses environment variables.
 if [ "$#" -eq 0 ]; then
-  set -- --connect "$VBOT_CONTROL_WS" --runner-id "$VBOT_RUNNER_ID" --workspace /workspace --mode vm
+  set -- --connect "${VBOT_CONTROL_WS%/}/ws/runner" --runner-id "$VBOT_RUNNER_ID" --workspace /workspace --mode vm
   if [ -n "${VBOT_RUNNER_TOKEN:-}" ]; then
     set -- "$@" --token "$VBOT_RUNNER_TOKEN"
   fi
 fi
-# Keep device credentials out of the environment inherited by desktop processes.
+# Keep device credentials out of the environment inherited by desktop processes,
+# while passing the token exclusively to sandboxd. Runner starts independently
+# without blocking on websockify; sandboxd probes 127.0.0.1:6080 before registering.
+_vbot_tunnel_token="${VBOT_RUNNER_TOKEN:-}"
 unset VBOT_RUNNER_TOKEN
 Xvnc :10 -rfbport 5910 -geometry 1280x800 -SecurityTypes None -localhost yes >/tmp/xvnc.log 2>&1 &
 for _ in $(seq 1 50); do
@@ -78,8 +81,9 @@ for _ in $(seq 1 50); do
 done
 unset SESSION_MANAGER DBUS_SESSION_BUS_ADDRESS
 dbus-run-session -- startxfce4 >/tmp/xfce4.log 2>&1 &
-websockify --web=/usr/share/novnc 0.0.0.0:6080 127.0.0.1:5910 >/tmp/novnc.log 2>&1 &
-sandboxd -addr 127.0.0.1:9330 -workspace /workspace -display :10 >/tmp/sandboxd.log 2>&1 &
+websockify --web=/usr/share/novnc 127.0.0.1:6080 127.0.0.1:5910 >/tmp/novnc.log 2>&1 &
+VBOT_RUNNER_TOKEN="$_vbot_tunnel_token" sandboxd -addr 127.0.0.1:9330 -workspace /workspace -display :10 >/tmp/sandboxd.log 2>&1 &
+unset _vbot_tunnel_token
 exec vbot-runner "$@"
 SCRIPT
 

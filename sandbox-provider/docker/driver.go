@@ -388,14 +388,15 @@ func (d *Driver) buildContainerPayload(spec model.SandboxSpec) containerCreatePa
 		img = d.cfg.DefaultImage
 	}
 
+	baseWS := strings.TrimRight(strings.TrimSpace(spec.ControlPlaneWSURL), "/")
 	cmd := []string{
-		"--connect", spec.ControlPlaneWSURL,
+		"--connect", baseWS + "/ws/runner",
 		"--runner-id", spec.SandboxID,
 		"--workspace", "/workspace",
 		"--mode", "vm",
 	}
 	envs := []string{
-		"VBOT_CONTROL_WS=" + spec.ControlPlaneWSURL,
+		"VBOT_CONTROL_WS=" + baseWS,
 		"VBOT_RUNNER_ID=" + spec.SandboxID,
 	}
 	if spec.DeviceToken != "" {
@@ -499,8 +500,9 @@ func (d *Driver) CreateSandbox(ctx context.Context, spec model.SandboxSpec) (_ s
 
 	// Fast path: if container already exists and its device token & WS URL match, ensure it's started without recreating
 	if found && spec.RepoURL == "" {
+		baseWS := strings.TrimRight(strings.TrimSpace(spec.ControlPlaneWSURL), "/")
 		sameToken := spec.DeviceToken == "" || envValue(existing.Config.Env, "VBOT_RUNNER_TOKEN") == spec.DeviceToken
-		sameWS := spec.ControlPlaneWSURL == "" || envValue(existing.Config.Env, "VBOT_CONTROL_WS") == spec.ControlPlaneWSURL
+		sameWS := baseWS == "" || envValue(existing.Config.Env, "VBOT_CONTROL_WS") == baseWS
 		if sameToken && sameWS {
 			if existing.State.Running {
 				return "/workspace", nil
@@ -567,8 +569,9 @@ func (d *Driver) StartSandbox(ctx context.Context, spec model.SandboxSpec) (_ st
 		return "", err
 	}
 	if found {
+		baseWS := strings.TrimRight(strings.TrimSpace(spec.ControlPlaneWSURL), "/")
 		sameToken := spec.DeviceToken == "" || envValue(existing.Config.Env, "VBOT_RUNNER_TOKEN") == spec.DeviceToken
-		sameWS := spec.ControlPlaneWSURL == "" || envValue(existing.Config.Env, "VBOT_CONTROL_WS") == spec.ControlPlaneWSURL
+		sameWS := baseWS == "" || envValue(existing.Config.Env, "VBOT_CONTROL_WS") == baseWS
 		if sameToken && sameWS {
 			if existing.State.Running {
 				return "/workspace", nil

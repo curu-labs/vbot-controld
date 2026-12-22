@@ -29,7 +29,7 @@ const (
 // isLongLivedOrProbe reports whether path should skip HTTP server span creation
 // (health probes, WebSocket upgrade, or long-lived SSE event streams).
 func isLongLivedOrProbe(path string) bool {
-	if path == "/healthz" || path == "/readyz" || path == "/ws/runner" {
+	if path == "/healthz" || path == "/readyz" || path == "/ws/runner" || path == "/ws/desktop-tunnel" {
 		return true
 	}
 	return isSSERoutePath(path)
@@ -46,7 +46,7 @@ func Trace(serviceName string) gin.HandlerFunc {
 		serviceName,
 		otelgin.WithGinFilter(func(c *gin.Context) bool {
 			if route := c.FullPath(); route != "" {
-				if route == "/healthz" || route == "/readyz" || route == "/ws/runner" || route == SSEEventsRoute {
+				if route == "/healthz" || route == "/readyz" || route == "/ws/runner" || route == "/ws/desktop-tunnel" || route == SSEEventsRoute {
 					return false
 				}
 			}

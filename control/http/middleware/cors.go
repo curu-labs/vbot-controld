@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 )
@@ -14,7 +15,7 @@ type OriginChecker func(r *http.Request, origin string) bool
 func CORS(allowed OriginChecker) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		path := c.Request.URL.Path
-		if path == "/ws/runner" || path == "/internal/runner-rpc" {
+		if path == "/ws/runner" || path == "/ws/desktop-tunnel" || path == "/internal/runner-rpc" || strings.HasPrefix(path, "/internal/desktop-proxy/") {
 			c.Next()
 			return
 		}

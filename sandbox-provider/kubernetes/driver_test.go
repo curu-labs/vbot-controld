@@ -28,7 +28,7 @@ func TestKubernetesSandboxPoolProvisionQuotaOwnershipAndIdleReap(t *testing.T) {
 
 	authn := tenant.NewAuthenticator("cluster-jwt-secret")
 	mgr := service.NewManager(driver, authn, nil, service.ManagerConfig{
-		ControlPlaneWSURL: "ws://vbot-controld.vbot-system.svc:8787/ws/runner",
+		ControlPlaneWSURL: "ws://vbot-controld.vbot-system.svc:8787",
 		IdleTTL:           10 * time.Minute,
 	})
 
@@ -93,7 +93,7 @@ func TestKubernetesSandboxPoolProvisionQuotaOwnershipAndIdleReap(t *testing.T) {
 		Username:          "bob",
 		RepoURL:           "https://git.example.com/ai/vbot.git",
 		GitBranch:         "main",
-		ControlPlaneWSURL: "ws://vbot-controld.vbot-system.svc:8787/ws/runner",
+		ControlPlaneWSURL: "ws://vbot-controld.vbot-system.svc:8787",
 	})
 	if len(gitPod.Spec.InitContainers) != 1 || gitPod.Spec.InitContainers[0].Name != "git-bootstrap" {
 		t.Fatalf("expected git-bootstrap initContainer when RepoURL is set, got %+v", gitPod.Spec.InitContainers)
@@ -124,7 +124,7 @@ func TestKubernetesDriverPersistentOfficePVCHibernationStatusAndStorageRetention
 		StorageClassName: "gp3",
 	})
 	mgr := service.NewManager(driver, tenant.NewAuthenticator("jwt-sec"), nil, service.ManagerConfig{
-		ControlPlaneWSURL: "ws://agent-cored.vcoder-system.svc:8787/ws/runner",
+		ControlPlaneWSURL: "ws://agent-cored.vcoder-system.svc:8787",
 		IdleTTL:           10 * time.Minute,
 	})
 
@@ -151,13 +151,12 @@ func TestKubernetesDriverPersistentOfficePVCHibernationStatusAndStorageRetention
 		t.Fatalf("expected pod %s to exist: %v", podName, err)
 	}
 	podObj.Status.Phase = corev1.PodRunning
-	podObj.Status.PodIP = "10.244.1.23"
 	podObj.Spec.NodeName = "node-worker-01"
 	_, _ = cs.CoreV1().Pods("vbot-sandboxes").Update(context.Background(), podObj, metav1.UpdateOptions{})
 
 	st, err := driver.StatusSandbox(context.Background(), inst.SandboxID)
-	if err != nil || st.State != model.RuntimeStateRunning || st.Node != "node-worker-01" || st.PodIP != "10.244.1.23" {
-		t.Fatalf("expected running status on node-worker-01 with pod_ip=10.244.1.23, got %+v (err=%v)", st, err)
+	if err != nil || st.State != model.RuntimeStateRunning || st.Node != "node-worker-01" {
+		t.Fatalf("expected running status on node-worker-01, got %+v (err=%v)", st, err)
 	}
 
 	// Verify sandbox container env vars (`VBOT_CONTROL_WS`, `VBOT_RUNNER_ID`, `VBOT_RUNNER_TOKEN`)
@@ -236,7 +235,7 @@ func TestKubernetesDriverBuildPodSchedulingPullSecretsAndReadiness(t *testing.T)
 		OwnerUserID:       "u1001",
 		Username:          "alice",
 		Persistent:        true,
-		ControlPlaneWSURL: "ws://vbot-controld.vbot-system.svc:8787/ws/runner",
+		ControlPlaneWSURL: "ws://vbot-controld.vbot-system.svc:8787",
 	})
 	if pod.Namespace != "vbot-sandboxes" {
 		t.Fatalf("expected default namespace vbot-sandboxes, got %q", pod.Namespace)

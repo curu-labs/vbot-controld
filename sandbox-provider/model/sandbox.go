@@ -56,6 +56,7 @@ type SandboxInstance struct {
 	RepoURL      string        `json:"repo_url,omitempty"`
 	GitBranch    string        `json:"git_branch,omitempty"`
 	WorkspaceDir string        `json:"workspace_dir"`
+	TokenID      string        `json:"-"`
 	CreatedAtMs  int64         `json:"created_at_ms"`
 	LastActiveMs int64         `json:"last_active_ms"`
 	ExpiresAtMs  int64         `json:"expires_at_ms"`
@@ -92,7 +93,6 @@ type RuntimeStatus struct {
 	State        RuntimeState `json:"state"`
 	WorkspaceDir string       `json:"workspace_dir,omitempty"`
 	Node         string       `json:"node,omitempty"`
-	PodIP        string       `json:"pod_ip,omitempty"`
 	Error        string       `json:"error,omitempty"`
 }
 

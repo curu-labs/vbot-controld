@@ -10,12 +10,14 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/curu-labs/vbot-controld/sandbox"
 	"github.com/curu-labs/vbot-controld/telemetry"
+	"github.com/curu-labs/vbot-controld/tunnel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -31,8 +33,36 @@ func main() {
 	idleTTL := flag.Duration("desktop-idle-ttl", 30*time.Minute, "Idle TTL before unviewed Bot desktops are reaped")
 	flag.Parse()
 
+	tunnelURL := ""
+	if base := strings.TrimRight(strings.TrimSpace(os.Getenv("VBOT_CONTROL_WS")), "/"); base != "" {
+		tunnelURL = base + tunnel.DefaultDesktopTunnelPath
+	}
+	sandboxID := strings.TrimSpace(os.Getenv("VBOT_RUNNER_ID"))
+	tunnelToken := strings.TrimSpace(os.Getenv("VBOT_RUNNER_TOKEN"))
+	// Strip the device token from the process environment so child desktop/browser processes do not inherit it.
+	_ = os.Unsetenv("VBOT_RUNNER_TOKEN")
+
 	appCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	if tunnelURL != "" && sandboxID != "" {
+		slog.Info("desktop tunnel client starting",
+			"tunnel_url", tunnelURL,
+			"sandbox_id", sandboxID,
+			"target", tunnel.DefaultDesktopTargetAddr,
+		)
+		go tunnel.RunClient(appCtx, tunnel.ClientConfig{
+			TunnelURL:  tunnelURL,
+			SandboxID:  sandboxID,
+			Token:      tunnelToken,
+			TargetAddr: tunnel.DefaultDesktopTargetAddr,
+		})
+	} else {
+		slog.Info("desktop tunnel client disabled",
+			"has_tunnel_url", tunnelURL != "",
+			"has_sandbox_id", sandboxID != "",
+		)
+	}
 
 	shutdownTelemetry, err := telemetry.Init(appCtx, telemetry.ConfigFromEnv("sandboxd"))
 	if err != nil {
