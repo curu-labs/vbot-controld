@@ -70,6 +70,10 @@ func inferRequestOrigin(r *http.Request) string {
 	return proto + "://" + host
 }
 
+// defaultMinClientContract is the contract major floor (openapi.yaml info.version is 3.x).
+// Raise it only when a breaking change must lock out older clients.
+const defaultMinClientContract = "3.0.0"
+
 func (cp *Server) serveAuthConfig(c *gin.Context) {
 	provider := cp.ActiveSSO()
 	oidcOn := provider != nil
@@ -77,7 +81,11 @@ func (cp *Server) serveAuthConfig(c *gin.Context) {
 	if oidcOn {
 		provName = provider.ProviderName()
 	}
-	c.JSON(http.StatusOK, gin.H{
+	minContract := strings.TrimSpace(cp.MinClientContract)
+	if minContract == "" {
+		minContract = defaultMinClientContract
+	}
+	cfg := gin.H{
 		"sso_enabled":         oidcOn,
 		"local_login_enabled": true,
 		"refresh_enabled":     true,
@@ -87,7 +95,12 @@ func (cp *Server) serveAuthConfig(c *gin.Context) {
 		"provider_name":       provName,
 		"auth_required":       cp.Authn != nil && cp.Authn.Enabled(),
 		"sandbox_pool_ready":  cp.Sandboxes != nil,
-	})
+		"min_client_contract": minContract,
+	}
+	if maxContract := strings.TrimSpace(cp.MaxClientContract); maxContract != "" {
+		cfg["max_client_contract"] = maxContract
+	}
+	c.JSON(http.StatusOK, cfg)
 }
 
 func (cp *Server) serveAuthLogin(c *gin.Context) {

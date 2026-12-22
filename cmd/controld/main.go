@@ -454,6 +454,8 @@ func main() {
 	cp.TokenLimits.PerUser = *maxUserTPM
 	cp.OIDC = oidcProv
 	cp.SingleOrgID = resolvedOrgID
+	cp.MinClientContract = strings.TrimSpace(getenv("VBOT_MIN_CLIENT_CONTRACT"))
+	cp.MaxClientContract = strings.TrimSpace(getenv("VBOT_MAX_CLIENT_CONTRACT"))
 	cp.DefaultLocalOrg = resolvedOrgID
 	cp.AccessTokenTTL = *accessTokenTTL
 	cp.RefreshTokenTTL = *refreshTokenTTL

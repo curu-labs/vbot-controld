@@ -89,6 +89,12 @@ type ControlPlane struct {
 	AdminUsers            []string
 	AllowedOrigins        []string
 
+	// MinClientContract is the lowest client contract version accepted (env VBOT_MIN_CLIENT_CONTRACT);
+	// empty means the HTTP layer default. MaxClientContract is an emergency cap used while the
+	// server is rolled back (env VBOT_MAX_CLIENT_CONTRACT); empty means no upper bound.
+	MinClientContract string
+	MaxClientContract string
+
 	// Read-only runtime metadata populated at startup for admin status/settings views.
 	StartedAtMs      int64
 	RedisEnabled     bool

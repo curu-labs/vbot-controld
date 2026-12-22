@@ -4145,6 +4145,14 @@ components:
           type: boolean
         sandbox_pool_ready:
           type: boolean
+        min_client_contract:
+          type: string
+          description: 服务端接受的最低客户端契约版本；客户端内置契约版本低于它时必须升级。
+          example: "3.0.0"
+        max_client_contract:
+          type: string
+          description: 仅在服务端回滚等应急场景下设置的最高客户端契约版本；未设置表示不设上限。客户端高于它时需等待服务端恢复，升级客户端无效。
+          example: "3.1.0"
 
     LocalLoginRequest:
       type: object
