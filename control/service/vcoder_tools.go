@@ -203,7 +203,7 @@ func (cp *ControlPlane) BuildDispatchRequestWithVaultSecrets(
 		_ = apps.WithGrantedForgeSecret(ctx, caller, botID, "", func(fConn ecosystem.AppConnection, fSec string) error {
 			if fSec != "" {
 				in.ForgeKind = fConn.Kind
-				in.ForgeURL = fConn.EndpointURL
+				in.ForgeURL = fConn.ForgeEndpoint()
 				in.ForgeToken = fSec
 			}
 			return nil

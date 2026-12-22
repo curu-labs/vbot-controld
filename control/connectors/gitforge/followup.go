@@ -32,7 +32,7 @@ func (c *Client) ListUnresolvedReviewThreads(ctx context.Context, conn ecosystem
 	if prNumber <= 0 {
 		return nil, errors.New("pr_number must be > 0")
 	}
-	base := resolveAPIBase(conn)
+	base := conn.ForgeAPIBase()
 
 	// Fetch PR review comments (`GET /repos/{owner}/{repo}/pulls/{pr}/comments`) — supported on both GitHub & Gitea >= 1.20,
 	// falling back to Gitea reviews pagination (`GET /repos/{owner}/{repo}/pulls/{pr}/reviews`) if needed.
@@ -126,7 +126,7 @@ func (c *Client) ResolveReviewThread(ctx context.Context, conn ecosystem.AppConn
 	if tid == "" {
 		return "", errors.New("thread_id is required")
 	}
-	base := resolveAPIBase(conn)
+	base := conn.ForgeAPIBase()
 
 	if conn.Kind == ecosystem.ConnKindGitea {
 		// Gitea inline review comment thread resolve endpoint (`resolve_thread` parity)

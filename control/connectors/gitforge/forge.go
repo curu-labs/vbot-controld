@@ -73,17 +73,6 @@ func NewClient(allowPrivate bool) *Client {
 	}
 }
 
-func resolveAPIBase(conn ecosystem.AppConnection) string {
-	u := strings.TrimRight(strings.TrimSpace(conn.EndpointURL), "/")
-	if conn.Kind == ecosystem.ConnKindGitea && !strings.HasSuffix(u, "/api/v1") {
-		return u + "/api/v1"
-	}
-	if u == "" {
-		return "https://api.github.com"
-	}
-	return u
-}
-
 func (c *Client) doJSON(ctx context.Context, conn ecosystem.AppConnection, secret, method, fullURL string, reqBody any, out any) error {
 	var bodyReader io.Reader
 	if reqBody != nil {
@@ -146,7 +135,7 @@ func (c *Client) FetchPullRequest(ctx context.Context, conn ecosystem.AppConnect
 	if prNumber <= 0 {
 		return PullRequestView{}, errors.New("pr_number must be > 0")
 	}
-	base := resolveAPIBase(conn)
+	base := conn.ForgeAPIBase()
 
 	var prResp struct {
 		Number  int    `json:"number"`
@@ -208,7 +197,7 @@ func (c *Client) SubmitReview(ctx context.Context, conn ecosystem.AppConnection,
 		return "", fmt.Errorf("unsupported review event %q", in.Event)
 	}
 
-	base := resolveAPIBase(conn)
+	base := conn.ForgeAPIBase()
 	revURL := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/reviews", base, url.PathEscape(owner), url.PathEscape(name), in.PRNumber)
 	payload := map[string]any{
 		"event": event,

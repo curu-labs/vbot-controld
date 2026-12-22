@@ -98,7 +98,7 @@ type AppConnection struct {
 	UserID       string            `json:"user_id"`
 	Name         string            `json:"name"`
 	Slug         string            `json:"slug"`
-	Kind         string            `json:"kind"` // mcp_http | github | gitea
+	Kind         string            `json:"kind"` // mcp_http | github | gitea | coder（github/gitea 填 MCP 地址时也提供 MCP 工具，见 HasMCP）
 	EndpointURL  string            `json:"endpoint_url"`
 	AuthHeader   string            `json:"auth_header"`
 	AuthPrefix   string            `json:"auth_prefix"`
@@ -109,6 +109,59 @@ type AppConnection struct {
 	CreatedAtMs  int64             `json:"created_at_ms"`
 	UpdatedAtMs  int64             `json:"updated_at_ms"`
 	secretCipher string
+}
+
+// forgeMCPBase 判断 github/gitea 连接的地址是不是 MCP 服务（路径里有 "/mcp" 段，
+// 如 https://api.githubcopilot.com/mcp/、https://gitea.example.com/mcp），是则返回 "/mcp" 之前的部分。
+func forgeMCPBase(endpoint string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(endpoint))
+	if err != nil || u.Host == "" {
+		return "", false
+	}
+	p := strings.TrimRight(u.Path, "/")
+	i := strings.Index(p+"/", "/mcp/")
+	if i < 0 {
+		return "", false
+	}
+	return u.Scheme + "://" + u.Host + p[:i], true
+}
+
+// HasMCP 表示这条连接能提供 MCP 工具：mcp_http 一定可以；github/gitea 的地址填的是 MCP 服务时也可以，
+// 这样一条连接同时提供内置代码平台工具（走 REST）和该平台的 MCP 工具，令牌只填一次。
+func (c AppConnection) HasMCP() bool {
+	switch c.Kind {
+	case ConnKindMCPHTTP:
+		return true
+	case ConnKindGitHub, ConnKindGitea:
+		_, ok := forgeMCPBase(c.EndpointURL)
+		return ok
+	}
+	return false
+}
+
+// ForgeEndpoint 返回 github/gitea 连接的平台地址（老格式的连接地址）：
+// GitHub 的 MCP 地址对应 https://api.github.com；Gitea 的 MCP 地址去掉 "/mcp" 即站点地址。
+func (c AppConnection) ForgeEndpoint() string {
+	u := strings.TrimRight(strings.TrimSpace(c.EndpointURL), "/")
+	if base, ok := forgeMCPBase(u); ok {
+		if c.Kind == ConnKindGitHub {
+			return "https://api.github.com"
+		}
+		return base
+	}
+	if u == "" && c.Kind == ConnKindGitHub {
+		return "https://api.github.com"
+	}
+	return u
+}
+
+// ForgeAPIBase 返回内置代码平台工具使用的 REST API 根地址（Gitea 补上 /api/v1）。
+func (c AppConnection) ForgeAPIBase() string {
+	u := c.ForgeEndpoint()
+	if c.Kind == ConnKindGitea && !strings.HasSuffix(u, "/api/v1") {
+		return u + "/api/v1"
+	}
+	return u
 }
 
 type SaveConnectionInput struct {
@@ -304,8 +357,6 @@ func (s *AppStore) SaveConnection(ctx context.Context, caller tenant.Principal, 
 	authPrefix := "Bearer "
 	if in.AuthPrefix != nil {
 		authPrefix = *in.AuthPrefix
-	} else if kind == ConnKindGitea {
-		authPrefix = "token "
 	} else if kind == ConnKindCoder {
 		authPrefix = ""
 	}
@@ -458,8 +509,6 @@ func (s *AppStore) ProbeConnection(ctx context.Context, in SaveConnectionInput, 
 	authPrefix := "Bearer "
 	if in.AuthPrefix != nil {
 		authPrefix = *in.AuthPrefix
-	} else if kind == ConnKindGitea {
-		authPrefix = "token "
 	} else if kind == ConnKindCoder {
 		authPrefix = ""
 	}
@@ -501,7 +550,9 @@ func (s *AppStore) ProbeConnection(ctx context.Context, in SaveConnectionInput, 
 	}
 	headers := buildConnectionHeaders(tempConn, secret)
 
-	if kind == ConnKindMCPHTTP {
+	// github/gitea 填 MCP 地址时，同一个令牌既要能列出 MCP 工具，也要能调 REST 接口，两边都校验。
+	var mcpTools []RemoteMcpTool
+	if tempConn.HasMCP() {
 		sess := &streamableMcpSession{url: validURL}
 		tools, terr := s.fetchAllTools(probeCtx, sess, headers, tempConn.Slug)
 		if terr != nil {
@@ -513,30 +564,16 @@ func (s *AppStore) ProbeConnection(ctx context.Context, in SaveConnectionInput, 
 			}
 			return ProbeResult{}, ValidationError{Msg: "MCP 服务连通性校验失败：" + terr.Error()}
 		}
-		writes := 0
-		for _, t := range tools {
-			if !t.ReadOnlyHint {
-				writes++
-			}
-		}
-		return ProbeResult{
-			OK:      true,
-			Tools:   len(tools),
-			Writes:  writes,
-			Message: fmt.Sprintf("连接成功，发现 %d 个 MCP 工具", len(tools)),
-		}, nil
+		mcpTools = tools
+	}
+	if kind == ConnKindMCPHTTP {
+		return mcpProbeResult(mcpTools), nil
 	}
 
 	var probeURL string
 	switch kind {
-	case ConnKindGitHub:
-		probeURL = validURL + "/user"
-	case ConnKindGitea:
-		base := validURL
-		if !strings.HasSuffix(base, "/api/v1") {
-			base += "/api/v1"
-		}
-		probeURL = base + "/user"
+	case ConnKindGitHub, ConnKindGitea:
+		probeURL = tempConn.ForgeAPIBase() + "/user"
 	case ConnKindCoder:
 		probeURL = validURL + "/api/v2/users/me"
 	}
@@ -564,7 +601,25 @@ func (s *AppStore) ProbeConnection(ctx context.Context, in SaveConnectionInput, 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return ProbeResult{}, ValidationError{Msg: fmt.Sprintf("服务连接校验失败（HTTP %d）", resp.StatusCode)}
 	}
+	if tempConn.HasMCP() {
+		return mcpProbeResult(mcpTools), nil
+	}
 	return ProbeResult{OK: true, Message: "凭据与服务连通性校验通过"}, nil
+}
+
+func mcpProbeResult(tools []RemoteMcpTool) ProbeResult {
+	writes := 0
+	for _, t := range tools {
+		if !t.ReadOnlyHint {
+			writes++
+		}
+	}
+	return ProbeResult{
+		OK:      true,
+		Tools:   len(tools),
+		Writes:  writes,
+		Message: fmt.Sprintf("连接成功，发现 %d 个 MCP 工具", len(tools)),
+	}
 }
 
 // SaveAndVerifyConnection validates required fields, probes the remote endpoint, and then encrypts & persists the connection.

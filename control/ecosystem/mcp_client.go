@@ -31,13 +31,13 @@ func EffectiveMcpToolMode(explicit string, readOnlyHint bool) string {
 	return PermModeAsk
 }
 
-// DiscoverTools queries (or returns SQL-cached) `tools/list` from a `mcp_http` connection.
+// DiscoverTools queries (or returns SQL-cached) `tools/list` from a connection that serves MCP (see `HasMCP`).
 func (s *AppStore) DiscoverTools(ctx context.Context, caller tenant.Principal, connID string, forceRefresh bool) ([]RemoteMcpTool, error) {
 	conn, secret, err := s.DecryptConnectionSecret(ctx, caller, connID)
 	if err != nil {
 		return nil, err
 	}
-	if conn.Kind != ConnKindMCPHTTP {
+	if !conn.HasMCP() {
 		return []RemoteMcpTool{}, nil
 	}
 	if !forceRefresh {
@@ -72,7 +72,7 @@ func (s *AppStore) DiscoverTools(ctx context.Context, caller tenant.Principal, c
 	return tools, nil
 }
 
-// ResolveBotMcpTools returns LLM `ToolSpec`s and `ResolvedMcpRoute`s for all `mcp_http` connections
+// ResolveBotMcpTools returns LLM `ToolSpec`s and `ResolvedMcpRoute`s for all MCP-serving connections
 // granted to `botID`. Tools with `deny` mode are omitted; write tools default to `ask`.
 func (s *AppStore) ResolveBotMcpTools(ctx context.Context, caller tenant.Principal, botID string) ([]llm.ToolSpec, map[string]ResolvedMcpRoute) {
 	routes := make(map[string]ResolvedMcpRoute)
@@ -90,7 +90,7 @@ func (s *AppStore) ResolveBotMcpTools(ctx context.Context, caller tenant.Princip
 			continue
 		}
 		conn, err := s.GetConnection(ctx, caller, g.ConnectionID)
-		if err != nil || conn.Kind != ConnKindMCPHTTP {
+		if err != nil || !conn.HasMCP() {
 			continue
 		}
 		tools, err := s.DiscoverTools(ctx, caller, conn.ConnectionID, false)

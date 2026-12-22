@@ -61,7 +61,7 @@ func (c *Client) ListRepos(ctx context.Context, conn ecosystem.AppConnection, se
 	if limit <= 0 || limit > repoListPageSize {
 		limit = repoListPageSize
 	}
-	base := resolveAPIBase(conn)
+	base := conn.ForgeAPIBase()
 	var rawList []map[string]any
 
 	if conn.Kind == ecosystem.ConnKindGitea {
@@ -156,7 +156,7 @@ func (c *Client) ListPullRequests(
 	author := strings.TrimSpace(in.Author)
 	query := strings.TrimSpace(in.Query)
 	needFilter := author != "" || query != ""
-	base := resolveAPIBase(conn)
+	base := conn.ForgeAPIBase()
 
 	var matched []ListedPullRequest
 	fetched := 0
