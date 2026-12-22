@@ -36,7 +36,6 @@ func (cp *Server) requireActiveUser() gin.HandlerFunc {
 		}
 		ctx := tenant.WithPrincipal(c.Request.Context(), caller)
 		cp.BindSandboxStore()
-		cp.EnsureHubSyncedOnce(ctx)
 		if local := cp.LocalAuth; local != nil && local.IsUserDisabled(ctx, caller) {
 			response.AbortCodeJSON(c, http.StatusForbidden, response.CodeForbidden, "账号已被管理员禁用")
 			return
@@ -81,7 +80,6 @@ func (cp *Server) restAuthWhoami(c *gin.Context) {
 	caller, _ := middleware.Principal(c)
 	ctx := tenant.WithPrincipal(c.Request.Context(), caller)
 	cp.BindSandboxStore()
-	cp.EnsureHubSyncedOnce(ctx)
 
 	hasLocalPass := false
 	email := caller.Email
@@ -591,6 +589,8 @@ func (cp *Server) registerV1Routes(engine *gin.Engine, reqAuthJSON, reqAdminJSON
 		admin.GET("/audit-logs", cp.handleAdminAuditLogsList)
 		admin.GET("/hub", cp.handleAdminHubStatus)
 		admin.POST("/hub/sync", cp.handleAdminHubSync)
+		admin.GET("/hub/settings", cp.handleAdminHubSettingsGet)
+		admin.PUT("/hub/settings", cp.handleAdminHubSettingsSave)
 		admin.POST("/users", cp.serveAdminUsersHTTP)
 		admin.PATCH("/users/:userID", cp.handleAdminUsersUpdate)
 		admin.DELETE("/users/:userID", cp.handleAdminUsersDelete)

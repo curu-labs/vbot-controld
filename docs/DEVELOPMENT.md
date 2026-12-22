@@ -18,7 +18,7 @@
 | **`curu-labs/vbot-controld`（本仓）** | **7×24 轻办公 AI 同事控制面、沙箱环境供应商与沙箱内环境服务**：`controld`、`provisionerd`、`sandboxd` 及多阶段 `Dockerfile` | 100% Go + Docker | 编译、测试与 GHCR 镜像构建在本仓内部完全自包含闭环，不依赖其他仓库；定义客户端契约 C2，内嵌消费 C1 契约 |
 | **`curu-labs/vcoder-cloud`** | **K8s Coder 云端 SWE 编程控制面**：`vcoder-cloudd` | 100% Go | 过渡期锁定 `agent-core v0.3.2`，终态在 Coder Workspace 内直接运行官方 headless `vcoder cli` |
 | **`curu-labs/agent-core`** | **纯 Rust 执行器与 C1 契约底座**：`crates/vbot-*` 6 个 Crate、`vbot-runner` 二进制、`specs/agent-rpc/runner`（C1 1.1） | 100% Rust + JSON Spec | 历史 `v0.3.2` tag 冻结供 `vcoder-cloud` 过渡；`v0.4.0+` 仅保留办公执行器与 C1，仓库名保持不变，所有下游单向依赖本仓 |
-| **`curu-labs/vbot-hub`** | **声明式集市**：官方与社区 `bots/*.json`、`skills/*.md`、`mcp/*.json` 与 `catalog.json` | JSON + Markdown | 不编译打入二进制或控制面镜像；通过外部挂载 `VBOT_HUB_DIR` 运行时动态同步与热更新入库 |
+| **`curu-labs/vbot-hub`** | **声明式集市**：官方与社区 `bots/*.json`、`skills/*.md`、`mcp/*.json` 与 `catalog.json` | JSON + Markdown | 不编译打入二进制或控制面镜像；controld 按管理后台配置的仓库从 GitHub 下载、校验后同步入库（`docs/design/hub-remote-sync.md`） |
 | **`curu-labs/vbot-deploy`** | **集群部署编排（Helm Chart 仓库）**：Helm Charts、K8s 部署编排与 Coder Terraform 自启动模块 | Helm / K8s YAML / HCL | 仅负责部署编排，不负责二进制或镜像构建；统一编排云工作区与沙箱 `NetworkPolicy` |
 | **`VCoder`（原仓）** | 开发者本地轻量编码工具：**CLI + VSCode 插件** + 自用对话 UI（`@vcoder/shared`、`@vcoder/ui`，与 `vbot-app` 的 `@vbot/*` 各自独立演进） | 100% TypeScript（Node / Bun） | 专注本地进程内实时结对编码体验 |
 
@@ -164,7 +164,7 @@ go build -o bin/controld ./cmd/controld
 go build -o bin/provisionerd ./cmd/provisionerd
 go build -o bin/sandboxd ./cmd/sandboxd
 
-# 3. 本地单机启动办公控制面（外部挂载相邻 vbot-hub 声明式 bots/skills/mcp 目录并自动热更新）
+# 3. 本地单机启动办公控制面（启动后在管理后台 Hub 设置里填写 vbot-hub 仓库并立即同步）
 mkdir -p data
 ./bin/controld \
   -addr 127.0.0.1:8787 \
@@ -172,8 +172,7 @@ mkdir -p data
   -jwt-secret "local-dev-jwt-secret-at-least-32b" \
   -vault-key "local-dev-vault-key-at-least-32b!" \
   -admin-username admin \
-  -admin-password "change-me-local-admin" \
-  -hub-dir ../vbot-hub
+  -admin-password "change-me-local-admin"
 ```
 
 ---

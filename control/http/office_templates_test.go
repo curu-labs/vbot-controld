@@ -27,7 +27,7 @@ func TestOfficeTemplatesAndSilentPatrol(t *testing.T) {
 		return llm.StreamResult{Text: "检查完成，未发现新异常。"}, nil
 	})
 	cp := newTestCP(t, provider, runner.NewHub(""), nil, nil)
-	cp.HubDir = resolveTestHubDir(t)
+	useTestHub(t, cp, resolveTestHubDir(t))
 	handler := cp.Handler()
 	call := func(method, path string, body any, out any) {
 		t.Helper()

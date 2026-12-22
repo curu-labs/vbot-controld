@@ -1,8 +1,16 @@
 package controlhttp
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -13,9 +21,12 @@ import (
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	"github.com/curu-labs/vbot-controld/control/runner"
+	"github.com/curu-labs/vbot-controld/control/service"
 	"github.com/curu-labs/vbot-controld/control/vault"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
+
+const testHubCommit = "3e01202355c866b0aef85d17c6965613e1866076"
 
 // resolveTestHubDir synthesizes a standalone hub fixture directory in `t.TempDir()`
 // so unit tests stay 100% self-contained inside `vbot-controld` without probing sibling repositories,
@@ -69,10 +80,150 @@ func resolveTestHubDir(t *testing.T) string {
 		`{"app_id":"builtin-rancher","slug":"rancher","title":"Rancher","description":"Rancher","kind":"mcp_http","auth_type":"token","endpoint_url":"https://mock.rancher.mcp","token_header":"R_token","token_prefix":""}`,
 		`{"app_id":"builtin-postman","slug":"postman","title":"Postman","description":"Postman","kind":"mcp_http","auth_type":"token","endpoint_url":"https://mcp.postman.com/mcp"}`,
 	}
-	for i, raw := range mcpApps {
-		_ = os.WriteFile(filepath.Join(root, "mcp", fmt.Sprintf("app-%d.json", i)), []byte(raw), 0o644)
+	for _, raw := range mcpApps {
+		var app struct{ Slug string }
+		_ = json.Unmarshal([]byte(raw), &app)
+		_ = os.WriteFile(filepath.Join(root, "mcp", app.Slug+".json"), []byte(raw), 0o644)
 	}
 	return root
+}
+
+// hubDirTransport is a fake GitHub: every request returns `dir` packed like a GitHub tarball
+// (top-level folder plus a pax header carrying the commit). When `dir` has no catalog.json,
+// one is generated from the files the way vbot-hub's validate.mjs does (tombstones from removed.json).
+type hubDirTransport struct {
+	dir      string
+	commit   string
+	status   int                                 // non-zero: answer with this HTTP status instead
+	extra    func(tw *tar.Writer, prefix string) // extra raw tar entries
+	requests []string
+}
+
+func (h *hubDirTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	h.requests = append(h.requests, req.URL.String())
+	if h.status != 0 {
+		return &http.Response{StatusCode: h.status, Body: io.NopCloser(strings.NewReader("")), Header: http.Header{}, Request: req}, nil
+	}
+	body, err := h.archive()
+	if err != nil {
+		return nil, err
+	}
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(body)), Header: http.Header{}, Request: req}, nil
+}
+
+func (h *hubDirTransport) archive() ([]byte, error) {
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	if err := tw.WriteHeader(&tar.Header{Typeflag: tar.TypeXGlobalHeader, Name: "pax_global_header", PAXRecords: map[string]string{"comment": h.commit}}); err != nil {
+		return nil, err
+	}
+	prefix := "curu-labs-vbot-hub-" + h.commit[:7] + "/"
+	add := func(name string, raw []byte) error {
+		if err := tw.WriteHeader(&tar.Header{Typeflag: tar.TypeReg, Name: prefix + name, Mode: 0o644, Size: int64(len(raw))}); err != nil {
+			return err
+		}
+		_, err := tw.Write(raw)
+		return err
+	}
+	hasCatalog := false
+	err := filepath.WalkDir(h.dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		rel, _ := filepath.Rel(h.dir, p)
+		hasCatalog = hasCatalog || rel == "catalog.json"
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		return add(filepath.ToSlash(rel), raw)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !hasCatalog {
+		if err := add("catalog.json", buildTestHubCatalog(h.dir)); err != nil {
+			return nil, err
+		}
+	}
+	if h.extra != nil {
+		h.extra(tw, prefix)
+	}
+	if err := tw.Close(); err != nil {
+		return nil, err
+	}
+	if err := gz.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// buildTestHubCatalog mirrors vbot-hub scripts/validate.mjs: paths and fingerprints of every file plus tombstones.
+func buildTestHubCatalog(dir string) []byte {
+	sum := func(b []byte) string {
+		s := sha256.Sum256(b)
+		return hex.EncodeToString(s[:])
+	}
+	files := func(sub, ext string) []string {
+		ents, _ := os.ReadDir(filepath.Join(dir, sub))
+		var out []string
+		for _, e := range ents {
+			if !e.IsDir() && strings.HasSuffix(e.Name(), ext) {
+				out = append(out, e.Name())
+			}
+		}
+		return out
+	}
+	cat := map[string]any{"version": 1}
+	var bots, skills, mcp []map[string]any
+	for _, name := range files("bots", ".json") {
+		raw, _ := os.ReadFile(filepath.Join(dir, "bots", name))
+		bots = append(bots, map[string]any{"path": "bots/" + name, "sha256": sum(raw)})
+	}
+	for _, name := range files("skills", ".md") {
+		raw, _ := os.ReadFile(filepath.Join(dir, "skills", name))
+		n, d, b, err := bot.ParseSkillMarkdown(string(raw))
+		if err != nil {
+			continue
+		}
+		skills = append(skills, map[string]any{"path": "skills/" + name, "sha256": bot.SkillSHA256(n, d, b)})
+	}
+	for _, name := range files("mcp", ".json") {
+		raw, _ := os.ReadFile(filepath.Join(dir, "mcp", name))
+		entry := map[string]any{"path": "mcp/" + name, "sha256": sum(raw)}
+		var app struct{ Icon string }
+		_ = json.Unmarshal(raw, &app)
+		if app.Icon != "" {
+			svg, _ := os.ReadFile(filepath.Join(dir, "mcp", app.Icon))
+			entry["icon"] = app.Icon
+			entry["icon_sha256"] = sum([]byte(strings.ReplaceAll(string(svg), "\r\n", "\n")))
+		}
+		mcp = append(mcp, entry)
+	}
+	cat["bots"], cat["skills"], cat["mcp"] = bots, skills, mcp
+	removed := map[string][]string{"bots": {}, "skills": {}, "mcp": {}}
+	if raw, err := os.ReadFile(filepath.Join(dir, "removed.json")); err == nil {
+		_ = json.Unmarshal(raw, &removed)
+	}
+	cat["removed"] = removed
+	out, _ := json.MarshalIndent(cat, "", "  ")
+	return out
+}
+
+// useTestHub points the control plane at a fake GitHub serving `dir` and runs one manual sync.
+func useTestHub(t *testing.T, cp *ControlPlane, dir string) *hubDirTransport {
+	t.Helper()
+	tr := &hubDirTransport{dir: dir, commit: testHubCommit}
+	cp.HubTransport = tr
+	ctx := context.Background()
+	if _, err := cp.SaveHubSettings(ctx, "test", service.SaveHubSettingsInput{Repo: "curu-labs/vbot-hub", Ref: "main"}); err != nil {
+		t.Fatalf("SaveHubSettings: %v", err)
+	}
+	if st, err := cp.SyncHub(ctx, true); err != nil {
+		t.Fatalf("SyncHub: %v (%+v)", err, st)
+	}
+	return tr
 }
 
 func TestHubSync_UnconfiguredEmptyStartupAndBootstrapFallback(t *testing.T) {
@@ -83,11 +234,13 @@ func TestHubSync_UnconfiguredEmptyStartupAndBootstrapFallback(t *testing.T) {
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
 	cp.SetVault(vault.New("no-hub-vault-key"))
+	tr := &hubDirTransport{dir: resolveTestHubDir(t), commit: testHubCommit}
+	cp.HubTransport = tr
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	// Starting without `-hub-dir` / `VBOT_HUB_DIR` must succeed cleanly without errors.
-	cp.StartHubSync(ctx, 20*time.Millisecond)
+	// Starting without a configured hub repo must succeed cleanly and never download anything.
+	cp.StartHubSync(ctx)
 	handler := cp.Handler()
 
 	// 1. Verify zero compiled-in templates, public skills, or MCP catalog apps
@@ -123,11 +276,14 @@ func TestHubSync_UnconfiguredEmptyStartupAndBootstrapFallback(t *testing.T) {
 	if len(listOut.Bots) != 1 || !listOut.Bots[0].IsPrimary || listOut.Bots[0].Name != "首席助理" {
 		t.Fatalf("expected minimal primary assistant on unconfigured hub bootstrap, got %+v", listOut.Bots)
 	}
+	if len(tr.requests) != 0 {
+		t.Fatalf("unconfigured hub must not download, got %v", tr.requests)
+	}
 }
 
-func TestHubSync_LiveHotReloadAndAdminOverrideProtection(t *testing.T) {
+func TestHubSync_AutoPullAndAdminOverrideProtection(t *testing.T) {
 	tmpHub := filepath.Join(t.TempDir(), "vbot-hub")
-	for _, sub := range []string{"bots", "skills", "mcp"} {
+	for _, sub := range []string{"bots", "skills", "mcp/icons"} {
 		if err := os.MkdirAll(filepath.Join(tmpHub, sub), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -158,11 +314,13 @@ func TestHubSync_LiveHotReloadAndAdminOverrideProtection(t *testing.T) {
 			"app_id": "builtin-plane",
 			"slug": "plane",
 			"title": "Plane",
+			"icon": "icons/plane.svg",
 			"description": "Plane MCP",
 			"kind": "mcp_http",
 			"auth_type": "token",
 			"endpoint_url": %q
 		}`, planeURL)), 0o644)
+		_ = os.WriteFile(filepath.Join(tmpHub, "mcp", "icons", "plane.svg"), []byte("<svg viewBox=\"0 0 1 1\">\r\n</svg>\r\n"), 0o644)
 
 		_ = os.WriteFile(filepath.Join(tmpHub, "mcp", "jira.json"), []byte(fmt.Sprintf(`{
 			"app_id": "builtin-jira",
@@ -186,13 +344,31 @@ func TestHubSync_LiveHotReloadAndAdminOverrideProtection(t *testing.T) {
 	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
 	cp.AllowPrivateEndpoints = true
 	cp.SetVault(vault.New("hot-hub-vault-key"))
-	cp.HubDir = tmpHub
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	cp.StartHubSync(ctx, 25*time.Millisecond)
-
 	handler := cp.Handler()
+
+	// Auto pull stays off until an admin has synced this repo manually once.
+	tr := &hubDirTransport{dir: tmpHub, commit: testHubCommit}
+	cp.HubTransport = tr
+	if res := doAPI(t, handler, adminTok, http.MethodPut, "/api/v1/admin/hub/settings", map[string]any{
+		"repo": "curu-labs/vbot-hub", "ref": "main", "poll_interval_sec": 60,
+	}); !res.OK() {
+		t.Fatalf("PUT hub settings: %d %s", res.Status, res.Body)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cp.StartHubSync(ctx)
+	time.Sleep(200 * time.Millisecond)
+	cancel()
+	if len(tr.requests) != 0 {
+		t.Fatalf("auto pull must wait for a manual sync of the new repo, got %v", tr.requests)
+	}
+	var st service.HubSyncStatus
+	doAPI(t, handler, adminTok, http.MethodPost, "/api/v1/admin/hub/sync", nil).Decode(t, &st)
+	if st.SyncedCommit != testHubCommit || st.Commit != testHubCommit || st.TemplatesUpdated != 1 || st.SkillsUpdated != 1 || st.AppsUpdated != 2 {
+		t.Fatalf("unexpected manual sync result %+v", st)
+	}
+	if want := "https://codeload.github.com/curu-labs/vbot-hub/tar.gz/main"; tr.requests[0] != want {
+		t.Fatalf("download url = %q, want %q", tr.requests[0], want)
+	}
 
 	// 1. Admin customizes Jira URL to real intranet endpoint (`source = 'admin'`)
 	if saveJira := doAPI(t, handler, adminTok, http.MethodPut, "/api/v1/admin/mcp-catalog", map[string]any{
@@ -205,10 +381,12 @@ func TestHubSync_LiveHotReloadAndAdminOverrideProtection(t *testing.T) {
 		t.Fatalf("PUT /api/v1/admin/mcp-catalog failed: status=%d body=%s", saveJira.Status, string(saveJira.Body))
 	}
 
-	// 2. Edit Hub files on disk while `controld` is running (NO restart, NO rebuild!)
+	// 2. A new commit lands in the hub repo; the background loop picks it up without a restart.
 	writeHubFiles("v2-hot-updated", "v2-hot-skill", "https://mcp.plane.so/v2-hot/mcp", "http://jira-placeholder-v2/mcp")
+	ctx, cancel = context.WithCancel(context.Background())
+	defer cancel()
+	cp.StartHubSync(ctx)
 
-	// Wait for background hot-reload ticker to pick up SHA-256 changes automatically
 	deadline := time.Now().Add(2 * time.Second)
 	hotLoaded := false
 	for time.Now().Before(deadline) {
@@ -223,7 +401,7 @@ func TestHubSync_LiveHotReloadAndAdminOverrideProtection(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	if !hotLoaded {
-		t.Fatalf("expected background hub hot-reload to update templates automatically without restart")
+		t.Fatalf("expected background hub pull to update templates automatically without restart")
 	}
 
 	// 3. Desktop user creates a new Bot from `chief-assistant` -> sees the hot-updated prompt!
@@ -246,15 +424,25 @@ func TestHubSync_LiveHotReloadAndAdminOverrideProtection(t *testing.T) {
 		Apps []ecosystem.CatalogApp `json:"apps"`
 	}
 	doAPI(t, handler, aliceTok, http.MethodGet, "/api/v1/apps/catalog", nil).Decode(t, &gotCat)
-	urlsBySlug := map[string]string{}
+	apps := map[string]ecosystem.CatalogApp{}
 	for _, a := range gotCat.Apps {
-		urlsBySlug[a.Slug] = a.EndpointURL
+		apps[a.Slug] = a
 	}
-	if urlsBySlug["plane"] != "https://mcp.plane.so/v2-hot/mcp" {
-		t.Fatalf("expected Plane MCP endpoint to hot-update, got %q", urlsBySlug["plane"])
+	if apps["plane"].EndpointURL != "https://mcp.plane.so/v2-hot/mcp" || !strings.HasPrefix(apps["plane"].Icon, "data:image/svg+xml;base64,") {
+		t.Fatalf("expected Plane MCP endpoint and icon to hot-update, got %+v", apps["plane"])
 	}
-	if urlsBySlug["jira"] != "http://10.88.0.12:8080/mcp" {
-		t.Fatalf("expected admin intranet Jira URL to resist hub overwrite, got %q", urlsBySlug["jira"])
+	if apps["jira"].EndpointURL != "http://10.88.0.12:8080/mcp" {
+		t.Fatalf("expected admin intranet Jira URL to resist hub overwrite, got %q", apps["jira"].EndpointURL)
+	}
+
+	// 5. Unchanged content: an automatic pass writes nothing, a manual sync still runs.
+	before := cp.GetHubSyncStatus()
+	if st, err := cp.SyncHub(context.Background(), false); err != nil || st.LastSyncedAtMs != before.LastSyncedAtMs {
+		t.Fatalf("automatic sync of unchanged content must be a no-op: %+v %v", st, err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	if st, err := cp.SyncHub(context.Background(), true); err != nil || st.LastSyncedAtMs == before.LastSyncedAtMs || st.TemplatesUpdated != 0 {
+		t.Fatalf("manual sync of unchanged content must run without changes: %+v %v", st, err)
 	}
 }
 
@@ -327,12 +515,8 @@ func TestHubSync_TombstonesRemoveHubEntriesAndPreserveAdminOverrides(t *testing.
 	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
 	cp.AllowPrivateEndpoints = true
 	cp.SetVault(vault.New(strings.Repeat("v", 32)))
-	cp.HubDir = tmpHub
-
+	useTestHub(t, cp, tmpHub)
 	ctx := context.Background()
-	if _, err := cp.SyncHub(ctx, false); err != nil {
-		t.Fatalf("initial SyncHub: %v", err)
-	}
 	handler := cp.Handler()
 
 	// Admin overrides `admin-kept-mcp` (`source = 'admin'`), so hub tombstones must preserve it.
@@ -346,21 +530,15 @@ func TestHubSync_TombstonesRemoveHubEntriesAndPreserveAdminOverrides(t *testing.
 		t.Fatalf("PUT /api/v1/admin/mcp-catalog failed: status=%d body=%s", saveAdmin.Status, string(saveAdmin.Body))
 	}
 
-	// Remove retired files from disk and publish catalog.json with tombstones.
+	// Remove retired files and list them in removed.json (catalog.json's `removed` is generated from it).
 	_ = os.Remove(filepath.Join(tmpHub, "bots", "retired-bot.json"))
 	_ = os.Remove(filepath.Join(tmpHub, "skills", "retired-skill.md"))
 	_ = os.Remove(filepath.Join(tmpHub, "mcp", "retired-mcp.json"))
 	_ = os.Remove(filepath.Join(tmpHub, "mcp", "admin-kept-mcp.json"))
-	_ = os.WriteFile(filepath.Join(tmpHub, "catalog.json"), []byte(`{
-		"version": 1,
-		"bots": [],
-		"skills": [],
-		"mcp": [],
-		"removed": {
-			"bots": ["retired-bot", "chief-assistant"],
-			"skills": ["retired-skill"],
-			"mcp": ["retired-mcp", "admin-kept-mcp"]
-		}
+	_ = os.WriteFile(filepath.Join(tmpHub, "removed.json"), []byte(`{
+		"bots": ["retired-bot"],
+		"skills": ["retired-skill"],
+		"mcp": ["admin-kept-mcp", "retired-mcp"]
 	}`), 0o644)
 
 	st, err := cp.SyncHub(ctx, false)
@@ -371,7 +549,6 @@ func TestHubSync_TombstonesRemoveHubEntriesAndPreserveAdminOverrides(t *testing.
 		t.Fatalf("expected 1 template, 1 skill, 1 app removed, got %+v", st)
 	}
 
-	// `chief-assistant` is still active on disk -> survives even if listed in removed; `retired-bot` is gone.
 	var tplOut struct {
 		Templates []bot.BotTemplate `json:"templates"`
 	}
@@ -394,5 +571,147 @@ func TestHubSync_TombstonesRemoveHubEntriesAndPreserveAdminOverrides(t *testing.
 	doAPI(t, handler, aliceTok, http.MethodGet, "/api/v1/apps/catalog", nil).Decode(t, &catOut)
 	if len(catOut.Apps) != 1 || catOut.Apps[0].Slug != "admin-kept-mcp" || catOut.Apps[0].EndpointURL != "http://10.99.0.10:8080/mcp" {
 		t.Fatalf("expected admin-overridden MCP to survive tombstone and retired-mcp to be deleted, got %+v", catOut.Apps)
+	}
+
+	// A tombstone that is still active is rejected as a whole batch.
+	_ = os.WriteFile(filepath.Join(tmpHub, "removed.json"), []byte(`{"bots":["chief-assistant"],"skills":[],"mcp":[]}`), 0o644)
+	if _, err := cp.SyncHub(ctx, false); err == nil || !strings.Contains(err.Error(), "仍在架") {
+		t.Fatalf("expected active tombstone to be rejected, got %v", err)
+	}
+}
+
+func TestHubSync_RejectedBatchKeepsLiveVersion(t *testing.T) {
+	cp := newTestCP(t, noopProvider{}, runner.NewHub(""), nil, nil)
+	dir := resolveTestHubDir(t)
+	tr := useTestHub(t, cp, dir)
+	ctx := context.Background()
+	live := cp.GetHubSyncStatus()
+	tpl, _ := cp.Bots.ResolveTemplate(ctx, "chief-assistant")
+
+	// 1. A file changed without regenerating catalog.json: nothing is written, the live version stays.
+	if err := os.WriteFile(filepath.Join(dir, "catalog.json"), buildTestHubCatalog(dir), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	raw := `{"format":"vcoderbot.grok/1","name":"首席助理","role":"chief","default_primary":true,"description":"tampered","instructions":"tampered","skills":[],"routines":[],"plugins":[],"memories":[]}`
+	_ = os.WriteFile(filepath.Join(dir, "bots", "chief-assistant.json"), []byte(raw), 0o644)
+	tr.commit = "badbadbadbadbadbadbadbadbadbadbadbadbadb"
+	st, err := cp.SyncHub(ctx, false)
+	if err == nil || !strings.Contains(err.Error(), "指纹") {
+		t.Fatalf("expected fingerprint mismatch, got %v", err)
+	}
+	if st.SyncedCommit != live.SyncedCommit || st.Commit != tr.commit || !strings.Contains(st.LastError, "指纹") {
+		t.Fatalf("failed sync must keep the live version: %+v", st)
+	}
+	if got, _ := cp.Bots.ResolveTemplate(ctx, "chief-assistant"); got.Instructions != tpl.Instructions {
+		t.Fatalf("rejected batch must not be written, got %q", got.Instructions)
+	}
+	if got := cp.GetHubSyncStatus(); got.SyncedCommit != testHubCommit || got.LastError == "" {
+		t.Fatalf("stored status lost the live version: %+v", got)
+	}
+
+	// 2. Unsafe archive entries: a symlink on a whitelisted path rejects the batch; other paths are ignored.
+	_ = os.Remove(filepath.Join(dir, "catalog.json"))
+	tr.extra = func(tw *tar.Writer, prefix string) {
+		_ = tw.WriteHeader(&tar.Header{Typeflag: tar.TypeSymlink, Name: prefix + "skills/evil.md", Linkname: "/etc/passwd"})
+	}
+	if _, err := cp.SyncHub(ctx, true); err == nil || !strings.Contains(err.Error(), "不是普通文件") {
+		t.Fatalf("expected symlink to be rejected, got %v", err)
+	}
+	tr.extra = func(tw *tar.Writer, prefix string) {
+		for _, name := range []string{"README.md", "../escape.json", "bots/nested/x.json"} {
+			_ = tw.WriteHeader(&tar.Header{Typeflag: tar.TypeReg, Name: prefix + name, Mode: 0o644, Size: 2})
+			_, _ = tw.Write([]byte("{}"))
+		}
+	}
+	if st, err := cp.SyncHub(ctx, true); err != nil || st.SyncedCommit != tr.commit {
+		t.Fatalf("expected ignored extras and a successful sync, got %+v %v", st, err)
+	}
+
+	// 3. Download failure: recorded as the last check, content untouched.
+	tr.status = http.StatusNotFound
+	st, err = cp.SyncHub(ctx, true)
+	if err == nil || !strings.Contains(st.LastCheckError, "不存在") || st.SyncedCommit != tr.commit {
+		t.Fatalf("expected a download error and an unchanged live version, got %+v %v", st, err)
+	}
+}
+
+func TestHubSync_SettingsAPI(t *testing.T) {
+	authn := tenant.NewAuthenticator(strings.Repeat("s", 32))
+	exp := time.Now().Add(time.Hour).Unix()
+	adminTok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "admin_root", ExpUnix: exp})
+	aliceTok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp})
+	cp := newTestCP(t, noopProvider{}, runner.NewClusterHub("", runner.HubOptions{Authenticator: authn}), nil, authn)
+	cp.SetVault(vault.New(strings.Repeat("k", 32)))
+	cp.DefaultLocalOrg = "org_acme" // single-enterprise: admin settings and hub settings share one row
+	h := cp.Handler()
+	ctx := context.Background()
+	limits := cp.EffectiveTokenLimits()
+
+	var got service.HubSettingsView
+	doAPI(t, h, adminTok, http.MethodGet, "/api/v1/admin/hub/settings", nil).Decode(t, &got)
+	if got != (service.HubSettingsView{Ref: "main", PollIntervalSec: 300}) {
+		t.Fatalf("unexpected defaults %+v", got)
+	}
+	if res := doAPI(t, h, aliceTok, http.MethodGet, "/api/v1/admin/hub/settings", nil); res.Status != http.StatusForbidden {
+		t.Fatalf("non-admin must be rejected, got %d", res.Status)
+	}
+	for _, bad := range []map[string]any{
+		{"repo": "not a repo"},
+		{"repo": "a/b", "ref": "../x"},
+		{"repo": "a/b", "poll_interval_sec": 10},
+		{"repo": "a/b", "token": "x", "clear_token": true},
+	} {
+		if res := doAPI(t, h, adminTok, http.MethodPut, "/api/v1/admin/hub/settings", bad); res.Status != http.StatusBadRequest {
+			t.Fatalf("expected 400 for %v, got %d %s", bad, res.Status, res.Body)
+		}
+	}
+
+	const secret = "github_pat_supersecretvalue"
+	res := doAPI(t, h, adminTok, http.MethodPut, "/api/v1/admin/hub/settings", map[string]any{
+		"repo": "curu-labs/vbot-hub", "ref": "main", "poll_interval_sec": 600, "token": secret,
+	})
+	res.Decode(t, &got)
+	if !got.TokenConfigured || got.PollIntervalSec != 600 || strings.Contains(string(res.Body), secret) {
+		t.Fatalf("unexpected save result %s", res.Body)
+	}
+	// Saving hub settings first must not freeze quotas: they keep coming from flags.
+	if err := cp.LoadPlatformSettings(ctx, cp.DefaultLocalOrgID()); err != nil || cp.EffectiveTokenLimits() != limits {
+		t.Fatalf("hub-only row must not override quotas: %+v %v", cp.EffectiveTokenLimits(), err)
+	}
+
+	// With a token the download goes through the GitHub API and carries the token.
+	tr := &hubDirTransport{dir: resolveTestHubDir(t), commit: testHubCommit}
+	var authHeader string
+	cp.HubTransport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		authHeader = req.Header.Get("Authorization")
+		return tr.RoundTrip(req)
+	})
+	if _, err := cp.SyncHub(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if want := "https://api.github.com/repos/curu-labs/vbot-hub/tarball/main"; tr.requests[0] != want || authHeader != "Bearer "+secret {
+		t.Fatalf("token download went to %q with %q", tr.requests[0], authHeader)
+	}
+
+	// Saving quotas and hub settings never overwrite each other.
+	if res := doAPI(t, h, adminTok, http.MethodPut, "/api/v1/admin/settings", map[string]any{
+		"max_tpm_per_org": 5000, "max_tpm_per_user": 2000, "max_turns_per_user": 3,
+	}); !res.OK() {
+		t.Fatalf("save quotas: %d %s", res.Status, res.Body)
+	}
+	doAPI(t, h, adminTok, http.MethodGet, "/api/v1/admin/hub/settings", nil).Decode(t, &got)
+	if got.Repo != "curu-labs/vbot-hub" || !got.TokenConfigured {
+		t.Fatalf("quota save clobbered hub settings: %+v", got)
+	}
+
+	// Changing the repo drops the old token.
+	doAPI(t, h, adminTok, http.MethodPut, "/api/v1/admin/hub/settings", map[string]any{
+		"repo": "other-org/vbot-hub", "ref": "v1.2.0", "poll_interval_sec": 0,
+	}).Decode(t, &got)
+	if got.TokenConfigured || got.Ref != "v1.2.0" {
+		t.Fatalf("repo change must clear the token: %+v", got)
+	}
+	if q := cp.GetAdminQuotas(ctx, cp.DefaultLocalOrgID()); q.MaxTPMPerOrg != 5000 || q.MaxTurnsPerUser != 3 {
+		t.Fatalf("hub save clobbered quotas: %+v", q)
 	}
 }

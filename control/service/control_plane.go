@@ -73,8 +73,8 @@ type ControlPlane struct {
 	VCoderCloudURL        string
 	VCoderServiceToken    string
 	TrustedCoderURL       string
-	HubDir                string
-	HubMCPDir             string
+	HubTransport          http.RoundTripper // vbot-hub 下载用；nil 时克隆 http.DefaultTransport，测试注入假 GitHub
+	hubCheck              hubCheckState
 	FeishuHTTPClient      *http.Client
 	BrowserExecutor       func(ctx context.Context, runnerID, op string, rawArgs json.RawMessage) (string, error)
 	RunnerExec            RunnerToolExecutor

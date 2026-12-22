@@ -1,0 +1,261 @@
+package service
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+
+	"github.com/curu-labs/vbot-controld/control/bot"
+	"github.com/curu-labs/vbot-controld/control/ecosystem"
+)
+
+// 与 vbot-hub scripts/validate.mjs 保持一致的规则。
+var (
+	hubSlugRE    = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
+	hubIconRE    = regexp.MustCompile(`^icons/[a-z0-9]+(-[a-z0-9]+)*\.svg$`)
+	hubSecretRE  = regexp.MustCompile(`\b(sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|PMAK-[A-Za-z0-9-]{20,}|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,})\b`)
+	hubMCPKinds  = map[string]bool{"github": true, "gitea": true, "coder": true, "mcp_http": true}
+	hubAuthTypes = map[string]bool{"token": true, "oauth": true, "none": true}
+)
+
+const hubMaxIconBytes = 12 * 1024
+
+type hubRemovedManifest struct {
+	Bots   []string `json:"bots"`
+	Skills []string `json:"skills"`
+	MCP    []string `json:"mcp"`
+}
+
+// hubCatalog is the subset of catalog.json the gate needs: every file's path and fingerprint plus tombstones.
+type hubCatalog struct {
+	Bots    []hubCatalogEntry   `json:"bots"`
+	Skills  []hubCatalogEntry   `json:"skills"`
+	MCP     []hubCatalogEntry   `json:"mcp"`
+	Removed *hubRemovedManifest `json:"removed"`
+}
+
+type hubCatalogEntry struct {
+	Path       string `json:"path"`
+	SHA256     string `json:"sha256"`
+	Icon       string `json:"icon,omitempty"`
+	IconSHA256 string `json:"icon_sha256,omitempty"`
+}
+
+func sha256Hex(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func listHubFiles(dir, ext string) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, ent := range entries {
+		if !ent.IsDir() && strings.HasSuffix(ent.Name(), ext) {
+			names = append(names, ent.Name())
+		}
+	}
+	return names, nil
+}
+
+// validateHubDir is the publishing gate (docs/design/hub-remote-sync.md §3.3): the whole batch must pass
+// before anything is written. It returns the tombstones from catalog.json.
+func validateHubDir(root string) (hubRemovedManifest, error) {
+	raw, err := os.ReadFile(filepath.Join(root, "catalog.json"))
+	if err != nil {
+		return hubRemovedManifest{}, errors.New("缺少 catalog.json（请在 hub 仓库运行 scripts/validate.mjs 生成）")
+	}
+	var cat hubCatalog
+	if err := json.Unmarshal(raw, &cat); err != nil {
+		return hubRemovedManifest{}, fmt.Errorf("catalog.json 格式错误: %w", err)
+	}
+	want := map[string]string{}
+	for _, list := range [][]hubCatalogEntry{cat.Bots, cat.Skills, cat.MCP} {
+		for _, e := range list {
+			want[e.Path] = e.SHA256
+			if e.Icon != "" {
+				want[path.Join("mcp", e.Icon)] = e.IconSHA256
+			}
+		}
+	}
+	// check 核对一个文件的指纹，并把它从 want 里划掉；最后 want 里剩下的就是"目录里有、仓库里没有"的文件。
+	check := func(rel, got string) error {
+		exp, ok := want[rel]
+		if !ok {
+			return fmt.Errorf("%s 不在 catalog.json 里（请重新运行 scripts/validate.mjs）", rel)
+		}
+		if exp != got {
+			return fmt.Errorf("%s 的指纹与 catalog.json 不一致（请重新运行 scripts/validate.mjs）", rel)
+		}
+		delete(want, rel)
+		return nil
+	}
+	read := func(rel string) ([]byte, error) {
+		b, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+		if err == nil && hubSecretRE.Match(b) {
+			err = fmt.Errorf("%s 疑似包含令牌或密钥", rel)
+		}
+		return b, err
+	}
+	active := map[string]map[string]bool{"bots": {}, "skills": {}, "mcp": {}}
+
+	bots, err := listHubFiles(filepath.Join(root, "bots"), ".json")
+	if err != nil {
+		return hubRemovedManifest{}, err
+	}
+	for _, name := range bots {
+		rel, slug := "bots/"+name, strings.TrimSuffix(name, ".json")
+		b, err := read(rel)
+		if err != nil {
+			return hubRemovedManifest{}, err
+		}
+		if !hubSlugRE.MatchString(slug) {
+			return hubRemovedManifest{}, fmt.Errorf("%s: 文件名需为小写字母、数字和连字符", rel)
+		}
+		if _, err := bot.ParseBotSpecPackage(b); err != nil {
+			return hubRemovedManifest{}, fmt.Errorf("%s: %w", rel, err)
+		}
+		if err := check(rel, sha256Hex(b)); err != nil {
+			return hubRemovedManifest{}, err
+		}
+		active["bots"][slug] = true
+	}
+
+	skills, err := listHubFiles(filepath.Join(root, "skills"), ".md")
+	if err != nil {
+		return hubRemovedManifest{}, err
+	}
+	for _, name := range skills {
+		rel := "skills/" + name
+		b, err := read(rel)
+		if err != nil {
+			return hubRemovedManifest{}, err
+		}
+		skName, desc, body, err := bot.ParseSkillMarkdown(string(b))
+		if err != nil {
+			return hubRemovedManifest{}, fmt.Errorf("%s: %w", rel, err)
+		}
+		if skName+".md" != name {
+			return hubRemovedManifest{}, fmt.Errorf("%s: 文件名需与 name %q 一致", rel, skName)
+		}
+		if err := check(rel, bot.SkillSHA256(skName, desc, body)); err != nil {
+			return hubRemovedManifest{}, err
+		}
+		active["skills"][skName] = true
+	}
+
+	mcps, err := listHubFiles(filepath.Join(root, "mcp"), ".json")
+	if err != nil {
+		return hubRemovedManifest{}, err
+	}
+	for _, name := range mcps {
+		rel, slug := "mcp/"+name, strings.TrimSuffix(name, ".json")
+		b, err := read(rel)
+		if err != nil {
+			return hubRemovedManifest{}, err
+		}
+		if err := validateHubMCP(root, rel, slug, b); err != nil {
+			return hubRemovedManifest{}, err
+		}
+		if err := check(rel, sha256Hex(b)); err != nil {
+			return hubRemovedManifest{}, err
+		}
+		active["mcp"][slug] = true
+	}
+	if len(bots)+len(skills)+len(mcps) == 0 {
+		return hubRemovedManifest{}, errors.New("bots/、skills/、mcp/ 都是空的，包不完整")
+	}
+
+	// 图标只核对被 MCP 引用的（没被引用的图标不会被读取）。
+	for rel, exp := range want {
+		if !strings.HasPrefix(rel, "mcp/icons/") {
+			continue
+		}
+		b, err := read(rel)
+		if err != nil {
+			return hubRemovedManifest{}, fmt.Errorf("图标 %s: %w", rel, err)
+		}
+		if sha256Hex([]byte(strings.ReplaceAll(string(b), "\r\n", "\n"))) != exp {
+			return hubRemovedManifest{}, fmt.Errorf("%s 的指纹与 catalog.json 不一致（请重新运行 scripts/validate.mjs）", rel)
+		}
+		delete(want, rel)
+	}
+	if len(want) > 0 {
+		missing := make([]string, 0, len(want))
+		for rel := range want {
+			missing = append(missing, rel)
+		}
+		sort.Strings(missing)
+		return hubRemovedManifest{}, fmt.Errorf("catalog.json 列出的文件在仓库里不存在: %s", strings.Join(missing, ", "))
+	}
+
+	var removed hubRemovedManifest
+	if cat.Removed != nil {
+		removed = *cat.Removed
+	}
+	for kind, slugs := range map[string][]string{"bots": removed.Bots, "skills": removed.Skills, "mcp": removed.MCP} {
+		seen := map[string]bool{}
+		for _, slug := range slugs {
+			switch {
+			case !hubSlugRE.MatchString(slug):
+				return hubRemovedManifest{}, fmt.Errorf("下架名单 %s 里的 %q 不是合法名字", kind, slug)
+			case seen[slug]:
+				return hubRemovedManifest{}, fmt.Errorf("下架名单 %s 里的 %q 重复", kind, slug)
+			case active[kind][slug]:
+				return hubRemovedManifest{}, fmt.Errorf("下架名单 %s 里的 %q 仍在架", kind, slug)
+			}
+			seen[slug] = true
+		}
+	}
+	return removed, nil
+}
+
+func validateHubMCP(root, rel, slug string, raw []byte) error {
+	var in ecosystem.SaveCatalogAppInput
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return fmt.Errorf("%s: %w", rel, err)
+	}
+	switch {
+	case !hubSlugRE.MatchString(slug) || in.Slug != slug:
+		return fmt.Errorf("%s: slug %q 需与文件名一致", rel, in.Slug)
+	case in.AppID == "" || in.Title == "" || in.Description == "" || in.EndpointURL == "":
+		return fmt.Errorf("%s: app_id、title、description、endpoint_url 必填", rel)
+	case !hubMCPKinds[in.Kind]:
+		return fmt.Errorf("%s: 不支持的 kind %q", rel, in.Kind)
+	case !hubAuthTypes[in.AuthType]:
+		return fmt.Errorf("%s: 不支持的 auth_type %q", rel, in.AuthType)
+	case in.OAuthClientSecret != nil && *in.OAuthClientSecret != "":
+		return fmt.Errorf("%s: 公共目录不能包含 oauth_client_secret", rel)
+	}
+	if u, err := url.Parse(in.EndpointURL); err != nil || u.Scheme == "" || u.Host == "" {
+		return fmt.Errorf("%s: endpoint_url 不是合法地址", rel)
+	}
+	if in.Icon == "" {
+		return nil
+	}
+	if !hubIconRE.MatchString(in.Icon) {
+		return fmt.Errorf("%s: icon 需为 icons/<名字>.svg", rel)
+	}
+	fi, err := os.Stat(filepath.Join(root, "mcp", filepath.FromSlash(in.Icon)))
+	if err != nil {
+		return fmt.Errorf("%s: 图标 %s 不存在", rel, in.Icon)
+	}
+	if fi.Size() > hubMaxIconBytes {
+		return fmt.Errorf("%s: 图标 %s 超过 %d 字节", rel, in.Icon, hubMaxIconBytes)
+	}
+	return nil
+}

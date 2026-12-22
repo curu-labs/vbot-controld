@@ -74,7 +74,7 @@ func TestFeishuQuestionFormCard(t *testing.T) {
 	cp := newTestCP(t, prov, hub, nil, authn)
 	cp.FeishuHTTPClient = feishuAPI.Client()
 	cp.SetVault(vault.New("feishu-question-key"))
-	cp.HubDir = resolveTestHubDir(t)
+	useTestHub(t, cp, resolveTestHubDir(t))
 	handler := cp.Handler()
 	srv := httptest.NewServer(handler)
 	defer srv.Close()

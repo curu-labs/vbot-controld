@@ -199,7 +199,7 @@
 | 原 RPC | 新方法与路径 |
 | :--- | :--- |
 | `admin.overview` | `GET /api/v1/admin/overview` |
-| `admin.hub.status` / `admin.hub.sync` | `GET /api/v1/admin/hub` / `POST /api/v1/admin/hub/sync` |
+| `admin.hub.status` / `admin.hub.sync` | `GET /api/v1/admin/hub` / `POST /api/v1/admin/hub/sync`（Hub 设置：`GET` / `PUT /api/v1/admin/hub/settings`，见 `hub-remote-sync.md`） |
 | `admin.users.create` / `update` / `delete` / `revoke_sessions` | `POST /api/v1/admin/users`（合并原 `POST /api/admin/users`）<br>`PATCH /api/v1/admin/users/:userID`<br>`DELETE /api/v1/admin/users/:userID`<br>`POST /api/v1/admin/users/:userID/revoke-sessions` |
 | `admin.machines.control` | `POST /api/v1/admin/machines/:id/control` |
 | `admin.skills.list` / `save` / `toggle` / `delete` | `GET /api/v1/admin/skills`<br>`PUT /api/v1/admin/skills`<br>`POST /api/v1/admin/skills/:id/toggle`<br>`DELETE /api/v1/admin/skills/:id` |

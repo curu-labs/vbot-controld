@@ -100,6 +100,11 @@ type PlatformSettingRecord struct {
 	AllowPrivateMCP int    `gorm:"column:allow_private_mcp;not null;default:0"`
 	UpdatedBy       string `gorm:"column:updated_by;type:text;not null;default:''"`
 	UpdatedAtMs     int64  `gorm:"column:updated_at_ms;not null;default:0"`
+	// vbot-hub 远程同步设置（docs/design/hub-remote-sync.md §6）。
+	HubRepo            string `gorm:"column:hub_repo;type:text;not null;default:''"`
+	HubRef             string `gorm:"column:hub_ref;type:text;not null;default:''"`
+	HubPollIntervalSec int    `gorm:"column:hub_poll_interval_sec;not null;default:0"`
+	HubTokenCipher     string `gorm:"column:hub_token_cipher;type:text;not null;default:''"`
 }
 
 func (PlatformSettingRecord) TableName() string { return "platform_settings" }

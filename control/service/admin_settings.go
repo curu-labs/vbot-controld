@@ -56,7 +56,6 @@ type AdminRuntimeInfo struct {
 	WebSearchEnabled    bool           `json:"websearch_enabled"`
 	AllowPrivateMCP     bool           `json:"allow_private_mcp"`
 	WebHosted           bool           `json:"web_hosted"`
-	HubDir              string         `json:"hub_dir"`
 	HubStatus           *HubSyncStatus `json:"hub_status,omitempty"`
 }
 
@@ -163,7 +162,6 @@ func (cp *ControlPlane) GetAdminRuntimeInfo() AdminRuntimeInfo {
 		WebSearchEnabled:    webSearchEnabled,
 		AllowPrivateMCP:     cp.EffectiveAllowPrivateMCP(),
 		WebHosted:           cp.WebHosted,
-		HubDir:              cp.HubDir,
 		HubStatus:           &hubStatus,
 	}
 }
@@ -180,7 +178,7 @@ func (cp *ControlPlane) GetAdminQuotas(ctx context.Context, orgID string) AdminQ
 	if gdb, ok := cp.GORMDatabase(); ok {
 		var rec controldb.PlatformSettingRecord
 		err := gdb.WithContext(ctx).Where("org_id = ?", orgID).First(&rec).Error
-		if err == nil {
+		if err == nil && quotasSaved(rec) {
 			out.MaxTPMPerOrg = rec.MaxTPMPerOrg
 			out.MaxTPMPerUser = rec.MaxTPMPerUser
 			out.MaxTurnsPerUser = rec.MaxTurnsPerUser
@@ -206,8 +204,17 @@ func (cp *ControlPlane) LoadPlatformSettings(ctx context.Context, orgID string) 
 	if err != nil {
 		return err
 	}
+	if !quotasSaved(rec) {
+		return nil
+	}
 	cp.applyPlatformSettings(rec.MaxTPMPerOrg, rec.MaxTPMPerUser, rec.MaxTurnsPerUser, rec.AllowPrivateMCP != 0)
 	return nil
+}
+
+// quotasSaved reports whether an admin ever saved quotas into this row. The row may have been
+// created by SaveHubSettings with zero quotas; SaveAdminSettings never stores max_tpm_per_org < 1000.
+func quotasSaved(rec controldb.PlatformSettingRecord) bool {
+	return rec.MaxTPMPerOrg > 0
 }
 
 // SaveAdminSettings validates, persists, and immediately applies platform quota settings.
