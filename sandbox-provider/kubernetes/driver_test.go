@@ -28,7 +28,7 @@ func TestKubernetesSandboxPoolProvisionQuotaOwnershipAndIdleReap(t *testing.T) {
 
 	authn := tenant.NewAuthenticator("cluster-jwt-secret")
 	mgr := service.NewManager(driver, authn, nil, service.ManagerConfig{
-		ControlPlaneWSURL: "ws://vbot-controld.vbot-system.svc:8787/ws/runner",
+		ControlPlaneWSURL: "ws://vbot-controld.vbot-system.svc:8787",
 		IdleTTL:           10 * time.Minute,
 	})
 
@@ -93,7 +93,7 @@ func TestKubernetesSandboxPoolProvisionQuotaOwnershipAndIdleReap(t *testing.T) {
 		Username:          "bob",
 		RepoURL:           "https://git.example.com/ai/vbot.git",
 		GitBranch:         "main",
-		ControlPlaneWSURL: "ws://vbot-controld.vbot-system.svc:8787/ws/runner",
+		ControlPlaneWSURL: "ws://vbot-controld.vbot-system.svc:8787",
 	})
 	if len(gitPod.Spec.InitContainers) != 1 || gitPod.Spec.InitContainers[0].Name != "git-bootstrap" {
 		t.Fatalf("expected git-bootstrap initContainer when RepoURL is set, got %+v", gitPod.Spec.InitContainers)
@@ -124,7 +124,7 @@ func TestKubernetesDriverPersistentOfficePVCHibernationStatusAndStorageRetention
 		StorageClassName: "gp3",
 	})
 	mgr := service.NewManager(driver, tenant.NewAuthenticator("jwt-sec"), nil, service.ManagerConfig{
-		ControlPlaneWSURL: "ws://agent-cored.vcoder-system.svc:8787/ws/runner",
+		ControlPlaneWSURL: "ws://agent-cored.vcoder-system.svc:8787",
 		IdleTTL:           10 * time.Minute,
 	})
 
@@ -235,7 +235,7 @@ func TestKubernetesDriverBuildPodSchedulingPullSecretsAndReadiness(t *testing.T)
 		OwnerUserID:       "u1001",
 		Username:          "alice",
 		Persistent:        true,
-		ControlPlaneWSURL: "ws://vbot-controld.vbot-system.svc:8787/ws/runner",
+		ControlPlaneWSURL: "ws://vbot-controld.vbot-system.svc:8787",
 	})
 	if pod.Namespace != "vbot-sandboxes" {
 		t.Fatalf("expected default namespace vbot-sandboxes, got %q", pod.Namespace)

@@ -81,7 +81,7 @@ func main() {
 	sandboxRunnerImage := flag.String("sandbox-runner-image", "", "Container image for Cloud VM vbot-runner")
 	provisionerURL := flag.String("provisioner-url", "", "HTTP base URL of standalone provisionerd when -sandbox-driver=provisioner")
 	provisionerToken := flag.String("provisioner-token", "", "Bearer secret for standalone provisionerd")
-	sandboxWSURL := flag.String("sandbox-ws-url", "", "Control plane /ws/runner URL injected into sandbox VMs")
+	sandboxWSURL := flag.String("sandbox-ws-url", "", "Control plane base WebSocket URL injected into sandbox VMs (e.g. ws://controld:8787)")
 	maxTurns := flag.Int("max-turns-per-user", 5, "Active employee loops per user")
 	maxUserTPM := flag.Int("max-tpm-per-user", 250000, "Model tokens per user per UTC minute")
 	maxOrgTPM := flag.Int("max-tpm-per-org", 2500000, "Model tokens per organization per UTC minute")
@@ -395,13 +395,13 @@ func main() {
 	})
 
 	var sandboxMgr *providersvc.Manager
-	wsTarget := *sandboxWSURL
+	wsTarget := strings.TrimRight(strings.TrimSpace(*sandboxWSURL), "/")
 	if wsTarget == "" {
 		hostAddr := strings.TrimSpace(*addr)
 		if strings.HasPrefix(hostAddr, ":") {
 			hostAddr = "127.0.0.1" + hostAddr
 		}
-		wsTarget = "ws://" + hostAddr + "/ws/runner"
+		wsTarget = "ws://" + hostAddr
 	}
 	var drv providermodel.Driver
 	switch strings.ToLower(strings.TrimSpace(*sandboxDriverName)) {
@@ -433,6 +433,7 @@ func main() {
 		sandboxMgr.AttachMetadataStore(metaSt)
 		sandboxMgr.SetActivityGuard(store.HasRunningTaskOnRunner)
 		sandboxMgr.StartReaper(appCtx, time.Minute)
+		hub.SetDeviceTokenGuard(sandboxMgr.VerifyDeviceToken)
 	}
 
 	webSearchMgr := websearch.FromEnv(getenv, websearch.Config{

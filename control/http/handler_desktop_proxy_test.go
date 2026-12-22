@@ -21,13 +21,24 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-type fakeDesktopDriver struct{}
+type fakeDesktopDriver struct {
+	mu          sync.Mutex
+	deviceToken string
+}
 
 func (d *fakeDesktopDriver) Name() string { return "fake-desktop" }
-func (d *fakeDesktopDriver) CreateSandbox(_ context.Context, _ providermodel.SandboxSpec) (string, error) {
+func (d *fakeDesktopDriver) CreateSandbox(_ context.Context, spec providermodel.SandboxSpec) (string, error) {
+	d.mu.Lock()
+	d.deviceToken = spec.DeviceToken
+	d.mu.Unlock()
 	return "/workspace", nil
 }
 func (d *fakeDesktopDriver) DestroySandbox(_ context.Context, _ string) error { return nil }
+func (d *fakeDesktopDriver) lastDeviceToken() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.deviceToken
+}
 
 func startFakeNoVNCServer(t *testing.T, onReq func(*http.Request)) (addr string, closeFn func()) {
 	t.Helper()
@@ -101,9 +112,10 @@ func TestMachineDesktopReverseTunnelEndToEnd(t *testing.T) {
 	drv := &fakeDesktopDriver{}
 	cp := newTestCP(t, nil, hub, nil, authn)
 	cp.Sandboxes = providersvc.NewManager(drv, authn, nil, providersvc.ManagerConfig{
-		ControlPlaneWSURL: "ws://127.0.0.1:8787/ws/runner",
+		ControlPlaneWSURL: "ws://127.0.0.1:8787",
 		IdleTTL:           10 * time.Minute,
 	})
+	hub.SetDeviceTokenGuard(cp.Sandboxes.VerifyDeviceToken)
 
 	alice := tenant.Principal{
 		OrgID:    "acme",
@@ -173,15 +185,14 @@ func TestMachineDesktopReverseTunnelEndToEnd(t *testing.T) {
 		t.Fatalf("expected 401 for mismatched sandbox_id token, got err=%v resp=%v", err, badResp)
 	}
 
-	// 4. Connect reverse desktop tunnel using the sandbox device token (same as VBOT_RUNNER_TOKEN).
-	deviceTok, err := authn.SignToken(tenant.Principal{
-		OrgID:    "acme",
-		UserID:   "u_alice",
-		RunnerID: machineID,
-		ExpUnix:  time.Now().Add(time.Hour).Unix(),
-	})
-	if err != nil {
-		t.Fatalf("SignToken device: %v", err)
+	// 4. Connect reverse desktop tunnel using the sandbox device token issued by EnsureUserMachine.
+	deviceTok := drv.lastDeviceToken()
+	if deviceTok == "" {
+		t.Fatal("expected EnsureUserMachine to issue a device token")
+	}
+	parsedDev, err := authn.VerifyBearer(deviceTok)
+	if err != nil || parsedDev.ExpUnix != 0 || parsedDev.SessionID == "" {
+		t.Fatalf("expected non-expiring lifecycle-bound device token, got principal=%+v err=%v", parsedDev, err)
 	}
 
 	tunnelCtx, cancelTunnel := context.WithCancel(context.Background())
@@ -333,6 +344,35 @@ func TestMachineDesktopReverseTunnelEndToEnd(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 while waiting for tunnel reconnect, got %d", resp.StatusCode)
 	}
+
+	// 12. Hibernating the sandbox revokes the old device token; waking issues a new valid token.
+	cancelTunnel2()
+	waitForTunnelState(t, hub, machineID, false)
+
+	if err := cp.Sandboxes.Hibernate(context.Background(), machineID); err != nil {
+		t.Fatalf("Hibernate: %v", err)
+	}
+	_, revokedResp, err := websocket.DefaultDialer.Dial(tunnelWSURL+"?sandbox_id="+url.QueryEscape(machineID), http.Header{
+		"Authorization": []string{"Bearer " + deviceTok},
+	})
+	if err == nil || revokedResp == nil || revokedResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for revoked device token after hibernate, got err=%v resp=%v", err, revokedResp)
+	}
+
+	if _, err := cp.Sandboxes.EnsureUserMachine(context.Background(), alice); err != nil {
+		t.Fatalf("EnsureUserMachine wake: %v", err)
+	}
+	freshTok := drv.lastDeviceToken()
+	if freshTok == "" || freshTok == deviceTok {
+		t.Fatalf("expected a new device token on wake")
+	}
+	// Old token remains rejected even after the sandbox is woken again.
+	_, staleResp, err := websocket.DefaultDialer.Dial(tunnelWSURL+"?sandbox_id="+url.QueryEscape(machineID), http.Header{
+		"Authorization": []string{"Bearer " + deviceTok},
+	})
+	if err == nil || staleResp == nil || staleResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for superseded device token after wake, got err=%v resp=%v", err, staleResp)
+	}
 }
 
 func TestMachineDesktopPeerPodForwarding(t *testing.T) {
@@ -374,7 +414,7 @@ func TestMachineDesktopPeerPodForwarding(t *testing.T) {
 	cpB := newTestCP(t, nil, hubB, nil, authn)
 	drv := &fakeDesktopDriver{}
 	cpB.Sandboxes = providersvc.NewManager(drv, authn, nil, providersvc.ManagerConfig{
-		ControlPlaneWSURL: "ws://127.0.0.1:8787/ws/runner",
+		ControlPlaneWSURL: "ws://127.0.0.1:8787",
 		IdleTTL:           10 * time.Minute,
 	})
 	podBSrv := httptest.NewServer(cpB.Handler())

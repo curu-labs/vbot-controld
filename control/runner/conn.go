@@ -271,9 +271,15 @@ func (h *Hub) authenticate(r *http.Request, reg *protocol.RunnerRegisterParams) 
 		}
 		h.mu.Lock()
 		guard := h.principalGuard
+		devGuard := h.deviceTokenGuard
 		h.mu.Unlock()
 		if guard != nil && p.RunnerID == "" {
 			if err := guard(r.Context(), p); err != nil {
+				return err
+			}
+		}
+		if devGuard != nil && reg.Mode == protocol.RunnerModeCloudVM {
+			if err := devGuard(r.Context(), reg.RunnerID, p.SessionID); err != nil {
 				return err
 			}
 		}

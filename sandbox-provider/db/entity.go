@@ -22,6 +22,7 @@ type SandboxRecord struct {
 	RepoURL      string `gorm:"column:repo_url;type:text;not null;default:''"`
 	GitBranch    string `gorm:"column:git_branch;type:varchar(255);not null;default:''"`
 	WorkspaceDir string `gorm:"column:workspace_dir;type:text;not null;default:'/workspace'"`
+	TokenID      string `gorm:"column:token_id;type:varchar(128);not null;default:''"`
 	CreatedAtMs  int64  `gorm:"column:created_at_ms;not null"`
 	LastActiveMs int64  `gorm:"column:last_active_ms;not null"`
 	ExpiresAtMs  int64  `gorm:"column:expires_at_ms;not null;index:idx_cloud_sandboxes_reap,priority:3"`
@@ -59,6 +60,7 @@ func toRecord(inst model.SandboxInstance) SandboxRecord {
 		RepoURL:      inst.RepoURL,
 		GitBranch:    inst.GitBranch,
 		WorkspaceDir: ws,
+		TokenID:      inst.TokenID,
 		CreatedAtMs:  inst.CreatedAtMs,
 		LastActiveMs: inst.LastActiveMs,
 		ExpiresAtMs:  inst.ExpiresAtMs,
@@ -77,6 +79,7 @@ func (r SandboxRecord) toDomain() model.SandboxInstance {
 		RepoURL:      r.RepoURL,
 		GitBranch:    r.GitBranch,
 		WorkspaceDir: r.WorkspaceDir,
+		TokenID:      r.TokenID,
 		CreatedAtMs:  r.CreatedAtMs,
 		LastActiveMs: r.LastActiveMs,
 		ExpiresAtMs:  r.ExpiresAtMs,

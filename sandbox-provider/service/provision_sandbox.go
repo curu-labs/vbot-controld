@@ -2,10 +2,10 @@ package service
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/curu-labs/vbot-controld/sandbox-provider/model"
 	"github.com/curu-labs/vbot-controld/tenant"
@@ -67,19 +67,59 @@ func (m *Manager) Release(ctx context.Context, caller tenant.Principal, sandboxI
 	return model.DestroyWithStoragePolicy(ctx, m.driver, sandboxID, !persistent)
 }
 
-func (m *Manager) signMachineToken(orgID, userID, sandboxID string) (string, error) {
+func (m *Manager) signMachineToken(orgID, userID, sandboxID, tokenID string) (string, error) {
 	if m.authn == nil || !m.authn.Enabled() {
 		if orgID != "" && userID != "" {
 			return orgID + ":" + userID, nil
 		}
 		return "", nil
 	}
+	// Persistent cloud machine device tokens have no fixed time expiry; they are bound
+	// to the sandbox instance lifecycle via `SessionID` (`TokenID`) and revoked on
+	// hibernation, destruction, or recreation.
 	return m.authn.SignToken(tenant.Principal{
-		OrgID:    orgID,
-		UserID:   userID,
-		RunnerID: sandboxID,
-		ExpUnix:  time.Now().Add(24 * time.Hour).Unix(),
+		OrgID:     orgID,
+		UserID:    userID,
+		RunnerID:  sandboxID,
+		SessionID: tokenID,
 	})
+}
+
+// VerifyDeviceToken validates that a cloud sandbox device token is still active for `sandboxID`
+// (not hibernated, destroyed, or superseded by a recreated sandbox instance).
+func (m *Manager) VerifyDeviceToken(ctx context.Context, sandboxID, tokenID string) error {
+	if m == nil || !model.IsCloudSandboxID(sandboxID) {
+		return nil
+	}
+	if strings.TrimSpace(tokenID) == "" {
+		return fmt.Errorf("%w: missing sandbox device token_id", tenant.ErrUnauthorized)
+	}
+
+	var (
+		inst  model.SandboxInstance
+		found bool
+	)
+	if metaStore := m.getMetaStore(); metaStore != nil {
+		dbInst, ok, err := metaStore.GetSandbox(ctx, sandboxID)
+		if err != nil {
+			return fmt.Errorf("lookup sandbox token: %w", err)
+		}
+		inst, found = dbInst, ok
+	} else {
+		m.mu.Lock()
+		if mem := m.sandboxes[sandboxID]; mem != nil {
+			inst = *mem
+			found = true
+		}
+		m.mu.Unlock()
+	}
+	if !found || inst.Status == model.StatusTerminated || inst.Status == model.StatusStopped {
+		return fmt.Errorf("%w: sandbox %s is not active", tenant.ErrUnauthorized, sandboxID)
+	}
+	if inst.TokenID == "" || subtle.ConstantTimeCompare([]byte(inst.TokenID), []byte(tokenID)) != 1 {
+		return fmt.Errorf("%w: sandbox device token revoked", tenant.ErrUnauthorized)
+	}
+	return nil
 }
 
 func (m *Manager) waitIfRequired(ctx context.Context, sandboxID string) error {

@@ -176,14 +176,15 @@ func (d *Driver) BuildPod(spec model.SandboxSpec) *corev1.Pod {
 		},
 	}
 
+	baseWS := strings.TrimRight(strings.TrimSpace(spec.ControlPlaneWSURL), "/")
 	args := []string{
-		"--connect", spec.ControlPlaneWSURL,
+		"--connect", baseWS + "/ws/runner",
 		"--runner-id", spec.SandboxID,
 		"--workspace", "/workspace",
 		"--mode", "vm",
 	}
 	envList := []corev1.EnvVar{
-		{Name: "VBOT_CONTROL_WS", Value: spec.ControlPlaneWSURL},
+		{Name: "VBOT_CONTROL_WS", Value: baseWS},
 		{Name: "VBOT_RUNNER_ID", Value: spec.SandboxID},
 	}
 	if spec.DeviceToken != "" {

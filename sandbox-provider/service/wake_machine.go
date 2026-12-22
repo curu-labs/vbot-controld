@@ -12,6 +12,7 @@ import (
 
 	"github.com/curu-labs/vbot-controld/sandbox-provider/model"
 	"github.com/curu-labs/vbot-controld/tenant"
+	"github.com/google/uuid"
 )
 
 const (
@@ -130,6 +131,7 @@ func (m *Manager) ensureUserMachineOnce(ctx context.Context, caller tenant.Princ
 	}
 
 	// First-time creation of user's persistent Machine
+	tokenID := uuid.NewString()
 	inst := model.SandboxInstance{
 		SandboxID:    machineID,
 		OrgID:        caller.OrgID,
@@ -139,6 +141,7 @@ func (m *Manager) ensureUserMachineOnce(ctx context.Context, caller tenant.Princ
 		Status:       model.StatusProvisioning,
 		Persistent:   true,
 		WorkspaceDir: "/workspace",
+		TokenID:      tokenID,
 		CreatedAtMs:  nowMs,
 		LastActiveMs: nowMs,
 		ExpiresAtMs:  nowMs + ttlMs,
@@ -150,7 +153,7 @@ func (m *Manager) ensureUserMachineOnce(ctx context.Context, caller tenant.Princ
 		_ = metaStore.SaveSandbox(ctx, inst)
 	}
 
-	deviceTok, err := m.signMachineToken(caller.OrgID, caller.UserID, machineID)
+	deviceTok, err := m.signMachineToken(caller.OrgID, caller.UserID, machineID, tokenID)
 	if err != nil {
 		m.removeSandboxRecord(machineID)
 		return model.SandboxInstance{}, err
@@ -266,8 +269,33 @@ func (m *Manager) runnerGone(ctx context.Context, inst model.SandboxInstance) bo
 }
 
 func (m *Manager) wakeInstance(ctx context.Context, inst model.SandboxInstance) (model.SandboxInstance, error) {
-	deviceTok, err := m.signMachineToken(inst.OrgID, inst.OwnerUserID, inst.SandboxID)
+	tokenID := uuid.NewString()
+	inst.TokenID = tokenID
+	inst.Status = model.StatusProvisioning
+	m.mu.Lock()
+	cpStart := inst
+	m.sandboxes[inst.SandboxID] = &cpStart
+	metaStore := m.metaStore
+	m.mu.Unlock()
+	if metaStore != nil {
+		_ = metaStore.SaveSandbox(ctx, inst)
+	}
+
+	rollbackWake := func() {
+		inst.Status = model.StatusStopped
+		inst.TokenID = ""
+		m.mu.Lock()
+		cpStop := inst
+		m.sandboxes[inst.SandboxID] = &cpStop
+		m.mu.Unlock()
+		if metaStore != nil {
+			_ = metaStore.SaveSandbox(ctx, inst)
+		}
+	}
+
+	deviceTok, err := m.signMachineToken(inst.OrgID, inst.OwnerUserID, inst.SandboxID, tokenID)
 	if err != nil {
+		rollbackWake()
 		return model.SandboxInstance{}, err
 	}
 	spec := model.SandboxSpec{
@@ -293,6 +321,7 @@ func (m *Manager) wakeInstance(ctx context.Context, inst model.SandboxInstance) 
 		wsDir, err = m.driver.CreateSandbox(ctx, spec)
 	}
 	if err != nil {
+		rollbackWake()
 		slog.ErrorContext(ctx, "persistent machine wake failed",
 			"sandbox_id", inst.SandboxID,
 			"driver", m.driver.Name(),
@@ -302,6 +331,7 @@ func (m *Manager) wakeInstance(ctx context.Context, inst model.SandboxInstance) 
 		return model.SandboxInstance{}, fmt.Errorf("wake persistent machine %s: %w", inst.SandboxID, err)
 	}
 	if err := m.waitIfRequired(ctx, inst.SandboxID); err != nil {
+		rollbackWake()
 		slog.ErrorContext(ctx, "persistent machine wake runner wait timed out",
 			"sandbox_id", inst.SandboxID,
 			"driver", m.driver.Name(),
@@ -322,7 +352,7 @@ func (m *Manager) wakeInstance(ctx context.Context, inst model.SandboxInstance) 
 	m.mu.Lock()
 	cp := inst
 	m.sandboxes[inst.SandboxID] = &cp
-	metaStore := m.metaStore
+	metaStore = m.metaStore
 	m.mu.Unlock()
 	if metaStore != nil {
 		_ = metaStore.SaveSandbox(ctx, inst)

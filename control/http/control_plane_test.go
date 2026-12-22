@@ -52,7 +52,7 @@ func cpTestPodCP(t *testing.T, gdb *gorm.DB, hub *runner.Hub, authn *tenant.Auth
 
 func cpTestSandboxes(t *testing.T, authn *tenant.Authenticator, hub *runner.Hub) *providersvc.Manager {
 	return providersvc.NewManager(inMemorySandboxDriver{baseDir: t.TempDir()}, authn, hub, providersvc.ManagerConfig{
-		ControlPlaneWSURL:   "ws://127.0.0.1:8787/ws/runner",
+		ControlPlaneWSURL:   "ws://127.0.0.1:8787",
 		IdleTTL:             15 * time.Minute,
 		WaitForRunnerOnline: false,
 	})

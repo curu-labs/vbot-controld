@@ -31,41 +31,36 @@ func main() {
 	manageDesktops := flag.Bool("manage-desktops", os.Getenv("VBOT_MANAGE_DESKTOPS") == "1", "Manage per-Bot Xvnc + Chromium desktops with persistent profiles and idle reaping")
 	maxDesktops := flag.Int("max-desktops", 4, "Maximum concurrent per-Bot Xvnc desktops inside the Machine")
 	idleTTL := flag.Duration("desktop-idle-ttl", 30*time.Minute, "Idle TTL before unviewed Bot desktops are reaped")
-	defaultTunnelURL := strings.TrimSpace(os.Getenv("VBOT_DESKTOP_TUNNEL_WS"))
-	if defaultTunnelURL == "" {
-		defaultTunnelURL = tunnel.DeriveTunnelURL(os.Getenv("VBOT_CONTROL_WS"))
-	}
-	tunnelURL := flag.String("tunnel-url", defaultTunnelURL, "Control-plane WebSocket URL for the reverse desktop tunnel")
-	sandboxID := flag.String("sandbox-id", strings.TrimSpace(os.Getenv("VBOT_RUNNER_ID")), "Sandbox identifier used to register the reverse desktop tunnel")
-	tunnelToken := flag.String("tunnel-token", strings.TrimSpace(os.Getenv("VBOT_RUNNER_TOKEN")), "Device token for authenticating the reverse desktop tunnel")
-	desktopTarget := flag.String("desktop-target", "127.0.0.1:6080", "Local noVNC/websockify TCP target address inside the sandbox")
 	flag.Parse()
 
+	tunnelURL := ""
+	if base := strings.TrimRight(strings.TrimSpace(os.Getenv("VBOT_CONTROL_WS")), "/"); base != "" {
+		tunnelURL = base + tunnel.DefaultDesktopTunnelPath
+	}
+	sandboxID := strings.TrimSpace(os.Getenv("VBOT_RUNNER_ID"))
+	tunnelToken := strings.TrimSpace(os.Getenv("VBOT_RUNNER_TOKEN"))
 	// Strip the device token from the process environment so child desktop/browser processes do not inherit it.
 	_ = os.Unsetenv("VBOT_RUNNER_TOKEN")
 
 	appCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	trimmedTunnelURL := strings.TrimSpace(*tunnelURL)
-	trimmedSandboxID := strings.TrimSpace(*sandboxID)
-	trimmedTarget := strings.TrimSpace(*desktopTarget)
-	if trimmedTunnelURL != "" && trimmedSandboxID != "" {
+	if tunnelURL != "" && sandboxID != "" {
 		slog.Info("desktop tunnel client starting",
-			"tunnel_url", trimmedTunnelURL,
-			"sandbox_id", trimmedSandboxID,
-			"target", trimmedTarget,
+			"tunnel_url", tunnelURL,
+			"sandbox_id", sandboxID,
+			"target", tunnel.DefaultDesktopTargetAddr,
 		)
 		go tunnel.RunClient(appCtx, tunnel.ClientConfig{
-			TunnelURL:  trimmedTunnelURL,
-			SandboxID:  trimmedSandboxID,
-			Token:      strings.TrimSpace(*tunnelToken),
-			TargetAddr: trimmedTarget,
+			TunnelURL:  tunnelURL,
+			SandboxID:  sandboxID,
+			Token:      tunnelToken,
+			TargetAddr: tunnel.DefaultDesktopTargetAddr,
 		})
 	} else {
 		slog.Info("desktop tunnel client disabled",
-			"has_tunnel_url", trimmedTunnelURL != "",
-			"has_sandbox_id", trimmedSandboxID != "",
+			"has_tunnel_url", tunnelURL != "",
+			"has_sandbox_id", sandboxID != "",
 		)
 	}
 

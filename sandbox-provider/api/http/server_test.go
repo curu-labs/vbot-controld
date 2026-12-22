@@ -133,7 +133,7 @@ func TestProvisionerdGinAuthAndEndToEndClientProtocol(t *testing.T) {
 		SandboxID:         "m-alice-http",
 		OrgID:             "org_acme",
 		OwnerUserID:       "alice",
-		ControlPlaneWSURL: "ws://controld:8787/ws/runner",
+		ControlPlaneWSURL: "ws://controld:8787",
 		Persistent:        true,
 	})
 	if err != nil || ws == "" {
@@ -155,7 +155,7 @@ func TestProvisionerdGinAuthAndEndToEndClientProtocol(t *testing.T) {
 
 	if _, err := cli.StartSandbox(ctx, model.SandboxSpec{
 		SandboxID:         "m-alice-http",
-		ControlPlaneWSURL: "ws://controld:8787/ws/runner",
+		ControlPlaneWSURL: "ws://controld:8787",
 	}); err != nil {
 		t.Fatalf("StartSandbox over HTTP: %v", err)
 	}

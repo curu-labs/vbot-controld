@@ -80,10 +80,11 @@ type Hub struct {
 	peerClient     *http.Client
 	upgrader       websocket.Upgrader
 
-	cloudOnline     func(orgID, userID, runnerID string)
-	registerDesktop func(context.Context, protocol.RunnerRegisterParams) error
-	principalGuard  func(context.Context, tenant.Principal) error
-	mu              sync.Mutex
+	cloudOnline      func(orgID, userID, runnerID string)
+	registerDesktop  func(context.Context, protocol.RunnerRegisterParams) error
+	principalGuard   func(context.Context, tenant.Principal) error
+	deviceTokenGuard func(ctx context.Context, sandboxID, tokenID string) error
+	mu               sync.Mutex
 	runners         map[string]*conn
 	waiters         map[string][]chan struct{}
 	desktopTunnels  map[string]*desktopTunnelConn
@@ -110,6 +111,14 @@ func (h *Hub) SetPrincipalGuard(f func(context.Context, tenant.Principal) error)
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.principalGuard = f
+}
+
+// SetDeviceTokenGuard validates cloud sandbox device tokens against active sandbox instances
+// so hibernated, destroyed, or superseded sandboxes cannot reconnect with old tokens.
+func (h *Hub) SetDeviceTokenGuard(f func(ctx context.Context, sandboxID, tokenID string) error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.deviceTokenGuard = f
 }
 
 // DisconnectUserRunners closes any runner connections currently owned by `(orgID, userID)`.

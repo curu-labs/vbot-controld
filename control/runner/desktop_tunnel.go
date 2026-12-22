@@ -242,6 +242,14 @@ func (h *Hub) authenticateDesktopTunnel(r *http.Request, sandboxID string) (orgI
 		if p.RunnerID != sandboxID {
 			return "", "", fmt.Errorf("sandbox_id mismatch with device token")
 		}
+		h.mu.Lock()
+		devGuard := h.deviceTokenGuard
+		h.mu.Unlock()
+		if devGuard != nil {
+			if err := devGuard(r.Context(), sandboxID, p.SessionID); err != nil {
+				return "", "", err
+			}
+		}
 		return p.OrgID, p.UserID, nil
 	case h.staticToken != "":
 		tok := rawAuth

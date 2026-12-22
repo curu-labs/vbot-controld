@@ -85,6 +85,7 @@ func (s *SQLMetadataStore) SaveSandbox(ctx context.Context, inst model.SandboxIn
 				"status",
 				"persistent",
 				"workspace_dir",
+				"token_id",
 				"last_active_ms",
 				"expires_at_ms",
 			}),

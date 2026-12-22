@@ -255,7 +255,7 @@ func TestRemoteDockerDriverMultiNodeAffinityFastWakeAndVolumeRetention(t *testin
 		SandboxID:         "m-alice-001",
 		OrgID:             "org_acme",
 		OwnerUserID:       "alice",
-		ControlPlaneWSURL: "ws://controld.vbot.svc:8787/ws/runner",
+		ControlPlaneWSURL: "ws://controld.vbot.svc:8787",
 		DeviceToken:       "jwt-token-v1",
 		CPULimit:          "1500m",
 		MemoryLimit:       "2Gi",
@@ -362,7 +362,7 @@ func TestRemoteDockerDriverMTLSAndHostDirBind(t *testing.T) {
 
 	ws, err := drv.CreateSandbox(context.Background(), model.SandboxSpec{
 		SandboxID:         "vbot-sandbox-mtls-01",
-		ControlPlaneWSURL: "ws://controld:8787/ws/runner",
+		ControlPlaneWSURL: "ws://controld:8787",
 	})
 	if err != nil || ws != "/workspace" {
 		t.Fatalf("mTLS CreateSandbox failed: ws=%q err=%v", ws, err)
