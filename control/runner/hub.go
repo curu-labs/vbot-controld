@@ -85,10 +85,10 @@ type Hub struct {
 	principalGuard   func(context.Context, tenant.Principal) error
 	deviceTokenGuard func(ctx context.Context, sandboxID, tokenID string) error
 	mu               sync.Mutex
-	runners         map[string]*conn
-	waiters         map[string][]chan struct{}
-	desktopTunnels  map[string]*desktopTunnelConn
-	desktopWaiters  map[string][]chan struct{}
+	runners          map[string]*conn
+	waiters          map[string][]chan struct{}
+	desktopTunnels   map[string]*desktopTunnelConn
+	desktopWaiters   map[string][]chan struct{}
 }
 
 // SetCloudOnline wakes durable work after a machine becomes routable.
