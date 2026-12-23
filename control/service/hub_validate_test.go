@@ -210,3 +210,12 @@ func TestValidateHubDirCatalogGate(t *testing.T) {
 		t.Fatal("secret-looking content must be rejected")
 	}
 }
+
+// app_id 在目录表里唯一：两个文件用同一个 app_id，整批要在写库前就拒绝，而不是写到一半失败。
+func TestValidateHubDirRejectsDuplicateAppID(t *testing.T) {
+	other := strings.Replace(testMCPJSON, `"slug":"demo"`, `"slug":"other"`, 1)
+	root := writeHubFixture(t, map[string]string{"mcp/demo.json": testMCPJSON, "mcp/other.json": other}, nil, nil)
+	if _, err := validateHubDir(root); err == nil || !strings.Contains(err.Error(), "app_id") {
+		t.Fatalf("duplicate app_id must be rejected, got %v", err)
+	}
+}

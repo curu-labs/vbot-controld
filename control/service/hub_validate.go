@@ -105,6 +105,7 @@ func validateHubDir(root string) (hubRemovedManifest, error) {
 		return b, err
 	}
 	active := map[string]map[string]bool{"bots": {}, "skills": {}, "mcp": {}}
+	appIDs := map[string]string{} // app_id 在目录表里唯一，重复会让一批写入写到一半失败
 
 	bots, err := listHubFiles(filepath.Join(root, "bots"), ".json")
 	if err != nil {
@@ -164,10 +165,14 @@ func validateHubDir(root string) (hubRemovedManifest, error) {
 		if err != nil {
 			return hubRemovedManifest{}, err
 		}
-		icon, err := validateHubMCP(root, rel, slug, b)
+		icon, appID, err := validateHubMCP(root, rel, slug, b)
 		if err != nil {
 			return hubRemovedManifest{}, err
 		}
+		if other, dup := appIDs[appID]; dup {
+			return hubRemovedManifest{}, fmt.Errorf("%s: app_id %q 与 %s 重复", rel, appID, other)
+		}
+		appIDs[appID] = rel
 		if err := check(rel, sha256Hex(b)); err != nil {
 			return hubRemovedManifest{}, err
 		}
@@ -215,41 +220,41 @@ func validateHubDir(root string) (hubRemovedManifest, error) {
 	return removed, nil
 }
 
-// validateHubMCP checks one mcp/*.json and returns the icon it references ("" if none).
-func validateHubMCP(root, rel, slug string, raw []byte) (string, error) {
+// validateHubMCP checks one mcp/*.json and returns the icon it references ("" if none) and its app_id.
+func validateHubMCP(root, rel, slug string, raw []byte) (icon, appID string, err error) {
 	var in ecosystem.SaveCatalogAppInput
 	if err := json.Unmarshal(raw, &in); err != nil {
-		return "", fmt.Errorf("%s: %w", rel, err)
+		return "", "", fmt.Errorf("%s: %w", rel, err)
 	}
 	switch {
 	case !hubSlugRE.MatchString(slug) || in.Slug != slug:
-		return "", fmt.Errorf("%s: slug %q 需与文件名一致", rel, in.Slug)
+		return "", "", fmt.Errorf("%s: slug %q 需与文件名一致", rel, in.Slug)
 	case in.AppID == "" || in.Title == "" || in.Description == "" || in.EndpointURL == "":
-		return "", fmt.Errorf("%s: app_id、title、description、endpoint_url 必填", rel)
+		return "", "", fmt.Errorf("%s: app_id、title、description、endpoint_url 必填", rel)
 	case !hubMCPKinds[in.Kind]:
-		return "", fmt.Errorf("%s: 不支持的 kind %q", rel, in.Kind)
+		return "", "", fmt.Errorf("%s: 不支持的 kind %q", rel, in.Kind)
 	case !hubAuthTypes[in.AuthType]:
-		return "", fmt.Errorf("%s: 不支持的 auth_type %q", rel, in.AuthType)
+		return "", "", fmt.Errorf("%s: 不支持的 auth_type %q", rel, in.AuthType)
 	case in.OAuthClientSecret != nil && *in.OAuthClientSecret != "":
-		return "", fmt.Errorf("%s: 公共目录不能包含 oauth_client_secret", rel)
+		return "", "", fmt.Errorf("%s: 公共目录不能包含 oauth_client_secret", rel)
 	}
 	if u, err := url.Parse(in.EndpointURL); err != nil || u.Scheme == "" || u.Host == "" {
-		return "", fmt.Errorf("%s: endpoint_url 不是合法地址", rel)
+		return "", "", fmt.Errorf("%s: endpoint_url 不是合法地址", rel)
 	}
 	if in.Icon == "" {
-		return "", nil
+		return "", in.AppID, nil
 	}
 	if !hubIconRE.MatchString(in.Icon) {
-		return "", fmt.Errorf("%s: icon 需为 icons/<名字>.svg", rel)
+		return "", "", fmt.Errorf("%s: icon 需为 icons/<名字>.svg", rel)
 	}
 	fi, err := os.Stat(filepath.Join(root, "mcp", filepath.FromSlash(in.Icon)))
 	if err != nil {
-		return "", fmt.Errorf("%s: 图标 %s 不存在", rel, in.Icon)
+		return "", "", fmt.Errorf("%s: 图标 %s 不存在", rel, in.Icon)
 	}
 	if fi.Size() > hubMaxIconBytes {
-		return "", fmt.Errorf("%s: 图标 %s 超过 %d 字节", rel, in.Icon, hubMaxIconBytes)
+		return "", "", fmt.Errorf("%s: 图标 %s 超过 %d 字节", rel, in.Icon, hubMaxIconBytes)
 	}
-	return in.Icon, nil
+	return in.Icon, in.AppID, nil
 }
 
 // checkHubIcon verifies the icon an MCP file actually references against the fingerprint catalog.json
