@@ -1,7 +1,6 @@
 package controlhttp
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -25,10 +24,7 @@ func TestMCPConnectValidation_RejectsBlankAndInvalidHandshake(t *testing.T) {
 	cp := newTestCP(t, nil, nil, nil, authn)
 	cp.AllowPrivateEndpoints = true
 	cp.SetVault(vault.New("vbot32-vault-key"))
-	cp.HubDir = resolveTestHubDir(t)
-	if _, err := cp.SyncHub(context.Background(), true); err != nil {
-		t.Fatalf("SyncHub: %v", err)
-	}
+	useTestHub(t, cp, resolveTestHubDir(t))
 	handler := cp.Handler()
 
 	// 1. Blank catalog connect (nothing filled in) MUST fail with 400 and NOT create a connection!

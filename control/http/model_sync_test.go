@@ -55,10 +55,7 @@ func TestAccountModelIgnoresLegacySessionAndBotOverrides(t *testing.T) {
 	prov := &modelRecordingProvider{}
 	cp := newTestCP(t, prov, hub, nil, authn)
 	cp.SetVault(vault.New("model-sync-vault-key"))
-	cp.HubDir = resolveTestHubDir(t)
-	if _, err := cp.SyncHub(context.Background(), true); err != nil {
-		t.Fatalf("SyncHub failed: %v", err)
-	}
+	useTestHub(t, cp, resolveTestHubDir(t))
 	handler := cp.Handler()
 
 	// 1. Bootstrap primary Bot (model starts empty: use system/user default).

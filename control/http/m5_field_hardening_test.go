@@ -113,7 +113,7 @@ func TestM5_ColleagueDeliverables_UsageAccounting_BotSpec_AndActionExpiry(t *tes
 	cp := newTestCP(t, prov, hub, nil, authn)
 	cp.AllowPrivateEndpoints = true
 	cp.SetVault(vault.New("m5-test-vault-key"))
-	cp.HubDir = resolveTestHubDir(t)
+	useTestHub(t, cp, resolveTestHubDir(t))
 
 	handler := cp.Handler()
 
@@ -265,7 +265,7 @@ func TestM5_DailyBudgetBreakerStopsEmployee(t *testing.T) {
 	}}
 	authn := tenant.NewAuthenticator("")
 	cp := newTestCP(t, prov, runner.NewClusterHub("", runner.HubOptions{Authenticator: authn}), nil, authn)
-	cp.HubDir = resolveTestHubDir(t)
+	useTestHub(t, cp, resolveTestHubDir(t))
 	h := cp.Handler()
 	mustAPI := func(method, path string, body any) apiResponse {
 		t.Helper()

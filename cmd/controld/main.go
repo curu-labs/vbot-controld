@@ -99,9 +99,6 @@ func main() {
 	vcoderCloudURL := flag.String("vcoder-cloud-url", "", "VCoder Cloud SWE control-plane URL (e.g. http://vcoder-cloudd.vbot-system.svc.cluster.local:8788)")
 	vcoderServiceToken := flag.String("vcoder-service-token", "", "Shared service token between controld and vcoder-cloudd")
 	trustedCoderURL := flag.String("coder-url", "", "Trusted cluster K8s Coder base URL (e.g. http://coder.coder.svc.cluster.local)")
-	hubDir := flag.String("hub-dir", "", "Optional external vbot-hub root directory containing bots/, skills/, mcp/ (hot-reloaded at runtime)")
-	hubMCPDir := flag.String("hub-mcp-dir", "", "Optional legacy directory override for declarative MCP/app JSON definitions")
-	hubSyncInterval := flag.Duration("hub-sync-interval", 30*time.Second, "Hot-reload polling interval for external vbot-hub directory changes (0 to disable polling)")
 	flag.Parse()
 
 	explicit := make(map[string]bool)
@@ -220,9 +217,6 @@ func main() {
 	applyEnvString("vcoder-cloud-url", vcoderCloudURL, "VBOT_VCODER_CLOUD_URL")
 	applyEnvString("vcoder-service-token", vcoderServiceToken, "VBOT_VCODER_SERVICE_TOKEN")
 	applyEnvString("coder-url", trustedCoderURL, "VBOT_CODER_URL")
-	applyEnvString("hub-dir", hubDir, "VBOT_HUB_DIR")
-	applyEnvString("hub-mcp-dir", hubMCPDir, "VBOT_HUB_MCP_DIR")
-	applyEnvDuration("hub-sync-interval", hubSyncInterval, "VBOT_HUB_SYNC_INTERVAL")
 	applyEnvBool("allow-private-mcp", allowPrivateMCP, "VBOT_ALLOW_PRIVATE_MCP")
 
 	appCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -484,9 +478,8 @@ func main() {
 		slog.Error("configure vcoder webhook failed", "error", err)
 		os.Exit(1)
 	}
-	cp.HubDir = strings.TrimSpace(*hubDir)
-	cp.HubMCPDir = strings.TrimSpace(*hubMCPDir)
-	cp.StartHubSync(appCtx, *hubSyncInterval)
+	// hub 仓库、分支、间隔都在管理后台配置（docs/design/hub-remote-sync.md）。
+	cp.StartHubSync(appCtx)
 	cp.StartScheduler(appCtx, 15*time.Second)
 
 	if *pgDSN == "" && *dbPath == ":memory:" {

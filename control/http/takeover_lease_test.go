@@ -31,7 +31,7 @@ func TestTakeoverReleaseNeedsTheLeaseHolder(t *testing.T) {
 	authn := tenant.NewAuthenticator("")
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, prov, hub, nil, authn)
-	cp.HubDir = resolveTestHubDir(t)
+	useTestHub(t, cp, resolveTestHubDir(t))
 	h := cp.Handler()
 	const tok = "acme:tk-user"
 	ok := func(method, path string, body any) []byte {
