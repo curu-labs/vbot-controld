@@ -1,6 +1,6 @@
 {
   "contract": "vbot-client-api-c2",
-  "version": "3.1.0",
+  "version": "3.2.0",
   "rest_examples": {
     "turn_submit_request": {
       "method": "POST",

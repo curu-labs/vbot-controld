@@ -1,6 +1,7 @@
 package controlhttp
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 
@@ -8,6 +9,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	localauth "github.com/curu-labs/vbot-controld/control/identity/local"
 	"github.com/curu-labs/vbot-controld/control/models"
+	"github.com/curu-labs/vbot-controld/control/service"
 	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
 	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/gin-gonic/gin"
@@ -171,6 +173,46 @@ func (cp *Server) handleAdminHubSync(c *gin.Context) {
 		"apps_updated":      st.AppsUpdated,
 	})
 	c.JSON(http.StatusOK, st)
+}
+
+func (cp *Server) handleAdminHubSettingsGet(c *gin.Context) {
+	ctx, _ := requestContext(c)
+	v, err := cp.GetHubSettings(ctx)
+	if err != nil {
+		abortDomainError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, v)
+}
+
+func (cp *Server) handleAdminHubSettingsSave(c *gin.Context) {
+	ctx, caller := requestContext(c)
+	var in service.SaveHubSettingsInput
+	if err := bindJSON(c, &in); err != nil {
+		abortHTTPError(c, badRequestErr(err.Error()))
+		return
+	}
+	before, err := cp.GetHubSettings(ctx)
+	if err != nil {
+		abortDomainError(c, err)
+		return
+	}
+	after, err := cp.SaveHubSettings(ctx, caller.UserID, in)
+	if errors.Is(err, service.ErrInvalidHubSettings) {
+		abortHTTPError(c, badRequestErr(err.Error()))
+		return
+	}
+	if err != nil {
+		abortDomainError(c, err)
+		return
+	}
+	// 令牌只记"已更换"，不记内容；清除体现在 after.token_configured。
+	detail := map[string]any{"before": before, "after": after}
+	if strings.TrimSpace(in.Token) != "" {
+		detail["token"] = "updated"
+	}
+	cp.RecordAdminAudit(ctx, caller.OrgID, caller.UserID, "hub.settings.save", "hub", "settings", detail)
+	c.JSON(http.StatusOK, after)
 }
 
 func (cp *Server) handleAdminUsersUpdate(c *gin.Context) {
