@@ -194,6 +194,11 @@ func TestControlPlaneLocalLoginAndDynamicSandboxVMProvisioning(t *testing.T) {
 	}
 	var authCfg map[string]any
 	_ = json.Unmarshal(cfgRec.Body.Bytes(), &authCfg)
+	for _, k := range []string{"min_client_contract", "max_client_contract"} {
+		if _, ok := authCfg[k]; ok {
+			t.Fatalf("%s must be omitted unless configured: %+v", k, authCfg)
+		}
+	}
 	if authCfg["local_login_enabled"] != true || authCfg["sandbox_pool_ready"] != true {
 		t.Fatalf("unexpected auth config: %+v", authCfg)
 	}

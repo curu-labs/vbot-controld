@@ -77,7 +77,7 @@ func (cp *Server) serveAuthConfig(c *gin.Context) {
 	if oidcOn {
 		provName = provider.ProviderName()
 	}
-	c.JSON(http.StatusOK, gin.H{
+	cfg := gin.H{
 		"sso_enabled":         oidcOn,
 		"local_login_enabled": true,
 		"refresh_enabled":     true,
@@ -87,7 +87,15 @@ func (cp *Server) serveAuthConfig(c *gin.Context) {
 		"provider_name":       provName,
 		"auth_required":       cp.Authn != nil && cp.Authn.Enabled(),
 		"sandbox_pool_ready":  cp.Sandboxes != nil,
-	})
+	}
+	// Bounds are optional: absent means "unknown" to clients, which skip the version check.
+	if minContract := strings.TrimSpace(cp.MinClientContract); minContract != "" {
+		cfg["min_client_contract"] = minContract
+	}
+	if maxContract := strings.TrimSpace(cp.MaxClientContract); maxContract != "" {
+		cfg["max_client_contract"] = maxContract
+	}
+	c.JSON(http.StatusOK, cfg)
 }
 
 func (cp *Server) serveAuthLogin(c *gin.Context) {
