@@ -12,6 +12,11 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
+const (
+	defaultOutdatedHibernateBatch = 5
+	defaultOutdatedIdleGrace      = 3 * time.Minute
+)
+
 // Hibernate stops a persistent Machine while preserving its `/workspace` storage (`StatusStopped`).
 func (m *Manager) Hibernate(ctx context.Context, sandboxID string) error {
 	if m == nil || m.driver == nil || strings.TrimSpace(sandboxID) == "" {
@@ -24,43 +29,16 @@ func (m *Manager) Hibernate(ctx context.Context, sandboxID string) error {
 	defer unlock()
 
 	metaStore := m.getMetaStore()
-	var inst model.SandboxInstance
-	found := false
-	if metaStore != nil {
-		if dbInst, ok, err := metaStore.GetSandbox(ctx, sandboxID); err == nil && ok {
-			inst = dbInst
-			found = true
-		}
-	}
-	if !found {
-		m.mu.Lock()
-		if mem := m.sandboxes[sandboxID]; mem != nil {
-			inst = *mem
-			found = true
-		}
-		m.mu.Unlock()
-	}
+	inst, found := m.loadSandboxSnapshot(ctx, metaStore, sandboxID)
 	if found && inst.Status == model.StatusStopped {
 		return nil
 	}
-	if hib, ok := m.driver.(model.HibernatableDriver); ok {
-		if err := hib.StopSandbox(ctx, sandboxID); err != nil {
-			slog.ErrorContext(ctx, "sandbox hibernate failed", "sandbox_id", sandboxID, "error", err)
-			return err
-		}
-	} else {
-		_ = model.DestroyWithStoragePolicy(ctx, m.driver, sandboxID, false)
+	if err := m.stopPersistentCompute(ctx, sandboxID); err != nil {
+		slog.ErrorContext(ctx, "sandbox hibernate failed", "sandbox_id", sandboxID, "error", err)
+		return err
 	}
 	if found {
-		inst.Status = model.StatusStopped
-		inst.TokenID = ""
-		m.mu.Lock()
-		cp := inst
-		m.sandboxes[sandboxID] = &cp
-		m.mu.Unlock()
-		if metaStore != nil {
-			_ = metaStore.SaveSandbox(ctx, inst)
-		}
+		m.markSandboxStopped(ctx, metaStore, inst)
 	}
 	slog.InfoContext(ctx, "sandbox hibernated", "sandbox_id", sandboxID)
 	return nil
@@ -81,10 +59,7 @@ func (m *Manager) ReapExpired(ctx context.Context, now time.Time) int {
 	var expiredEphemeralIDs []string
 	var candidatePersistent []model.SandboxInstance
 
-	m.mu.Lock()
-	guard := m.activityGuard
-	metaStore := m.metaStore
-	m.mu.Unlock()
+	metaStore := m.getMetaStore()
 
 	if metaStore != nil {
 		if dbExpired, err := metaStore.TakeExpiredSandboxes(ctx, nowMs); err == nil {
@@ -129,7 +104,7 @@ func (m *Manager) ReapExpired(ctx context.Context, now time.Time) int {
 	}
 
 	hibernated := 0
-	hibDriver, canHib := m.driver.(model.HibernatableDriver)
+	hibernatedIDs := make(map[string]bool)
 	for _, inst := range candidatePersistent {
 		unlock, acquired := m.tryAcquireKeyLock(ctx, "sandbox:"+inst.SandboxID)
 		if !acquired {
@@ -145,10 +120,7 @@ func (m *Manager) ReapExpired(ctx context.Context, now time.Time) int {
 			inst = fresh
 		}
 
-		m.mu.Lock()
-		hasViewer := m.viewers[inst.SandboxID] > 0
-		m.mu.Unlock()
-		if hasViewer || (guard != nil && guard(ctx, inst.SandboxID)) {
+		if m.isSandboxBusy(ctx, inst.SandboxID) {
 			// Active desktop viewer, process_exit wakeup, or turn keeps Machine awake; extend lease
 			newExp := nowMs + ttlMs
 			m.mu.Lock()
@@ -164,33 +136,143 @@ func (m *Manager) ReapExpired(ctx context.Context, now time.Time) int {
 			continue
 		}
 
-		var stopErr error
-		if canHib {
-			stopErr = hibDriver.StopSandbox(ctx, inst.SandboxID)
-		} else {
-			stopErr = model.DestroyWithStoragePolicy(ctx, m.driver, inst.SandboxID, false)
-		}
-		if stopErr != nil {
+		if stopErr := m.stopPersistentCompute(ctx, inst.SandboxID); stopErr != nil {
 			slog.WarnContext(ctx, "reap hibernate persistent sandbox failed", "sandbox_id", inst.SandboxID, "error", stopErr)
 		}
-		inst.Status = model.StatusStopped
-		m.mu.Lock()
-		cp := inst
-		m.sandboxes[inst.SandboxID] = &cp
-		m.mu.Unlock()
-		if metaStore != nil {
-			_ = metaStore.SaveSandbox(ctx, inst)
-		}
+		m.markSandboxStopped(ctx, metaStore, inst)
 		unlock()
+		hibernatedIDs[inst.SandboxID] = true
 		hibernated++
 		slog.InfoContext(ctx, "hibernated expired persistent sandbox", "sandbox_id", inst.SandboxID, "org_id", inst.OrgID, "user_id", inst.OwnerUserID)
 	}
 
+	outdatedHibernated := m.hibernateOutdatedPersistent(ctx, metaStore, nowMs, hibernatedIDs)
+
 	span.SetAttributes(
 		attribute.Int("reaped_ephemeral", len(expiredEphemeralIDs)),
 		attribute.Int("hibernated_persistent", hibernated),
+		attribute.Int("hibernated_outdated", outdatedHibernated),
 	)
-	return len(expiredEphemeralIDs) + hibernated
+	return len(expiredEphemeralIDs) + hibernated + outdatedHibernated
+}
+
+func (m *Manager) stopPersistentCompute(ctx context.Context, sandboxID string) error {
+	if hib, ok := m.driver.(model.HibernatableDriver); ok {
+		return hib.StopSandbox(ctx, sandboxID)
+	}
+	return model.DestroyWithStoragePolicy(ctx, m.driver, sandboxID, false)
+}
+
+func (m *Manager) markSandboxStopped(ctx context.Context, metaStore model.MetadataStore, inst model.SandboxInstance) {
+	inst.Status = model.StatusStopped
+	inst.TokenID = ""
+	m.mu.Lock()
+	cp := inst
+	m.sandboxes[inst.SandboxID] = &cp
+	m.mu.Unlock()
+	if metaStore != nil {
+		_ = metaStore.SaveSandbox(ctx, inst)
+	}
+}
+
+func (m *Manager) loadSandboxSnapshot(ctx context.Context, metaStore model.MetadataStore, sandboxID string) (model.SandboxInstance, bool) {
+	if metaStore != nil {
+		inst, ok, err := metaStore.GetSandbox(ctx, sandboxID)
+		if err == nil && ok {
+			return inst, true
+		}
+		return model.SandboxInstance{}, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if mem := m.sandboxes[sandboxID]; mem != nil {
+		return *mem, true
+	}
+	return model.SandboxInstance{}, false
+}
+
+func (m *Manager) isOutdatedIdleCandidate(inst model.SandboxInstance, idleCutoffMs int64) bool {
+	return inst.Persistent && inst.Status == model.StatusReady && m.IsImageOutdated(inst) && inst.LastActiveMs <= idleCutoffMs
+}
+
+func (m *Manager) outdatedIdleGrace() time.Duration {
+	grace := defaultOutdatedIdleGrace
+	if m != nil && m.cfg.IdleTTL > 0 && m.cfg.IdleTTL < grace {
+		grace = m.cfg.IdleTTL
+	}
+	return grace
+}
+
+func (m *Manager) hibernateOutdatedPersistent(ctx context.Context, metaStore model.MetadataStore, nowMs int64, skipIDs map[string]bool) int {
+	desiredImage := m.DefaultRunnerImage()
+	if desiredImage == "" {
+		return 0
+	}
+	idleCutoffMs := nowMs - m.outdatedIdleGrace().Milliseconds()
+
+	var candidates []model.SandboxInstance
+	if metaStore != nil {
+		dbOutdated, err := metaStore.ListOutdatedPersistentSandboxes(ctx, desiredImage)
+		if err != nil {
+			slog.WarnContext(ctx, "list outdated persistent sandboxes failed", "desired_image", desiredImage, "error", err)
+		} else {
+			for _, inst := range dbOutdated {
+				if inst.LastActiveMs <= idleCutoffMs {
+					candidates = append(candidates, inst)
+				}
+			}
+		}
+	} else {
+		m.mu.Lock()
+		for _, inst := range m.sandboxes {
+			if inst != nil && inst.Persistent && inst.Status == model.StatusReady &&
+				strings.TrimSpace(inst.Image) != desiredImage && inst.LastActiveMs <= idleCutoffMs {
+				candidates = append(candidates, *inst)
+			}
+		}
+		m.mu.Unlock()
+	}
+
+	hibernated := 0
+	for _, inst := range candidates {
+		if hibernated >= defaultOutdatedHibernateBatch {
+			break
+		}
+		if skipIDs[inst.SandboxID] {
+			continue
+		}
+		unlock, acquired := m.tryAcquireKeyLock(ctx, "sandbox:"+inst.SandboxID)
+		if !acquired {
+			continue
+		}
+		fresh, found := m.loadSandboxSnapshot(ctx, metaStore, inst.SandboxID)
+		if !found || !m.isOutdatedIdleCandidate(fresh, idleCutoffMs) {
+			unlock()
+			continue
+		}
+		inst = fresh
+		if m.isSandboxBusy(ctx, inst.SandboxID) {
+			unlock()
+			continue
+		}
+
+		if stopErr := m.stopPersistentCompute(ctx, inst.SandboxID); stopErr != nil {
+			slog.WarnContext(ctx, "reap hibernate outdated persistent sandbox failed", "sandbox_id", inst.SandboxID, "error", stopErr)
+			unlock()
+			continue
+		}
+		m.markSandboxStopped(ctx, metaStore, inst)
+		unlock()
+		hibernated++
+		slog.InfoContext(ctx, "hibernated outdated persistent sandbox",
+			"sandbox_id", inst.SandboxID,
+			"org_id", inst.OrgID,
+			"user_id", inst.OwnerUserID,
+			"current_image", inst.Image,
+			"desired_image", desiredImage,
+		)
+	}
+	return hibernated
 }
 
 func (m *Manager) StartReaper(ctx context.Context, interval time.Duration) {

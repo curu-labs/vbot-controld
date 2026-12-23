@@ -161,7 +161,8 @@ func (f *fakeDockerDaemon) Handler() http.Handler {
 				"Running": c.Running,
 			},
 			"Config": map[string]any{
-				"Env": c.Env,
+				"Image": c.Image,
+				"Env":   c.Env,
 			},
 		}
 		f.mu.Unlock()
@@ -304,6 +305,34 @@ func TestRemoteDockerDriverMultiNodeAffinityFastWakeAndVolumeRetention(t *testin
 	targetDaemon.mu.Unlock()
 	if startRuns != 2 {
 		t.Fatalf("expected existing container started a 2nd time without recreate, got StartRuns=%d", startRuns)
+	}
+
+	// Start with a NEW image recreates the container on the new image while keeping the Named Volume intact
+	specV2 := spec
+	specV2.Image = "registry.local/vbot-sandbox:v2"
+	if _, err := drv.StartSandbox(ctx, specV2); err != nil {
+		t.Fatalf("StartSandbox image upgrade: %v", err)
+	}
+	targetDaemon.mu.Lock()
+	upgraded := targetDaemon.containers["m-alice-001"]
+	hasVolAfterUpgrade := targetDaemon.volumes["m-alice-001"]
+	targetDaemon.mu.Unlock()
+	if upgraded == nil || upgraded.Image != specV2.Image || upgraded.StartRuns != 1 || !hasVolAfterUpgrade {
+		t.Fatalf("expected recreated container with image %q and volume preserved, got container=%+v vol=%v", specV2.Image, upgraded, hasVolAfterUpgrade)
+	}
+
+	// Recreate with RepoURL set must remove the existing container first instead of hitting 409 Conflict
+	specRepoV3 := specV2
+	specRepoV3.Image = "registry.local/vbot-sandbox:v3"
+	specRepoV3.RepoURL = "https://github.com/example/repo.git"
+	if _, err := drv.CreateSandbox(ctx, specRepoV3); err != nil {
+		t.Fatalf("CreateSandbox with RepoURL on existing container: %v", err)
+	}
+	targetDaemon.mu.Lock()
+	recreatedWithRepo := targetDaemon.containers["m-alice-001"]
+	targetDaemon.mu.Unlock()
+	if recreatedWithRepo == nil || recreatedWithRepo.Image != specRepoV3.Image {
+		t.Fatalf("expected recreated container with image %q, got %+v", specRepoV3.Image, recreatedWithRepo)
 	}
 
 	// Persistent Destroy (`purgeStorage=false`) removes container but keeps Named Volume `vbot-ws-m-alice-001`

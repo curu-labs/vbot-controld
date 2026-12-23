@@ -51,6 +51,7 @@ type SandboxInstance struct {
 	OwnerUserID  string        `json:"owner_user_id"`
 	Username     string        `json:"username,omitempty"`
 	Driver       string        `json:"driver"`
+	Image        string        `json:"image,omitempty"`
 	Status       SandboxStatus `json:"status"`
 	Persistent   bool          `json:"persistent"`
 	RepoURL      string        `json:"repo_url,omitempty"`
@@ -123,6 +124,7 @@ type MetadataStore interface {
 	DeleteSandbox(ctx context.Context, sandboxID string) error
 	TakeExpiredSandboxes(ctx context.Context, nowMs int64) ([]string, error)
 	ListExpiredPersistentSandboxes(ctx context.Context, nowMs int64) ([]SandboxInstance, error)
+	ListOutdatedPersistentSandboxes(ctx context.Context, desiredImage string) ([]SandboxInstance, error)
 }
 
 // DistributedLocker coordinates sandbox lifecycle transitions (create, wake, hibernate, reap)

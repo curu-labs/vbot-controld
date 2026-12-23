@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/curu-labs/vbot-controld/sandbox-provider/model"
@@ -91,6 +92,34 @@ func (m *Manager) IdleTTL() time.Duration {
 		return 0
 	}
 	return m.cfg.IdleTTL
+}
+
+// DefaultRunnerImage returns the desired sandbox container image configured on the Manager.
+func (m *Manager) DefaultRunnerImage() string {
+	if m == nil {
+		return ""
+	}
+	return strings.TrimSpace(m.cfg.DefaultRunnerImage)
+}
+
+// IsImageOutdated reports whether `inst` was started with an image different from `DefaultRunnerImage`.
+func (m *Manager) IsImageOutdated(inst model.SandboxInstance) bool {
+	desired := m.DefaultRunnerImage()
+	if desired == "" {
+		return false
+	}
+	return strings.TrimSpace(inst.Image) != desired
+}
+
+func (m *Manager) isSandboxBusy(ctx context.Context, sandboxID string) bool {
+	if m == nil || sandboxID == "" {
+		return false
+	}
+	m.mu.Lock()
+	hasViewer := m.viewers[sandboxID] > 0
+	guard := m.activityGuard
+	m.mu.Unlock()
+	return hasViewer || (guard != nil && guard(ctx, sandboxID))
 }
 
 // Touch refreshes the idle TTL lease whenever a turn runs against `runnerID`.

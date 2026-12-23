@@ -234,3 +234,68 @@ func TestSingleflightWakeDeduplication(t *testing.T) {
 		t.Fatalf("expected singleflight to invoke backend start once, got %d", got)
 	}
 }
+
+func TestOutdatedImage_HibernateWhenIdleThenWakeOnNewImage(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer db.Close()
+	st, err := providerdb.NewSQLMetadataStore(db, false)
+	if err != nil {
+		t.Fatalf("NewSQLMetadataStore: %v", err)
+	}
+
+	p := &presence{online: map[string]bool{}}
+	drv := &startingDriver{memWorkspaceDriver: newMemWorkspaceDriver(t.TempDir()), p: p}
+	alice := tenant.Principal{OrgID: "org_acme", UserID: "alice"}
+
+	mgrV1 := service.NewManager(drv, tenant.NewAuthenticator("secret"), p, service.ManagerConfig{
+		DefaultRunnerImage:  "registry.example.com/vbot-sandbox:v1",
+		IdleTTL:             30 * time.Minute,
+		WaitForRunnerOnline: true,
+		ReconnectGrace:      10 * time.Millisecond,
+	})
+	mgrV1.AttachMetadataStore(st)
+
+	m1, err := mgrV1.EnsureUserMachine(context.Background(), alice)
+	if err != nil {
+		t.Fatalf("EnsureUserMachine v1: %v", err)
+	}
+	if m1.Image != "registry.example.com/vbot-sandbox:v1" || drv.startCount() != 1 {
+		t.Fatalf("expected v1 machine with 1 start, got %+v starts=%d", m1, drv.startCount())
+	}
+
+	// Roll out control plane with v2 image.
+	mgrV2 := service.NewManager(drv, tenant.NewAuthenticator("secret"), p, service.ManagerConfig{
+		DefaultRunnerImage:  "registry.example.com/vbot-sandbox:v2",
+		IdleTTL:             30 * time.Minute,
+		WaitForRunnerOnline: true,
+		ReconnectGrace:      10 * time.Millisecond,
+	})
+	mgrV2.AttachMetadataStore(st)
+
+	// While online, WakeIfStopped does not interrupt an active runner mid-session.
+	gotOnline, wokeOnline, err := mgrV2.WakeIfStopped(context.Background(), m1.SandboxID)
+	if err != nil || wokeOnline || gotOnline.Image != "registry.example.com/vbot-sandbox:v1" || drv.startCount() != 1 {
+		t.Fatalf("online outdated machine should not rebuild mid-session: got=%+v woke=%v err=%v starts=%d", gotOnline, wokeOnline, err, drv.startCount())
+	}
+
+	// Once past the 3m idle grace window (still before 30m IdleTTL), ReapExpired hibernates the outdated machine.
+	if reaped := mgrV2.ReapExpired(context.Background(), time.Now().Add(4*time.Minute)); reaped != 1 {
+		t.Fatalf("expected 1 outdated machine hibernated, got %d", reaped)
+	}
+	p.set(m1.SandboxID, false)
+
+	// Next user trigger wakes the hibernated machine on v2.
+	gotV2, wokeV2, err := mgrV2.WakeIfStopped(context.Background(), m1.SandboxID)
+	if err != nil || !wokeV2 || gotV2.Image != "registry.example.com/vbot-sandbox:v2" || drv.startCount() != 2 {
+		t.Fatalf("hibernated outdated machine should wake on v2: got=%+v woke=%v err=%v starts=%d", gotV2, wokeV2, err, drv.startCount())
+	}
+
+	// Subsequent WakeIfStopped on up-to-date v2 machine does not rebuild again.
+	gotAgain, wokeAgain, err := mgrV2.WakeIfStopped(context.Background(), m1.SandboxID)
+	if err != nil || wokeAgain || gotAgain.Image != "registry.example.com/vbot-sandbox:v2" || drv.startCount() != 2 {
+		t.Fatalf("up-to-date machine should not rebuild: got=%+v woke=%v err=%v starts=%d", gotAgain, wokeAgain, err, drv.startCount())
+	}
+}

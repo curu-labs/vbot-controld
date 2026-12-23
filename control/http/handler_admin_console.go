@@ -50,23 +50,26 @@ type adminSystemStatusResponse struct {
 }
 
 type adminMachineItem struct {
-	SandboxID    string `json:"sandbox_id"`
-	OrgID        string `json:"org_id"`
-	OwnerUserID  string `json:"owner_user_id"`
-	Driver       string `json:"driver"`
-	Status       string `json:"status"`
-	Persistent   bool   `json:"persistent"`
-	WorkspaceDir string `json:"workspace_dir"`
-	CreatedAtMs  int64  `json:"created_at_ms"`
-	LastActiveMs int64  `json:"last_active_ms"`
-	ExpiresAtMs  int64  `json:"expires_at_ms"`
-	Online       bool   `json:"online"`
+	SandboxID     string `json:"sandbox_id"`
+	OrgID         string `json:"org_id"`
+	OwnerUserID   string `json:"owner_user_id"`
+	Driver        string `json:"driver"`
+	Image         string `json:"image,omitempty"`
+	ImageOutdated bool   `json:"image_outdated"`
+	Status        string `json:"status"`
+	Persistent    bool   `json:"persistent"`
+	WorkspaceDir  string `json:"workspace_dir"`
+	CreatedAtMs   int64  `json:"created_at_ms"`
+	LastActiveMs  int64  `json:"last_active_ms"`
+	ExpiresAtMs   int64  `json:"expires_at_ms"`
+	Online        bool   `json:"online"`
 }
 
 type adminMachinesResponse struct {
-	Driver   string                      `json:"driver"`
-	Machines []adminMachineItem          `json:"machines"`
-	Runners  []runner.AdminRunnerSummary `json:"runners"`
+	Driver       string                      `json:"driver"`
+	DesiredImage string                      `json:"desired_image,omitempty"`
+	Machines     []adminMachineItem          `json:"machines"`
+	Runners      []runner.AdminRunnerSummary `json:"runners"`
 }
 
 type adminSettingsResponse struct {
@@ -264,26 +267,30 @@ func (cp *Server) handleAdminMachinesList(c *gin.Context) {
 	orgID := caller.OrgID
 
 	driverName := ""
+	desiredImage := ""
 	machines := make([]adminMachineItem, 0)
 	if cp.Sandboxes != nil {
 		driverName = cp.Sandboxes.DriverName()
+		desiredImage = cp.Sandboxes.DefaultRunnerImage()
 		for _, inst := range cp.Sandboxes.ListForOrg(orgID) {
 			online := false
 			if cp.Runners != nil {
 				_, online = cp.Runners.RunnerInfo(ctx, inst.SandboxID)
 			}
 			machines = append(machines, adminMachineItem{
-				SandboxID:    inst.SandboxID,
-				OrgID:        inst.OrgID,
-				OwnerUserID:  inst.OwnerUserID,
-				Driver:       inst.Driver,
-				Status:       string(inst.Status),
-				Persistent:   inst.Persistent,
-				WorkspaceDir: inst.WorkspaceDir,
-				CreatedAtMs:  inst.CreatedAtMs,
-				LastActiveMs: inst.LastActiveMs,
-				ExpiresAtMs:  inst.ExpiresAtMs,
-				Online:       online,
+				SandboxID:     inst.SandboxID,
+				OrgID:         inst.OrgID,
+				OwnerUserID:   inst.OwnerUserID,
+				Driver:        inst.Driver,
+				Image:         inst.Image,
+				ImageOutdated: cp.Sandboxes.IsImageOutdated(inst),
+				Status:        string(inst.Status),
+				Persistent:    inst.Persistent,
+				WorkspaceDir:  inst.WorkspaceDir,
+				CreatedAtMs:   inst.CreatedAtMs,
+				LastActiveMs:  inst.LastActiveMs,
+				ExpiresAtMs:   inst.ExpiresAtMs,
+				Online:        online,
 			})
 		}
 	}
@@ -297,9 +304,10 @@ func (cp *Server) handleAdminMachinesList(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, adminMachinesResponse{
-		Driver:   driverName,
-		Machines: machines,
-		Runners:  runners,
+		Driver:       driverName,
+		DesiredImage: desiredImage,
+		Machines:     machines,
+		Runners:      runners,
 	})
 }
 
