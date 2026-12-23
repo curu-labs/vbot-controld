@@ -8,7 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/runner"
+	providermodel "github.com/curu-labs/vbot-controld/sandbox-provider/model"
 	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
@@ -204,5 +206,69 @@ func TestAdminMachines_ReportsDesiredImageAndOutdatedStatus(t *testing.T) {
 	}
 	if b, ok := byID[bobInst.SandboxID]; !ok || b.Image != "registry.example.com/vbot-sandbox:v2" || b.ImageOutdated {
 		t.Fatalf("expected bob up-to-date on v2, got ok=%v item=%+v", ok, b)
+	}
+}
+
+func TestReapOutdated_DoesNotHibernateActiveForegroundSession(t *testing.T) {
+	ctx := context.Background()
+	authn := tenant.NewAuthenticator("reap-foreground-secret")
+	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
+	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
+	cp.SingleOrgID = "acme"
+
+	drv := inMemorySandboxDriver{baseDir: t.TempDir()}
+	cp.Sandboxes = providersvc.NewManager(drv, authn, nil, providersvc.ManagerConfig{
+		DefaultRunnerImage: "registry.example.com/vbot-sandbox:v1",
+		IdleTTL:            30 * time.Minute,
+	})
+	cp.BindSandboxStore()
+
+	alice := tenant.Principal{OrgID: "acme", UserID: "alice", Username: "alice"}
+	inst, err := cp.Sandboxes.EnsureUserMachine(ctx, alice)
+	if err != nil {
+		t.Fatalf("EnsureUserMachine: %v", err)
+	}
+
+	// Roll out control plane to v2 image and bind the production ActivityGuard.
+	cp.Sandboxes = providersvc.NewManager(drv, authn, nil, providersvc.ManagerConfig{
+		DefaultRunnerImage: "registry.example.com/vbot-sandbox:v2",
+		IdleTTL:            30 * time.Minute,
+	})
+	cp.BindSandboxStore()
+
+	// Start a foreground session bound to alice's v1 sandbox (no background tasks, no desktop viewers).
+	store := cp.Agent.Store()
+	sess, err := store.CreateSession(ctx, agent.Session{
+		OrgID:    alice.OrgID,
+		UserID:   alice.UserID,
+		RunnerID: inst.SandboxID,
+	})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if ok, err := store.TryAcquire(ctx, sess.SessionID, "pod-a", 60_000); err != nil || !ok {
+		t.Fatalf("TryAcquire: ok=%v err=%v", ok, err)
+	}
+
+	// 4 minutes later (past 3m outdated idle grace, 26m left on IdleTTL): active foreground turn must NOT be hibernated.
+	after4m := time.Now().Add(4 * time.Minute)
+	if reaped := cp.Sandboxes.ReapExpired(ctx, after4m); reaped != 0 {
+		t.Fatalf("expected 0 hibernated while foreground session holds lease, got %d", reaped)
+	}
+	list := cp.Sandboxes.ListForUser(alice)
+	if len(list) != 1 || list[0].Status != providermodel.StatusReady {
+		t.Fatalf("expected sandbox still ready, got %+v", list)
+	}
+
+	// Once the foreground turn finishes and releases its lease, ReapExpired hibernates the outdated sandbox.
+	if err := store.Release(ctx, sess.SessionID, "pod-a"); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+	if reaped := cp.Sandboxes.ReapExpired(ctx, after4m); reaped != 1 {
+		t.Fatalf("expected 1 outdated sandbox hibernated after session release, got %d", reaped)
+	}
+	list = cp.Sandboxes.ListForUser(alice)
+	if len(list) != 1 || list[0].Status != providermodel.StatusStopped {
+		t.Fatalf("expected sandbox stopped after session release, got %+v", list)
 	}
 }

@@ -131,3 +131,40 @@ func TestRemotePollIntervalSurvivesLeaseRelease(t *testing.T) {
 		t.Fatal("task did not become due")
 	}
 }
+
+func TestHasRunningTaskOnRunner_CoversForegroundSessionLease(t *testing.T) {
+	h := newHarness(t, Config{})
+	ctx := t.Context()
+	s := h.rt.Store()
+	runnerID := h.sess.RunnerID
+
+	if s.HasRunningTaskOnRunner(ctx, runnerID) {
+		t.Fatal("idle session without tasks should not be reported busy")
+	}
+
+	ok, err := s.TryAcquire(ctx, h.sess.SessionID, "pod-a", 60_000)
+	if err != nil || !ok {
+		t.Fatalf("TryAcquire: ok=%v err=%v", ok, err)
+	}
+	if !s.HasRunningTaskOnRunner(ctx, runnerID) {
+		t.Fatal("foreground session with live lease must be reported busy")
+	}
+
+	if err := s.Release(ctx, h.sess.SessionID, "pod-a"); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+	if s.HasRunningTaskOnRunner(ctx, runnerID) {
+		t.Fatal("released session should no longer be reported busy")
+	}
+
+	// Expired zombie lease from a crashed pod must not block hibernation indefinitely.
+	if err := s.gdb.WithContext(ctx).
+		Table("agent_sessions").
+		Where("session_id = ?", h.sess.SessionID).
+		Updates(map[string]any{"loop_owner": "crashed-pod", "lease_until_ms": nowMs() - 1000}).Error; err != nil {
+		t.Fatalf("seed expired lease: %v", err)
+	}
+	if s.HasRunningTaskOnRunner(ctx, runnerID) {
+		t.Fatal("expired zombie session lease must not be reported busy")
+	}
+}
