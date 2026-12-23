@@ -306,6 +306,7 @@ type inspectResponse struct {
 		Error   string `json:"Error"`
 	} `json:"State"`
 	Config struct {
+		Image  string            `json:"Image"`
 		Env    []string          `json:"Env"`
 		Labels map[string]string `json:"Labels"`
 	} `json:"Config"`
@@ -473,6 +474,18 @@ func (d *Driver) pullImage(ctx context.Context, ep dockerEndpoint, img string) e
 	return err
 }
 
+func (d *Driver) containerMatchesSpec(existing *inspectResponse, spec model.SandboxSpec) bool {
+	baseWS := strings.TrimRight(strings.TrimSpace(spec.ControlPlaneWSURL), "/")
+	targetImage := strings.TrimSpace(spec.Image)
+	if targetImage == "" {
+		targetImage = d.cfg.DefaultImage
+	}
+	sameToken := spec.DeviceToken == "" || envValue(existing.Config.Env, "VBOT_RUNNER_TOKEN") == spec.DeviceToken
+	sameWS := baseWS == "" || envValue(existing.Config.Env, "VBOT_CONTROL_WS") == baseWS
+	sameImage := targetImage == "" || strings.TrimSpace(existing.Config.Image) == targetImage
+	return sameToken && sameWS && sameImage
+}
+
 func (d *Driver) CreateSandbox(ctx context.Context, spec model.SandboxSpec) (_ string, retErr error) {
 	ctx, span := telemetry.Tracer("sandbox-provider/docker").Start(ctx, "docker.create")
 	span.SetAttributes(attribute.String("sandbox_id", spec.SandboxID))
@@ -498,12 +511,9 @@ func (d *Driver) CreateSandbox(ctx context.Context, spec model.SandboxSpec) (_ s
 		return "", err
 	}
 
-	// Fast path: if container already exists and its device token & WS URL match, ensure it's started without recreating
-	if found && spec.RepoURL == "" {
-		baseWS := strings.TrimRight(strings.TrimSpace(spec.ControlPlaneWSURL), "/")
-		sameToken := spec.DeviceToken == "" || envValue(existing.Config.Env, "VBOT_RUNNER_TOKEN") == spec.DeviceToken
-		sameWS := baseWS == "" || envValue(existing.Config.Env, "VBOT_CONTROL_WS") == baseWS
-		if sameToken && sameWS {
+	// Fast path: if container already exists and its image, device token & WS URL match, ensure it's started without recreating
+	if found {
+		if spec.RepoURL == "" && d.containerMatchesSpec(existing, spec) {
 			if existing.State.Running {
 				return "/workspace", nil
 			}
@@ -568,19 +578,14 @@ func (d *Driver) StartSandbox(ctx context.Context, spec model.SandboxSpec) (_ st
 	if err != nil {
 		return "", err
 	}
-	if found {
-		baseWS := strings.TrimRight(strings.TrimSpace(spec.ControlPlaneWSURL), "/")
-		sameToken := spec.DeviceToken == "" || envValue(existing.Config.Env, "VBOT_RUNNER_TOKEN") == spec.DeviceToken
-		sameWS := baseWS == "" || envValue(existing.Config.Env, "VBOT_CONTROL_WS") == baseWS
-		if sameToken && sameWS {
-			if existing.State.Running {
-				return "/workspace", nil
-			}
-			if err := d.startContainerOn(ctx, ep, spec.SandboxID); err != nil {
-				return "", err
-			}
+	if found && d.containerMatchesSpec(existing, spec) {
+		if existing.State.Running {
 			return "/workspace", nil
 		}
+		if err := d.startContainerOn(ctx, ep, spec.SandboxID); err != nil {
+			return "", err
+		}
+		return "/workspace", nil
 	}
 	if strings.TrimSpace(spec.ControlPlaneWSURL) == "" && !found {
 		return "", model.ErrRuntimeAbsent

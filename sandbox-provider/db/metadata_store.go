@@ -82,6 +82,7 @@ func (s *SQLMetadataStore) SaveSandbox(ctx context.Context, inst model.SandboxIn
 		Clauses(clause.OnConflict{
 			Columns: []clause.Column{{Name: "sandbox_id"}},
 			DoUpdates: clause.AssignmentColumns([]string{
+				"image",
 				"status",
 				"persistent",
 				"workspace_dir",
@@ -210,6 +211,22 @@ func (s *SQLMetadataStore) ListExpiredPersistentSandboxes(ctx context.Context, n
 	var recs []SandboxRecord
 	err := s.gdb.WithContext(ctx).
 		Where("persistent = ? AND status = ? AND expires_at_ms <= ?", true, string(model.StatusReady), nowMs).
+		Find(&recs).Error
+	if err != nil {
+		return nil, err
+	}
+	out := make([]model.SandboxInstance, len(recs))
+	for i := range recs {
+		out[i] = recs[i].toDomain()
+	}
+	return out, nil
+}
+
+func (s *SQLMetadataStore) ListOutdatedPersistentSandboxes(ctx context.Context, desiredImage string) ([]model.SandboxInstance, error) {
+	var recs []SandboxRecord
+	err := s.gdb.WithContext(ctx).
+		Where("persistent = ? AND status = ? AND image <> ?", true, string(model.StatusReady), desiredImage).
+		Order("last_active_ms ASC").
 		Find(&recs).Error
 	if err != nil {
 		return nil, err

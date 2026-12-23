@@ -169,8 +169,8 @@ func (s *Store) runningRemoteTasksForUser(ctx context.Context, kind, remoteID, o
 	return toTasks(rows), nil
 }
 
-// HasRunningTaskOnRunner reports whether a session on the computer has a running
-// background task (the computer must stay awake).
+// HasRunningTaskOnRunner reports whether the computer has an active foreground
+// session (holding a live loop lease) or a running background task.
 func (s *Store) HasRunningTaskOnRunner(ctx context.Context, runnerID string) bool {
 	var n int64
 	err := s.gdb.WithContext(ctx).
@@ -178,7 +178,15 @@ func (s *Store) HasRunningTaskOnRunner(ctx context.Context, runnerID string) boo
 		Joins("JOIN agent_sessions a ON a.session_id = t.session_id").
 		Where("t.status = ? AND COALESCE(NULLIF(t.runner_id, ''), a.runner_id) = ?", taskRunning, runnerID).
 		Count(&n).Error
-	return err == nil && n > 0
+	if err == nil && n > 0 {
+		return true
+	}
+	var activeSessions int64
+	err = s.gdb.WithContext(ctx).
+		Model(&controldb.AgentSessionRecord{}).
+		Where("runner_id = ? AND loop_owner <> '' AND lease_until_ms >= ?", runnerID, nowMs()).
+		Count(&activeSessions).Error
+	return err == nil && activeSessions > 0
 }
 
 // ── Pending actions ─────────────────────────────────────────────────────────

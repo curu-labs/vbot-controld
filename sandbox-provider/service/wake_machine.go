@@ -199,6 +199,7 @@ func (m *Manager) ensureUserMachineOnce(ctx context.Context, caller tenant.Princ
 	if wsDir != "" {
 		inst.WorkspaceDir = wsDir
 	}
+	inst.Image = m.DefaultRunnerImage()
 	inst.Status = model.StatusReady
 	m.mu.Lock()
 	cp := inst
@@ -212,6 +213,7 @@ func (m *Manager) ensureUserMachineOnce(ctx context.Context, caller tenant.Princ
 		"org_id", caller.OrgID,
 		"user_id", caller.UserID,
 		"driver", m.driver.Name(),
+		"image", inst.Image,
 		"duration_ms", time.Since(startTime).Milliseconds(),
 	)
 	return inst, nil
@@ -345,6 +347,7 @@ func (m *Manager) wakeInstance(ctx context.Context, inst model.SandboxInstance) 
 	if wsDir != "" {
 		inst.WorkspaceDir = wsDir
 	}
+	inst.Image = m.DefaultRunnerImage()
 	inst.Status = model.StatusReady
 	inst.LastActiveMs = nowMs
 	inst.ExpiresAtMs = nowMs + m.cfg.IdleTTL.Milliseconds()
@@ -362,6 +365,7 @@ func (m *Manager) wakeInstance(ctx context.Context, inst model.SandboxInstance) 
 		"org_id", inst.OrgID,
 		"user_id", inst.OwnerUserID,
 		"driver", m.driver.Name(),
+		"image", inst.Image,
 		"duration_ms", time.Since(startTime).Milliseconds(),
 	)
 	return inst, nil

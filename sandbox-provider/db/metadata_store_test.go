@@ -49,7 +49,7 @@ func TestAutoMigrate_UpgradesLegacyTableMissingColumnsAndIndexes(t *testing.T) {
 	}
 
 	migrator := store.GORM().Migrator()
-	for _, col := range []string{"persistent", "repo_url", "git_branch", "workspace_dir"} {
+	for _, col := range []string{"persistent", "repo_url", "git_branch", "workspace_dir", "image"} {
 		if !migrator.HasColumn(&providerdb.SandboxRecord{}, col) {
 			t.Fatalf("expected AutoMigrate to add missing column %q", col)
 		}
@@ -79,11 +79,33 @@ func TestAutoMigrate_UpgradesLegacyTableMissingColumnsAndIndexes(t *testing.T) {
 
 	got.Persistent = true
 	got.Status = model.StatusStopped
+	got.Image = "registry.example.com/vbot-sandbox:v1"
 	if err := store.SaveSandbox(ctx, got); err != nil {
 		t.Fatalf("SaveSandbox upsert: %v", err)
 	}
 	updated, ok, err := store.GetSandbox(ctx, "sbx-legacy-01")
-	if err != nil || !ok || !updated.Persistent || updated.Status != model.StatusStopped {
-		t.Fatalf("expected upserted persistent=true & stopped, got %+v (ok=%v err=%v)", updated, ok, err)
+	if err != nil || !ok || !updated.Persistent || updated.Status != model.StatusStopped || updated.Image != "registry.example.com/vbot-sandbox:v1" {
+		t.Fatalf("expected upserted persistent=true & stopped & image=v1, got %+v (ok=%v err=%v)", updated, ok, err)
+	}
+
+	// 5. ListOutdatedPersistentSandboxes returns only ready persistent sandboxes whose image differs from desired.
+	seed := []model.SandboxInstance{
+		{SandboxID: "vbot-sandbox-old-ready", OrgID: "org_acme", OwnerUserID: "u1", Driver: "k8s", Image: "img:v1", Status: model.StatusReady, Persistent: true, CreatedAtMs: 1, LastActiveMs: 10, ExpiresAtMs: 99999},
+		{SandboxID: "vbot-sandbox-empty-ready", OrgID: "org_acme", OwnerUserID: "u2", Driver: "k8s", Image: "", Status: model.StatusReady, Persistent: true, CreatedAtMs: 1, LastActiveMs: 20, ExpiresAtMs: 99999},
+		{SandboxID: "vbot-sandbox-new-ready", OrgID: "org_acme", OwnerUserID: "u3", Driver: "k8s", Image: "img:v2", Status: model.StatusReady, Persistent: true, CreatedAtMs: 1, LastActiveMs: 30, ExpiresAtMs: 99999},
+		{SandboxID: "vbot-sandbox-old-stopped", OrgID: "org_acme", OwnerUserID: "u4", Driver: "k8s", Image: "img:v1", Status: model.StatusStopped, Persistent: true, CreatedAtMs: 1, LastActiveMs: 40, ExpiresAtMs: 99999},
+		{SandboxID: "vbot-sandbox-ephemeral", OrgID: "org_acme", OwnerUserID: "u5", Driver: "k8s", Image: "img:v1", Status: model.StatusReady, Persistent: false, CreatedAtMs: 1, LastActiveMs: 50, ExpiresAtMs: 99999},
+	}
+	for _, s := range seed {
+		if err := store.SaveSandbox(ctx, s); err != nil {
+			t.Fatalf("seed %s: %v", s.SandboxID, err)
+		}
+	}
+	outdated, err := store.ListOutdatedPersistentSandboxes(ctx, "img:v2")
+	if err != nil {
+		t.Fatalf("ListOutdatedPersistentSandboxes: %v", err)
+	}
+	if len(outdated) != 2 || outdated[0].SandboxID != "vbot-sandbox-old-ready" || outdated[1].SandboxID != "vbot-sandbox-empty-ready" {
+		t.Fatalf("unexpected outdated list: %+v", outdated)
 	}
 }
