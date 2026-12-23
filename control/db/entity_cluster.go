@@ -100,6 +100,14 @@ type PlatformSettingRecord struct {
 	AllowPrivateMCP int    `gorm:"column:allow_private_mcp;not null;default:0"`
 	UpdatedBy       string `gorm:"column:updated_by;type:text;not null;default:''"`
 	UpdatedAtMs     int64  `gorm:"column:updated_at_ms;not null;default:0"`
+	// vbot-hub 远程同步设置（docs/design/hub-remote-sync.md §6）。操作人和时间与上面的限流设置分开记录，
+	// 免得只改过 hub 设置的管理员被显示成"限流设置的最后修改人"。
+	HubRepo            string `gorm:"column:hub_repo;type:text;not null;default:''"`
+	HubRef             string `gorm:"column:hub_ref;type:text;not null;default:''"`
+	HubPollIntervalSec int    `gorm:"column:hub_poll_interval_sec;not null;default:0"`
+	HubTokenCipher     string `gorm:"column:hub_token_cipher;type:text;not null;default:''"`
+	HubUpdatedBy       string `gorm:"column:hub_updated_by;type:text;not null;default:''"`
+	HubUpdatedAtMs     int64  `gorm:"column:hub_updated_at_ms;not null;default:0"`
 }
 
 func (PlatformSettingRecord) TableName() string { return "platform_settings" }
