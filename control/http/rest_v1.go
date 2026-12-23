@@ -591,6 +591,8 @@ func (cp *Server) registerV1Routes(engine *gin.Engine, reqAuthJSON, reqAdminJSON
 		admin.GET("/audit-logs", cp.handleAdminAuditLogsList)
 		admin.GET("/hub", cp.handleAdminHubStatus)
 		admin.POST("/hub/sync", cp.handleAdminHubSync)
+		admin.GET("/hub/settings", cp.handleAdminHubSettingsGet)
+		admin.PUT("/hub/settings", cp.handleAdminHubSettingsSave)
 		admin.POST("/users", cp.serveAdminUsersHTTP)
 		admin.PATCH("/users/:userID", cp.handleAdminUsersUpdate)
 		admin.DELETE("/users/:userID", cp.handleAdminUsersDelete)
