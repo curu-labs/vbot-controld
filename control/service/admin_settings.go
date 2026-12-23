@@ -56,7 +56,6 @@ type AdminRuntimeInfo struct {
 	WebSearchEnabled    bool           `json:"websearch_enabled"`
 	AllowPrivateMCP     bool           `json:"allow_private_mcp"`
 	WebHosted           bool           `json:"web_hosted"`
-	HubDir              string         `json:"hub_dir"`
 	HubStatus           *HubSyncStatus `json:"hub_status,omitempty"`
 }
 
@@ -163,7 +162,6 @@ func (cp *ControlPlane) GetAdminRuntimeInfo() AdminRuntimeInfo {
 		WebSearchEnabled:    webSearchEnabled,
 		AllowPrivateMCP:     cp.EffectiveAllowPrivateMCP(),
 		WebHosted:           cp.WebHosted,
-		HubDir:              cp.HubDir,
 		HubStatus:           &hubStatus,
 	}
 }

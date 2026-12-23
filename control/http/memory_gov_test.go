@@ -422,15 +422,15 @@ func TestJobsSurviveControlPlaneReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitSessionIdle(t, a, botA.SessionID)
-	a.HubDir = resolveTestHubDir(t)
-	status, err := a.SyncHub(ctx, false)
-	if err != nil || status.Digest == "" {
-		t.Fatal(status, err)
+	useTestHub(t, a, resolveTestHubDir(t))
+	status := a.GetHubSyncStatus()
+	if status.Digest == "" {
+		t.Fatal(status)
 	}
 	newPod := func() *ControlPlane {
 		hub := runner.NewHub("")
 		b := NewControlPlane(agent.New(a.Agent.Store(), nil, hub, agent.Config{}), hub, model)
-		b.HubDir = a.HubDir
+		b.HubTransport = a.HubTransport
 		return b
 	}
 	b, c := newPod(), newPod()

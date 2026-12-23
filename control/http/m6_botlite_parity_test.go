@@ -55,7 +55,7 @@ func newM6Harness(t *testing.T, steps ...llm.ScriptedStep) *m6Harness {
 	cp := newTestCP(t, llm.NewScriptedProvider(steps...), hub, nil, authn)
 	cp.AllowPrivateEndpoints = true
 	cp.SetVault(vault.New("m6-vault-master-key"))
-	cp.HubDir = resolveTestHubDir(t)
+	useTestHub(t, cp, resolveTestHubDir(t))
 	h := cp.Handler()
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)

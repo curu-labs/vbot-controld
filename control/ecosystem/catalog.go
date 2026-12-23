@@ -187,7 +187,7 @@ func fromDBAppCatalog(r controldb.AppCatalogRecord) CatalogApp {
 // - Missing directory is a no-op; malformed files are logged and skipped without blocking startup.
 // - Preserves admin online overrides (`source = 'admin'`), admin `enabled` toggles, and OAuth secrets.
 // - Invalidates live cached MCP `tools/list` sessions whenever a synced server's endpoint or headers change.
-func (s *AppStore) SyncCatalogFromDir(dir string) (int, error) {
+func (s *AppStore) SyncCatalogFromDir(ctx context.Context, dir string) (int, error) {
 	cleanDir := strings.TrimSpace(dir)
 	if cleanDir == "" {
 		return 0, nil
@@ -228,7 +228,7 @@ func (s *AppStore) SyncCatalogFromDir(dir string) (int, error) {
 			slog.Warn("hub mcp ignoring icon", "file", ent.Name(), "error", ierr)
 		}
 		in.Icon = icon
-		changed, uerr := s.upsertHubCatalogApp(context.Background(), in, nowMs)
+		changed, uerr := s.upsertHubCatalogApp(ctx, in, nowMs)
 		if uerr != nil {
 			return synced, uerr
 		}

@@ -71,6 +71,23 @@ func (cp *ControlPlane) hubSettingsRecord(ctx context.Context) (controldb.Platfo
 	return rec, err
 }
 
+func (cp *ControlPlane) loadHubSettings(ctx context.Context) (hubSettings, error) {
+	rec, err := cp.hubSettingsRecord(ctx)
+	if err != nil {
+		return hubSettings{}, err
+	}
+	token, err := cp.vault.Decrypt(rec.HubTokenCipher)
+	if err != nil {
+		return hubSettings{}, fmt.Errorf("decrypt hub token: %w", err)
+	}
+	return hubSettings{
+		Repo:            rec.HubRepo,
+		Ref:             firstNonEmpty(rec.HubRef, defaultHubRef),
+		Token:           token,
+		PollIntervalSec: rec.HubPollIntervalSec,
+	}, nil
+}
+
 // GetHubSettings returns the saved hub settings, or suggested defaults if they were never saved.
 func (cp *ControlPlane) GetHubSettings(ctx context.Context) (HubSettingsView, error) {
 	rec, err := cp.hubSettingsRecord(ctx)

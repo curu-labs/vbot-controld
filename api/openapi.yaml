@@ -1,9 +1,9 @@
 openapi: 3.1.0
 info:
   title: VBot Control Plane Client API (C2)
-  version: 3.2.0
+  version: 3.3.0
   description: |
-    VBot 控制面客户端契约（C2 v3.2.0），覆盖 `/api/v1/*` REST API、`/api/v1/sessions/{id}/events` SSE 实时事件流、
+    VBot 控制面客户端契约（C2 v3.3.0），覆盖 `/api/v1/*` REST API、`/api/v1/sessions/{id}/events` SSE 实时事件流、
     `/auth/*` 认证与 OIDC 端点以及 `/healthz` 健康探针。
 
     - 所有 2xx 响应直接返回业务 JSON（无外层 Envelope）。
@@ -3553,7 +3553,7 @@ paths:
     get:
       tags: [Admin]
       operationId: getAdminHubStatus
-      summary: 获取 Hub 目录同步状态
+      summary: 获取 Hub 远程同步状态
       responses:
         "200":
           description: Hub 同步状态
@@ -3568,7 +3568,7 @@ paths:
     post:
       tags: [Admin]
       operationId: syncAdminHub
-      summary: 触发 Hub 目录同步
+      summary: 立即从 GitHub 拉取 Hub 并同步（内容未变化也会执行；另一次同步进行中或设置在同步期间被修改返回 409，未配置仓库返回 400）
       responses:
         "200":
           description: 同步后的 Hub 状态
@@ -6548,14 +6548,14 @@ components:
       properties:
         configured:
           type: boolean
-        hub_dir:
+        repo:
           type: string
-        bots_dir:
+          description: 最近一次同步使用的仓库
+        ref:
           type: string
-        skills_dir:
+        commit:
           type: string
-        mcp_dir:
-          type: string
+          description: 最近一次同步下载到的提交编号
         last_synced_at_ms:
           type: integer
           format: int64
@@ -6575,6 +6575,26 @@ components:
           type: string
         last_error:
           type: string
+        synced_repo:
+          type: string
+          description: 线上当前内容来自的仓库（最近一次成功同步）
+        synced_ref:
+          type: string
+        synced_commit:
+          type: string
+        synced_at_ms:
+          type: integer
+          format: int64
+        last_check_at_ms:
+          type: integer
+          format: int64
+          description: 当前 controld 最近一次下载检查的时间
+        last_check_error:
+          type: string
+          description: 当前 controld 最近一次下载失败的原因
+        token_expires_at:
+          type: string
+          description: GitHub 返回的令牌过期时间
 
     LocalAccount:
       type: object
@@ -6777,7 +6797,6 @@ components:
         - websearch_enabled
         - allow_private_mcp
         - web_hosted
-        - hub_dir
       properties:
         started_at_ms:
           type: integer
@@ -6824,8 +6843,6 @@ components:
           type: boolean
         web_hosted:
           type: boolean
-        hub_dir:
-          type: string
         hub_status:
           $ref: "#/components/schemas/HubSyncStatus"
 

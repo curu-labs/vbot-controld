@@ -1,7 +1,6 @@
 package controlhttp
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -51,10 +50,7 @@ func TestPlatformModelCatalogue(t *testing.T) {
 	cp := newTestCP(t, &modelRecordingProvider{}, hub, nil, authn)
 	cp.AllowPrivateEndpoints = true // the user's gateway below is an httptest server
 	cp.SetVault(vault.New("catalogue-vault-key"))
-	cp.HubDir = resolveTestHubDir(t)
-	if _, err := cp.SyncHub(context.Background(), true); err != nil {
-		t.Fatal(err)
-	}
+	useTestHub(t, cp, resolveTestHubDir(t))
 	h := cp.Handler()
 	call := func(method, path string, params map[string]any) apiResponse {
 		t.Helper()
