@@ -225,8 +225,7 @@ func (m *Manager) hibernateOutdatedPersistent(ctx context.Context, metaStore mod
 	} else {
 		m.mu.Lock()
 		for _, inst := range m.sandboxes {
-			if inst != nil && inst.Persistent && inst.Status == model.StatusReady &&
-				strings.TrimSpace(inst.Image) != desiredImage && inst.LastActiveMs <= idleCutoffMs {
+			if inst != nil && m.isOutdatedIdleCandidate(*inst, idleCutoffMs) {
 				candidates = append(candidates, *inst)
 			}
 		}

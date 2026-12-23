@@ -1,6 +1,7 @@
 package controlhttp
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/curu-labs/vbot-controld/control/runner"
+	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
 	"github.com/curu-labs/vbot-controld/tenant"
 )
 
@@ -142,5 +144,65 @@ func TestAdminConsoleEndpoints_Auth_EmptyArrays_SettingsHotReload_AndAudit(t *te
 	doAPI(t, handler, adminTok, http.MethodGet, "/api/v1/admin/audit-logs?limit=150", nil).Decode(t, &auditOut)
 	if len(auditOut.Logs) == 0 || auditOut.Logs[0].Action != "settings.save" || auditOut.Logs[0].ActorUserID != "boss" {
 		t.Fatalf("expected settings.save audit entry, got %+v", auditOut.Logs)
+	}
+}
+
+func TestAdminMachines_ReportsDesiredImageAndOutdatedStatus(t *testing.T) {
+	authn := tenant.NewAuthenticator("admin-machines-image-secret")
+	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
+	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
+	cp.AdminUsers = []string{"boss"}
+	cp.SingleOrgID = "acme"
+
+	drv := inMemorySandboxDriver{baseDir: t.TempDir()}
+	mgrV1 := providersvc.NewManager(drv, authn, nil, providersvc.ManagerConfig{
+		DefaultRunnerImage: "registry.example.com/vbot-sandbox:v1",
+		IdleTTL:            30 * time.Minute,
+	})
+	cp.Sandboxes = mgrV1
+	cp.BindSandboxStore()
+
+	alice := tenant.Principal{OrgID: "acme", UserID: "alice", Username: "alice"}
+	aliceInst, err := cp.Sandboxes.EnsureUserMachine(context.Background(), alice)
+	if err != nil {
+		t.Fatalf("EnsureUserMachine(alice): %v", err)
+	}
+
+	// Switch control plane to v2 image and provision a fresh machine for bob.
+	mgrV2 := providersvc.NewManager(drv, authn, nil, providersvc.ManagerConfig{
+		DefaultRunnerImage: "registry.example.com/vbot-sandbox:v2",
+		IdleTTL:            30 * time.Minute,
+	})
+	cp.Sandboxes = mgrV2
+	cp.BindSandboxStore()
+
+	bob := tenant.Principal{OrgID: "acme", UserID: "bob", Username: "bob"}
+	bobInst, err := cp.Sandboxes.EnsureUserMachine(context.Background(), bob)
+	if err != nil {
+		t.Fatalf("EnsureUserMachine(bob): %v", err)
+	}
+
+	adminTok, _ := authn.SignToken(tenant.Principal{
+		OrgID: "acme", UserID: "boss", Username: "boss", ExpUnix: time.Now().Add(time.Hour).Unix(),
+	})
+	var resp adminMachinesResponse
+	rec := doAPI(t, cp.Handler(), adminTok, http.MethodGet, "/api/v1/admin/machines", nil)
+	if rec.Status != http.StatusOK {
+		t.Fatalf("GET /api/v1/admin/machines: %d %s", rec.Status, string(rec.Body))
+	}
+	rec.Decode(t, &resp)
+
+	if resp.DesiredImage != "registry.example.com/vbot-sandbox:v2" {
+		t.Fatalf("expected desired_image=v2, got %q", resp.DesiredImage)
+	}
+	byID := make(map[string]adminMachineItem, len(resp.Machines))
+	for _, m := range resp.Machines {
+		byID[m.SandboxID] = m
+	}
+	if a, ok := byID[aliceInst.SandboxID]; !ok || a.Image != "registry.example.com/vbot-sandbox:v1" || !a.ImageOutdated {
+		t.Fatalf("expected alice outdated on v1, got ok=%v item=%+v", ok, a)
+	}
+	if b, ok := byID[bobInst.SandboxID]; !ok || b.Image != "registry.example.com/vbot-sandbox:v2" || b.ImageOutdated {
+		t.Fatalf("expected bob up-to-date on v2, got ok=%v item=%+v", ok, b)
 	}
 }
