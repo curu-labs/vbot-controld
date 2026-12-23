@@ -128,6 +128,9 @@ func ParseSkillMarkdown(text string) (string, string, string, error) {
 	if end < 0 {
 		return "", "", "", fmt.Errorf("%w: 头部未以 --- 结束", ErrSkillInvalid)
 	}
+	if end == 0 {
+		return "", "", "", fmt.Errorf("%w: 头部是空的", ErrSkillInvalid)
+	}
 	head := ("\n" + rest)[1:end]
 	after := ("\n" + rest)[end+4:]
 	if i := strings.Index(after, "\n"); i >= 0 {
