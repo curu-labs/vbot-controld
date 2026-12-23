@@ -198,12 +198,18 @@ func (s *SQLStore) SyncTemplatesFromDir(ctx context.Context, dir string) (int, e
 	return synced, nil
 }
 
+// HubTemplateSlug is the identity RemoveHubTemplates uses for a tombstone entry: the template id is
+// "builtin-"+slug, so a tombstone written as "builtin-x" and one written as "x" point at the same template.
+func HubTemplateSlug(raw string) string {
+	return strings.TrimPrefix(strings.TrimSpace(raw), "builtin-")
+}
+
 // RemoveHubTemplates deletes tombstoned `vbot-hub` templates whose source is `hub:*` or `seed:*`,
 // preserving any template customized or created online by admins (`source = 'admin'`).
 func (s *SQLStore) RemoveHubTemplates(ctx context.Context, slugs []string) (int, error) {
 	removed := 0
 	for _, rawSlug := range slugs {
-		slug := strings.TrimPrefix(strings.TrimSpace(rawSlug), "builtin-")
+		slug := HubTemplateSlug(rawSlug)
 		if slug == "" {
 			continue
 		}
