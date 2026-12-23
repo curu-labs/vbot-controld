@@ -40,9 +40,10 @@ mkdir -p data
   -jwt-secret "local-dev-jwt-secret-at-least-32b" \
   -vault-key "local-dev-vault-key-at-least-32b!" \
   -admin-username admin \
-  -admin-password "change-me-local-admin" \
-  -hub-dir ../vbot-hub
+  -admin-password "change-me-local-admin"
 ```
+
+岗位模板、公共技能与 MCP 目录来自 [`vbot-hub`](https://github.com/curu-labs/vbot-hub)：以管理员登录后在管理后台的 Hub 设置里填写仓库（如 `curu-labs/vbot-hub`）并点"立即同步"，controld 会从 GitHub 下载、校验后入库，之后按设置的间隔自动拉取（见 [`docs/design/hub-remote-sync.md`](docs/design/hub-remote-sync.md)）。
 
 随后启动 **[`vbot-app`](https://github.com/curu-labs/vbot-app)** 桌面工作台连接 `http://127.0.0.1:8787`。
 

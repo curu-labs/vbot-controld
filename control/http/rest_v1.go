@@ -36,7 +36,6 @@ func (cp *Server) requireActiveUser() gin.HandlerFunc {
 		}
 		ctx := tenant.WithPrincipal(c.Request.Context(), caller)
 		cp.BindSandboxStore()
-		cp.EnsureHubSyncedOnce(ctx)
 		if local := cp.LocalAuth; local != nil && local.IsUserDisabled(ctx, caller) {
 			response.AbortCodeJSON(c, http.StatusForbidden, response.CodeForbidden, "账号已被管理员禁用")
 			return
@@ -81,7 +80,6 @@ func (cp *Server) restAuthWhoami(c *gin.Context) {
 	caller, _ := middleware.Principal(c)
 	ctx := tenant.WithPrincipal(c.Request.Context(), caller)
 	cp.BindSandboxStore()
-	cp.EnsureHubSyncedOnce(ctx)
 
 	hasLocalPass := false
 	email := caller.Email

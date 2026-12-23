@@ -193,6 +193,14 @@ type streamableMcpSession struct {
 }
 
 // NewAppStore constructs an AppStore backed directly by a migrated `*gorm.DB`.
+// WithTx returns a view of the store whose queries all run inside tx (see bot.SQLStore.WithTx).
+func (s *AppStore) WithTx(tx *gorm.DB) *AppStore {
+	return &AppStore{
+		gdb: tx, vault: s.vault, allowPrivate: s.allowPrivate, trustedCoderURL: s.trustedCoderURL,
+		httpClient: s.httpClient, cursorEndpoints: s.cursorEndpoints,
+	}
+}
+
 func NewAppStore(gdb *gorm.DB, v *vault.Vault, allowPrivate bool) (*AppStore, error) {
 	if gdb == nil {
 		return nil, errors.New("app store requires non-nil *gorm.DB")

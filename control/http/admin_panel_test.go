@@ -25,10 +25,7 @@ func TestAdminPanel_UserLifecycle_Apps_Bots_AndSkills(t *testing.T) {
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
 	cp.SetVault(vault.New("admin-panel-vault-key"))
-	cp.HubDir = resolveTestHubDir(t)
-	if _, err := cp.SyncHub(context.Background(), true); err != nil {
-		t.Fatalf("SyncHub failed: %v", err)
-	}
+	useTestHub(t, cp, resolveTestHubDir(t))
 	handler := cp.Handler()
 
 	// Alice bootstraps a Bot; non-admin must be rejected from GET /api/v1/admin/overview.

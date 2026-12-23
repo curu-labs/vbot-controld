@@ -77,10 +77,7 @@ func TestOnboarding_DeferredUntilLLMReady_AndOneShotBootstrap(t *testing.T) {
 	prov := &onboardingRecordingProvider{}
 	cp := newTestCP(t, prov, hub, nil, authn)
 	cp.SetVault(vault.New("onboarding-vault-key"))
-	cp.HubDir = resolveTestHubDir(t)
-	if _, err := cp.SyncHub(ctx, true); err != nil {
-		t.Fatalf("SyncHub failed: %v", err)
-	}
+	useTestHub(t, cp, resolveTestHubDir(t))
 	handler := cp.Handler()
 
 	// 1. Before the LLM is ready, `GET /api/v1/bots?auto_bootstrap=true` keeps

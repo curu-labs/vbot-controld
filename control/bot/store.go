@@ -134,6 +134,14 @@ type SQLStore struct {
 	customBotQuota *MemoryQuota
 }
 
+// WithTx returns a view of the store whose queries all run inside tx, so a caller can write
+// several kinds of rows (templates, skills, tombstones) in one transaction.
+func (s *SQLStore) WithTx(tx *gorm.DB) *SQLStore {
+	s.quotaMu.RLock()
+	defer s.quotaMu.RUnlock()
+	return &SQLStore{gdb: tx, customBotQuota: s.customBotQuota}
+}
+
 func NewSQLStore(gdb *gorm.DB) (*SQLStore, error) {
 	if gdb == nil {
 		return nil, errors.New("nil gorm database handle")

@@ -256,7 +256,6 @@ func (cp *Server) serveFeishuEvents(c *gin.Context) {
 		chief = &list[0]
 	}
 	if chief == nil {
-		cp.EnsureHubSyncedOnce(r.Context())
 		bootIn := bot.CreateBotInput{
 			TemplateID: "chief-assistant",
 			IsPrimary:  true,

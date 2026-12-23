@@ -160,7 +160,7 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndSWEReview(t *testing.T) {
 	cp := newTestCP(t, prov, hub, nil, authn)
 	cp.AllowPrivateEndpoints = true // allow local httptest servers
 	cp.SetVault(vault.New("unit-test-master-secret-2026"))
-	cp.HubDir = resolveTestHubDir(t)
+	useTestHub(t, cp, resolveTestHubDir(t))
 
 	handler := cp.Handler()
 

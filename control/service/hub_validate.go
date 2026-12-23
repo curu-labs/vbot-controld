@@ -29,6 +29,12 @@ var (
 
 const hubMaxIconBytes = 12 * 1024
 
+type hubRemovedManifest struct {
+	Bots   []string `json:"bots"`
+	Skills []string `json:"skills"`
+	MCP    []string `json:"mcp"`
+}
+
 // hubCatalog is the subset of catalog.json the gate needs: every file's path and fingerprint plus tombstones.
 type hubCatalog struct {
 	Bots    []hubCatalogEntry   `json:"bots"`

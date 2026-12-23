@@ -97,7 +97,7 @@ func TestVaultBoundary_NoExportedMasterKeyAndZeroDecryptMetadataLookup(t *testin
 
 	// 3. Verify declarative MCP catalog directory sync (`vbot-hub/mcp` JSON files)
 	hubMcpDir := filepath.Join(resolveTestHubDir(t), "mcp")
-	if n, serr := appsA.SyncCatalogFromDir(hubMcpDir); serr == nil {
+	if n, serr := appsA.SyncCatalogFromDir(context.Background(), hubMcpDir); serr == nil {
 		if n < 9 {
 			t.Fatalf("expected at least 9 declarative MCP entries from vbot-hub/mcp, got %d", n)
 		}
