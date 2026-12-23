@@ -345,6 +345,12 @@ func main() {
 		slog.Error("invalid server secrets", "error", err)
 		os.Exit(1)
 	}
+	minClientContract := strings.TrimSpace(getenv("VBOT_MIN_CLIENT_CONTRACT"))
+	maxClientContract := strings.TrimSpace(getenv("VBOT_MAX_CLIENT_CONTRACT"))
+	if err := service.CheckClientContractBounds(minClientContract, maxClientContract); err != nil {
+		slog.Error("invalid client contract bounds", "error", err)
+		os.Exit(1)
+	}
 	authn := tenant.NewAuthenticator(*jwtSecret)
 	var oidcProv *sso.OIDCProvider
 	if oidcConfigured {
@@ -454,8 +460,8 @@ func main() {
 	cp.TokenLimits.PerUser = *maxUserTPM
 	cp.OIDC = oidcProv
 	cp.SingleOrgID = resolvedOrgID
-	cp.MinClientContract = strings.TrimSpace(getenv("VBOT_MIN_CLIENT_CONTRACT"))
-	cp.MaxClientContract = strings.TrimSpace(getenv("VBOT_MAX_CLIENT_CONTRACT"))
+	cp.MinClientContract = minClientContract
+	cp.MaxClientContract = maxClientContract
 	cp.DefaultLocalOrg = resolvedOrgID
 	cp.AccessTokenTTL = *accessTokenTTL
 	cp.RefreshTokenTTL = *refreshTokenTTL
