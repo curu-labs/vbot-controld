@@ -38,7 +38,7 @@ func (cp *Server) handleBotAuthorizationsList(c *gin.Context) {
 	}
 	var rows []controldb.BotAuthorizationRecord
 	if err := gdb.WithContext(ctx).
-		Where("org_id = ? AND user_id = ? AND bot_id = ?", caller.OrgID, caller.UserID, botID).
+		Where("user_id = ? AND bot_id = ?", caller.UserID, botID).
 		Order("action_kind ASC, scope ASC").
 		Find(&rows).Error; err != nil {
 		abortDomainError(c, err)

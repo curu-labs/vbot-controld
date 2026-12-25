@@ -56,8 +56,8 @@ func (cp *ControlPlane) botAuthorized(ctx context.Context, p auth.Principal, bot
 	var count int64
 	err := gdb.WithContext(ctx).
 		Model(&controldb.BotAuthorizationRecord{}).
-		Where("org_id = ? AND user_id = ? AND bot_id = ? AND action_kind = ? AND scope = ?",
-			p.OrgID, p.UserID, botID, a.Kind, a.Scope).
+		Where("user_id = ? AND bot_id = ? AND action_kind = ? AND scope = ?",
+			p.UserID, botID, a.Kind, a.Scope).
 		Limit(1).
 		Count(&count).Error
 	return err == nil && count > 0
@@ -86,7 +86,6 @@ func WriteAuthorization(ctx context.Context, tx *gorm.DB, p auth.Principal, botI
 		return auth.ErrForbidden
 	}
 	rec := controldb.BotAuthorizationRecord{
-		OrgID:       p.OrgID,
 		UserID:      p.UserID,
 		BotID:       botID,
 		ActionKind:  a.Kind,
@@ -105,7 +104,7 @@ func (cp *ControlPlane) SaveAuthorizations(ctx context.Context, p auth.Principal
 	}
 	return gdb.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		res := tx.Model(&controldb.BotRecord{}).
-			Where("org_id = ? AND user_id = ? AND bot_id = ?", p.OrgID, p.UserID, id).
+			Where("user_id = ? AND bot_id = ?", p.UserID, id).
 			UpdateColumn("bot_id", gorm.Expr("bot_id"))
 		if res.Error != nil {
 			return res.Error
@@ -113,7 +112,7 @@ func (cp *ControlPlane) SaveAuthorizations(ctx context.Context, p auth.Principal
 		if res.RowsAffected != 1 {
 			return auth.ErrForbidden
 		}
-		if err := tx.Where("org_id = ? AND user_id = ? AND bot_id = ?", p.OrgID, p.UserID, id).
+		if err := tx.Where("user_id = ? AND bot_id = ?", p.UserID, id).
 			Delete(&controldb.BotAuthorizationRecord{}).Error; err != nil {
 			return err
 		}
@@ -259,7 +258,6 @@ func (cp *ControlPlane) CreateBotWithPrimarySession(ctx context.Context, caller 
 
 	sessions := cp.Agent.Store()
 	meta, err := sessions.CreateSession(ctx, agent.Session{
-		OrgID:    caller.OrgID,
 		UserID:   caller.UserID,
 		RunnerID: runnerID,
 	})

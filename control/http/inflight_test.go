@@ -15,7 +15,7 @@ func TestInflightDraftSpansLongStream(t *testing.T) {
 	cp := newTestCP(t, noopProvider{}, nil, nil, nil)
 	st := cp.Agent.Store()
 	ctx := context.Background()
-	sess, err := st.CreateSession(ctx, agent.Session{OrgID: "o", UserID: "u"})
+	sess, err := st.CreateSession(ctx, agent.Session{UserID: "u"})
 	if err != nil {
 		t.Fatal(err)
 	}

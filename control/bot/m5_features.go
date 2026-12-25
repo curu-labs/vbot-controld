@@ -263,7 +263,6 @@ func (s *SQLStore) UpsertDeliverable(ctx context.Context, caller auth.Principal,
 	rec := controldb.BotDeliverableRecord{
 		DeliverableID: delivID,
 		BotID:         b.BotID,
-		OrgID:         caller.OrgID,
 		UserID:        caller.UserID,
 		SessionID:     b.SessionID,
 		Kind:          kind,
@@ -328,7 +327,7 @@ func (s *SQLStore) GetDeliverableByID(ctx context.Context, caller auth.Principal
 		Table("bot_deliverables AS d").
 		Select("d.deliverable_id, d.bot_id, d.session_id, d.kind, d.name, d.target_ref, d.note, d.updated_at_ms, COALESCE(b.runner_id, '') AS runner_id").
 		Joins("JOIN bots b ON b.bot_id = d.bot_id").
-		Where("d.deliverable_id = ? AND d.org_id = ? AND d.user_id = ?", strings.TrimSpace(deliverableID), caller.OrgID, caller.UserID).
+		Where("d.deliverable_id = ? AND d.user_id = ?", strings.TrimSpace(deliverableID), caller.UserID).
 		Take(&row).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return Deliverable{}, "", ErrDeliverableInvalid
@@ -345,7 +344,6 @@ func fromDBSchedule(r controldb.BotScheduleRecord) Schedule {
 	return Schedule{
 		ScheduleID:      r.ScheduleID,
 		BotID:           r.BotID,
-		OrgID:           r.OrgID,
 		UserID:          r.UserID,
 		Name:            r.Name,
 		CronExpr:        r.CronExpr,
@@ -401,7 +399,6 @@ func (s *SQLStore) SetDailyTokenLimit(ctx context.Context, caller auth.Principal
 	}
 	rec := controldb.BotBudgetRecord{
 		BotID:           botID,
-		OrgID:           caller.OrgID,
 		UserID:          caller.UserID,
 		DailyTokenLimit: limit,
 		UpdatedAtMs:     time.Now().UnixMilli(),

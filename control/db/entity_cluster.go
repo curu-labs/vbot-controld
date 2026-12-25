@@ -79,8 +79,7 @@ func (VBotJobRecord) TableName() string { return "vbot_jobs" }
 
 // VBotTokenLimitRecord is the declarative GORM schema for `vbot_token_limits`.
 type VBotTokenLimitRecord struct {
-	OrgID    string `gorm:"column:org_id;type:text;not null;primaryKey;priority:1"`
-	UserID   string `gorm:"column:user_id;type:text;not null;primaryKey;priority:2"`
+	UserID   string `gorm:"column:user_id;type:text;primaryKey"`
 	MinuteID int64  `gorm:"column:minute_id;not null"`
 	Tokens   int64  `gorm:"column:tokens;not null"`
 }

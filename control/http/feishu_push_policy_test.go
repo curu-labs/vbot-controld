@@ -91,7 +91,7 @@ func TestFeishuPushPolicy_DelayedTimeoutDisableAndAway(t *testing.T) {
 		t.Fatal(err)
 	}
 	sess, err := cp.Agent.Store().CreateSession(ctx, agent.Session{
-		SessionID: b.SessionID, OrgID: caller.OrgID, UserID: caller.UserID, BotID: b.BotID, RunnerID: b.RunnerID,
+		SessionID: b.SessionID, UserID: caller.UserID, BotID: b.BotID, RunnerID: b.RunnerID,
 	})
 	if err != nil {
 		t.Fatal(err)

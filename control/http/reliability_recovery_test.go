@@ -106,7 +106,7 @@ func TestLegacyDesktopEmployeeRestoresCloudWithoutReplayingApproval(t *testing.T
 	ctx := context.Background()
 	caller := auth.Principal{OrgID: "org_acme", UserID: "user_alice"}
 	store := h.cp.Agent.Store()
-	old, err := store.CreateSession(ctx, agent.Session{OrgID: caller.OrgID, UserID: caller.UserID, RunnerID: "desktop-legacy"})
+	old, err := store.CreateSession(ctx, agent.Session{UserID: caller.UserID, RunnerID: "desktop-legacy"})
 	if err != nil {
 		t.Fatal(err)
 	}

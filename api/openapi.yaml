@@ -5048,7 +5048,6 @@ components:
       type: object
       required:
         - bot_id
-        - org_id
         - user_id
         - session_id
         - name
@@ -5066,8 +5065,6 @@ components:
         - updated_at_ms
       properties:
         bot_id:
-          type: string
-        org_id:
           type: string
         user_id:
           type: string
@@ -5337,13 +5334,11 @@ components:
 
     Schedule:
       type: object
-      required: [schedule_id, bot_id, org_id, user_id, name, prompt, enabled, next_run_ms, last_run_ms, last_status, created_at_ms]
+      required: [schedule_id, bot_id, user_id, name, prompt, enabled, next_run_ms, last_run_ms, last_status, created_at_ms]
       properties:
         schedule_id:
           type: string
         bot_id:
-          type: string
-        org_id:
           type: string
         user_id:
           type: string
@@ -6161,15 +6156,13 @@ components:
 
     Skill:
       type: object
-      required: [skill_id, scope, org_id, user_id, name, description, sha256, can_undo, enabled, source, created_at_ms, updated_at_ms]
+      required: [skill_id, scope, user_id, name, description, sha256, can_undo, enabled, source, created_at_ms, updated_at_ms]
       properties:
         skill_id:
           type: string
         scope:
           type: string
           enum: [public, user]
-        org_id:
-          type: string
         user_id:
           type: string
         name:

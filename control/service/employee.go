@@ -30,7 +30,7 @@ var errNoEmployee = errors.New("session has no employee")
 func (cp *ControlPlane) botProfile(ctx context.Context, st *bot.SQLStore, b bot.Bot) office.BotRuntimeProfile {
 	section := st.BuildSystemPromptSection(ctx, b)
 	if apps := cp.Apps; apps != nil {
-		section += apps.BuildBotAppsPromptSection(ctx, auth.Principal{OrgID: b.OrgID, UserID: b.UserID}, b.BotID)
+		section += apps.BuildBotAppsPromptSection(ctx, auth.Principal{UserID: b.UserID}, b.BotID)
 	}
 	return office.BotRuntimeProfile{
 		BotID:          b.BotID,
@@ -320,7 +320,7 @@ func (cp *ControlPlane) isUserActiveOnFeishu(ctx context.Context, caller auth.Pr
 	if cp.Agent == nil {
 		return false
 	}
-	latest := cp.Agent.Store().LatestInboundUserMessageText(ctx, caller.OrgID, caller.UserID)
+	latest := cp.Agent.Store().LatestInboundUserMessageText(ctx, caller.UserID)
 	return strings.HasPrefix(strings.TrimSpace(latest), "【来自用户飞书私聊】")
 }
 

@@ -49,7 +49,7 @@ func TestSessionHistoryRecoveryBoundaryAndDedupedSubscribe(t *testing.T) {
 	srv := httptest.NewServer(handler)
 	defer srv.Close()
 
-	meta, err := store.CreateSession(ctx, agent.Session{OrgID: owner.OrgID, UserID: owner.UserID, RunnerID: "runner-alice"})
+	meta, err := store.CreateSession(ctx, agent.Session{UserID: owner.UserID, RunnerID: "runner-alice"})
 	if err != nil {
 		t.Fatal(err)
 	}

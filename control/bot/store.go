@@ -38,7 +38,6 @@ var reservedBotNames = map[string]bool{
 
 type Bot struct {
 	BotID        string `json:"bot_id"`
-	OrgID        string `json:"org_id"`
 	UserID       string `json:"user_id"`
 	SessionID    string `json:"session_id"`
 	Name         string `json:"name"`
@@ -114,7 +113,6 @@ type BotMemory struct {
 type Schedule struct {
 	ScheduleID      string `json:"schedule_id"`
 	BotID           string `json:"bot_id"`
-	OrgID           string `json:"org_id"`
 	UserID          string `json:"user_id"`
 	Name            string `json:"name"`
 	CronExpr        string `json:"cron_expr,omitempty"`
@@ -227,7 +225,6 @@ func (s *SQLStore) CreateBot(ctx context.Context, caller auth.Principal, session
 
 	rec := controldb.BotRecord{
 		BotID:            botID,
-		OrgID:            caller.OrgID,
 		UserID:           caller.UserID,
 		SessionID:        sessionID,
 		Name:             strings.TrimSpace(in.Name),
@@ -249,7 +246,7 @@ func (s *SQLStore) CreateBot(ctx context.Context, caller auth.Principal, session
 	err := s.gdb.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if in.IsPrimary {
 			if err := tx.Model(&controldb.BotRecord{}).
-				Where("org_id = ? AND user_id = ?", caller.OrgID, caller.UserID).
+				Where("user_id = ?", caller.UserID).
 				Update("is_primary", 0).Error; err != nil {
 				return err
 			}
@@ -272,7 +269,7 @@ func (s *SQLStore) GetBot(ctx context.Context, caller auth.Principal, botID stri
 	if err != nil {
 		return Bot{}, err
 	}
-	if rec.OrgID != caller.OrgID || rec.UserID != caller.UserID {
+	if rec.UserID != caller.UserID {
 		return Bot{}, auth.ErrForbidden
 	}
 	return fromDBBot(rec), nil
@@ -301,7 +298,7 @@ func (s *SQLStore) SetFirstSkill(ctx context.Context, caller auth.Principal, bot
 	}
 	err := s.gdb.WithContext(ctx).
 		Model(&controldb.BotRecord{}).
-		Where("bot_id = ? AND org_id = ? AND user_id = ?", strings.TrimSpace(botID), caller.OrgID, caller.UserID).
+		Where("bot_id = ? AND user_id = ?", strings.TrimSpace(botID), caller.UserID).
 		Update("first_skill", clean).Error
 	if err != nil {
 		return "", err
@@ -420,7 +417,7 @@ func (s *SQLStore) UpdateBot(ctx context.Context, caller auth.Principal, in Upda
 	err = s.gdb.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if cur.IsPrimary {
 			if err := tx.Model(&controldb.BotRecord{}).
-				Where("org_id = ? AND user_id = ? AND bot_id <> ?", caller.OrgID, caller.UserID, cur.BotID).
+				Where("user_id = ? AND bot_id <> ?", caller.UserID, cur.BotID).
 				Update("is_primary", 0).Error; err != nil {
 				return err
 			}
@@ -441,7 +438,7 @@ func (s *SQLStore) RestoreCloudBinding(ctx context.Context, caller auth.Principa
 	now := time.Now().UnixMilli()
 	return s.gdb.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		res1 := tx.Model(&controldb.AgentSessionRecord{}).
-			Where("session_id = ? AND org_id = ? AND user_id = ? AND runner_id = ?", sessionID, caller.OrgID, caller.UserID, previous).
+			Where("session_id = ? AND user_id = ? AND runner_id = ?", sessionID, caller.UserID, previous).
 			Updates(map[string]any{"runner_id": machineID, "updated_at_ms": now})
 		if res1.Error != nil {
 			return res1.Error
@@ -451,7 +448,7 @@ func (s *SQLStore) RestoreCloudBinding(ctx context.Context, caller auth.Principa
 		}
 
 		res2 := tx.Model(&controldb.BotRecord{}).
-			Where("session_id = ? AND org_id = ? AND user_id = ? AND (runner_id = ? OR runner_id = '')", sessionID, caller.OrgID, caller.UserID, previous).
+			Where("session_id = ? AND user_id = ? AND (runner_id = ? OR runner_id = '')", sessionID, caller.UserID, previous).
 			Updates(map[string]any{"runner_id": machineID, "updated_at_ms": now})
 		if res2.Error != nil {
 			return res2.Error
@@ -507,11 +504,11 @@ func (s *SQLStore) DeleteBot(ctx context.Context, caller auth.Principal, botID s
 	return b.SessionID, nil
 }
 
-func (s *SQLStore) DeleteAllUserDataAdmin(ctx context.Context, orgID, userID string) ([]string, error) {
+func (s *SQLStore) DeleteAllUserDataAdmin(ctx context.Context, userID string) ([]string, error) {
 	var bots []controldb.BotRecord
 	if err := s.gdb.WithContext(ctx).
 		Select("bot_id, session_id").
-		Where("org_id = ? AND user_id = ?", orgID, userID).
+		Where("user_id = ?", userID).
 		Find(&bots).Error; err != nil {
 		return nil, err
 	}
@@ -528,7 +525,7 @@ func (s *SQLStore) DeleteAllUserDataAdmin(ctx context.Context, orgID, userID str
 			_ = tx.Where("bot_id IN ?", botIDs).Delete(&controldb.BotSkillUseRecord{}).Error
 		}
 		ownerDel := func(model any) error {
-			return tx.Where("org_id = ? AND user_id = ?", orgID, userID).Delete(model).Error
+			return tx.Where("user_id = ?", userID).Delete(model).Error
 		}
 		for _, m := range []any{
 			&controldb.BotMemoryRecord{},
@@ -544,7 +541,7 @@ func (s *SQLStore) DeleteAllUserDataAdmin(ctx context.Context, orgID, userID str
 				return err
 			}
 		}
-		if err := tx.Where("scope = 'user' AND org_id = ? AND user_id = ?", orgID, userID).Delete(&controldb.BotSkillRecord{}).Error; err != nil {
+		if err := tx.Where("scope = 'user' AND user_id = ?", userID).Delete(&controldb.BotSkillRecord{}).Error; err != nil {
 			return err
 		}
 		if err := ownerDel(&controldb.UserFactRecord{}); err != nil {
@@ -578,7 +575,7 @@ func (s *SQLStore) MarkTurnFinished(ctx context.Context, sessionID string, seq u
 func (s *SQLStore) ListUserFacts(ctx context.Context, caller auth.Principal) ([]UserFact, error) {
 	var rows []controldb.UserFactRecord
 	err := s.gdb.WithContext(ctx).
-		Where("org_id = ? AND user_id = ?", caller.OrgID, caller.UserID).
+		Where("user_id = ?", caller.UserID).
 		Order("fact_key ASC").
 		Find(&rows).Error
 	if err != nil {
@@ -603,14 +600,13 @@ func (s *SQLStore) SetUserFact(ctx context.Context, caller auth.Principal, key, 
 	}
 	if v == "" {
 		return s.gdb.WithContext(ctx).
-			Where("org_id = ? AND user_id = ? AND fact_key = ?", caller.OrgID, caller.UserID, k).
+			Where("user_id = ? AND fact_key = ?", caller.UserID, k).
 			Delete(&controldb.UserFactRecord{}).Error
 	}
 	if len(v) > 1000 {
 		return errors.New("user fact value exceeds 1000 bytes")
 	}
 	rec := controldb.UserFactRecord{
-		OrgID:       caller.OrgID,
 		UserID:      caller.UserID,
 		FactKey:     k,
 		FactValue:   v,
@@ -618,7 +614,7 @@ func (s *SQLStore) SetUserFact(ctx context.Context, caller auth.Principal, key, 
 	}
 	return s.gdb.WithContext(ctx).
 		Clauses(clause.OnConflict{
-			Columns:   []clause.Column{{Name: "org_id"}, {Name: "user_id"}, {Name: "fact_key"}},
+			Columns:   []clause.Column{{Name: "user_id"}, {Name: "fact_key"}},
 			DoUpdates: clause.AssignmentColumns([]string{"fact_value", "updated_at_ms"}),
 		}).
 		Create(&rec).Error
@@ -645,7 +641,7 @@ func (s *SQLStore) ListBotMemories(ctx context.Context, caller auth.Principal, b
 // BuildSystemPromptSection renders Bot identity, instructions, colleague roster, user shared facts,
 // team shared memories (`VBOT-4`), and bounded personal memories with archival & recall hints (`VBOT-1`).
 func (s *SQLStore) BuildSystemPromptSection(ctx context.Context, b Bot) string {
-	caller := auth.Principal{OrgID: b.OrgID, UserID: b.UserID}
+	caller := auth.Principal{UserID: b.UserID}
 	var sb strings.Builder
 
 	sb.WriteString("\n\n# 你的身份与岗位职责\n")
@@ -712,7 +708,6 @@ func (s *SQLStore) BuildSystemPromptSection(ctx context.Context, b Bot) string {
 func fromDBBot(rec controldb.BotRecord) Bot {
 	b := Bot{
 		BotID:           rec.BotID,
-		OrgID:           rec.OrgID,
 		UserID:          rec.UserID,
 		SessionID:       rec.SessionID,
 		Name:            rec.Name,

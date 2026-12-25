@@ -48,7 +48,6 @@ var (
 type Skill struct {
 	SkillID     string `json:"skill_id"`
 	Scope       string `json:"scope"` // "public" | "user"
-	OrgID       string `json:"org_id"`
 	UserID      string `json:"user_id"`
 	Name        string `json:"name"`
 	Description string `json:"description"`
@@ -77,7 +76,6 @@ func fromDBSkill(r controldb.BotSkillRecord) Skill {
 	return Skill{
 		SkillID:     r.SkillID,
 		Scope:       r.Scope,
-		OrgID:       r.OrgID,
 		UserID:      r.UserID,
 		Name:        r.Name,
 		Description: r.Description,
@@ -203,7 +201,6 @@ func (s *SQLStore) SyncPublicSkillsFromDir(ctx context.Context, dir string) (int
 			rec := controldb.BotSkillRecord{
 				SkillID:     id,
 				Scope:       SkillScopePublic,
-				OrgID:       "",
 				UserID:      "",
 				Name:        name,
 				Description: desc,
@@ -298,8 +295,8 @@ func (s *SQLStore) ListVisibleSkills(ctx context.Context, caller auth.Principal,
 
 	var rows []controldb.BotSkillRecord
 	err := s.gdb.WithContext(ctx).
-		Where("(scope = ? AND enabled = 1) OR (scope = ? AND org_id = ? AND user_id = ?)",
-			SkillScopePublic, SkillScopeUser, caller.OrgID, caller.UserID).
+		Where("(scope = ? AND enabled = 1) OR (scope = ? AND user_id = ?)",
+			SkillScopePublic, SkillScopeUser, caller.UserID).
 		Order("CASE WHEN scope = 'user' THEN 0 ELSE 1 END, name ASC").
 		Find(&rows).Error
 	if err != nil {
@@ -323,8 +320,8 @@ func (s *SQLStore) GetVisibleSkillByName(ctx context.Context, caller auth.Princi
 	var rec controldb.BotSkillRecord
 	// User skill takes precedence if enabled, otherwise public skill
 	err := s.gdb.WithContext(ctx).
-		Where("enabled = 1 AND name = ? AND ((scope = ? AND org_id = ? AND user_id = ?) OR scope = ?)",
-			clean, SkillScopeUser, caller.OrgID, caller.UserID, SkillScopePublic).
+		Where("enabled = 1 AND name = ? AND ((scope = ? AND user_id = ?) OR scope = ?)",
+			clean, SkillScopeUser, caller.UserID, SkillScopePublic).
 		Order("CASE WHEN scope = 'user' THEN 0 ELSE 1 END").
 		First(&rec).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -348,7 +345,7 @@ func (s *SQLStore) GetSkillByID(ctx context.Context, caller auth.Principal, skil
 		return Skill{}, err
 	}
 	sk := fromDBSkill(rec)
-	if sk.Scope == SkillScopeUser && (sk.OrgID != caller.OrgID || sk.UserID != caller.UserID) {
+	if sk.Scope == SkillScopeUser && sk.UserID != caller.UserID {
 		return Skill{}, ErrSkillNotFound
 	}
 	if sk.Scope == SkillScopePublic && !sk.Enabled && !allowAdminPublic {
@@ -404,14 +401,14 @@ func (s *SQLStore) SaveUserSkill(ctx context.Context, caller auth.Principal, in 
 	var cur controldb.BotSkillRecord
 	lookupErr := s.gdb.WithContext(ctx).
 		Select("skill_id, name, description, body").
-		Where("scope = ? AND org_id = ? AND user_id = ? AND (skill_id = ? OR name = ?)",
-			SkillScopeUser, caller.OrgID, caller.UserID, strings.TrimSpace(in.SkillID), name).
+		Where("scope = ? AND user_id = ? AND (skill_id = ? OR name = ?)",
+			SkillScopeUser, caller.UserID, strings.TrimSpace(in.SkillID), name).
 		First(&cur).Error
 
 	if lookupErr == nil && cur.SkillID != "" {
 		err = s.gdb.WithContext(ctx).
 			Model(&controldb.BotSkillRecord{}).
-			Where("skill_id = ? AND org_id = ? AND user_id = ?", cur.SkillID, caller.OrgID, caller.UserID).
+			Where("skill_id = ? AND user_id = ?", cur.SkillID, caller.UserID).
 			Updates(map[string]any{
 				"name":             name,
 				"description":      desc,
@@ -434,7 +431,6 @@ func (s *SQLStore) SaveUserSkill(ctx context.Context, caller auth.Principal, in 
 	rec := controldb.BotSkillRecord{
 		SkillID:     newID,
 		Scope:       SkillScopeUser,
-		OrgID:       caller.OrgID,
 		UserID:      caller.UserID,
 		Name:        name,
 		Description: desc,
@@ -455,8 +451,8 @@ func (s *SQLStore) UndoUserSkill(ctx context.Context, caller auth.Principal, ski
 	var cur controldb.BotSkillRecord
 	err := s.gdb.WithContext(ctx).
 		Select("sha256, prev_name, prev_description, prev_body").
-		Where("skill_id = ? AND scope = ? AND org_id = ? AND user_id = ?",
-			strings.TrimSpace(skillID), SkillScopeUser, caller.OrgID, caller.UserID).
+		Where("skill_id = ? AND scope = ? AND user_id = ?",
+			strings.TrimSpace(skillID), SkillScopeUser, caller.UserID).
 		First(&cur).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return Skill{}, ErrSkillNotFound
@@ -473,7 +469,7 @@ func (s *SQLStore) UndoUserSkill(ctx context.Context, caller auth.Principal, ski
 	sum := SkillSHA256(cur.PrevName, cur.PrevDescription, cur.PrevBody)
 	err = s.gdb.WithContext(ctx).
 		Model(&controldb.BotSkillRecord{}).
-		Where("skill_id = ? AND org_id = ? AND user_id = ?", strings.TrimSpace(skillID), caller.OrgID, caller.UserID).
+		Where("skill_id = ? AND user_id = ?", strings.TrimSpace(skillID), caller.UserID).
 		Updates(map[string]any{
 			"name":             cur.PrevName,
 			"description":      cur.PrevDescription,
@@ -493,8 +489,8 @@ func (s *SQLStore) UndoUserSkill(ctx context.Context, caller auth.Principal, ski
 func (s *SQLStore) DeleteUserSkill(ctx context.Context, caller auth.Principal, idOrName string) error {
 	clean := strings.TrimSpace(idOrName)
 	res := s.gdb.WithContext(ctx).
-		Where("scope = ? AND org_id = ? AND user_id = ? AND (skill_id = ? OR name = ?)",
-			SkillScopeUser, caller.OrgID, caller.UserID, clean, clean).
+		Where("scope = ? AND user_id = ? AND (skill_id = ? OR name = ?)",
+			SkillScopeUser, caller.UserID, clean, clean).
 		Delete(&controldb.BotSkillRecord{})
 	if res.Error != nil {
 		return res.Error
@@ -556,7 +552,6 @@ func (s *SQLStore) SavePublicSkillAdmin(ctx context.Context, in SaveSkillInput) 
 	rec := controldb.BotSkillRecord{
 		SkillID:     id,
 		Scope:       SkillScopePublic,
-		OrgID:       "",
 		UserID:      "",
 		Name:        name,
 		Description: desc,
@@ -570,7 +565,7 @@ func (s *SQLStore) SavePublicSkillAdmin(ctx context.Context, in SaveSkillInput) 
 	err = s.gdb.WithContext(ctx).
 		Select("*").
 		Clauses(clause.OnConflict{
-			Columns: []clause.Column{{Name: "scope"}, {Name: "org_id"}, {Name: "user_id"}, {Name: "name"}},
+			Columns: []clause.Column{{Name: "scope"}, {Name: "user_id"}, {Name: "name"}},
 			DoUpdates: clause.Assignments(map[string]any{
 				"description":   desc,
 				"body":          body,
@@ -631,7 +626,7 @@ func (s *SQLStore) DeletePublicSkillAdmin(ctx context.Context, skillID string) e
 }
 
 func (s *SQLStore) BuildSkillIndexSection(ctx context.Context, b Bot) string {
-	caller := auth.Principal{OrgID: b.OrgID, UserID: b.UserID}
+	caller := auth.Principal{UserID: b.UserID}
 	list, err := s.ListVisibleSkills(ctx, caller, b.BotID, false)
 	if err != nil || len(list) == 0 {
 		return ""

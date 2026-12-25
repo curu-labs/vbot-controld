@@ -101,7 +101,7 @@ func TestControlPlaneWebBotEndpointsAndTenantIsolation(t *testing.T) {
 	// 2. Alice's and Bob's resident sessions, with a seeded chat exchange for Alice.
 	ctx := context.Background()
 	st := cp.Agent.Store()
-	aliceSess, err := st.CreateSession(ctx, agent.Session{OrgID: alice.OrgID, UserID: alice.UserID, RunnerID: "runner-desktop-alice"})
+	aliceSess, err := st.CreateSession(ctx, agent.Session{UserID: alice.UserID, RunnerID: "runner-desktop-alice"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +113,7 @@ func TestControlPlaneWebBotEndpointsAndTenantIsolation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	bobSess, err := st.CreateSession(ctx, agent.Session{OrgID: bob.OrgID, UserID: bob.UserID, RunnerID: "runner-vm-shared"})
+	bobSess, err := st.CreateSession(ctx, agent.Session{UserID: bob.UserID, RunnerID: "runner-vm-shared"})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -239,7 +239,6 @@ func TestReapOutdated_DoesNotHibernateActiveForegroundSession(t *testing.T) {
 	// Start a foreground session bound to alice's v1 sandbox (no background tasks, no desktop viewers).
 	store := cp.Agent.Store()
 	sess, err := store.CreateSession(ctx, agent.Session{
-		OrgID:    alice.OrgID,
 		UserID:   alice.UserID,
 		RunnerID: inst.SandboxID,
 	})

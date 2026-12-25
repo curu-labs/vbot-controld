@@ -367,11 +367,11 @@ func (cp *Server) handleAdminUsersDelete(c *gin.Context) {
 		}
 	}
 	if bots := cp.Bots; bots != nil {
-		_, _ = bots.DeleteAllUserDataAdmin(ctx, target.OrgID, target.UserID)
+		_, _ = bots.DeleteAllUserDataAdmin(ctx, target.UserID)
 	}
 	if cp.Agent != nil {
 		st := cp.Agent.Store()
-		if sessions, serr := st.ListSessions(ctx, target.OrgID, target.UserID, 500); serr == nil {
+		if sessions, serr := st.ListSessions(ctx, target.UserID, 500); serr == nil {
 			for _, s := range sessions {
 				cp.Agent.Cancel(ctx, s.SessionID)
 				_ = st.DeleteSession(ctx, s.SessionID)

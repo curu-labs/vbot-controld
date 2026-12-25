@@ -109,7 +109,6 @@ func (s *SQLStore) RecordSessionCallUsage(ctx context.Context, in RecordUsageCal
 	return s.gdb.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		callRec := controldb.BotUsageCallRecord{
 			CallID:          callID,
-			OrgID:           b.OrgID,
 			UserID:          b.UserID,
 			BotID:           b.BotID,
 			BotName:         b.Name,
@@ -127,7 +126,6 @@ func (s *SQLStore) RecordSessionCallUsage(ctx context.Context, in RecordUsageCal
 		dailyRec := controldb.BotUsageDailyRecord{
 			BotID:        b.BotID,
 			DayKey:       dk,
-			OrgID:        b.OrgID,
 			UserID:       b.UserID,
 			InputTokens:  inTok,
 			OutputTokens: outTok,
@@ -225,8 +223,8 @@ func (s *SQLStore) QueryUserUsage(ctx context.Context, caller auth.Principal, ra
 		Table("bot_usage_calls AS u").
 		Select(`u.bot_id AS u_bot_id, u.bot_name AS u_bot_name, COALESCE(b.bot_id, '') AS live_bot_id, COALESCE(b.name, '') AS live_bot_name,
 			u.model, u.purpose, u.input_tokens, u.cache_read_tokens, u.output_tokens, u.created_at_ms`).
-		Joins("LEFT JOIN bots b ON b.bot_id = u.bot_id AND b.org_id = u.org_id AND b.user_id = u.user_id").
-		Where("u.org_id = ? AND u.user_id = ? AND u.created_at_ms >= ?", caller.OrgID, caller.UserID, since.UnixMilli())
+		Joins("LEFT JOIN bots b ON b.bot_id = u.bot_id AND b.user_id = u.user_id").
+		Where("u.user_id = ? AND u.created_at_ms >= ?", caller.UserID, since.UnixMilli())
 	if !until.IsZero() {
 		q = q.Where("u.created_at_ms < ?", until.UnixMilli())
 	}

@@ -116,7 +116,6 @@ func (s *SQLStore) CreateExportDraft(ctx context.Context, caller auth.Principal,
 	rec := controldb.BotExportDraftRecord{
 		DraftID:     draftID,
 		BotID:       botID,
-		OrgID:       caller.OrgID,
 		UserID:      caller.UserID,
 		PayloadJSON: string(raw),
 		CreatedAtMs: nowMs,
@@ -139,7 +138,7 @@ func (s *SQLStore) GetExportDraft(ctx context.Context, caller auth.Principal, dr
 	var rec controldb.BotExportDraftRecord
 	err := s.gdb.WithContext(ctx).
 		Select("bot_id, payload_json, created_at_ms").
-		Where("draft_id = ? AND org_id = ? AND user_id = ?", strings.TrimSpace(draftID), caller.OrgID, caller.UserID).
+		Where("draft_id = ? AND user_id = ?", strings.TrimSpace(draftID), caller.UserID).
 		First(&rec).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return ExportDraft{}, ErrShareNotFound
@@ -173,7 +172,7 @@ func (s *SQLStore) PublishBotShareWithChats(ctx context.Context, caller auth.Pri
 		var draft controldb.BotExportDraftRecord
 		err := s.gdb.WithContext(ctx).
 			Select("bot_id, payload_json").
-			Where("draft_id = ? AND org_id = ? AND user_id = ?", strings.TrimSpace(draftID), caller.OrgID, caller.UserID).
+			Where("draft_id = ? AND user_id = ?", strings.TrimSpace(draftID), caller.UserID).
 			First(&draft).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return "", BotSpecPackage{}, 0, 0, ErrShareNotFound
@@ -220,7 +219,7 @@ func (s *SQLStore) PublishBotShareWithChats(ctx context.Context, caller auth.Pri
 	var existing controldb.BotShareRecord
 	if err := s.gdb.WithContext(ctx).
 		Select("share_code").
-		Where("bot_id = ? AND org_id = ? AND user_id = ?", resolvedBotID, caller.OrgID, caller.UserID).
+		Where("bot_id = ? AND user_id = ?", resolvedBotID, caller.UserID).
 		First(&existing).Error; err == nil && existing.ShareCode != "" {
 		err := s.gdb.WithContext(ctx).
 			Model(&controldb.BotShareRecord{}).
@@ -238,7 +237,6 @@ func (s *SQLStore) PublishBotShareWithChats(ctx context.Context, caller auth.Pri
 		rec := controldb.BotShareRecord{
 			ShareCode:   code,
 			BotID:       resolvedBotID,
-			OrgID:       caller.OrgID,
 			UserID:      caller.UserID,
 			PayloadJSON: payloadRaw,
 			ChatsJSON:   chatsJSON,
@@ -258,7 +256,7 @@ func (s *SQLStore) GetBotShareStatus(ctx context.Context, caller auth.Principal,
 	var rec controldb.BotShareRecord
 	err := s.gdb.WithContext(ctx).
 		Select("share_code, chats_json").
-		Where("bot_id = ? AND org_id = ? AND user_id = ?", botID, caller.OrgID, caller.UserID).
+		Where("bot_id = ? AND user_id = ?", botID, caller.UserID).
 		First(&rec).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return "", 0, 0, nil
@@ -286,7 +284,7 @@ func (s *SQLStore) GetBotShareCode(ctx context.Context, caller auth.Principal, b
 	var rec controldb.BotShareRecord
 	err := s.gdb.WithContext(ctx).
 		Select("share_code").
-		Where("bot_id = ? AND org_id = ? AND user_id = ?", botID, caller.OrgID, caller.UserID).
+		Where("bot_id = ? AND user_id = ?", botID, caller.UserID).
 		First(&rec).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return "", nil
@@ -302,7 +300,7 @@ func (s *SQLStore) RevokeBotShare(ctx context.Context, caller auth.Principal, bo
 		return err
 	}
 	return s.gdb.WithContext(ctx).
-		Where("bot_id = ? AND org_id = ? AND user_id = ?", botID, caller.OrgID, caller.UserID).
+		Where("bot_id = ? AND user_id = ?", botID, caller.UserID).
 		Delete(&controldb.BotShareRecord{}).Error
 }
 

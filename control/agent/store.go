@@ -57,7 +57,6 @@ func boolInt(b bool) int {
 func fromDBSession(r controldb.AgentSessionRecord) Session {
 	return Session{
 		SessionID:      r.SessionID,
-		OrgID:          r.OrgID,
 		UserID:         r.UserID,
 		BotID:          r.BotID,
 		RunnerID:       r.RunnerID,
@@ -80,7 +79,6 @@ func (s *Store) CreateSession(ctx context.Context, m Session) (Session, error) {
 	m.Status, m.CreatedAtMs, m.UpdatedAtMs = SessionIdle, now, now
 	rec := controldb.AgentSessionRecord{
 		SessionID:   m.SessionID,
-		OrgID:       m.OrgID,
 		UserID:      m.UserID,
 		BotID:       m.BotID,
 		RunnerID:    m.RunnerID,
@@ -107,13 +105,13 @@ func (s *Store) GetSession(ctx context.Context, sessionID string) (Session, erro
 }
 
 // ListSessions lists a user's sessions, most recently updated first.
-func (s *Store) ListSessions(ctx context.Context, orgID, userID string, limit int) ([]Session, error) {
+func (s *Store) ListSessions(ctx context.Context, userID string, limit int) ([]Session, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 200
 	}
 	var rows []controldb.AgentSessionRecord
 	err := s.gdb.WithContext(ctx).
-		Where("org_id = ? AND user_id = ?", orgID, userID).
+		Where("user_id = ?", userID).
 		Order("updated_at_ms DESC").
 		Limit(limit).
 		Find(&rows).Error
@@ -186,7 +184,7 @@ func (s *Store) TryAcquireLimited(ctx context.Context, sessionID, owner string, 
 		if limit > 0 {
 			if s.postgres {
 				// The count runs in the next statement to see the preceding commit.
-				if err := tx.Exec(`SELECT pg_advisory_xact_lock(hashtextextended(org_id || ':' || user_id, 173)) FROM agent_sessions WHERE session_id = ?`, sessionID).Error; err != nil {
+				if err := tx.Exec(`SELECT pg_advisory_xact_lock(hashtextextended(user_id, 173)) FROM agent_sessions WHERE session_id = ?`, sessionID).Error; err != nil {
 					return err
 				}
 			} else {
@@ -196,7 +194,7 @@ func (s *Store) TryAcquireLimited(ctx context.Context, sessionID, owner string, 
 			}
 			var active int64
 			err := tx.Table("agent_sessions AS a").
-				Joins("JOIN agent_sessions b ON a.org_id = b.org_id AND a.user_id = b.user_id").
+				Joins("JOIN agent_sessions b ON a.user_id = b.user_id").
 				Where("b.session_id = ? AND a.session_id <> b.session_id AND a.loop_owner <> '' AND a.lease_until_ms >= ?", sessionID, nowMs()).
 				Count(&active).Error
 			if err != nil {
@@ -608,13 +606,13 @@ func (s *Store) ListMessages(ctx context.Context, sessionID, peer, query string,
 }
 
 // LatestInboundUserMessageText returns the most recent inbound user message text across a user's sessions.
-func (s *Store) LatestInboundUserMessageText(ctx context.Context, orgID, userID string) string {
+func (s *Store) LatestInboundUserMessageText(ctx context.Context, userID string) string {
 	var text string
 	_ = s.gdb.WithContext(ctx).
 		Table("agent_messages AS m").
 		Select("m.text").
 		Joins("JOIN agent_sessions s ON s.session_id = m.session_id").
-		Where("s.org_id = ? AND s.user_id = ? AND m.direction = 'in' AND m.peer = 'user'", orgID, userID).
+		Where("s.user_id = ? AND m.direction = 'in' AND m.peer = 'user'", userID).
 		Order("m.created_at_ms DESC").
 		Limit(1).
 		Scan(&text).Error
