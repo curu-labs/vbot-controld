@@ -77,7 +77,7 @@ func TestMigrations(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				users, err := local.ListTenantUsersAdmin(t.Context())
+				users, err := local.ListUsersAdmin(t.Context())
 				if err != nil || len(users) != 0 {
 					t.Fatalf("users %v: %v", users, err)
 				}
@@ -118,7 +118,7 @@ func TestMigrations(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				users, err := local.ListTenantUsersAdmin(ctx)
+				users, err := local.ListUsersAdmin(ctx)
 				if err != nil || len(users) != 1 || users[0].SessionCount != 1 {
 					t.Fatalf("users %v: %v", users, err)
 				}

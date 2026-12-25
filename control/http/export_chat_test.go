@@ -20,8 +20,8 @@ import (
 func TestSessionExportMarkdown_AndBotShareWithChatTranscripts(t *testing.T) {
 	authn := auth.NewAuthenticator("vbot6-vbot24-secret")
 	exp := time.Now().Add(time.Hour).Unix()
-	alicePrin := auth.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp}
-	bobPrin := auth.Principal{OrgID: "org_acme", UserID: "user_bob", ExpUnix: exp}
+	alicePrin := auth.Principal{UserID: "user_alice", ExpUnix: exp}
+	bobPrin := auth.Principal{UserID: "user_bob", ExpUnix: exp}
 	aliceTok, _ := authn.SignToken(alicePrin)
 	bobTok, _ := authn.SignToken(bobPrin)
 

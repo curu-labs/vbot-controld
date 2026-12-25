@@ -127,23 +127,22 @@ type adminAuditLogsResponse struct {
 var cstZone = time.FixedZone("CST", 8*3600)
 
 func (cp *Server) handleAdminSystemStatus(c *gin.Context) {
-	ctx, caller := requestContext(c)
-	orgID := caller.OrgID
+	ctx, _ := requestContext(c)
 
 	var metrics adminMetricsInfo
 	topUsers := make([]adminTopUserItem, 0)
 
 	if cp.LocalAuth != nil {
-		users, err := cp.LocalAuth.ListUsersForOrgAdmin(ctx, orgID)
+		users, err := cp.LocalAuth.ListUsersAdmin(ctx)
 		if err != nil {
-			slog.WarnContext(ctx, "admin system status: list users failed", "org_id", orgID, "error", err)
+			slog.WarnContext(ctx, "admin system status: list users failed", "error", err)
 		} else {
 			metrics.TotalUsers = int64(len(users))
 			for _, u := range users {
 				if u.Disabled {
 					metrics.DisabledUsers++
 				}
-				p := auth.Principal{OrgID: u.OrgID, UserID: u.UserID, Username: u.Username}
+				p := auth.Principal{UserID: u.UserID, Username: u.Username}
 				if u.IsAdmin || cp.IsAdminPrincipal(ctx, p) {
 					metrics.AdminUsers++
 				}
@@ -254,7 +253,7 @@ func (cp *Server) handleAdminSystemStatus(c *gin.Context) {
 
 	c.JSON(http.StatusOK, adminSystemStatusResponse{
 		Runtime:  cp.GetAdminRuntimeInfo(),
-		Quotas:   cp.GetAdminQuotas(ctx, orgID),
+		Quotas:   cp.GetAdminQuotas(ctx),
 		Metrics:  metrics,
 		TopUsers: topUsers,
 	})
@@ -308,9 +307,9 @@ func (cp *Server) handleAdminMachinesList(c *gin.Context) {
 }
 
 func (cp *Server) handleAdminSettingsGet(c *gin.Context) {
-	ctx, caller := requestContext(c)
+	ctx, _ := requestContext(c)
 	c.JSON(http.StatusOK, adminSettingsResponse{
-		Quotas:  cp.GetAdminQuotas(ctx, caller.OrgID),
+		Quotas:  cp.GetAdminQuotas(ctx),
 		Runtime: cp.GetAdminRuntimeInfo(),
 	})
 }
@@ -322,13 +321,13 @@ func (cp *Server) handleAdminSettingsSave(c *gin.Context) {
 		abortHTTPError(c, badRequestErr(err.Error()))
 		return
 	}
-	quotas, err := cp.SaveAdminSettings(ctx, caller.OrgID, caller.UserID, in)
+	quotas, err := cp.SaveAdminSettings(ctx, caller.UserID, in)
 	if err != nil {
 		abortHTTPError(c, badRequestErr(err.Error()))
 		return
 	}
-	cp.RecordAdminAudit(ctx, caller.OrgID, caller.UserID, "settings.save", "settings", caller.OrgID, map[string]any{
-		"max_tpm_per_org":    quotas.MaxTPMPerOrg,
+	cp.RecordAdminAudit(ctx, caller.UserID, "settings.save", "settings", "platform", map[string]any{
+		"max_tpm_global":     quotas.MaxTPMGlobal,
 		"max_tpm_per_user":   quotas.MaxTPMPerUser,
 		"max_turns_per_user": quotas.MaxTurnsPerUser,
 		"allow_private_mcp":  quotas.AllowPrivateMCP,
@@ -473,14 +472,14 @@ func (cp *Server) handleAdminOperationsList(c *gin.Context) {
 }
 
 func (cp *Server) handleAdminAuditLogsList(c *gin.Context) {
-	ctx, caller := requestContext(c)
+	ctx, _ := requestContext(c)
 	limit := 100
 	if raw := strings.TrimSpace(c.Query("limit")); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
 			limit = n
 		}
 	}
-	logs, err := cp.ListAdminAuditLogs(ctx, caller.OrgID, limit)
+	logs, err := cp.ListAdminAuditLogs(ctx, limit)
 	if err != nil {
 		abortDomainError(c, err)
 		return

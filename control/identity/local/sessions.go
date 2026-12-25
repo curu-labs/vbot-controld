@@ -27,7 +27,6 @@ var (
 // AuthSession represents a server-tracked, revocable user login session.
 type AuthSession struct {
 	SessionID    string `json:"session_id"`
-	OrgID        string `json:"org_id"`
 	UserID       string `json:"user_id"`
 	AuthMethod   string `json:"auth_method"`
 	UserAgent    string `json:"user_agent,omitempty"`
@@ -60,7 +59,7 @@ func hashRefreshToken(raw string) string {
 
 // CreateSession persists a revocable server-side session and returns the
 // session ID (embedded in JWT `sid`) plus the one-time raw refresh token.
-func (s *Store) CreateSession(ctx context.Context, orgID, userID, authMethod, userAgent string, ttl time.Duration) (sessionID, rawRefresh string, expiresAt time.Time, err error) {
+func (s *Store) CreateSession(ctx context.Context, userID, authMethod, userAgent string, ttl time.Duration) (sessionID, rawRefresh string, expiresAt time.Time, err error) {
 	if ttl <= 0 {
 		ttl = DefaultRefreshTokenTTL
 	}
@@ -87,7 +86,6 @@ func (s *Store) CreateSession(ctx context.Context, orgID, userID, authMethod, us
 	_ = s.gdb.WithContext(ctx).Where("expires_at_ms < ?", nowMs).Delete(&controldb.AuthSessionRecord{}).Error
 	rec := controldb.AuthSessionRecord{
 		SessionID:    sessionID,
-		OrgID:        strings.TrimSpace(orgID),
 		UserID:       strings.TrimSpace(userID),
 		AuthMethod:   authMethod,
 		RefreshHash:  hashRefreshToken(rawRefresh),
@@ -104,15 +102,15 @@ func (s *Store) CreateSession(ctx context.Context, orgID, userID, authMethod, us
 }
 
 // IsSessionActive reports whether a server-tracked session exists, belongs to
-// `(orgID, userID)`, has not been revoked, and has not expired.
-func (s *Store) IsSessionActive(ctx context.Context, sessionID, orgID, userID string) (bool, error) {
+// `userID`, has not been revoked, and has not expired.
+func (s *Store) IsSessionActive(ctx context.Context, sessionID, userID string) (bool, error) {
 	sid := strings.TrimSpace(sessionID)
 	if sid == "" {
 		return true, nil
 	}
 	var rec controldb.AuthSessionRecord
 	err := s.gdb.WithContext(ctx).
-		Select("org_id, user_id, expires_at_ms, revoked_at_ms").
+		Select("user_id, expires_at_ms, revoked_at_ms").
 		Where("session_id = ?", sid).
 		First(&rec).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -124,7 +122,7 @@ func (s *Store) IsSessionActive(ctx context.Context, sessionID, orgID, userID st
 	if rec.RevokedAtMs != 0 || rec.ExpiresAtMs <= time.Now().UnixMilli() {
 		return false, nil
 	}
-	if rec.OrgID != orgID || rec.UserID != userID {
+	if rec.UserID != userID {
 		return false, nil
 	}
 	return true, nil
@@ -167,7 +165,7 @@ func (s *Store) RotateRefreshToken(ctx context.Context, rawRefresh string, ttl t
 			return ErrSessionRevoked
 		}
 
-		uRec, found, uerr := getUserGORM(tx, rec.OrgID, rec.UserID)
+		uRec, found, uerr := getUserGORM(tx, rec.UserID)
 		if uerr != nil {
 			return uerr
 		}
@@ -176,7 +174,7 @@ func (s *Store) RotateRefreshToken(ctx context.Context, rawRefresh string, ttl t
 			return ErrUserDisabled
 		}
 		if !found {
-			uRec = UserRecord{OrgID: rec.OrgID, UserID: rec.UserID, DisplayName: rec.UserID}
+			uRec = UserRecord{UserID: rec.UserID, DisplayName: rec.UserID}
 		}
 
 		res := tx.Model(&controldb.AuthSessionRecord{}).
@@ -195,7 +193,6 @@ func (s *Store) RotateRefreshToken(ctx context.Context, rawRefresh string, ttl t
 
 		sess = AuthSession{
 			SessionID:    rec.SessionID,
-			OrgID:        rec.OrgID,
 			UserID:       rec.UserID,
 			AuthMethod:   rec.AuthMethod,
 			UserAgent:    rec.UserAgent,
@@ -240,11 +237,11 @@ func (s *Store) RevokeSessionByRefreshToken(ctx context.Context, rawRefresh stri
 		Update("revoked_at_ms", time.Now().UnixMilli()).Error
 }
 
-// RevokeUserSessions invalidates every active session owned by `(orgID, userID)`.
-func (s *Store) RevokeUserSessions(ctx context.Context, orgID, userID string) (int64, error) {
+// RevokeUserSessions invalidates every active session owned by `userID`.
+func (s *Store) RevokeUserSessions(ctx context.Context, userID string) (int64, error) {
 	res := s.gdb.WithContext(ctx).
 		Model(&controldb.AuthSessionRecord{}).
-		Where("org_id = ? AND user_id = ? AND revoked_at_ms = 0", strings.TrimSpace(orgID), strings.TrimSpace(userID)).
+		Where("user_id = ? AND revoked_at_ms = 0", strings.TrimSpace(userID)).
 		Update("revoked_at_ms", time.Now().UnixMilli())
 	return res.RowsAffected, res.Error
 }

@@ -17,7 +17,7 @@ func TestClientRESTAndSSEAuthentication(t *testing.T) {
 	cp := NewAuthenticatedControlPlane(newTestRuntime(t, nil), runner.NewHub(""), noopProvider{}, authn)
 	h := cp.Handler()
 
-	tok, err := authn.SignToken(auth.Principal{OrgID: "acme", UserID: "alice", ExpUnix: time.Now().Add(time.Hour).Unix()})
+	tok, err := authn.SignToken(auth.Principal{UserID: "alice", ExpUnix: time.Now().Add(time.Hour).Unix()})
 	if err != nil {
 		t.Fatal(err)
 	}

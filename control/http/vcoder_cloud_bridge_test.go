@@ -166,8 +166,8 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *
 	})
 
 	ctx := context.Background()
-	alice := auth.Principal{OrgID: "org_curu", UserID: "alice"}
-	bob := auth.Principal{OrgID: "org_curu", UserID: "bob"}
+	alice := auth.Principal{UserID: "alice"}
+	bob := auth.Principal{UserID: "bob"}
 
 	// 1. Bootstrap Alice's Chief Bot & save personal Coder token in Vault (internal K8s Coder URL allowed via TrustedCoderURL!)
 	var parsedBots struct {

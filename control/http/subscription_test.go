@@ -80,7 +80,7 @@ func TestLiveOnlySubscriptionUsesRealCursorAndReplaysSetupGap(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			owner := auth.Principal{OrgID: "org", UserID: "user", ExpUnix: time.Now().Add(time.Hour).Unix()}
+			owner := auth.Principal{UserID: "user", ExpUnix: time.Now().Add(time.Hour).Unix()}
 			ctx := auth.WithPrincipal(context.Background(), owner)
 			meta, err := store.CreateSession(ctx, agent.Session{UserID: owner.UserID})
 			if err != nil {

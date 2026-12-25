@@ -43,7 +43,7 @@ func TestOfflineDelegation(t *testing.T) {
 					defer busy.Close()
 				}
 			}
-			user := auth.Principal{OrgID: "org_default", UserID: "user_default", ExpUnix: time.Now().Add(time.Hour).Unix()}
+			user := auth.Principal{UserID: "user_default", ExpUnix: time.Now().Add(time.Hour).Unix()}
 			machine := providersvc.UserMachineID(user)
 			desk, cloud, state := t.TempDir(), t.TempDir(), t.TempDir()
 			dbFile := filepath.Join(state, "office.db")

@@ -234,7 +234,7 @@ func useTestHub(t *testing.T, cp *ControlPlane, dir string) *hubDirTransport {
 func TestHubSync_UnconfiguredEmptyStartupAndBootstrapFallback(t *testing.T) {
 	authn := auth.NewAuthenticator("no-hub-secret")
 	exp := time.Now().Add(time.Hour).Unix()
-	aliceTok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp})
+	aliceTok, _ := authn.SignToken(auth.Principal{UserID: "user_alice", ExpUnix: exp})
 
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
@@ -342,8 +342,8 @@ func TestHubSync_AutoPullAndAdminOverrideProtection(t *testing.T) {
 
 	authn := auth.NewAuthenticator("hot-hub-secret")
 	exp := time.Now().Add(time.Hour).Unix()
-	adminTok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "admin_root", ExpUnix: exp})
-	aliceTok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp})
+	adminTok, _ := authn.SignToken(auth.Principal{UserID: "admin_root", ExpUnix: exp})
+	aliceTok, _ := authn.SignToken(auth.Principal{UserID: "user_alice", ExpUnix: exp})
 
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
@@ -513,8 +513,8 @@ func TestHubSync_TombstonesRemoveHubEntriesAndPreserveAdminOverrides(t *testing.
 
 	authn := auth.NewAuthenticator(strings.Repeat("t", 32))
 	exp := time.Now().Add(time.Hour).Unix()
-	adminTok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "admin_root", ExpUnix: exp})
-	aliceTok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp})
+	adminTok, _ := authn.SignToken(auth.Principal{UserID: "admin_root", ExpUnix: exp})
+	aliceTok, _ := authn.SignToken(auth.Principal{UserID: "user_alice", ExpUnix: exp})
 
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
@@ -643,11 +643,10 @@ func TestHubSync_RejectedBatchKeepsLiveVersion(t *testing.T) {
 func TestHubSync_SettingsAPI(t *testing.T) {
 	authn := auth.NewAuthenticator(strings.Repeat("s", 32))
 	exp := time.Now().Add(time.Hour).Unix()
-	adminTok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "admin_root", ExpUnix: exp})
-	aliceTok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp})
+	adminTok, _ := authn.SignToken(auth.Principal{UserID: "admin_root", ExpUnix: exp})
+	aliceTok, _ := authn.SignToken(auth.Principal{UserID: "user_alice", ExpUnix: exp})
 	cp := newTestCP(t, noopProvider{}, runner.NewClusterHub("", runner.HubOptions{Authenticator: authn}), nil, authn)
 	cp.SetVault(vault.New(strings.Repeat("k", 32)))
-	cp.DefaultLocalOrg = "org_acme" // single-enterprise: admin settings and hub settings share one row
 	h := cp.Handler()
 	ctx := context.Background()
 	limits := cp.EffectiveTokenLimits()
@@ -680,7 +679,7 @@ func TestHubSync_SettingsAPI(t *testing.T) {
 		t.Fatalf("unexpected save result %s", res.Body)
 	}
 	// Saving hub settings first must not freeze quotas: they keep coming from flags.
-	if err := cp.LoadPlatformSettings(ctx, cp.DefaultLocalOrgID()); err != nil || cp.EffectiveTokenLimits() != limits {
+	if err := cp.LoadPlatformSettings(ctx); err != nil || cp.EffectiveTokenLimits() != limits {
 		t.Fatalf("hub-only row must not override quotas: %+v %v", cp.EffectiveTokenLimits(), err)
 	}
 
@@ -700,7 +699,7 @@ func TestHubSync_SettingsAPI(t *testing.T) {
 
 	// Saving quotas and hub settings never overwrite each other.
 	if res := doAPI(t, h, adminTok, http.MethodPut, "/api/v1/admin/settings", map[string]any{
-		"max_tpm_per_org": 5000, "max_tpm_per_user": 2000, "max_turns_per_user": 3,
+		"max_tpm_global": 5000, "max_tpm_per_user": 2000, "max_turns_per_user": 3,
 	}); !res.OK() {
 		t.Fatalf("save quotas: %d %s", res.Status, res.Body)
 	}
@@ -716,7 +715,7 @@ func TestHubSync_SettingsAPI(t *testing.T) {
 	if got.TokenConfigured || got.Ref != "v1.2.0" {
 		t.Fatalf("repo change must clear the token: %+v", got)
 	}
-	if q := cp.GetAdminQuotas(ctx, cp.DefaultLocalOrgID()); q.MaxTPMPerOrg != 5000 || q.MaxTurnsPerUser != 3 {
+	if q := cp.GetAdminQuotas(ctx); q.MaxTPMGlobal != 5000 || q.MaxTurnsPerUser != 3 {
 		t.Fatalf("hub save clobbered quotas: %+v", q)
 	}
 }

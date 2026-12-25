@@ -36,7 +36,7 @@ func TestSessionHistoryRecoveryBoundaryAndDedupedSubscribe(t *testing.T) {
 	}
 
 	authn := auth.NewAuthenticator("recovery-boundary-secret")
-	owner := auth.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: time.Now().Add(time.Hour).Unix()}
+	owner := auth.Principal{UserID: "user_alice", ExpUnix: time.Now().Add(time.Hour).Unix()}
 	token, err := authn.SignToken(owner)
 	if err != nil {
 		t.Fatal(err)

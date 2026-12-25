@@ -44,7 +44,6 @@ func TestLocalAuthAndAdminUsers_VBOT9(t *testing.T) {
 	ctx := context.Background()
 	authn := auth.NewAuthenticator("test-jwt-secret-key-for-vbot9-local-auth-32b")
 	cp := newTestCP(t, nil, nil, nil, authn)
-	cp.DefaultLocalOrg = "acme"
 	cp.SetVault(vault.New("test-vault-secret-for-vbot9"))
 
 	// 1. Bootstrap initial admin via `ADMIN_USERNAME` + `ADMIN_PASSWORD`.
@@ -69,7 +68,7 @@ func TestLocalAuthAndAdminUsers_VBOT9(t *testing.T) {
 	}
 	var cfgMap map[string]any
 	_ = json.Unmarshal(cfgRec.Body.Bytes(), &cfgMap)
-	if cfgMap["local_login_enabled"] != true || cfgMap["default_local_org"] != "acme" {
+	if cfgMap["local_login_enabled"] != true {
 		t.Fatalf("unexpected /auth/config: %+v", cfgMap)
 	}
 
@@ -117,12 +116,11 @@ func TestLocalAuthAndAdminUsers_VBOT9(t *testing.T) {
 	}
 	var adminLogin struct {
 		Token   string `json:"token"`
-		OrgID   string `json:"org_id"`
 		UserID  string `json:"user_id"`
 		IsAdmin bool   `json:"is_admin"`
 	}
 	_ = json.Unmarshal(adminLoginRec.Body.Bytes(), &adminLogin)
-	if adminLogin.Token == "" || adminLogin.OrgID != "acme" || adminLogin.UserID != "root.admin" || !adminLogin.IsAdmin {
+	if adminLogin.Token == "" || adminLogin.UserID != "root.admin" || !adminLogin.IsAdmin {
 		t.Fatalf("unexpected admin login response: %+v", adminLogin)
 	}
 
@@ -306,8 +304,8 @@ func TestCursorAuthAndGrokImport_VBOT8(t *testing.T) {
 		},
 	})
 
-	alice := auth.Principal{OrgID: "acme", UserID: "alice"}
-	bob := auth.Principal{OrgID: "acme", UserID: "bob"}
+	alice := auth.Principal{UserID: "alice"}
+	bob := auth.Principal{UserID: "bob"}
 
 	callAPI := func(caller auth.Principal, method, path string, body any) apiResponse {
 		t.Helper()

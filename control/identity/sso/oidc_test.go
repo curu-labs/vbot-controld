@@ -107,7 +107,6 @@ func TestOIDCAuthorizationCodePKCEAndJWKSValidation(t *testing.T) {
 			"preferred_username": "alice.wang",
 			"email":              "alice.wang@example.com",
 			"name":               "Alice Wang",
-			"org_id":             "org_acme_rd",
 			"exp":                time.Now().Add(time.Hour).Unix(),
 		})
 		_ = json.NewEncoder(w).Encode(map[string]string{
@@ -140,7 +139,7 @@ func TestOIDCAuthorizationCodePKCEAndJWKSValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("HandleCallback: %v", err)
 	}
-	if prin.OrgID != "org_acme_rd" || prin.UserID != "alice.wang" || prin.Email != "alice.wang@example.com" {
+	if prin.UserID != "alice.wang" || prin.Email != "alice.wang@example.com" {
 		t.Fatalf("unexpected mapped principal: %+v", prin)
 	}
 	if returnOrigin != "https://bot.example.com" {
@@ -149,7 +148,7 @@ func TestOIDCAuthorizationCodePKCEAndJWKSValidation(t *testing.T) {
 
 	// Verify issued VCoder JWT passes auth.Authenticator.VerifyBearer
 	verified, err := authn.VerifyBearer(vcoderJWT)
-	if err != nil || verified.UserID != "alice.wang" || verified.OrgID != "org_acme_rd" {
+	if err != nil || verified.UserID != "alice.wang" {
 		t.Fatalf("VerifyBearer failed: %v (%+v)", err, verified)
 	}
 
@@ -304,7 +303,6 @@ func TestOIDCEnterpriseES256BasicAuthAndUserinfoEnrichment(t *testing.T) {
 		ClientSecret: clientSecret,
 		RedirectURL:  "https://vbot.corp.internal/api/auth/oidc/callback",
 		UserClaim:    "emp_id",
-		OrgClaim:     "dept_id",
 		Scopes:       []string{"openid", "profile", "email", "emp_info"},
 		HTTPClient:   hc,
 		StateSecret:  "shared-cluster-jwt-secret",
@@ -327,7 +325,7 @@ func TestOIDCEnterpriseES256BasicAuthAndUserinfoEnrichment(t *testing.T) {
 	if err != nil {
 		t.Fatalf("podB.HandleCallback failed: %v", err)
 	}
-	if prin.OrgID != "dept_platform" || prin.UserID != "10482" || prin.Email != "zhangsan@corp.internal" || prin.DisplayName != "张三" {
+	if prin.UserID != "10482" || prin.Email != "zhangsan@corp.internal" || prin.DisplayName != "张三" {
 		t.Fatalf("unexpected enriched principal: %+v", prin)
 	}
 	if retOrigin != "http://127.0.0.1:28991/auth/desktop-callback/n1" {
@@ -412,7 +410,6 @@ func TestOIDCHS256PostFallbackAndDiscoveryLessOAuth2Mode(t *testing.T) {
 		UserinfoEndpoint: issuer + "/userinfo",
 		DisablePKCE:      true,
 		SkipIssuerCheck:  true,
-		DefaultOrgID:     "org_internal",
 		HTTPClient:       &http.Client{Transport: handlerRoundTripper{handler: mux}},
 	}, authn)
 
@@ -428,7 +425,7 @@ func TestOIDCHS256PostFallbackAndDiscoveryLessOAuth2Mode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("HandleCallback HS256: %v", err)
 	}
-	if prin1.OrgID != "org_internal" || prin1.UserID != "lisi@corp.internal" || basicAttempts != 1 || postAttempts != 1 {
+	if prin1.UserID != "lisi@corp.internal" || basicAttempts != 1 || postAttempts != 1 {
 		t.Fatalf("unexpected HS256 result: prin=%+v basic=%d post=%d", prin1, basicAttempts, postAttempts)
 	}
 

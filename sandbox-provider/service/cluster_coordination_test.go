@@ -92,7 +92,7 @@ func TestMultiReplica_ConcurrentEnsureWakeReapAndQuota(t *testing.T) {
 	}
 	podA, podB := openSharedManagers(t, drv, 1)
 	ctx := context.Background()
-	alice := auth.Principal{OrgID: "org_acme", UserID: "alice"}
+	alice := auth.Principal{UserID: "alice"}
 
 	// 1. 6 concurrent EnsureUserMachine calls across Pod A and Pod B -> CreateSandbox runs ONCE.
 	var wg sync.WaitGroup
@@ -175,7 +175,7 @@ func TestMultiReplica_ConcurrentEnsureWakeReapAndQuota(t *testing.T) {
 	}
 
 	// 4. Concurrent Provision across Pod A & Pod B converges to a single per-user sandbox.
-	bob := auth.Principal{OrgID: "org_acme", UserID: "bob", Username: "bob"}
+	bob := auth.Principal{UserID: "bob", Username: "bob"}
 	bobIDs := make([]string, 4)
 	for i := 0; i < 4; i++ {
 		mgr := podA

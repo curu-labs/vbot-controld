@@ -82,8 +82,6 @@ type ControlPlane struct {
 	EnableAutoOnboarding  bool
 	vault                 *vault.Vault
 	autoTidy              atomic.Pointer[autoTidySetting]
-	SingleOrgID           string // when set, locks enterprise single-org deployment mode
-	DefaultLocalOrg       string
 	AccessTokenTTL        time.Duration
 	RefreshTokenTTL       time.Duration
 	AdminUsers            []string
@@ -237,7 +235,7 @@ func (cp *ControlPlane) verifySessionActive(ctx context.Context, prin auth.Princ
 	if prin.SessionID == "" || cp.LocalAuth == nil {
 		return nil
 	}
-	active, err := cp.LocalAuth.IsSessionActive(ctx, prin.SessionID, prin.OrgID, prin.UserID)
+	active, err := cp.LocalAuth.IsSessionActive(ctx, prin.SessionID, prin.UserID)
 	if err != nil {
 		return fmt.Errorf("%w: %v", auth.ErrUnauthorized, err)
 	}
@@ -275,7 +273,7 @@ func (cp *ControlPlane) MintSessionTokens(ctx context.Context, prin auth.Princip
 	expiresAt = time.Now().Add(cp.AccessTokenTTLOrDefault())
 	prin.ExpUnix = expiresAt.Unix()
 	if cp.LocalAuth != nil {
-		sid, rawRefresh, _, serr := cp.LocalAuth.CreateSession(ctx, prin.OrgID, prin.UserID, authMethod, userAgent, cp.RefreshTokenTTLOrDefault())
+		sid, rawRefresh, _, serr := cp.LocalAuth.CreateSession(ctx, prin.UserID, authMethod, userAgent, cp.RefreshTokenTTLOrDefault())
 		if serr != nil {
 			return "", "", time.Time{}, serr
 		}
