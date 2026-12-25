@@ -25,7 +25,6 @@ func TestAutoMigrate_UpgradesLegacyTableMissingColumnsAndIndexes(t *testing.T) {
 
 	_, err = rawDB.Exec(`CREATE TABLE cloud_sandboxes (
 		sandbox_id TEXT PRIMARY KEY,
-		org_id TEXT NOT NULL,
 		owner_user_id TEXT NOT NULL,
 		driver TEXT NOT NULL,
 		status TEXT NOT NULL,
@@ -36,8 +35,8 @@ func TestAutoMigrate_UpgradesLegacyTableMissingColumnsAndIndexes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("seed legacy table: %v", err)
 	}
-	_, err = rawDB.Exec(`INSERT INTO cloud_sandboxes (sandbox_id, org_id, owner_user_id, driver, status, created_at_ms, last_active_ms, expires_at_ms)
-		VALUES ('sbx-legacy-01', 'org_acme', 'alice', 'k8s', 'ready', 1000, 1000, 5000);`)
+	_, err = rawDB.Exec(`INSERT INTO cloud_sandboxes (sandbox_id, owner_user_id, driver, status, created_at_ms, last_active_ms, expires_at_ms)
+		VALUES ('sbx-legacy-01', 'alice', 'k8s', 'ready', 1000, 1000, 5000);`)
 	if err != nil {
 		t.Fatalf("insert legacy row: %v", err)
 	}
@@ -90,11 +89,11 @@ func TestAutoMigrate_UpgradesLegacyTableMissingColumnsAndIndexes(t *testing.T) {
 
 	// 5. ListOutdatedPersistentSandboxes returns only ready persistent sandboxes whose image differs from desired.
 	seed := []model.SandboxInstance{
-		{SandboxID: "vbot-sandbox-old-ready", OrgID: "org_acme", OwnerUserID: "u1", Driver: "k8s", Image: "img:v1", Status: model.StatusReady, Persistent: true, CreatedAtMs: 1, LastActiveMs: 10, ExpiresAtMs: 99999},
-		{SandboxID: "vbot-sandbox-empty-ready", OrgID: "org_acme", OwnerUserID: "u2", Driver: "k8s", Image: "", Status: model.StatusReady, Persistent: true, CreatedAtMs: 1, LastActiveMs: 20, ExpiresAtMs: 99999},
-		{SandboxID: "vbot-sandbox-new-ready", OrgID: "org_acme", OwnerUserID: "u3", Driver: "k8s", Image: "img:v2", Status: model.StatusReady, Persistent: true, CreatedAtMs: 1, LastActiveMs: 30, ExpiresAtMs: 99999},
-		{SandboxID: "vbot-sandbox-old-stopped", OrgID: "org_acme", OwnerUserID: "u4", Driver: "k8s", Image: "img:v1", Status: model.StatusStopped, Persistent: true, CreatedAtMs: 1, LastActiveMs: 40, ExpiresAtMs: 99999},
-		{SandboxID: "vbot-sandbox-ephemeral", OrgID: "org_acme", OwnerUserID: "u5", Driver: "k8s", Image: "img:v1", Status: model.StatusReady, Persistent: false, CreatedAtMs: 1, LastActiveMs: 50, ExpiresAtMs: 99999},
+		{SandboxID: "vbot-sandbox-old-ready", OwnerUserID: "u1", Driver: "k8s", Image: "img:v1", Status: model.StatusReady, Persistent: true, CreatedAtMs: 1, LastActiveMs: 10, ExpiresAtMs: 99999},
+		{SandboxID: "vbot-sandbox-empty-ready", OwnerUserID: "u2", Driver: "k8s", Image: "", Status: model.StatusReady, Persistent: true, CreatedAtMs: 1, LastActiveMs: 20, ExpiresAtMs: 99999},
+		{SandboxID: "vbot-sandbox-new-ready", OwnerUserID: "u3", Driver: "k8s", Image: "img:v2", Status: model.StatusReady, Persistent: true, CreatedAtMs: 1, LastActiveMs: 30, ExpiresAtMs: 99999},
+		{SandboxID: "vbot-sandbox-old-stopped", OwnerUserID: "u4", Driver: "k8s", Image: "img:v1", Status: model.StatusStopped, Persistent: true, CreatedAtMs: 1, LastActiveMs: 40, ExpiresAtMs: 99999},
+		{SandboxID: "vbot-sandbox-ephemeral", OwnerUserID: "u5", Driver: "k8s", Image: "img:v1", Status: model.StatusReady, Persistent: false, CreatedAtMs: 1, LastActiveMs: 50, ExpiresAtMs: 99999},
 	}
 	for _, s := range seed {
 		if err := store.SaveSandbox(ctx, s); err != nil {

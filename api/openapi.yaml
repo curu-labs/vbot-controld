@@ -5765,11 +5765,9 @@ components:
 
     SandboxInstance:
       type: object
-      required: [sandbox_id, org_id, owner_user_id, driver, status, persistent, workspace_dir, created_at_ms, last_active_ms, expires_at_ms]
+      required: [sandbox_id, owner_user_id, driver, status, persistent, workspace_dir, created_at_ms, last_active_ms, expires_at_ms]
       properties:
         sandbox_id:
-          type: string
-        org_id:
           type: string
         owner_user_id:
           type: string
@@ -6954,7 +6952,6 @@ components:
       type: object
       required:
         - sandbox_id
-        - org_id
         - owner_user_id
         - driver
         - status
@@ -6966,8 +6963,6 @@ components:
         - online
       properties:
         sandbox_id:
-          type: string
-        org_id:
           type: string
         owner_user_id:
           type: string
@@ -6995,15 +6990,12 @@ components:
       type: object
       required:
         - runner_id
-        - org_id
         - owner_user_id
         - mode
         - sandboxed
         - last_seen_ms
       properties:
         runner_id:
-          type: string
-        org_id:
           type: string
         owner_user_id:
           type: string

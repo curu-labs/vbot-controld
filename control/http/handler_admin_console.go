@@ -51,7 +51,6 @@ type adminSystemStatusResponse struct {
 
 type adminMachineItem struct {
 	SandboxID     string `json:"sandbox_id"`
-	OrgID         string `json:"org_id"`
 	OwnerUserID   string `json:"owner_user_id"`
 	Driver        string `json:"driver"`
 	Image         string `json:"image,omitempty"`
@@ -153,7 +152,7 @@ func (cp *Server) handleAdminSystemStatus(c *gin.Context) {
 	}
 
 	if cp.Runners != nil {
-		runners := cp.Runners.ListRunnersForOrg(orgID)
+		runners := cp.Runners.ListAllRunners()
 		metrics.OnlineRunners = int64(len(runners))
 		for _, r := range runners {
 			if r.Mode == protocol.RunnerModeCloudVM {
@@ -263,8 +262,7 @@ func (cp *Server) handleAdminSystemStatus(c *gin.Context) {
 }
 
 func (cp *Server) handleAdminMachinesList(c *gin.Context) {
-	ctx, caller := requestContext(c)
-	orgID := caller.OrgID
+	ctx, _ := requestContext(c)
 
 	driverName := ""
 	desiredImage := ""
@@ -272,14 +270,13 @@ func (cp *Server) handleAdminMachinesList(c *gin.Context) {
 	if cp.Sandboxes != nil {
 		driverName = cp.Sandboxes.DriverName()
 		desiredImage = cp.Sandboxes.DefaultRunnerImage()
-		for _, inst := range cp.Sandboxes.ListForOrg(orgID) {
+		for _, inst := range cp.Sandboxes.ListAll() {
 			online := false
 			if cp.Runners != nil {
 				_, online = cp.Runners.RunnerInfo(ctx, inst.SandboxID)
 			}
 			machines = append(machines, adminMachineItem{
 				SandboxID:     inst.SandboxID,
-				OrgID:         inst.OrgID,
 				OwnerUserID:   inst.OwnerUserID,
 				Driver:        inst.Driver,
 				Image:         inst.Image,
@@ -297,7 +294,7 @@ func (cp *Server) handleAdminMachinesList(c *gin.Context) {
 
 	runners := make([]runner.AdminRunnerSummary, 0)
 	if cp.Runners != nil {
-		runners = cp.Runners.ListRunnersForOrg(orgID)
+		runners = cp.Runners.ListAllRunners()
 		sort.Slice(runners, func(i, j int) bool {
 			return runners[i].LastSeenMs > runners[j].LastSeenMs
 		})

@@ -131,7 +131,6 @@ func TestProvisionerdGinAuthAndEndToEndClientProtocol(t *testing.T) {
 	// StartSandbox on absent runtime transparently falls back to CreateSandbox via 404 envelope mapping
 	ws, err := cli.StartSandbox(ctx, model.SandboxSpec{
 		SandboxID:         "m-alice-http",
-		OrgID:             "org_acme",
 		OwnerUserID:       "alice",
 		ControlPlaneWSURL: "ws://controld:8787",
 		Persistent:        true,

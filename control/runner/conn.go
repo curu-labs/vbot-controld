@@ -18,7 +18,7 @@ import (
 
 // conn is one registered runner connection.
 type conn struct {
-	reg      protocol.RunnerRegisterParams // OrgID/OwnerUserID come from the token
+	reg      protocol.RunnerRegisterParams // OwnerUserID comes from the token
 	info     RunnerInfo
 	lease    string
 	peer     *protocol.Peer
@@ -30,7 +30,7 @@ type conn struct {
 
 func (c *conn) route(h *Hub) cluster.RunnerRoute {
 	return cluster.RunnerRoute{
-		RunnerID: c.reg.RunnerID, OrgID: c.reg.OrgID, OwnerUserID: c.reg.OwnerUserID, Mode: c.reg.Mode,
+		RunnerID: c.reg.RunnerID, OwnerUserID: c.reg.OwnerUserID, Mode: c.reg.Mode,
 		PodID: h.podID, LeaseID: c.lease, PodPeerURL: h.podPeerURL, WorkspaceKey: c.reg.WorkspaceKey(),
 		Capabilities: c.info.Capabilities, ProtocolVersion: c.info.ProtocolVersion, Sandboxed: c.info.Sandboxed,
 	}
@@ -118,7 +118,6 @@ func (s *session) onRequest(ctx context.Context, method string, params json.RawM
 			if err := register(ctx, public); err != nil {
 				slog.ErrorContext(ctx, "runner desktop registration failed",
 					"runner_id", reg.RunnerID,
-					"org_id", reg.OrgID,
 					"user_id", reg.OwnerUserID,
 					"error", err,
 				)
@@ -176,14 +175,13 @@ func (s *session) publish(c *conn) {
 	}
 	slog.Info("runner online",
 		"runner_id", c.reg.RunnerID,
-		"org_id", c.reg.OrgID,
 		"user_id", c.reg.OwnerUserID,
 		"mode", c.reg.Mode,
 		"protocol_version", c.info.ProtocolVersion,
 		"lease_id", c.lease,
 	)
 	if onCloud != nil && c.info.IsCloud() && c.reg.OwnerUserID != "" {
-		onCloud(c.reg.OrgID, c.reg.OwnerUserID, c.reg.RunnerID)
+		onCloud(c.reg.OwnerUserID, c.reg.RunnerID)
 	}
 }
 
@@ -238,7 +236,6 @@ func (s *session) close() {
 	}
 	slog.Info("runner disconnected",
 		"runner_id", c.reg.RunnerID,
-		"org_id", c.reg.OrgID,
 		"user_id", c.reg.OwnerUserID,
 		"mode", c.reg.Mode,
 		"lease_id", c.lease,
@@ -251,7 +248,7 @@ func (s *session) close() {
 //     must match (see deviceAllows);
 //   - otherwise a static token, when configured, must match;
 //   - otherwise (tests only: the server requires a JWT secret) the runner is
-//     unowned in devOrgID.
+//     unowned.
 func (h *Hub) authenticate(r *http.Request, reg *protocol.RunnerRegisterParams) error {
 	token := reg.AuthToken
 	if token == "" {
@@ -283,14 +280,11 @@ func (h *Hub) authenticate(r *http.Request, reg *protocol.RunnerRegisterParams) 
 				return err
 			}
 		}
-		reg.OrgID, reg.OwnerUserID = p.OrgID, p.UserID
+		reg.OwnerUserID = p.UserID
 	case h.staticToken != "":
 		if reg.AuthToken != h.staticToken {
 			return fmt.Errorf("unauthorized runner token")
 		}
-	}
-	if reg.OrgID == "" {
-		reg.OrgID = devOrgID
 	}
 	return nil
 }
@@ -307,7 +301,3 @@ func deviceAllows(tokenRunnerID string, reg protocol.RunnerRegisterParams) bool 
 	}
 	return reg.RunnerID == fmt.Sprintf("%s::workspace::%x", tokenRunnerID, sha256.Sum256([]byte(reg.WorkspaceRoot)))
 }
-
-// devOrgID owns runners registered without authentication, which only happens
-// in tests: the server refuses to start without a JWT secret.
-const devOrgID = "org_default"

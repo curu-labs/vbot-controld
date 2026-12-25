@@ -108,10 +108,10 @@ func (s *SQLMetadataStore) GetSandbox(ctx context.Context, sandboxID string) (mo
 	return rec.toDomain(), true, nil
 }
 
-func (s *SQLMetadataStore) ListSandboxesForUser(ctx context.Context, orgID, userID string) ([]model.SandboxInstance, error) {
+func (s *SQLMetadataStore) ListSandboxesForUser(ctx context.Context, userID string) ([]model.SandboxInstance, error) {
 	var recs []SandboxRecord
 	err := s.gdb.WithContext(ctx).
-		Where("org_id = ? AND owner_user_id = ? AND status <> ?", orgID, userID, string(model.StatusTerminated)).
+		Where("owner_user_id = ? AND status <> ?", userID, string(model.StatusTerminated)).
 		Order("persistent DESC, created_at_ms DESC").
 		Find(&recs).Error
 	if err != nil {
@@ -124,13 +124,12 @@ func (s *SQLMetadataStore) ListSandboxesForUser(ctx context.Context, orgID, user
 	return out, nil
 }
 
-func (s *SQLMetadataStore) ListSandboxesForOrg(ctx context.Context, orgID string) ([]model.SandboxInstance, error) {
+func (s *SQLMetadataStore) ListAllSandboxes(ctx context.Context) ([]model.SandboxInstance, error) {
 	var recs []SandboxRecord
-	q := s.gdb.WithContext(ctx).Where("status <> ?", string(model.StatusTerminated))
-	if orgID != "" {
-		q = q.Where("org_id = ?", orgID)
-	}
-	if err := q.Order("persistent DESC, last_active_ms DESC, created_at_ms DESC").Find(&recs).Error; err != nil {
+	if err := s.gdb.WithContext(ctx).
+		Where("status <> ?", string(model.StatusTerminated)).
+		Order("persistent DESC, last_active_ms DESC, created_at_ms DESC").
+		Find(&recs).Error; err != nil {
 		return nil, err
 	}
 	out := make([]model.SandboxInstance, len(recs))

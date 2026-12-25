@@ -147,9 +147,8 @@ func (UserLLMConfigRecord) TableName() string { return "user_llm_configs" }
 
 // UserDeviceRecord is the declarative GORM schema for `user_devices`.
 type UserDeviceRecord struct {
-	OrgID        string `gorm:"column:org_id;type:text;not null;primaryKey;priority:1"`
-	UserID       string `gorm:"column:user_id;type:text;not null;primaryKey;priority:2"`
-	RunnerID     string `gorm:"column:runner_id;type:text;not null;primaryKey;priority:3"`
+	UserID       string `gorm:"column:user_id;type:text;not null;primaryKey;priority:1"`
+	RunnerID     string `gorm:"column:runner_id;type:text;not null;primaryKey;priority:2"`
 	Hostname     string `gorm:"column:hostname;type:text;not null"`
 	OS           string `gorm:"column:os;type:text;not null"`
 	Arch         string `gorm:"column:arch;type:text;not null"`
@@ -164,10 +163,9 @@ func (UserDeviceRecord) TableName() string { return "user_devices" }
 
 // DeviceRuleRecord is the declarative GORM schema for `device_rules`.
 type DeviceRuleRecord struct {
-	OrgID    string `gorm:"column:org_id;type:text;not null;primaryKey;priority:1"`
-	UserID   string `gorm:"column:user_id;type:text;not null;primaryKey;priority:2"`
-	RunnerID string `gorm:"column:runner_id;type:text;not null;primaryKey;priority:3"`
-	Rule     string `gorm:"column:rule;type:text;not null;primaryKey;priority:4"`
+	UserID   string `gorm:"column:user_id;type:text;not null;primaryKey;priority:1"`
+	RunnerID string `gorm:"column:runner_id;type:text;not null;primaryKey;priority:2"`
+	Rule     string `gorm:"column:rule;type:text;not null;primaryKey;priority:3"`
 }
 
 func (DeviceRuleRecord) TableName() string { return "device_rules" }

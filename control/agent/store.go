@@ -319,16 +319,16 @@ func (s *Store) ClearResume(ctx context.Context, sessionID, owner string) error 
 		}).Error
 }
 
-func (s *Store) ResumeWaiting(ctx context.Context, orgID, userID, runnerID string) ([]string, error) {
+func (s *Store) ResumeWaiting(ctx context.Context, userID, runnerID string) ([]string, error) {
 	now := nowMs()
 	var updated []controldb.AgentSessionRecord
 	err := s.gdb.WithContext(ctx).
 		Model(&updated).
 		Clauses(clause.Returning{Columns: []clause.Column{{Name: "session_id"}}}).
-		Where(`org_id = ? AND user_id = ? AND runner_id = ? AND fail_count > 0
+		Where(`user_id = ? AND runner_id = ? AND fail_count > 0
 			AND (EXISTS(SELECT 1 FROM agent_inbox i WHERE i.session_id = agent_sessions.session_id AND i.status = 'pending' AND deliver_at_ms <= ?)
 			OR EXISTS(SELECT 1 FROM agent_actions a WHERE a.session_id = agent_sessions.session_id AND a.status = 'approved'))`,
-			orgID, userID, runnerID, now).
+			userID, runnerID, now).
 		Updates(map[string]any{
 			"fail_count":   0,
 			"resume_at_ms": now,

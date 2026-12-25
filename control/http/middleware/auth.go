@@ -33,13 +33,11 @@ func Principal(c *gin.Context) (auth.Principal, bool) {
 
 func attachCallerTelemetry(c *gin.Context, caller auth.Principal) {
 	ctx := telemetry.WithAttrs(c.Request.Context(),
-		telemetry.OrgID(caller.OrgID),
 		telemetry.UserID(caller.UserID),
 	)
 	c.Request = c.Request.WithContext(ctx)
 	if span := trace.SpanFromContext(ctx); span.IsRecording() {
 		span.SetAttributes(
-			attribute.String("org_id", caller.OrgID),
 			attribute.String("user_id", caller.UserID),
 		)
 	}

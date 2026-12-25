@@ -296,7 +296,7 @@ func (cp *Server) handleAdminUsersUpdate(c *gin.Context) {
 			_ = cp.Sandboxes.Hibernate(ctx, mid)
 		}
 		if cp.Runners != nil {
-			cp.Runners.DisconnectUserRunners(p.OrgID, p.UserID)
+			cp.Runners.DisconnectUserRunners(p.UserID)
 		}
 	}
 	detail := map[string]any{}
@@ -332,7 +332,7 @@ func (cp *Server) handleAdminUsersRevokeSessions(c *gin.Context) {
 		return
 	}
 	if cp.Runners != nil {
-		cp.Runners.DisconnectUserRunners(org, uid)
+		cp.Runners.DisconnectUserRunners(uid)
 	}
 	cp.RecordAdminAudit(ctx, org, caller.UserID, "user.revoke_sessions", "user", uid, map[string]any{
 		"revoked_sessions": n,

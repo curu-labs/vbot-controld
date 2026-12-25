@@ -57,7 +57,6 @@ func (r *Runtime) run(ctx context.Context, cancel context.CancelFunc, sessionID 
 	st := &runState{sess: sess, runID: newID("run_")}
 
 	ctx = telemetry.WithAttrs(ctx,
-		telemetry.OrgID(sess.OrgID),
 		telemetry.UserID(sess.UserID),
 		telemetry.SessionID(sessionID),
 		telemetry.BotID(sess.BotID),
@@ -67,7 +66,6 @@ func (r *Runtime) run(ctx context.Context, cancel context.CancelFunc, sessionID 
 	ctx, span := telemetry.Tracer("control/agent").Start(ctx, "agent.run",
 		trace.WithNewRoot(),
 		trace.WithAttributes(
-			attribute.String("org_id", sess.OrgID),
 			attribute.String("user_id", sess.UserID),
 			attribute.String("session_id", sessionID),
 			attribute.String("bot_id", sess.BotID),

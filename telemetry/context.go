@@ -9,7 +9,6 @@ import (
 // Using a value-copied fixed struct avoids map allocations and duplicate JSON keys.
 type TraceAttrs struct {
 	RequestID   string
-	OrgID       string
 	UserID      string
 	SessionID   string
 	BotID       string
@@ -25,7 +24,6 @@ type traceAttrsKey struct{}
 type AttrOption func(*TraceAttrs)
 
 func RequestID(v string) AttrOption   { return func(a *TraceAttrs) { a.RequestID = v } }
-func OrgID(v string) AttrOption       { return func(a *TraceAttrs) { a.OrgID = v } }
 func UserID(v string) AttrOption      { return func(a *TraceAttrs) { a.UserID = v } }
 func SessionID(v string) AttrOption   { return func(a *TraceAttrs) { a.SessionID = v } }
 func BotID(v string) AttrOption       { return func(a *TraceAttrs) { a.BotID = v } }
@@ -70,9 +68,6 @@ func RequestIDFromContext(ctx context.Context) string {
 func appendNonEmptyAttrs(dst []slog.Attr, a TraceAttrs) []slog.Attr {
 	if a.RequestID != "" {
 		dst = append(dst, slog.String("request_id", a.RequestID))
-	}
-	if a.OrgID != "" {
-		dst = append(dst, slog.String("org_id", a.OrgID))
 	}
 	if a.UserID != "" {
 		dst = append(dst, slog.String("user_id", a.UserID))

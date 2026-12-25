@@ -21,7 +21,7 @@ type RunnerWaiter interface {
 // RunnerOwnerLookup is optionally implemented by cluster `runner.Hub` so peer pods can verify
 // online VM ownership via the shared `RunnerDirectory` even when `MetadataStore` is not attached.
 type RunnerOwnerLookup interface {
-	LookupRunnerOwner(ctx context.Context, runnerID string) (orgID string, ownerUserID string, found bool)
+	LookupRunnerOwner(ctx context.Context, runnerID string) (ownerUserID string, found bool)
 }
 
 type ManagerConfig struct {
@@ -39,7 +39,7 @@ type ManagerConfig struct {
 	MetadataStore  model.MetadataStore
 }
 
-// Manager orchestrates dynamic Cloud Sandbox allocation, tenant quotas, cross-replica lifecycle locks,
+// Manager orchestrates dynamic Cloud Sandbox allocation, per-user quotas, cross-replica lifecycle locks,
 // desktop viewer exemptions, and idle TTL reaping across enterprise Web Bot & Desktop users.
 type Manager struct {
 	driver model.Driver

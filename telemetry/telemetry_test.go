@@ -51,7 +51,6 @@ func TestInitNoEndpointGeneratesValidTraceIDAndLogsJSON(t *testing.T) {
 
 	spanCtx = telemetry.WithAttrs(spanCtx,
 		telemetry.RequestID("req-123"),
-		telemetry.OrgID("org-1"),
 		telemetry.UserID("usr-9"),
 		telemetry.SessionID("sess-7"),
 	)
@@ -75,7 +74,7 @@ func TestInitNoEndpointGeneratesValidTraceIDAndLogsJSON(t *testing.T) {
 	if rec["service"] != "controld-test" || rec["pod_id"] != "pod-1" {
 		t.Fatalf("unexpected static attrs: %+v", rec)
 	}
-	if rec["request_id"] != "req-123" || rec["org_id"] != "org-1" || rec["user_id"] != "usr-9" || rec["session_id"] != "sess-8" {
+	if rec["request_id"] != "req-123" || rec["user_id"] != "usr-9" || rec["session_id"] != "sess-8" {
 		t.Fatalf("unexpected trace attrs: %+v", rec)
 	}
 	if _, exists := rec["bot_id"]; exists {

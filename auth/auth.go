@@ -38,7 +38,7 @@ func WithPrincipal(ctx context.Context, p Principal) context.Context {
 }
 
 func LookupContext(ctx context.Context) (Principal, bool) {
-	if p, ok := ctx.Value(ctxKey{}).(Principal); ok && p.OrgID != "" && p.UserID != "" {
+	if p, ok := ctx.Value(ctxKey{}).(Principal); ok && p.UserID != "" {
 		return p, true
 	}
 	return Principal{}, false
@@ -112,7 +112,7 @@ func (a *Authenticator) VerifyBearer(rawAuthHeaderOrToken string) (Principal, er
 		Principal
 		Aud string `json:"aud,omitempty"`
 	}
-	if err := json.Unmarshal(payloadBytes, &envelope); err != nil || envelope.OrgID == "" || envelope.UserID == "" {
+	if err := json.Unmarshal(payloadBytes, &envelope); err != nil || envelope.UserID == "" {
 		return Principal{}, ErrUnauthorized
 	}
 	if envelope.Aud != "" {

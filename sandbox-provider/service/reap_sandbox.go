@@ -143,7 +143,7 @@ func (m *Manager) ReapExpired(ctx context.Context, now time.Time) int {
 		unlock()
 		hibernatedIDs[inst.SandboxID] = true
 		hibernated++
-		slog.InfoContext(ctx, "hibernated expired persistent sandbox", "sandbox_id", inst.SandboxID, "org_id", inst.OrgID, "user_id", inst.OwnerUserID)
+		slog.InfoContext(ctx, "hibernated expired persistent sandbox", "sandbox_id", inst.SandboxID, "user_id", inst.OwnerUserID)
 	}
 
 	outdatedHibernated := m.hibernateOutdatedPersistent(ctx, metaStore, nowMs, hibernatedIDs)
@@ -265,7 +265,6 @@ func (m *Manager) hibernateOutdatedPersistent(ctx context.Context, metaStore mod
 		hibernated++
 		slog.InfoContext(ctx, "hibernated outdated persistent sandbox",
 			"sandbox_id", inst.SandboxID,
-			"org_id", inst.OrgID,
 			"user_id", inst.OwnerUserID,
 			"current_image", inst.Image,
 			"desired_image", desiredImage,

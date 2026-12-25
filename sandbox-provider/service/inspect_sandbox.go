@@ -36,7 +36,7 @@ func (m *Manager) ListForUser(caller auth.Principal) []model.SandboxInstance {
 		return nil
 	}
 	if metaStore := m.getMetaStore(); metaStore != nil {
-		if list, err := metaStore.ListSandboxesForUser(context.Background(), caller.OrgID, caller.UserID); err == nil {
+		if list, err := metaStore.ListSandboxesForUser(context.Background(), caller.UserID); err == nil {
 			return list
 		}
 	}
@@ -45,20 +45,20 @@ func (m *Manager) ListForUser(caller auth.Principal) []model.SandboxInstance {
 
 	out := make([]model.SandboxInstance, 0)
 	for _, inst := range m.sandboxes {
-		if inst.OrgID == caller.OrgID && inst.OwnerUserID == caller.UserID && inst.Status != model.StatusTerminated {
+		if inst.OwnerUserID == caller.UserID && inst.Status != model.StatusTerminated {
 			out = append(out, *inst)
 		}
 	}
 	return out
 }
 
-// ListForOrg returns all non-terminated sandboxes belonging to `orgID` (or all orgs if `orgID == ""`).
-func (m *Manager) ListForOrg(orgID string) []model.SandboxInstance {
+// ListAll returns all non-terminated sandboxes.
+func (m *Manager) ListAll() []model.SandboxInstance {
 	if m == nil {
 		return []model.SandboxInstance{}
 	}
 	if metaStore := m.getMetaStore(); metaStore != nil {
-		if list, err := metaStore.ListSandboxesForOrg(context.Background(), orgID); err == nil {
+		if list, err := metaStore.ListAllSandboxes(context.Background()); err == nil {
 			return list
 		}
 	}
@@ -68,9 +68,6 @@ func (m *Manager) ListForOrg(orgID string) []model.SandboxInstance {
 	out := make([]model.SandboxInstance, 0)
 	for _, inst := range m.sandboxes {
 		if inst.Status == model.StatusTerminated {
-			continue
-		}
-		if orgID != "" && inst.OrgID != orgID {
 			continue
 		}
 		out = append(out, *inst)
@@ -141,7 +138,7 @@ func (m *Manager) Touch(runnerID string) {
 	}
 }
 
-// AuthorizeSandbox verifies that a cloud sandbox belongs to `(caller.OrgID, caller.UserID)`
+// AuthorizeSandbox verifies that a cloud sandbox belongs to `caller.UserID`
 // across shared SQL (`MetadataStore`), local cache, and shared cluster `RunnerDirectory`.
 func (m *Manager) AuthorizeSandbox(ctx context.Context, caller auth.Principal, runnerID string) error {
 	if m == nil || !model.IsCloudSandboxID(runnerID) {
@@ -152,7 +149,7 @@ func (m *Manager) AuthorizeSandbox(ctx context.Context, caller auth.Principal, r
 			if inst.Status == model.StatusTerminated {
 				return fmt.Errorf("%w: terminated cloud sandbox %q", auth.ErrForbidden, runnerID)
 			}
-			if inst.OrgID != caller.OrgID || inst.OwnerUserID != caller.UserID {
+			if inst.OwnerUserID != caller.UserID {
 				return fmt.Errorf("%w: cloud sandbox belongs to another user", auth.ErrForbidden)
 			}
 			return nil
@@ -170,15 +167,15 @@ func (m *Manager) AuthorizeSandbox(ctx context.Context, caller auth.Principal, r
 		if localCopy.Status == model.StatusTerminated {
 			return fmt.Errorf("%w: terminated cloud sandbox %q", auth.ErrForbidden, runnerID)
 		}
-		if localCopy.OrgID != caller.OrgID || localCopy.OwnerUserID != caller.UserID {
+		if localCopy.OwnerUserID != caller.UserID {
 			return fmt.Errorf("%w: cloud sandbox belongs to another user", auth.ErrForbidden)
 		}
 		return nil
 	}
 
 	if lookup, ok := m.waiter.(RunnerOwnerLookup); ok {
-		if orgID, ownerUserID, found := lookup.LookupRunnerOwner(ctx, runnerID); found {
-			if orgID != caller.OrgID || (ownerUserID != "" && ownerUserID != caller.UserID) {
+		if ownerUserID, found := lookup.LookupRunnerOwner(ctx, runnerID); found {
+			if ownerUserID != "" && ownerUserID != caller.UserID {
 				return fmt.Errorf("%w: cloud sandbox belongs to another user", auth.ErrForbidden)
 			}
 			return nil

@@ -148,12 +148,12 @@ func (r *Runtime) Deliver(ctx context.Context, it InboxItem) (InboxItem, error) 
 
 // CloudOnline only resumes work that failed before its inputs could be
 // claimed. Persist the wake first so another pod can take over after a crash.
-func (r *Runtime) CloudOnline(orgID, userID, runnerID string) {
+func (r *Runtime) CloudOnline(userID, runnerID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	ids, err := r.store.ResumeWaiting(ctx, orgID, userID, runnerID)
+	ids, err := r.store.ResumeWaiting(ctx, userID, runnerID)
 	if err != nil {
-		slog.ErrorContext(ctx, "agent resume waiting sessions failed", "org_id", orgID, "user_id", userID, "runner_id", runnerID, "error", err)
+		slog.ErrorContext(ctx, "agent resume waiting sessions failed", "user_id", userID, "runner_id", runnerID, "error", err)
 		return
 	}
 	for _, id := range ids {

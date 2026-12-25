@@ -48,7 +48,7 @@ func (h *Hub) ExecuteTool(ctx context.Context, runnerID string, p protocol.ToolE
 	}()
 	for attempt := 0; attempt < 2; attempt++ {
 		if c := h.local(runnerID); c != nil {
-			if err := h.callerMayUse(ctx, c.reg.OrgID, c.reg.OwnerUserID); err != nil {
+			if err := h.callerMayUse(ctx, c.reg.OwnerUserID); err != nil {
 				return protocol.ToolExecuteResult{}, err
 			}
 			res, err := h.execute(ctx, c, p, onStream)
@@ -60,7 +60,7 @@ func (h *Hub) ExecuteTool(ctx context.Context, runnerID string, p protocol.ToolE
 			}
 			slog.WarnContext(ctx, "runner peer closed mid-call, retrying", "tool_name", p.ToolName, "attempt", attempt+1)
 		} else if r, ok := h.remote(ctx, runnerID); ok && r.PodID != h.podID && r.PodPeerURL != "" {
-			if err := h.callerMayUse(ctx, r.OrgID, r.OwnerUserID); err != nil {
+			if err := h.callerMayUse(ctx, r.OwnerUserID); err != nil {
 				return protocol.ToolExecuteResult{}, err
 			}
 			var res protocol.ToolExecuteResult
@@ -142,7 +142,7 @@ func (h *Hub) WorkspaceSnapshot(ctx context.Context, runnerID string, p protocol
 	var out protocol.WorkspaceSnapshotResult
 	for attempt := 0; attempt < 2; attempt++ {
 		if c := h.local(runnerID); c != nil {
-			if err := h.callerMayUse(ctx, c.reg.OrgID, c.reg.OwnerUserID); err != nil {
+			if err := h.callerMayUse(ctx, c.reg.OwnerUserID); err != nil {
 				return out, err
 			}
 			if !c.info.IsCloud() {
@@ -152,7 +152,7 @@ func (h *Hub) WorkspaceSnapshot(ctx context.Context, runnerID string, p protocol
 			return out, err
 		}
 		if r, ok := h.remote(ctx, runnerID); ok && r.PodID != h.podID && r.PodPeerURL != "" {
-			if err := h.callerMayUse(ctx, r.OrgID, r.OwnerUserID); err != nil {
+			if err := h.callerMayUse(ctx, r.OwnerUserID); err != nil {
 				return out, err
 			}
 			err := h.forward(ctx, r.PodPeerURL, runnerID, "workspace.snapshot", p, &out)
@@ -170,7 +170,6 @@ func (h *Hub) WorkspaceSnapshot(ctx context.Context, runnerID string, p protocol
 const secretHeader = "X-VCoder-Internal-Secret"
 
 type forwarded struct {
-	OrgID    string          `json:"org_id"`
 	UserID   string          `json:"user_id"`
 	RunnerID string          `json:"runner_id"`
 	Method   string          `json:"method"` // tool.execute | workspace.snapshot
@@ -187,7 +186,7 @@ func (h *Hub) forward(ctx context.Context, peerURL, runnerID, method string, par
 		return err
 	}
 	caller, _ := auth.LookupContext(ctx)
-	body, _ := json.Marshal(forwarded{OrgID: caller.OrgID, UserID: caller.UserID, RunnerID: runnerID, Method: method, Params: raw})
+	body, _ := json.Marshal(forwarded{UserID: caller.UserID, RunnerID: runnerID, Method: method, Params: raw})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(peerURL, "/")+"/internal/runner-rpc", bytes.NewReader(body))
 	if err != nil {
 		return err
@@ -223,7 +222,7 @@ func (h *Hub) ServeInternalForward(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, ErrRunnerOffline.Error(), http.StatusNotFound)
 		return
 	}
-	if (f.Method != "desktop.execute" && f.Method != "background.execute" && !c.info.IsCloud()) || checkOwner(auth.Principal{OrgID: f.OrgID, UserID: f.UserID}, c.reg.OrgID, c.reg.OwnerUserID) != nil {
+	if (f.Method != "desktop.execute" && f.Method != "background.execute" && !c.info.IsCloud()) || checkOwner(auth.Principal{UserID: f.UserID}, c.reg.OwnerUserID) != nil {
 		http.Error(w, "cloud workspace unavailable", http.StatusForbidden)
 		return
 	}
@@ -231,7 +230,7 @@ func (h *Hub) ServeInternalForward(w http.ResponseWriter, r *http.Request) {
 	switch f.Method {
 	case "desktop.execute":
 		var d desktopCall
-		if json.Unmarshal(f.Params, &d) != nil || !desktopMatch(c.route(h), auth.Principal{OrgID: f.OrgID, UserID: f.UserID}, d.WorkspaceKey) {
+		if json.Unmarshal(f.Params, &d) != nil || !desktopMatch(c.route(h), auth.Principal{UserID: f.UserID}, d.WorkspaceKey) {
 			http.Error(w, "desktop unavailable", http.StatusForbidden)
 			return
 		}
@@ -247,7 +246,7 @@ func (h *Hub) ServeInternalForward(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "runner registration changed", http.StatusConflict)
 			return
 		}
-		if !matchesWorkspace(c.route(h), auth.Principal{OrgID: f.OrgID, UserID: f.UserID}, d.Workspace) {
+		if !matchesWorkspace(c.route(h), auth.Principal{UserID: f.UserID}, d.Workspace) {
 			http.Error(w, "workspace unavailable", http.StatusForbidden)
 			return
 		}

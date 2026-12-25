@@ -34,7 +34,7 @@ func (r Registry) gormDB() (*gorm.DB, error) {
 }
 
 func (r Registry) Register(ctx context.Context, p protocol.RunnerRegisterParams) error {
-	if p.Mode != protocol.RunnerModeDesktopLocal || p.OrgID == "" || p.OwnerUserID == "" || p.RunnerID == "" {
+	if p.Mode != protocol.RunnerModeDesktopLocal || p.OwnerUserID == "" || p.RunnerID == "" {
 		return auth.ErrForbidden
 	}
 	gdb, err := r.gormDB()
@@ -46,7 +46,6 @@ func (r Registry) Register(ctx context.Context, p protocol.RunnerRegisterParams)
 		// or remembered commands. Keep an explicit opt-out in force.
 		rev := uuid.NewString()
 		rec := controldb.UserDeviceRecord{
-			OrgID:        p.OrgID,
 			UserID:       p.OwnerUserID,
 			RunnerID:     p.RunnerID,
 			Hostname:     p.Hostname,
@@ -58,7 +57,7 @@ func (r Registry) Register(ctx context.Context, p protocol.RunnerRegisterParams)
 			LastSeenMs:   time.Now().UnixMilli(),
 		}
 		if err := tx.Clauses(clause.OnConflict{
-			Columns: []clause.Column{{Name: "org_id"}, {Name: "user_id"}, {Name: "runner_id"}},
+			Columns: []clause.Column{{Name: "user_id"}, {Name: "runner_id"}},
 			DoUpdates: clause.Assignments(map[string]any{
 				"hostname":      gorm.Expr("excluded.hostname"),
 				"os":            gorm.Expr("excluded.os"),
@@ -74,8 +73,8 @@ func (r Registry) Register(ctx context.Context, p protocol.RunnerRegisterParams)
 
 		sub := tx.Model(&controldb.UserDeviceRecord{}).
 			Select("1").
-			Where("org_id = ? AND user_id = ? AND runner_id = ? AND revision = ?", p.OrgID, p.OwnerUserID, p.RunnerID, rev)
-		return tx.Where("org_id = ? AND user_id = ? AND runner_id = ? AND EXISTS (?)", p.OrgID, p.OwnerUserID, p.RunnerID, sub).
+			Where("user_id = ? AND runner_id = ? AND revision = ?", p.OwnerUserID, p.RunnerID, rev)
+		return tx.Where("user_id = ? AND runner_id = ? AND EXISTS (?)", p.OwnerUserID, p.RunnerID, sub).
 			Delete(&controldb.DeviceRuleRecord{}).Error
 	})
 }
@@ -87,7 +86,7 @@ func (r Registry) List(ctx context.Context, p auth.Principal) ([]Record, error) 
 	}
 	var devs []controldb.UserDeviceRecord
 	if err := gdb.WithContext(ctx).
-		Where("org_id = ? AND user_id = ?", p.OrgID, p.UserID).
+		Where("user_id = ?", p.UserID).
 		Order("last_seen_ms DESC, runner_id").
 		Find(&devs).Error; err != nil {
 		return nil, err
@@ -97,7 +96,7 @@ func (r Registry) List(ctx context.Context, p auth.Principal) ([]Record, error) 
 	}
 	var ruleRows []controldb.DeviceRuleRecord
 	if err := gdb.WithContext(ctx).
-		Where("org_id = ? AND user_id = ?", p.OrgID, p.UserID).
+		Where("user_id = ?", p.UserID).
 		Order("runner_id, rule").
 		Find(&ruleRows).Error; err != nil {
 		return nil, err
@@ -152,7 +151,7 @@ func (r Registry) Update(ctx context.Context, p auth.Principal, d Record, method
 	}
 	return gdb.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		scope := tx.Model(&controldb.UserDeviceRecord{}).
-			Where("org_id = ? AND user_id = ? AND runner_id = ? AND revision = ?", p.OrgID, p.UserID, d.RunnerID, d.Revision)
+			Where("user_id = ? AND runner_id = ? AND revision = ?", p.UserID, d.RunnerID, d.Revision)
 		var res *gorm.DB
 		switch method {
 		case "device.delete":
@@ -176,7 +175,7 @@ func (r Registry) Update(ctx context.Context, p auth.Principal, d Record, method
 			return ErrChanged
 		}
 		if method != "device.set_grant" || grant == api.GrantNever {
-			del := tx.Where("org_id = ? AND user_id = ? AND runner_id = ?", p.OrgID, p.UserID, d.RunnerID)
+			del := tx.Where("user_id = ? AND runner_id = ?", p.UserID, d.RunnerID)
 			if method == "device.rules.delete" {
 				del = del.Where("rule = ?", rule)
 			}
@@ -192,7 +191,7 @@ func (r Registry) Update(ctx context.Context, p auth.Principal, d Record, method
 func Remember(ctx context.Context, tx *gorm.DB, p auth.Principal, id, rev, rule string) error {
 	res := tx.WithContext(ctx).
 		Model(&controldb.UserDeviceRecord{}).
-		Where("org_id = ? AND user_id = ? AND runner_id = ? AND revision = ? AND grant_mode <> 'never'", p.OrgID, p.UserID, id, rev).
+		Where("user_id = ? AND runner_id = ? AND revision = ? AND grant_mode <> 'never'", p.UserID, id, rev).
 		UpdateColumn("revision", gorm.Expr("revision"))
 	if res.Error != nil {
 		return res.Error
@@ -201,7 +200,6 @@ func Remember(ctx context.Context, tx *gorm.DB, p auth.Principal, id, rev, rule 
 		return ErrChanged
 	}
 	rec := controldb.DeviceRuleRecord{
-		OrgID:    p.OrgID,
 		UserID:   p.UserID,
 		RunnerID: id,
 		Rule:     rule,

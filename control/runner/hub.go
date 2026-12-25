@@ -80,7 +80,7 @@ type Hub struct {
 	peerClient     *http.Client
 	upgrader       websocket.Upgrader
 
-	cloudOnline      func(orgID, userID, runnerID string)
+	cloudOnline      func(userID, runnerID string)
 	registerDesktop  func(context.Context, protocol.RunnerRegisterParams) error
 	principalGuard   func(context.Context, auth.Principal) error
 	deviceTokenGuard func(ctx context.Context, sandboxID, tokenID string) error
@@ -92,7 +92,7 @@ type Hub struct {
 }
 
 // SetCloudOnline wakes durable work after a machine becomes routable.
-func (h *Hub) SetCloudOnline(f func(orgID, userID, runnerID string)) {
+func (h *Hub) SetCloudOnline(f func(userID, runnerID string)) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.cloudOnline = f
@@ -121,12 +121,12 @@ func (h *Hub) SetDeviceTokenGuard(f func(ctx context.Context, sandboxID, tokenID
 	h.deviceTokenGuard = f
 }
 
-// DisconnectUserRunners closes any runner connections currently owned by `(orgID, userID)`.
-func (h *Hub) DisconnectUserRunners(orgID, userID string) {
+// DisconnectUserRunners closes any runner connections currently owned by `userID`.
+func (h *Hub) DisconnectUserRunners(userID string) {
 	h.mu.Lock()
 	var victims []*protocol.Peer
 	for _, c := range h.runners {
-		if c.reg.OrgID == orgID && c.reg.OwnerUserID == userID && c.peer != nil {
+		if c.reg.OwnerUserID == userID && c.peer != nil {
 			victims = append(victims, c.peer)
 		}
 	}
@@ -191,32 +191,32 @@ func (h *Hub) remote(ctx context.Context, runnerID string) (cluster.RunnerRoute,
 }
 
 // owner of a runner connected here or on another pod.
-func (h *Hub) owner(ctx context.Context, runnerID string) (orgID, userID string, ok bool) {
+func (h *Hub) owner(ctx context.Context, runnerID string) (userID string, ok bool) {
 	if c := h.local(runnerID); c != nil {
-		return c.reg.OrgID, c.reg.OwnerUserID, true
+		return c.reg.OwnerUserID, true
 	}
 	if r, ok := h.remote(ctx, runnerID); ok {
-		return r.OrgID, r.OwnerUserID, true
+		return r.OwnerUserID, true
 	}
-	return "", "", false
+	return "", false
 }
 
-// AuthorizeRunnerAccess refuses a runner that belongs to another org or user.
+// AuthorizeRunnerAccess refuses a runner that belongs to another user.
 // Unknown runners are allowed (they may connect later and are checked then).
 func (h *Hub) AuthorizeRunnerAccess(ctx context.Context, caller auth.Principal, runnerID string) error {
 	if runnerID == "" {
 		return nil
 	}
-	if org, user, ok := h.owner(ctx, runnerID); ok {
-		return checkOwner(caller, org, user)
+	if user, ok := h.owner(ctx, runnerID); ok {
+		return checkOwner(caller, user)
 	}
 	return nil
 }
 
 // LookupRunnerOwner reports the owner of an online runner on any pod.
-func (h *Hub) LookupRunnerOwner(ctx context.Context, runnerID string) (orgID, ownerUserID string, found bool) {
+func (h *Hub) LookupRunnerOwner(ctx context.Context, runnerID string) (ownerUserID string, found bool) {
 	if h == nil || runnerID == "" {
-		return "", "", false
+		return "", false
 	}
 	return h.owner(ctx, runnerID)
 }
@@ -224,7 +224,6 @@ func (h *Hub) LookupRunnerOwner(ctx context.Context, runnerID string) (orgID, ow
 // AdminRunnerSummary is an online runner returned to platform administrators.
 type AdminRunnerSummary struct {
 	RunnerID      string              `json:"runner_id"`
-	OrgID         string              `json:"org_id"`
 	OwnerUserID   string              `json:"owner_user_id"`
 	Mode          protocol.RunnerMode `json:"mode"`
 	Hostname      string              `json:"hostname,omitempty"`
@@ -236,9 +235,8 @@ type AdminRunnerSummary struct {
 	LastSeenMs    int64               `json:"last_seen_ms"`
 }
 
-// ListRunnersForOrg lists online runners connected to this pod belonging to `orgID`
-// (or all orgs when `orgID == ""`).
-func (h *Hub) ListRunnersForOrg(orgID string) []AdminRunnerSummary {
+// ListAllRunners lists all online runners connected to this pod.
+func (h *Hub) ListAllRunners() []AdminRunnerSummary {
 	if h == nil {
 		return []AdminRunnerSummary{}
 	}
@@ -246,12 +244,8 @@ func (h *Hub) ListRunnersForOrg(orgID string) []AdminRunnerSummary {
 	defer h.mu.Unlock()
 	out := make([]AdminRunnerSummary, 0, len(h.runners))
 	for _, c := range h.runners {
-		if orgID != "" && c.reg.OrgID != "" && c.reg.OrgID != orgID {
-			continue
-		}
 		out = append(out, AdminRunnerSummary{
 			RunnerID:      c.reg.RunnerID,
-			OrgID:         c.reg.OrgID,
 			OwnerUserID:   c.reg.OwnerUserID,
 			Mode:          c.reg.Mode,
 			Hostname:      c.reg.Hostname,
@@ -272,7 +266,7 @@ func (h *Hub) ListRunners(_ context.Context, caller auth.Principal) []RunnerSumm
 	defer h.mu.Unlock()
 	out := make([]RunnerSummary, 0, len(h.runners))
 	for _, c := range h.runners {
-		if checkOwner(caller, c.reg.OrgID, c.reg.OwnerUserID) != nil {
+		if checkOwner(caller, c.reg.OwnerUserID) != nil {
 			continue
 		}
 		out = append(out, RunnerSummary{
@@ -325,10 +319,7 @@ func (h *Hub) WaitForRunner(ctx context.Context, runnerID string) error {
 	}
 }
 
-func checkOwner(caller auth.Principal, orgID, ownerUserID string) error {
-	if orgID != "" && caller.OrgID != "" && orgID != caller.OrgID {
-		return auth.ErrForbidden
-	}
+func checkOwner(caller auth.Principal, ownerUserID string) error {
 	if ownerUserID != "" && caller.UserID != "" && caller.UserID != ownerUserID {
 		return fmt.Errorf("%w: runner belongs to another user", auth.ErrForbidden)
 	}
@@ -336,12 +327,12 @@ func checkOwner(caller auth.Principal, orgID, ownerUserID string) error {
 }
 
 // callerMayUse checks the principal in ctx, when authentication is on.
-func (h *Hub) callerMayUse(ctx context.Context, orgID, ownerUserID string) error {
+func (h *Hub) callerMayUse(ctx context.Context, ownerUserID string) error {
 	if h.authn == nil || !h.authn.Enabled() {
 		return nil
 	}
 	if caller, ok := auth.LookupContext(ctx); ok {
-		return checkOwner(caller, orgID, ownerUserID)
+		return checkOwner(caller, ownerUserID)
 	}
 	return nil
 }

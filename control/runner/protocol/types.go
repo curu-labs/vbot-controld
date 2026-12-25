@@ -61,7 +61,6 @@ const (
 
 type RunnerRegisterParams struct {
 	RunnerID      string     `json:"runner_id"`
-	OrgID         string     `json:"org_id,omitempty"`
 	OwnerUserID   string     `json:"owner_user_id,omitempty"`
 	Mode          RunnerMode `json:"mode"`
 	Hostname      string     `json:"hostname"`
