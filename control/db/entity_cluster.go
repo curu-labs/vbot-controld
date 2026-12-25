@@ -2,8 +2,7 @@ package db
 
 // FeishuConfigRecord is the declarative GORM schema for `feishu_configs`.
 type FeishuConfigRecord struct {
-	OrgID             string `gorm:"column:org_id;type:text;not null;primaryKey;priority:1"`
-	UserID            string `gorm:"column:user_id;type:text;not null;primaryKey;priority:2"`
+	UserID            string `gorm:"column:user_id;type:text;primaryKey"`
 	AppID             string `gorm:"column:app_id;type:text;not null"`
 	AppSecretCipher   string `gorm:"column:app_secret_cipher;type:text;not null;default:''"`
 	SecretMask        string `gorm:"column:secret_mask;type:text;not null;default:''"`
@@ -30,7 +29,6 @@ func (FeishuEventDedupRecord) TableName() string { return "feishu_event_dedup" }
 type FeishuApprovalCardRecord struct {
 	ApprovalID  string `gorm:"column:approval_id;type:text;primaryKey"`
 	SessionID   string `gorm:"column:session_id;type:text;not null"`
-	OrgID       string `gorm:"column:org_id;type:text;not null"`
 	UserID      string `gorm:"column:user_id;type:text;not null"`
 	MessageID   string `gorm:"column:message_id;type:text;not null"`
 	Status      string `gorm:"column:status;type:text;not null;default:''"`
@@ -43,7 +41,6 @@ func (FeishuApprovalCardRecord) TableName() string { return "feishu_approval_car
 // FeishuBindCodeRecord is the declarative GORM schema for `feishu_bind_codes`.
 type FeishuBindCodeRecord struct {
 	Code        string `gorm:"column:code;type:text;primaryKey"`
-	OrgID       string `gorm:"column:org_id;type:text;not null"`
 	UserID      string `gorm:"column:user_id;type:text;not null"`
 	ExpiresAtMs int64  `gorm:"column:expires_at_ms;not null;index:idx_feishu_bind_codes_exp"`
 }
@@ -52,8 +49,7 @@ func (FeishuBindCodeRecord) TableName() string { return "feishu_bind_codes" }
 
 // FeishuQRScanRecord is the declarative GORM schema for `feishu_qr_scans`.
 type FeishuQRScanRecord struct {
-	OrgID       string `gorm:"column:org_id;type:text;not null;primaryKey;priority:1"`
-	UserID      string `gorm:"column:user_id;type:text;not null;primaryKey;priority:2"`
+	UserID      string `gorm:"column:user_id;type:text;primaryKey"`
 	RunID       string `gorm:"column:run_id;type:text;not null"`
 	Status      string `gorm:"column:status;type:text;not null"`
 	QRURL       string `gorm:"column:qr_url;type:text;not null;default:''"`

@@ -4339,7 +4339,6 @@ components:
       type: object
       required:
         - context_window
-        - org_id
         - user_id
         - provider_kind
         - base_url
@@ -4351,8 +4350,6 @@ components:
       properties:
         context_window:
           type: integer
-        org_id:
-          type: string
         user_id:
           type: string
         provider_kind:
@@ -5944,11 +5941,9 @@ components:
     # --- Ecosystem, Skills, Feishu, Cursor/Grok, VCoder/Coder ---
     AppConnection:
       type: object
-      required: [connection_id, org_id, user_id, name, slug, kind, endpoint_url, auth_header, auth_prefix, has_secret, status, created_at_ms, updated_at_ms]
+      required: [connection_id, user_id, name, slug, kind, endpoint_url, auth_header, auth_prefix, has_secret, status, created_at_ms, updated_at_ms]
       properties:
         connection_id:
-          type: string
-        org_id:
           type: string
         user_id:
           type: string
@@ -6222,10 +6217,8 @@ components:
 
     FeishuConfig:
       type: object
-      required: [org_id, user_id, app_id, has_secret, api_base_url, away, push_enabled, push_delay_sec, updated_at_ms]
+      required: [user_id, app_id, has_secret, api_base_url, away, push_enabled, push_delay_sec, updated_at_ms]
       properties:
-        org_id:
-          type: string
         user_id:
           type: string
         app_id:
@@ -6402,11 +6395,9 @@ components:
 
     CloudTask:
       type: object
-      required: [task_id, org_id, user_id, session_id, workspace_owner, workspace_name, runner_id, repo_path, base_branch, worktree_slug, worktree_path, branch_name, title, prompt, status, created_at_ms, updated_at_ms]
+      required: [task_id, user_id, session_id, workspace_owner, workspace_name, runner_id, repo_path, base_branch, worktree_slug, worktree_path, branch_name, title, prompt, status, created_at_ms, updated_at_ms]
       properties:
         task_id:
-          type: string
-        org_id:
           type: string
         user_id:
           type: string

@@ -355,7 +355,7 @@ func TestCursorAuthAndGrokImport_VBOT8(t *testing.T) {
 
 	// Verify DB stores Vault-encrypted ciphertext, NEVER plaintext tokens!
 	var curRec controldb.CursorSessionRecord
-	if err := cp.GDB.Where("org_id = ? AND user_id = ?", alice.OrgID, alice.UserID).First(&curRec).Error; err != nil {
+	if err := cp.GDB.Where("user_id = ?", alice.UserID).First(&curRec).Error; err != nil {
 		t.Fatalf("query cursor_sessions: %v", err)
 	}
 	if curRec.AccessCipher == rawAccess || strings.Contains(curRec.AccessCipher, rawAccess) || curRec.RefreshCipher == rawRefresh || strings.Contains(curRec.RefreshCipher, rawRefresh) {
@@ -423,7 +423,7 @@ func TestCursorAuthAndGrokImport_VBOT8(t *testing.T) {
 	expCipher, _ := testVault.Encrypt(expiredJWT)
 	refCipher, _ := testVault.Encrypt(rawRefresh)
 	_ = cp.GDB.Model(&controldb.CursorSessionRecord{}).
-		Where("org_id = ? AND user_id = ?", alice.OrgID, alice.UserID).
+		Where("user_id = ?", alice.UserID).
 		Updates(map[string]any{"access_cipher": expCipher, "refresh_cipher": refCipher}).Error
 
 	if res := callAPI(alice, http.MethodPost, "/api/v1/imports/grok/preview", map[string]any{"link": "https://x.ai/bot/" + shareID}); !res.OK() {
@@ -432,7 +432,7 @@ func TestCursorAuthAndGrokImport_VBOT8(t *testing.T) {
 
 	// Now force renewal failure -> session cleared and returns `need_cursor_auth: true` prompt
 	_ = cp.GDB.Model(&controldb.CursorSessionRecord{}).
-		Where("org_id = ? AND user_id = ?", alice.OrgID, alice.UserID).
+		Where("user_id = ?", alice.UserID).
 		Updates(map[string]any{"access_cipher": expCipher, "refresh_cipher": refCipher}).Error
 	mu.Lock()
 	forceRenewFail = true

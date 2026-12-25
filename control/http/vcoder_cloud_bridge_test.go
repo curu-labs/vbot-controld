@@ -103,7 +103,7 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *
 		if stopped.Load() {
 			state = "cancelled"
 		}
-		_ = json.NewEncoder(w).Encode(vcoder.TaskDetail{Task: vcoder.CloudTask{TaskID: "to-stop", OrgID: "org_curu", UserID: "alice", Status: state}})
+		_ = json.NewEncoder(w).Encode(vcoder.TaskDetail{Task: vcoder.CloudTask{TaskID: "to-stop", UserID: "alice", Status: state}})
 	})
 	vcMux.HandleFunc("/v1/tasks", func(w http.ResponseWriter, r *http.Request) {
 		var req vcoder.DispatchTaskRequest
@@ -117,7 +117,7 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *
 		}
 		w.WriteHeader(http.StatusAccepted)
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"task": map[string]any{"org_id": "org_curu", "user_id": "alice",
+			"task": map[string]any{"user_id": "alice",
 				"task_id":           "vct_order_99",
 				"workspace_owner":   "alice",
 				"workspace_name":    "dev-main",
@@ -147,7 +147,7 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *
 			prURL = "https://github.com/curu-labs/order-svc/pull/42"
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"task": map[string]any{"org_id": "org_curu", "user_id": "alice",
+			"task": map[string]any{"user_id": "alice",
 				"task_id": "vct_order_99",
 				"title":   "Fix 502 timeout",
 				"status":  stStr,
@@ -259,7 +259,7 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *
 	handler := cp.Handler()
 	callback := func(user, secret string, ts time.Time, want int) {
 		t.Helper()
-		body, _ := json.Marshal(map[string]any{"event": "task.gate", "timestamp_ms": ts.UnixMilli(), "task": vcoder.CloudTask{OrgID: alice.OrgID, UserID: user, TaskID: "vct_order_99", Status: "completed", PRURL: "wrong"}})
+		body, _ := json.Marshal(map[string]any{"event": "task.gate", "timestamp_ms": ts.UnixMilli(), "task": vcoder.CloudTask{UserID: user, TaskID: "vct_order_99", Status: "completed", PRURL: "wrong"}})
 		mac := hmac.New(sha256.New, []byte(secret))
 		mac.Write(body)
 		r := httptest.NewRequest("POST", "/webhooks/vcoder", strings.NewReader(string(body)))

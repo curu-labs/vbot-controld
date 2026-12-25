@@ -3,8 +3,7 @@ package db
 // AppConnectionRecord is the declarative GORM schema for `app_connections`.
 type AppConnectionRecord struct {
 	ConnectionID string `gorm:"column:connection_id;type:text;primaryKey"`
-	OrgID        string `gorm:"column:org_id;type:text;not null;index:idx_app_conns_owner,priority:1"`
-	UserID       string `gorm:"column:user_id;type:text;not null;index:idx_app_conns_owner,priority:2"`
+	UserID       string `gorm:"column:user_id;type:text;not null;index:idx_app_conns_owner"`
 	Name         string `gorm:"column:name;type:text;not null"`
 	Slug         string `gorm:"column:slug;type:text;not null"`
 	Kind         string `gorm:"column:kind;type:text;not null"`
@@ -25,7 +24,6 @@ func (AppConnectionRecord) TableName() string { return "app_connections" }
 type BotAppGrantRecord struct {
 	BotID         string `gorm:"column:bot_id;type:text;not null;primaryKey;priority:1"`
 	ConnectionID  string `gorm:"column:connection_id;type:text;not null;primaryKey;priority:2"`
-	OrgID         string `gorm:"column:org_id;type:text;not null"`
 	UserID        string `gorm:"column:user_id;type:text;not null"`
 	Enabled       int    `gorm:"column:enabled;not null;default:0"`
 	ToolPermsJSON string `gorm:"column:tool_perms_json;type:text;not null;default:''"`
@@ -64,7 +62,6 @@ func (AppCatalogRecord) TableName() string { return "app_catalog" }
 // OAuthStateTicketRecord is the declarative GORM schema for `oauth_state_tickets`.
 type OAuthStateTicketRecord struct {
 	State              string `gorm:"column:state;type:text;primaryKey"`
-	OrgID              string `gorm:"column:org_id;type:text;not null"`
 	UserID             string `gorm:"column:user_id;type:text;not null"`
 	AppSlug            string `gorm:"column:app_slug;type:text;not null"`
 	ClientID           string `gorm:"column:client_id;type:text;not null"`
@@ -78,9 +75,8 @@ func (OAuthStateTicketRecord) TableName() string { return "oauth_state_tickets" 
 
 // OAuthDeviceFlowRecord is the declarative GORM schema for `oauth_device_flows`.
 type OAuthDeviceFlowRecord struct {
-	OrgID           string `gorm:"column:org_id;type:text;not null;primaryKey;priority:1"`
-	UserID          string `gorm:"column:user_id;type:text;not null;primaryKey;priority:2"`
-	AppSlug         string `gorm:"column:app_slug;type:text;not null;primaryKey;priority:3"`
+	UserID          string `gorm:"column:user_id;type:text;not null;primaryKey;priority:1"`
+	AppSlug         string `gorm:"column:app_slug;type:text;not null;primaryKey;priority:2"`
 	RunID           string `gorm:"column:run_id;type:text;not null"`
 	State           string `gorm:"column:state;type:text;not null"`
 	UserCode        string `gorm:"column:user_code;type:text;not null;default:''"`
@@ -107,8 +103,7 @@ func (MCPSessionRecord) TableName() string { return "mcp_sessions" }
 
 // CursorSessionRecord is the declarative GORM schema for `cursor_sessions`.
 type CursorSessionRecord struct {
-	OrgID         string `gorm:"column:org_id;type:text;not null;primaryKey;priority:1"`
-	UserID        string `gorm:"column:user_id;type:text;not null;primaryKey;priority:2"`
+	UserID        string `gorm:"column:user_id;type:text;primaryKey"`
 	AccessCipher  string `gorm:"column:access_cipher;type:text;not null"`
 	RefreshCipher string `gorm:"column:refresh_cipher;type:text;not null;default:''"`
 	UpdatedAtMs   int64  `gorm:"column:updated_at_ms;not null"`
@@ -118,8 +113,7 @@ func (CursorSessionRecord) TableName() string { return "cursor_sessions" }
 
 // CursorPendingLoginRecord is the declarative GORM schema for `cursor_pending_logins`.
 type CursorPendingLoginRecord struct {
-	OrgID          string `gorm:"column:org_id;type:text;not null;primaryKey;priority:1"`
-	UserID         string `gorm:"column:user_id;type:text;not null;primaryKey;priority:2"`
+	UserID         string `gorm:"column:user_id;type:text;primaryKey"`
 	LoginUUID      string `gorm:"column:login_uuid;type:text;not null"`
 	VerifierCipher string `gorm:"column:verifier_cipher;type:text;not null"`
 	LoginURL       string `gorm:"column:login_url;type:text;not null"`
@@ -131,8 +125,7 @@ func (CursorPendingLoginRecord) TableName() string { return "cursor_pending_logi
 
 // UserLLMConfigRecord is the declarative GORM schema for `user_llm_configs`.
 type UserLLMConfigRecord struct {
-	OrgID         string `gorm:"column:org_id;type:text;not null;primaryKey;priority:1"`
-	UserID        string `gorm:"column:user_id;type:text;not null;primaryKey;priority:2"`
+	UserID        string `gorm:"column:user_id;type:text;primaryKey"`
 	ProviderKind  string `gorm:"column:provider_kind;type:text;not null;default:''"`
 	BaseURL       string `gorm:"column:base_url;type:text;not null;default:''"`
 	APIKeyCipher  string `gorm:"column:api_key_cipher;type:text;not null;default:''"`

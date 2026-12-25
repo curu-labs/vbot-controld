@@ -42,7 +42,7 @@ func (cp *Server) serveVCoderWebhook(c *gin.Context) {
 		Timestamp int64            `json:"timestamp_ms"`
 		Task      vcoder.CloudTask `json:"task"`
 	}
-	if json.Unmarshal(body, &e) != nil || (e.Event != "task.updated" && e.Event != "task.gate") || e.Event != c.GetHeader("X-VCoder-Event") || e.Task.TaskID == "" || e.Task.OrgID == "" || e.Task.UserID == "" {
+	if json.Unmarshal(body, &e) != nil || (e.Event != "task.updated" && e.Event != "task.gate") || e.Event != c.GetHeader("X-VCoder-Event") || e.Task.TaskID == "" || e.Task.UserID == "" {
 		c.Status(http.StatusBadRequest)
 		return
 	}
@@ -51,7 +51,7 @@ func (cp *Server) serveVCoderWebhook(c *gin.Context) {
 		c.Status(http.StatusUnauthorized)
 		return
 	}
-	if err := cp.Agent.RefreshRemoteTask(r.Context(), service.TaskKindVCoder, e.Task.TaskID, e.Task.OrgID, e.Task.UserID); err != nil {
+	if err := cp.Agent.RefreshRemoteTask(r.Context(), service.TaskKindVCoder, e.Task.TaskID, e.Task.UserID); err != nil {
 		c.Status(http.StatusServiceUnavailable)
 		return
 	}

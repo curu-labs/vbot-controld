@@ -72,8 +72,8 @@ func WriteAuthorization(ctx context.Context, tx *gorm.DB, p auth.Principal, botI
 	res := tx.WithContext(ctx).
 		Model(&grant).
 		Clauses(clause.Returning{Columns: []clause.Column{{Name: "tool_perms_json"}}}).
-		Where("org_id = ? AND user_id = ? AND bot_id = ? AND connection_id = ? AND enabled = 1",
-			p.OrgID, p.UserID, botID, connID).
+		Where("user_id = ? AND bot_id = ? AND connection_id = ? AND enabled = 1",
+			p.UserID, botID, connID).
 		UpdateColumn("enabled", gorm.Expr("enabled"))
 	if res.Error != nil {
 		return res.Error

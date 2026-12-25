@@ -67,7 +67,6 @@ type DispatchTaskRequest struct {
 
 type CloudTask struct {
 	TaskID          string `json:"task_id"`
-	OrgID           string `json:"org_id"`
 	UserID          string `json:"user_id"`
 	SessionID       string `json:"session_id"`
 	WorkspaceOwner  string `json:"workspace_owner"`
@@ -177,11 +176,9 @@ func (c *Client) doServiceJSON(ctx context.Context, caller auth.Principal, metho
 	switch {
 	case c.serviceToken != "":
 		req.Header.Set("X-VCoder-Service-Token", c.serviceToken)
-		req.Header.Set("X-VCoder-Org-Id", caller.OrgID)
 		req.Header.Set("X-VCoder-User-Id", caller.UserID)
 	case c.authn != nil && c.authn.Enabled():
 		tok, terr := c.authn.SignToken(auth.Principal{
-			OrgID:   caller.OrgID,
 			UserID:  caller.UserID,
 			ExpUnix: time.Now().Add(5 * time.Minute).Unix(),
 		})
@@ -346,7 +343,7 @@ func (c *Client) WakeCoderWorkspace(ctx context.Context, caller auth.Principal, 
 
 func (d TaskDetail) checkOwner(caller auth.Principal, id string) (TaskDetail, error) {
 	t := d.Task
-	if t.OrgID != caller.OrgID || t.UserID != caller.UserID || t.TaskID == "" || (id != "" && t.TaskID != id) {
+	if t.UserID != caller.UserID || t.TaskID == "" || (id != "" && t.TaskID != id) {
 		return TaskDetail{}, errors.New("vcoder-cloud task identity mismatch")
 	}
 	return d, nil

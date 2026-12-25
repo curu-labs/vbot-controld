@@ -24,7 +24,7 @@ func (cp *Server) handleUserLLMGet(c *gin.Context) {
 	ctx, caller := requestContext(c)
 	ms := cp.Models
 	if ms == nil {
-		c.JSON(http.StatusOK, userLLMView{UserLLMConfig: models.UserLLMConfig{OrgID: caller.OrgID, UserID: caller.UserID}, Ready: cp.LLMReady(ctx, caller)})
+		c.JSON(http.StatusOK, userLLMView{UserLLMConfig: models.UserLLMConfig{UserID: caller.UserID}, Ready: cp.LLMReady(ctx, caller)})
 		return
 	}
 	cfg, err := ms.GetUserLLMConfig(ctx, caller)
