@@ -14,15 +14,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
 // --- OAuth Authorization Code Flow (`apps.oauth.start` + `/auth/mcp/oauth/callback`) ---
 
-func (s *AppStore) BeginOAuthFlow(ctx context.Context, caller tenant.Principal, slug, userClientID, userClientSecret, redirectURI, returnOrigin string) (string, error) {
+func (s *AppStore) BeginOAuthFlow(ctx context.Context, caller auth.Principal, slug, userClientID, userClientSecret, redirectURI, returnOrigin string) (string, error) {
 	cat, err := s.GetCatalogApp(ctx, slug)
 	if err != nil {
 		return "", err
@@ -101,7 +101,7 @@ func (s *AppStore) CompleteOAuthCallback(ctx context.Context, state, code string
 		return AppConnection{}, "", errors.New("OAuth state invalid or expired")
 	}
 	tkt := consumed[0]
-	caller := tenant.Principal{OrgID: tkt.OrgID, UserID: tkt.UserID}
+	caller := auth.Principal{OrgID: tkt.OrgID, UserID: tkt.UserID}
 	returnOrigin := tkt.ReturnOrigin
 	if strings.TrimSpace(code) == "" {
 		return AppConnection{}, returnOrigin, errors.New("missing authorization code")
@@ -178,11 +178,11 @@ func (s *AppStore) CompleteOAuthCallback(ctx context.Context, state, code string
 
 // --- GitHub OAuth Device Code Flow (`0002-mcp` `device.go` parity) ---
 
-func deviceUserKey(caller tenant.Principal, slug string) string {
+func deviceUserKey(caller auth.Principal, slug string) string {
 	return caller.OrgID + "|" + caller.UserID + "|" + strings.ToLower(slug)
 }
 
-func (s *AppStore) StartGitHubDeviceFlow(ctx context.Context, caller tenant.Principal, userClientID string) (DeviceFlowStatus, error) {
+func (s *AppStore) StartGitHubDeviceFlow(ctx context.Context, caller auth.Principal, userClientID string) (DeviceFlowStatus, error) {
 	cat, err := s.GetCatalogApp(ctx, "github")
 	if err != nil {
 		return DeviceFlowStatus{}, err
@@ -301,7 +301,7 @@ func (s *AppStore) StartGitHubDeviceFlow(ctx context.Context, caller tenant.Prin
 	return status, nil
 }
 
-func (s *AppStore) deviceFlowPendingForRun(ctx context.Context, caller tenant.Principal, slug, runID string) bool {
+func (s *AppStore) deviceFlowPendingForRun(ctx context.Context, caller auth.Principal, slug, runID string) bool {
 	var rec controldb.OAuthDeviceFlowRecord
 	err := s.gdb.WithContext(ctx).
 		Select("run_id, state").
@@ -310,7 +310,7 @@ func (s *AppStore) deviceFlowPendingForRun(ctx context.Context, caller tenant.Pr
 	return err == nil && rec.RunID == runID && rec.State == "pending"
 }
 
-func (s *AppStore) updateDeviceFlowStatus(ctx context.Context, caller tenant.Principal, slug, runID, state, connID, errMsg string) {
+func (s *AppStore) updateDeviceFlowStatus(ctx context.Context, caller auth.Principal, slug, runID, state, connID, errMsg string) {
 	_ = s.gdb.WithContext(ctx).
 		Model(&controldb.OAuthDeviceFlowRecord{}).
 		Where("org_id = ? AND user_id = ? AND app_slug = ? AND run_id = ? AND state = 'pending'",
@@ -323,7 +323,7 @@ func (s *AppStore) updateDeviceFlowStatus(ctx context.Context, caller tenant.Pri
 		}).Error
 }
 
-func (s *AppStore) pollGitHubDeviceToken(ctx context.Context, caller tenant.Principal, ghBase, clientID, deviceCode string, interval time.Duration, runID string, cancel context.CancelFunc) {
+func (s *AppStore) pollGitHubDeviceToken(ctx context.Context, caller auth.Principal, ghBase, clientID, deviceCode string, interval time.Duration, runID string, cancel context.CancelFunc) {
 	defer func() {
 		cancel()
 		key := deviceUserKey(caller, "github")
@@ -406,7 +406,7 @@ func (s *AppStore) pollGitHubDeviceToken(ctx context.Context, caller tenant.Prin
 	}
 }
 
-func (s *AppStore) GetDeviceFlowStatus(caller tenant.Principal, slug string) DeviceFlowStatus {
+func (s *AppStore) GetDeviceFlowStatus(caller auth.Principal, slug string) DeviceFlowStatus {
 	slug = strings.ToLower(strings.TrimSpace(slug))
 	if slug == "" {
 		slug = "github"
@@ -434,7 +434,7 @@ func (s *AppStore) GetDeviceFlowStatus(caller tenant.Principal, slug string) Dev
 	return st
 }
 
-func (s *AppStore) CancelDeviceFlow(caller tenant.Principal, slug string) {
+func (s *AppStore) CancelDeviceFlow(caller auth.Principal, slug string) {
 	slug = strings.ToLower(strings.TrimSpace(slug))
 	if slug == "" {
 		slug = "github"

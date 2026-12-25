@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/vault"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 type memFeishuTransport struct {
@@ -60,7 +60,7 @@ func openSharedFeishuBridges(t *testing.T, handler http.Handler) (*FeishuBridge,
 func TestMultiReplica_FeishuBindCodeAcrossPods(t *testing.T) {
 	podA, podB := openSharedFeishuBridges(t, nil)
 	ctx := context.Background()
-	alice := tenant.Principal{OrgID: "org_acme", UserID: "alice"}
+	alice := auth.Principal{OrgID: "org_acme", UserID: "alice"}
 	sec := "cli_sec_123"
 	if _, err := podA.SaveConfig(ctx, alice, SaveFeishuConfigInput{
 		AppID:     "cli_app_1",
@@ -121,7 +121,7 @@ func TestMultiReplica_FeishuQRScanAcrossPods(t *testing.T) {
 	podB.SetRegistrationURL("http://127.0.0.1/oauth/v1/app/registration")
 
 	ctx := context.Background()
-	alice := tenant.Principal{OrgID: "org_acme", UserID: "alice"}
+	alice := auth.Principal{OrgID: "org_acme", UserID: "alice"}
 
 	st, err := podA.StartQRScan(ctx, alice)
 	if err != nil || st.Status != "pending" || st.QRURL != "https://open.feishu.cn/qr/scan-1" {

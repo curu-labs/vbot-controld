@@ -5,13 +5,13 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	localauth "github.com/curu-labs/vbot-controld/control/identity/local"
 	"github.com/curu-labs/vbot-controld/control/models"
 	"github.com/curu-labs/vbot-controld/control/service"
 	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/gin-gonic/gin"
 )
 
@@ -116,7 +116,7 @@ func (cp *Server) handleAdminOverview(c *gin.Context) {
 	}
 	enriched := make([]adminUserWithMachine, 0, len(users))
 	for _, u := range users {
-		p := tenant.Principal{OrgID: u.OrgID, UserID: u.UserID, Username: u.Username}
+		p := auth.Principal{OrgID: u.OrgID, UserID: u.UserID, Username: u.Username}
 		u.IsAdmin = u.IsAdmin || cp.IsAdminPrincipal(ctx, p)
 		mid := providersvc.UserMachineID(p)
 		mStatus := "absent"
@@ -288,7 +288,7 @@ func (cp *Server) handleAdminUsersUpdate(c *gin.Context) {
 	}
 	if p.Disabled != nil && *p.Disabled {
 		if cp.Sandboxes != nil {
-			target := tenant.Principal{OrgID: p.OrgID, UserID: p.UserID}
+			target := auth.Principal{OrgID: p.OrgID, UserID: p.UserID}
 			if urec, ok, _ := local.GetUser(ctx, p.OrgID, p.UserID); ok {
 				target.Username = urec.Username
 			}
@@ -352,7 +352,7 @@ func (cp *Server) handleAdminUsersDelete(c *gin.Context) {
 		abortHTTPError(c, badRequestErr("user_id is required"))
 		return
 	}
-	target := tenant.Principal{OrgID: caller.OrgID, UserID: uid}
+	target := auth.Principal{OrgID: caller.OrgID, UserID: uid}
 	if target.OrgID == caller.OrgID && target.UserID == caller.UserID {
 		abortHTTPError(c, badRequestErr("不能删除当前管理员自身账号"))
 		return
@@ -410,7 +410,7 @@ func (cp *Server) handleAdminMachinesControl(c *gin.Context) {
 		return
 	}
 	p.OrgID = caller.OrgID
-	target := tenant.Principal{OrgID: caller.OrgID, UserID: p.UserID}
+	target := auth.Principal{OrgID: caller.OrgID, UserID: p.UserID}
 	if p.UserID != "" && cp.LocalAuth != nil {
 		if urec, ok, _ := cp.LocalAuth.GetUser(ctx, caller.OrgID, p.UserID); ok {
 			target.Username = urec.Username

@@ -12,11 +12,11 @@ import (
 	"path"
 	"strings"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/http/middleware"
 	"github.com/curu-labs/vbot-controld/control/http/response"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/gin-gonic/gin"
 )
 
@@ -43,7 +43,7 @@ func isInlineSafeContentType(ct string) bool {
 		ct == "image/webp"
 }
 
-func (cp *Server) uploadFileToBotWorkspace(ctx context.Context, caller tenant.Principal, botID, fileName string, rawBytes []byte) (string, error) {
+func (cp *Server) uploadFileToBotWorkspace(ctx context.Context, caller auth.Principal, botID, fileName string, rawBytes []byte) (string, error) {
 	if len(rawBytes) > MaxWorkspaceUploadBytes {
 		return "", errors.New("文件大小超过 10 MB 上限")
 	}
@@ -90,7 +90,7 @@ func (cp *Server) uploadFileToBotWorkspace(ctx context.Context, caller tenant.Pr
 	return relPath, nil
 }
 
-func (cp *Server) readDeliverableBytes(ctx context.Context, caller tenant.Principal, deliverableID string, download bool) (bot.Deliverable, []byte, string, error) {
+func (cp *Server) readDeliverableBytes(ctx context.Context, caller auth.Principal, deliverableID string, download bool) (bot.Deliverable, []byte, string, error) {
 	st := cp.Bots
 	if st == nil {
 		return bot.Deliverable{}, nil, "", bot.ErrDeliverableInvalid
@@ -189,7 +189,7 @@ func (cp *Server) serveBotUploadHTTP(c *gin.Context) {
 		response.AbortErrorJSON(c, http.StatusRequestEntityTooLarge, "file exceeds 10 MB limit")
 		return
 	}
-	relPath, err := cp.uploadFileToBotWorkspace(tenant.WithPrincipal(c.Request.Context(), caller), caller, botID, fileName, rawBytes)
+	relPath, err := cp.uploadFileToBotWorkspace(auth.WithPrincipal(c.Request.Context(), caller), caller, botID, fileName, rawBytes)
 	if err != nil {
 		abortDomainError(c, err)
 		return
@@ -233,7 +233,7 @@ func (cp *Server) serveDeliverableContentHTTP(c *gin.Context) {
 	delivID := strings.TrimSpace(c.Param("id"))
 	download := c.Query("download") == "1"
 
-	d, data, ct, err := cp.readDeliverableBytes(tenant.WithPrincipal(c.Request.Context(), caller), caller, delivID, download)
+	d, data, ct, err := cp.readDeliverableBytes(auth.WithPrincipal(c.Request.Context(), caller), caller, delivID, download)
 	if err != nil {
 		status := http.StatusBadGateway
 		if errors.Is(err, bot.ErrDeliverableInvalid) {

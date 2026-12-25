@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 func TestOIDCShortDBState_EnvelopeUnwrapping_JSONToken_AndFixedEnterpriseOrg(t *testing.T) {
@@ -76,7 +76,7 @@ func TestOIDCShortDBState_EnvelopeUnwrapping_JSONToken_AndFixedEnterpriseOrg(t *
 		})
 	})
 
-	authn := tenant.NewAuthenticator("test-jwt-secret-32-bytes-minimum!!")
+	authn := auth.NewAuthenticator("test-jwt-secret-32-bytes-minimum!!")
 	hc := &http.Client{Transport: handlerRoundTripper{handler: mux}}
 	prov := NewOIDCProvider(OIDCConfig{
 		ProviderName:      "内部 IAM",

@@ -6,10 +6,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/api"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -35,7 +35,7 @@ func (r Registry) gormDB() (*gorm.DB, error) {
 
 func (r Registry) Register(ctx context.Context, p protocol.RunnerRegisterParams) error {
 	if p.Mode != protocol.RunnerModeDesktopLocal || p.OrgID == "" || p.OwnerUserID == "" || p.RunnerID == "" {
-		return tenant.ErrForbidden
+		return auth.ErrForbidden
 	}
 	gdb, err := r.gormDB()
 	if err != nil {
@@ -80,7 +80,7 @@ func (r Registry) Register(ctx context.Context, p protocol.RunnerRegisterParams)
 	})
 }
 
-func (r Registry) List(ctx context.Context, p tenant.Principal) ([]Record, error) {
+func (r Registry) List(ctx context.Context, p auth.Principal) ([]Record, error) {
 	gdb, err := r.gormDB()
 	if err != nil {
 		return nil, err
@@ -140,11 +140,11 @@ var ErrChanged = errors.New("设备授权已更改，请刷新后重试")
 
 // Update invalidates previously frozen approvals, even if a revoked grant
 // is subsequently re-enabled. CAS also prevents deleting a changed device.
-func (r Registry) Update(ctx context.Context, p tenant.Principal, d Record, method string, grant api.DeviceGrant, name, rule string) error {
+func (r Registry) Update(ctx context.Context, p auth.Principal, d Record, method string, grant api.DeviceGrant, name, rule string) error {
 	switch method {
 	case "device.delete", "device.set_grant", "device.rules.delete":
 	default:
-		return tenant.ErrForbidden
+		return auth.ErrForbidden
 	}
 	gdb, err := r.gormDB()
 	if err != nil {
@@ -189,7 +189,7 @@ func (r Registry) Update(ctx context.Context, p tenant.Principal, d Record, meth
 }
 
 // Remember participates in the same GORM transaction as pending -> approved.
-func Remember(ctx context.Context, tx *gorm.DB, p tenant.Principal, id, rev, rule string) error {
+func Remember(ctx context.Context, tx *gorm.DB, p auth.Principal, id, rev, rule string) error {
 	res := tx.WithContext(ctx).
 		Model(&controldb.UserDeviceRecord{}).
 		Where("org_id = ? AND user_id = ? AND runner_id = ? AND revision = ? AND grant_mode <> 'never'", p.OrgID, p.UserID, id, rev).

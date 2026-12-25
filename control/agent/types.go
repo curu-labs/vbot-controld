@@ -8,11 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/policy"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 var (
@@ -97,8 +97,8 @@ type Session struct {
 	UpdatedAtMs    int64  `json:"updated_at_ms"`
 }
 
-func (s Session) Principal() tenant.Principal {
-	return tenant.Principal{OrgID: s.OrgID, UserID: s.UserID}
+func (s Session) Principal() auth.Principal {
+	return auth.Principal{OrgID: s.OrgID, UserID: s.UserID}
 }
 
 // Entry is one model-visible message of the stream.

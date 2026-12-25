@@ -13,9 +13,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/llm"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -32,7 +32,7 @@ func EffectiveMcpToolMode(explicit string, readOnlyHint bool) string {
 }
 
 // DiscoverTools queries (or returns SQL-cached) `tools/list` from a `mcp_http` connection.
-func (s *AppStore) DiscoverTools(ctx context.Context, caller tenant.Principal, connID string, forceRefresh bool) ([]RemoteMcpTool, error) {
+func (s *AppStore) DiscoverTools(ctx context.Context, caller auth.Principal, connID string, forceRefresh bool) ([]RemoteMcpTool, error) {
 	conn, secret, err := s.DecryptConnectionSecret(ctx, caller, connID)
 	if err != nil {
 		return nil, err
@@ -74,7 +74,7 @@ func (s *AppStore) DiscoverTools(ctx context.Context, caller tenant.Principal, c
 
 // ResolveBotMcpTools returns LLM `ToolSpec`s and `ResolvedMcpRoute`s for all `mcp_http` connections
 // granted to `botID`. Tools with `deny` mode are omitted; write tools default to `ask`.
-func (s *AppStore) ResolveBotMcpTools(ctx context.Context, caller tenant.Principal, botID string) ([]llm.ToolSpec, map[string]ResolvedMcpRoute) {
+func (s *AppStore) ResolveBotMcpTools(ctx context.Context, caller auth.Principal, botID string) ([]llm.ToolSpec, map[string]ResolvedMcpRoute) {
 	routes := make(map[string]ResolvedMcpRoute)
 	if s == nil || botID == "" {
 		return nil, routes
@@ -130,7 +130,7 @@ func (s *AppStore) ResolveBotMcpTools(ctx context.Context, caller tenant.Princip
 
 // CallGrantedMcpTool invokes a remote Streamable HTTP MCP tool using the user's encrypted credential
 // strictly from the Control Plane, re-verifying grant status at execution time.
-func (s *AppStore) CallGrantedMcpTool(ctx context.Context, caller tenant.Principal, botID string, route ResolvedMcpRoute, rawArgs json.RawMessage) (string, bool, error) {
+func (s *AppStore) CallGrantedMcpTool(ctx context.Context, caller auth.Principal, botID string, route ResolvedMcpRoute, rawArgs json.RawMessage) (string, bool, error) {
 	grants, err := s.ListBotGrants(ctx, caller, botID)
 	if err != nil {
 		return "", true, err

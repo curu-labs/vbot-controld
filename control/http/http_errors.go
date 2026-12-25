@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/devices"
@@ -16,7 +17,6 @@ import (
 	"github.com/curu-labs/vbot-controld/control/http/middleware"
 	"github.com/curu-labs/vbot-controld/control/http/response"
 	localauth "github.com/curu-labs/vbot-controld/control/identity/local"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/gin-gonic/gin"
 )
 
@@ -67,11 +67,11 @@ func domainHTTPError(err error) *httpError {
 		return he
 	}
 	switch {
-	case errors.Is(err, tenant.ErrUnauthorized):
+	case errors.Is(err, auth.ErrUnauthorized):
 		return &httpError{Status: http.StatusUnauthorized, Code: response.CodeUnauthorized, Message: err.Error()}
-	case errors.Is(err, tenant.ErrForbidden):
+	case errors.Is(err, auth.ErrForbidden):
 		return &httpError{Status: http.StatusForbidden, Code: response.CodeForbidden, Message: err.Error()}
-	case errors.Is(err, tenant.ErrQuotaExceeded), errors.Is(err, bot.ErrBotDailyBudgetExceeded):
+	case errors.Is(err, auth.ErrQuotaExceeded), errors.Is(err, bot.ErrBotDailyBudgetExceeded):
 		return &httpError{Status: http.StatusTooManyRequests, Code: response.CodeQuotaExceeded, Message: err.Error()}
 	case errors.Is(err, agent.ErrSessionNotFound), errors.Is(err, agent.ErrActionNotFound), errors.Is(err, agent.ErrTaskNotFound),
 		errors.Is(err, bot.ErrBotNotFound), errors.Is(err, bot.ErrMemoryNotFound), errors.Is(err, bot.ErrDeliverableInvalid):
@@ -101,9 +101,9 @@ func abortDomainError(c *gin.Context, err error) {
 	abortHTTPError(c, domainHTTPError(err))
 }
 
-func requestContext(c *gin.Context) (context.Context, tenant.Principal) {
+func requestContext(c *gin.Context) (context.Context, auth.Principal) {
 	caller, _ := middleware.Principal(c)
-	return tenant.WithPrincipal(c.Request.Context(), caller), caller
+	return auth.WithPrincipal(c.Request.Context(), caller), caller
 }
 
 // bindOptionalJSON decodes an optional JSON request body into dst.

@@ -9,11 +9,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/storage/quota"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"gorm.io/gorm"
 )
 
@@ -26,7 +26,7 @@ type ModelGateway struct {
 	sessionID string
 	gdb       *gorm.DB
 	limits    quota.Limits
-	owner     tenant.Principal
+	owner     auth.Principal
 }
 
 func (g *ModelGateway) ModelFor(purpose llm.Purpose) llm.Model {

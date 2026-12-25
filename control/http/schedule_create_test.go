@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/agent/office"
 	"github.com/curu-labs/vbot-controld/control/bot"
@@ -14,7 +15,6 @@ import (
 	"github.com/curu-labs/vbot-controld/control/policy"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/storage/cluster"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 func TestScheduleCreateOneTimeAndSameMinuteDelivery(t *testing.T) {
@@ -31,9 +31,9 @@ func TestScheduleCreateOneTimeAndSameMinuteDelivery(t *testing.T) {
 	}
 	hub := runner.NewClusterHub("", runner.HubOptions{})
 	rt := agent.New(store, nil, hub, agent.Config{})
-	cp := NewAuthenticatedControlPlane(rt, hub, nil, tenant.NewAuthenticator("test-secret-012345678901234567890123"))
+	cp := NewAuthenticatedControlPlane(rt, hub, nil, auth.NewAuthenticator("test-secret-012345678901234567890123"))
 
-	caller := tenant.Principal{OrgID: "local", UserID: "dev@localhost"}
+	caller := auth.Principal{OrgID: "local", UserID: "dev@localhost"}
 	bots := cp.Bots
 	sessID := "sess-schedule-test"
 	b, err := bots.CreateBot(ctx, caller, sessID, bot.CreateBotInput{
@@ -121,9 +121,9 @@ func TestScheduleCRUDAndReminderCancel(t *testing.T) {
 	}
 	hub := runner.NewClusterHub("", runner.HubOptions{})
 	rt := agent.New(store, nil, hub, agent.Config{})
-	cp := NewAuthenticatedControlPlane(rt, hub, nil, tenant.NewAuthenticator("test-secret-012345678901234567890123"))
+	cp := NewAuthenticatedControlPlane(rt, hub, nil, auth.NewAuthenticator("test-secret-012345678901234567890123"))
 
-	caller := tenant.Principal{OrgID: "local", UserID: "dev@localhost"}
+	caller := auth.Principal{OrgID: "local", UserID: "dev@localhost"}
 	bots := cp.Bots
 	b, err := bots.CreateBot(ctx, caller, "sess-schedule-crud", bot.CreateBotInput{
 		Name: "首席助理", Role: "chief", RunnerID: "vm-test", IsPrimary: true,

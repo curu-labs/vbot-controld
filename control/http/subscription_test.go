@@ -13,11 +13,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/control/storage/cluster"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 // subGapBus publishes one event right after the subscribe tail cursor is read,
@@ -80,8 +80,8 @@ func TestLiveOnlySubscriptionUsesRealCursorAndReplaysSetupGap(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			owner := tenant.Principal{OrgID: "org", UserID: "user", ExpUnix: time.Now().Add(time.Hour).Unix()}
-			ctx := tenant.WithPrincipal(context.Background(), owner)
+			owner := auth.Principal{OrgID: "org", UserID: "user", ExpUnix: time.Now().Add(time.Hour).Unix()}
+			ctx := auth.WithPrincipal(context.Background(), owner)
 			meta, err := store.CreateSession(ctx, agent.Session{OrgID: owner.OrgID, UserID: owner.UserID})
 			if err != nil {
 				t.Fatal(err)
@@ -93,12 +93,12 @@ func TestLiveOnlySubscriptionUsesRealCursorAndReplaysSetupGap(t *testing.T) {
 			}
 			bus.armed.Store(gap)
 
-			auth := tenant.NewAuthenticator("subscription-test")
-			token, err := auth.SignToken(owner)
+			authn := auth.NewAuthenticator("subscription-test")
+			token, err := authn.SignToken(owner)
 			if err != nil {
 				t.Fatal(err)
 			}
-			cp := NewAuthenticatedControlPlane(agent.New(store, nil, nil, agent.Config{}), nil, nil, auth)
+			cp := NewAuthenticatedControlPlane(agent.New(store, nil, nil, agent.Config{}), nil, nil, authn)
 			srv := httptest.NewServer(cp.Handler())
 			defer srv.Close()
 

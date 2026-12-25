@@ -7,13 +7,13 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/agent/office"
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/connectors/channel"
 	"github.com/curu-labs/vbot-controld/control/http/response"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/gin-gonic/gin"
 )
 
@@ -331,7 +331,7 @@ func (cp *Server) serveFeishuCardAction(c *gin.Context) {
 		response.AbortPlainError(c, http.StatusForbidden, "unknown or unauthorized feishu approval card")
 		return
 	}
-	cardOwner := tenant.Principal{OrgID: cardRec.OrgID, UserID: cardRec.UserID}
+	cardOwner := auth.Principal{OrgID: cardRec.OrgID, UserID: cardRec.UserID}
 	incomingTok := payload.Header.Token
 	if incomingTok == "" {
 		incomingTok = payload.Token
@@ -340,7 +340,7 @@ func (cp *Server) serveFeishuCardAction(c *gin.Context) {
 		response.AbortPlainError(c, http.StatusForbidden, "invalid feishu verification token")
 		return
 	}
-	reqCtx := tenant.WithPrincipal(r.Context(), cardOwner)
+	reqCtx := auth.WithPrincipal(r.Context(), cardOwner)
 	val.SessionID = cardRec.SessionID
 	if val.QuestionID != "" && cp.Agent != nil {
 		a, herr := cp.ownedAction(reqCtx, cardOwner, val.QuestionID, api.ActionQuestion)

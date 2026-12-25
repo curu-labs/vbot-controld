@@ -11,8 +11,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -187,7 +187,7 @@ func normalizeMemoryScope(raw string) (string, error) {
 	}
 }
 
-func scopedMemoryQuery(db *gorm.DB, caller tenant.Principal, scope, botID, groupID string) *gorm.DB {
+func scopedMemoryQuery(db *gorm.DB, caller auth.Principal, scope, botID, groupID string) *gorm.DB {
 	switch scope {
 	case MemoryScopeTeam:
 		return db.Where("org_id = ? AND user_id = ? AND scope = 'team'", caller.OrgID, caller.UserID)
@@ -260,7 +260,7 @@ func fromDBMemoryJournal(r controldb.BotMemoryJournalRecord) MemoryJournal {
 
 func (s *SQLStore) insertJournalTx(
 	tx *gorm.DB,
-	caller tenant.Principal,
+	caller auth.Principal,
 	op, actor, undoneOf string,
 	undone bool,
 	before, after *BotMemory,
@@ -304,7 +304,7 @@ func (s *SQLStore) insertJournalTx(
 // or `quota.MaxBytes` are demoted to `tier = 'cold'` (archived, never deleted!).
 func (s *SQLStore) demoteOverflowTx(
 	tx *gorm.DB,
-	caller tenant.Principal,
+	caller auth.Principal,
 	scope, botID, groupID string,
 	quota MemoryQuota,
 ) (int, error) {
@@ -345,7 +345,7 @@ func (s *SQLStore) demoteOverflowTx(
 
 func (s *SQLStore) getScopedMemoryTx(
 	tx *gorm.DB,
-	caller tenant.Principal,
+	caller auth.Principal,
 	memoryID, scope, botID, groupID string,
 ) (BotMemory, error) {
 	var rec controldb.BotMemoryRecord
@@ -363,7 +363,7 @@ func (s *SQLStore) getScopedMemoryTx(
 
 // SaveScopedMemory saves a memory into `bot` or `team` scope, intercepts secrets, deduplicates exact content,
 // writes an undoable journal entry, and archives oldest `hot` memories to `cold` if quota is exceeded.
-func (s *SQLStore) SaveScopedMemory(ctx context.Context, caller tenant.Principal, in SaveScopedMemoryInput) (BotMemory, int, bool, error) {
+func (s *SQLStore) SaveScopedMemory(ctx context.Context, caller auth.Principal, in SaveScopedMemoryInput) (BotMemory, int, bool, error) {
 	scope, err := normalizeMemoryScope(in.Scope)
 	if err != nil {
 		return BotMemory{}, 0, false, err
@@ -448,7 +448,7 @@ func (s *SQLStore) SaveScopedMemory(ctx context.Context, caller tenant.Principal
 
 // ReplaceScopedMemory rewrites an existing memory in place (`replace_id` / UI edit), logs a `replace` journal entry,
 // and applies quota archival if the expanded byte size overflows hot capacity.
-func (s *SQLStore) ReplaceScopedMemory(ctx context.Context, caller tenant.Principal, in ReplaceScopedMemoryInput) (BotMemory, int, error) {
+func (s *SQLStore) ReplaceScopedMemory(ctx context.Context, caller auth.Principal, in ReplaceScopedMemoryInput) (BotMemory, int, error) {
 	scope, err := normalizeMemoryScope(in.Scope)
 	if err != nil {
 		return BotMemory{}, 0, err
@@ -519,7 +519,7 @@ func (s *SQLStore) ReplaceScopedMemory(ctx context.Context, caller tenant.Princi
 }
 
 // RemoveScopedMemory removes an active or archived memory and writes an undoable `remove` journal record.
-func (s *SQLStore) RemoveScopedMemory(ctx context.Context, caller tenant.Principal, scope, botID, groupID, memoryID, actor string) error {
+func (s *SQLStore) RemoveScopedMemory(ctx context.Context, caller auth.Principal, scope, botID, groupID, memoryID, actor string) error {
 	cleanScope, err := normalizeMemoryScope(scope)
 	if err != nil {
 		return err
@@ -554,7 +554,7 @@ func (s *SQLStore) RemoveScopedMemory(ctx context.Context, caller tenant.Princip
 }
 
 // ListScopedMemories lists memories in `scope` (`tier == ""` returns both hot and cold; `limit <= 0` means no limit).
-func (s *SQLStore) ListScopedMemories(ctx context.Context, caller tenant.Principal, scope, botID, groupID, tier string, limit int) ([]BotMemory, error) {
+func (s *SQLStore) ListScopedMemories(ctx context.Context, caller auth.Principal, scope, botID, groupID, tier string, limit int) ([]BotMemory, error) {
 	cleanScope, err := normalizeMemoryScope(scope)
 	if err != nil {
 		return nil, err
@@ -586,7 +586,7 @@ func (s *SQLStore) ListScopedMemories(ctx context.Context, caller tenant.Princip
 	return out, nil
 }
 
-func (s *SQLStore) CountScopedMemories(ctx context.Context, caller tenant.Principal, scope, botID, groupID, tier string) (int, error) {
+func (s *SQLStore) CountScopedMemories(ctx context.Context, caller auth.Principal, scope, botID, groupID, tier string) (int, error) {
 	cleanScope, err := normalizeMemoryScope(scope)
 	if err != nil {
 		return 0, err
@@ -604,7 +604,7 @@ func (s *SQLStore) CountScopedMemories(ctx context.Context, caller tenant.Princi
 	return int(count), err
 }
 
-func (s *SQLStore) InjectedScopedMemories(ctx context.Context, caller tenant.Principal, scope, botID, groupID string) ([]BotMemory, int, error) {
+func (s *SQLStore) InjectedScopedMemories(ctx context.Context, caller auth.Principal, scope, botID, groupID string) ([]BotMemory, int, error) {
 	hot, err := s.ListScopedMemories(ctx, caller, scope, botID, groupID, MemoryTierHot, 0)
 	if err != nil {
 		return nil, 0, err
@@ -616,7 +616,7 @@ func (s *SQLStore) InjectedScopedMemories(ctx context.Context, caller tenant.Pri
 	return hot, archived, nil
 }
 
-func (s *SQLStore) ListMemoryJournal(ctx context.Context, caller tenant.Principal, scope, botID, groupID string, limit int) ([]MemoryJournal, error) {
+func (s *SQLStore) ListMemoryJournal(ctx context.Context, caller auth.Principal, scope, botID, groupID string, limit int) ([]MemoryJournal, error) {
 	cleanScope, err := normalizeMemoryScope(scope)
 	if err != nil {
 		return nil, err
@@ -649,7 +649,7 @@ func (s *SQLStore) ListMemoryJournal(ctx context.Context, caller tenant.Principa
 
 // UndoMemoryJournal reverts an `add`, `replace`, or `remove` journal record, marks it `undone = true`,
 // AND appends an explicit `op = "undo"` record to the journal (`VBOT-2`: "撤销后内容恢复，撤销操作本身也有记录").
-func (s *SQLStore) UndoMemoryJournal(ctx context.Context, caller tenant.Principal, journalID, actor string) (MemoryJournal, error) {
+func (s *SQLStore) UndoMemoryJournal(ctx context.Context, caller auth.Principal, journalID, actor string) (MemoryJournal, error) {
 	if strings.TrimSpace(actor) == "" {
 		actor = "user"
 	}

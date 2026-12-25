@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/sandbox-provider/kubernetes"
 	"github.com/curu-labs/vbot-controld/sandbox-provider/model"
 	"github.com/curu-labs/vbot-controld/sandbox-provider/service"
-	"github.com/curu-labs/vbot-controld/tenant"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -26,14 +26,14 @@ func TestKubernetesSandboxPoolProvisionQuotaOwnershipAndIdleReap(t *testing.T) {
 		RuntimeClassName: "kata",
 	})
 
-	authn := tenant.NewAuthenticator("cluster-jwt-secret")
+	authn := auth.NewAuthenticator("cluster-jwt-secret")
 	mgr := service.NewManager(driver, authn, nil, service.ManagerConfig{
 		ControlPlaneWSURL: "ws://vbot-controld.vbot-system.svc:8787",
 		IdleTTL:           10 * time.Minute,
 	})
 
-	alice := tenant.Principal{OrgID: "default", UserID: "u1001", Username: "alice"}
-	bob := tenant.Principal{OrgID: "default", UserID: "u1002", Username: "bob"}
+	alice := auth.Principal{OrgID: "default", UserID: "u1001", Username: "alice"}
+	bob := auth.Principal{OrgID: "default", UserID: "u1002", Username: "bob"}
 
 	// 1. Provision single dedicated sandbox for Alice
 	sb1, err := mgr.Provision(context.Background(), alice, model.ProvisionRequest{})
@@ -63,10 +63,10 @@ func TestKubernetesSandboxPoolProvisionQuotaOwnershipAndIdleReap(t *testing.T) {
 	}
 
 	// 3. Cross-user release & cross-user AuthorizeSandbox are strictly forbidden
-	if err := mgr.Release(context.Background(), bob, sb1.SandboxID); !errors.Is(err, tenant.ErrForbidden) {
+	if err := mgr.Release(context.Background(), bob, sb1.SandboxID); !errors.Is(err, auth.ErrForbidden) {
 		t.Fatalf("expected ErrForbidden when Bob releases Alice's VM, got %v", err)
 	}
-	if err := mgr.AuthorizeSandbox(context.Background(), bob, sb1.SandboxID); !errors.Is(err, tenant.ErrForbidden) {
+	if err := mgr.AuthorizeSandbox(context.Background(), bob, sb1.SandboxID); !errors.Is(err, auth.ErrForbidden) {
 		t.Fatalf("expected ErrForbidden when Bob accesses Alice's VM, got %v", err)
 	}
 	if err := mgr.AuthorizeSandbox(context.Background(), alice, sb1.SandboxID); err != nil {
@@ -123,12 +123,12 @@ func TestKubernetesDriverPersistentOfficePVCHibernationStatusAndStorageRetention
 		Namespace:        "vbot-sandboxes",
 		StorageClassName: "gp3",
 	})
-	mgr := service.NewManager(driver, tenant.NewAuthenticator("jwt-sec"), nil, service.ManagerConfig{
+	mgr := service.NewManager(driver, auth.NewAuthenticator("jwt-sec"), nil, service.ManagerConfig{
 		ControlPlaneWSURL: "ws://agent-cored.vcoder-system.svc:8787",
 		IdleTTL:           10 * time.Minute,
 	})
 
-	alice := tenant.Principal{OrgID: "default", UserID: "u1001", Username: "Alice.Li"}
+	alice := auth.Principal{OrgID: "default", UserID: "u1001", Username: "Alice.Li"}
 	inst, err := mgr.EnsureUserMachine(context.Background(), alice)
 	if err != nil || !inst.Persistent || inst.Status != model.StatusReady {
 		t.Fatalf("EnsureUserMachine failed: %+v err=%v", inst, err)

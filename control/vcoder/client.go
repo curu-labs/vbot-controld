@@ -13,9 +13,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/connectors/ssrf"
 	"github.com/curu-labs/vbot-controld/telemetry"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 var (
@@ -111,7 +111,7 @@ type ClientConfig struct {
 	ServiceToken    string
 	TrustedCoderURL string
 	AllowPrivate    bool
-	Authn           *tenant.Authenticator
+	Authn           *auth.Authenticator
 	HTTPClient      *http.Client
 }
 
@@ -122,7 +122,7 @@ type Client struct {
 	serviceToken    string
 	trustedCoderURL string
 	allowPrivate    bool
-	authn           *tenant.Authenticator
+	authn           *auth.Authenticator
 	hc              *http.Client
 	safeCoderHC     *http.Client
 }
@@ -154,7 +154,7 @@ func (c *Client) Enabled() bool {
 	return c != nil && c.baseURL != ""
 }
 
-func (c *Client) doServiceJSON(ctx context.Context, caller tenant.Principal, method, apiPath string, reqBody any, out any) error {
+func (c *Client) doServiceJSON(ctx context.Context, caller auth.Principal, method, apiPath string, reqBody any, out any) error {
 	if !c.Enabled() {
 		return ErrNotConfigured
 	}
@@ -180,7 +180,7 @@ func (c *Client) doServiceJSON(ctx context.Context, caller tenant.Principal, met
 		req.Header.Set("X-VCoder-Org-Id", caller.OrgID)
 		req.Header.Set("X-VCoder-User-Id", caller.UserID)
 	case c.authn != nil && c.authn.Enabled():
-		tok, terr := c.authn.SignToken(tenant.Principal{
+		tok, terr := c.authn.SignToken(auth.Principal{
 			OrgID:   caller.OrgID,
 			UserID:  caller.UserID,
 			ExpUnix: time.Now().Add(5 * time.Minute).Unix(),
@@ -262,7 +262,7 @@ func (c *Client) directCoderClient(coderURL string) (*http.Client, string, error
 	return c.safeCoderHC, base, nil
 }
 
-func (c *Client) ListCoderWorkspaces(ctx context.Context, caller tenant.Principal, coderURL, coderToken string) ([]CoderWorkspaceSummary, error) {
+func (c *Client) ListCoderWorkspaces(ctx context.Context, caller auth.Principal, coderURL, coderToken string) ([]CoderWorkspaceSummary, error) {
 	if c.Enabled() {
 		var res struct {
 			Workspaces []CoderWorkspaceSummary `json:"workspaces"`
@@ -331,7 +331,7 @@ func (c *Client) ListCoderWorkspaces(ctx context.Context, caller tenant.Principa
 	return out, nil
 }
 
-func (c *Client) WakeCoderWorkspace(ctx context.Context, caller tenant.Principal, coderURL, coderToken, owner, wsName string) (WakeWorkspaceResponse, error) {
+func (c *Client) WakeCoderWorkspace(ctx context.Context, caller auth.Principal, coderURL, coderToken, owner, wsName string) (WakeWorkspaceResponse, error) {
 	var out WakeWorkspaceResponse
 	if err := c.doServiceJSON(ctx, caller, http.MethodPost, "/v1/coder/workspaces/wake", map[string]string{
 		"coder_url":       coderURL,
@@ -344,7 +344,7 @@ func (c *Client) WakeCoderWorkspace(ctx context.Context, caller tenant.Principal
 	return out, nil
 }
 
-func (d TaskDetail) checkOwner(caller tenant.Principal, id string) (TaskDetail, error) {
+func (d TaskDetail) checkOwner(caller auth.Principal, id string) (TaskDetail, error) {
 	t := d.Task
 	if t.OrgID != caller.OrgID || t.UserID != caller.UserID || t.TaskID == "" || (id != "" && t.TaskID != id) {
 		return TaskDetail{}, errors.New("vcoder-cloud task identity mismatch")
@@ -352,7 +352,7 @@ func (d TaskDetail) checkOwner(caller tenant.Principal, id string) (TaskDetail, 
 	return d, nil
 }
 
-func (c *Client) DispatchTask(ctx context.Context, caller tenant.Principal, req DispatchTaskRequest) (TaskDetail, error) {
+func (c *Client) DispatchTask(ctx context.Context, caller auth.Principal, req DispatchTaskRequest) (TaskDetail, error) {
 	var out TaskDetail
 	if err := c.doServiceJSON(ctx, caller, http.MethodPost, "/v1/tasks", req, &out); err != nil {
 		return TaskDetail{}, err
@@ -360,7 +360,7 @@ func (c *Client) DispatchTask(ctx context.Context, caller tenant.Principal, req 
 	return out.checkOwner(caller, "")
 }
 
-func (c *Client) ListTasks(ctx context.Context, caller tenant.Principal) ([]CloudTask, error) {
+func (c *Client) ListTasks(ctx context.Context, caller auth.Principal) ([]CloudTask, error) {
 	if !c.Enabled() {
 		return []CloudTask{}, nil
 	}
@@ -373,7 +373,7 @@ func (c *Client) ListTasks(ctx context.Context, caller tenant.Principal) ([]Clou
 	return out.Tasks, nil
 }
 
-func (c *Client) GetTask(ctx context.Context, caller tenant.Principal, taskID string) (TaskDetail, error) {
+func (c *Client) GetTask(ctx context.Context, caller auth.Principal, taskID string) (TaskDetail, error) {
 	var out TaskDetail
 	if err := c.doServiceJSON(ctx, caller, http.MethodGet, "/v1/tasks/"+url.PathEscape(strings.TrimSpace(taskID)), nil, &out); err != nil {
 		return TaskDetail{}, err
@@ -381,7 +381,7 @@ func (c *Client) GetTask(ctx context.Context, caller tenant.Principal, taskID st
 	return out.checkOwner(caller, strings.TrimSpace(taskID))
 }
 
-func (c *Client) SteerTask(ctx context.Context, caller tenant.Principal, taskID, prompt, priority string) (map[string]any, error) {
+func (c *Client) SteerTask(ctx context.Context, caller auth.Principal, taskID, prompt, priority string) (map[string]any, error) {
 	var out map[string]any
 	if err := c.doServiceJSON(ctx, caller, http.MethodPost, "/v1/tasks/"+url.PathEscape(strings.TrimSpace(taskID))+"/steer", map[string]string{
 		"prompt":   prompt,
@@ -392,7 +392,7 @@ func (c *Client) SteerTask(ctx context.Context, caller tenant.Principal, taskID,
 	return out, nil
 }
 
-func (c *Client) ApproveTaskGate(ctx context.Context, caller tenant.Principal, taskID string, body map[string]any) (map[string]any, error) {
+func (c *Client) ApproveTaskGate(ctx context.Context, caller auth.Principal, taskID string, body map[string]any) (map[string]any, error) {
 	var out map[string]any
 	if err := c.doServiceJSON(ctx, caller, http.MethodPost, "/v1/tasks/"+url.PathEscape(strings.TrimSpace(taskID))+"/approve", body, &out); err != nil {
 		return nil, err
@@ -400,7 +400,7 @@ func (c *Client) ApproveTaskGate(ctx context.Context, caller tenant.Principal, t
 	return out, nil
 }
 
-func (c *Client) CancelTask(ctx context.Context, caller tenant.Principal, taskID string) (map[string]any, error) {
+func (c *Client) CancelTask(ctx context.Context, caller auth.Principal, taskID string) (map[string]any, error) {
 	var out map[string]any
 	if err := c.doServiceJSON(ctx, caller, http.MethodPost, "/v1/tasks/"+url.PathEscape(strings.TrimSpace(taskID))+"/cancel", map[string]any{}, &out); err != nil {
 		return nil, err

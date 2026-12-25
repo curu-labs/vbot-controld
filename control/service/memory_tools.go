@@ -7,10 +7,10 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent/office"
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/bot"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 func memoryScopeLabel(scope string) string {
@@ -61,7 +61,7 @@ func (cp *ControlPlane) emitMemoryChanged(ctx context.Context, sessionID, turnID
 // ExecuteScopedMemoryTool implements office.ScopedMemoryHooks.
 func (cp *ControlPlane) ExecuteScopedMemoryTool(
 	ctx context.Context,
-	caller tenant.Principal,
+	caller auth.Principal,
 	sessionID, turnID string,
 	prof office.BotRuntimeProfile,
 	toolName string,

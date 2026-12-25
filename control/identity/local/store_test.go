@@ -5,8 +5,8 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 func TestStore_LocalAccountAuthDisableAndPasswordChange(t *testing.T) {
@@ -37,7 +37,7 @@ func TestStore_LocalAccountAuthDisableAndPasswordChange(t *testing.T) {
 		t.Fatalf("AuthenticateLocalAccount failed: %v", err)
 	}
 
-	alice := tenant.Principal{OrgID: "local", UserID: "alice"}
+	alice := auth.Principal{OrgID: "local", UserID: "alice"}
 	if err := st.ChangeLocalPassword(ctx, alice, "secret123", "newpass456"); err != nil {
 		t.Fatalf("ChangeLocalPassword: %v", err)
 	}

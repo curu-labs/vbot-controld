@@ -12,11 +12,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/connectors/ssrf"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/vault"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -67,7 +67,7 @@ func NewStore(gdb *gorm.DB, v *vault.Vault, allowPrivate bool) (*Store, error) {
 	}, nil
 }
 
-func (s *Store) GetUserLLMConfig(ctx context.Context, caller tenant.Principal) (UserLLMConfig, error) {
+func (s *Store) GetUserLLMConfig(ctx context.Context, caller auth.Principal) (UserLLMConfig, error) {
 	var rec controldb.UserLLMConfigRecord
 	err := s.gdb.WithContext(ctx).
 		Where("org_id = ? AND user_id = ?", caller.OrgID, caller.UserID).
@@ -98,7 +98,7 @@ func (s *Store) GetUserLLMConfig(ctx context.Context, caller tenant.Principal) (
 	}, nil
 }
 
-func (s *Store) SaveUserLLMConfig(ctx context.Context, caller tenant.Principal, in SaveUserLLMInput) (UserLLMConfig, error) {
+func (s *Store) SaveUserLLMConfig(ctx context.Context, caller auth.Principal, in SaveUserLLMInput) (UserLLMConfig, error) {
 	cur, err := s.GetUserLLMConfig(ctx, caller)
 	if err != nil {
 		return UserLLMConfig{}, err
@@ -179,7 +179,7 @@ func (s *Store) SaveUserLLMConfig(ctx context.Context, caller tenant.Principal, 
 	return s.GetUserLLMConfig(ctx, caller)
 }
 
-func (s *Store) BuildUserLLMProvider(ctx context.Context, caller tenant.Principal) (llm.Provider, UserLLMConfig, error) {
+func (s *Store) BuildUserLLMProvider(ctx context.Context, caller auth.Principal) (llm.Provider, UserLLMConfig, error) {
 	cfg, apiKey, ok, err := s.ResolveUserLLMSecret(ctx, caller)
 	if err != nil || !ok {
 		return nil, cfg, err
@@ -202,7 +202,7 @@ func (s *Store) BuildUserLLMProvider(ctx context.Context, caller tenant.Principa
 	return p, cfg, nil
 }
 
-func (s *Store) ResolveUserLLMSecret(ctx context.Context, caller tenant.Principal) (UserLLMConfig, string, bool, error) {
+func (s *Store) ResolveUserLLMSecret(ctx context.Context, caller auth.Principal) (UserLLMConfig, string, bool, error) {
 	cfg, err := s.GetUserLLMConfig(ctx, caller)
 	if err != nil {
 		return UserLLMConfig{}, "", false, err
@@ -221,7 +221,7 @@ func (s *Store) ResolveUserLLMSecret(ctx context.Context, caller tenant.Principa
 	return cfg, apiKey, true, nil
 }
 
-func (s *Store) ProbeLLMModels(ctx context.Context, caller tenant.Principal, providerKind, baseURL, rawAPIKey string) ([]string, error) {
+func (s *Store) ProbeLLMModels(ctx context.Context, caller auth.Principal, providerKind, baseURL, rawAPIKey string) ([]string, error) {
 	kind := strings.ToLower(strings.TrimSpace(providerKind))
 	if kind == "" {
 		kind = "openai"

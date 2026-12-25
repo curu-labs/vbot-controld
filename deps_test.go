@@ -18,7 +18,7 @@ var forbidden = []struct{ from, to, why string }{
 	{"sandbox", "sandbox-provider", "sandboxd must not depend on the provisioning side"},
 	{"sandbox-provider", "control", "provisionerd and the drivers must not link the control plane"},
 	{"sandbox-provider", "sandbox", "the provider must not depend on in-sandbox services"},
-	{"tenant", "", "tenant is a dependency-free leaf shared by control and sandbox-provider"},
+	{"auth", "", "auth is a dependency-free leaf shared by control and sandbox-provider"},
 	{"control/api", "", "the C2 mirror is a leaf"},
 	{"control/db", "control", "control/db is the foundational schema/dialect layer and must not import control domain, service, or http packages"},
 	{"control/db", "sandbox", "control/db must not depend on sandbox"},
@@ -28,7 +28,7 @@ var forbidden = []struct{ from, to, why string }{
 }
 
 // TestDependencyDirection keeps the three service domains one-way:
-// control -> sandbox-provider -> tenant, and sandbox stands alone.
+// control -> sandbox-provider -> auth, and sandbox stands alone.
 func TestDependencyDirection(t *testing.T) {
 	err := filepath.WalkDir(".", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -74,8 +74,8 @@ func TestDependencyDirection(t *testing.T) {
 			if under(dir, "telemetry") && !under(rel, "telemetry") {
 				t.Errorf("%s imports %s: telemetry is a dependency-free observability leaf", path, rel)
 			}
-			if under(dir, "control/http/middleware") && !under(rel, "control/http/response") && rel != "tenant" && !under(rel, "telemetry") {
-				t.Errorf("%s imports %s: control/http/middleware may only depend on control/http/response, tenant, or telemetry", path, rel)
+			if under(dir, "control/http/middleware") && !under(rel, "control/http/response") && rel != "auth" && !under(rel, "telemetry") {
+				t.Errorf("%s imports %s: control/http/middleware may only depend on control/http/response, auth, or telemetry", path, rel)
 			}
 		}
 		return nil

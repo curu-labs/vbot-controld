@@ -10,13 +10,13 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/vault"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 // An AskUserQuestion reaches Feishu as a form card, a 2.0 form submission
@@ -69,7 +69,7 @@ func TestFeishuQuestionFormCard(t *testing.T) {
 		}
 		return llm.StreamResult{Text: "(idle)"}
 	}}
-	authn := tenant.NewAuthenticator("")
+	authn := auth.NewAuthenticator("")
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, prov, hub, nil, authn)
 	cp.FeishuHTTPClient = feishuAPI.Client()

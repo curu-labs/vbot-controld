@@ -12,19 +12,19 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/service"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/gorilla/websocket"
 )
 
 // ControlPlane aliases Server in tests so test helpers share both HTTP and service methods.
 type ControlPlane = Server
 
-func NewAuthenticatedControlPlane(rt *agent.Runtime, runners *runner.Hub, provider llm.Provider, authn *tenant.Authenticator) *ControlPlane {
+func NewAuthenticatedControlPlane(rt *agent.Runtime, runners *runner.Hub, provider llm.Provider, authn *auth.Authenticator) *ControlPlane {
 	return NewServer(service.NewAuthenticatedControlPlane(rt, runners, provider, authn))
 }
 
@@ -55,20 +55,20 @@ func newTestRuntime(t *testing.T, runners agent.RunnerClient) *agent.Runtime {
 const testJWTSecret = "controld-test-jwt-secret-0123456789abcdef"
 
 // testPrincipal is the caller of requests without credentials in dev-auth tests.
-var testPrincipal = tenant.Principal{OrgID: "org_default", UserID: "user_default"}
+var testPrincipal = auth.Principal{OrgID: "org_default", UserID: "user_default"}
 
 // withDevAuth lets tests authenticate with short "org:user" bearer tokens, or
 // none at all (testPrincipal), besides tokens signed by the control plane.
 // Production verifies signed JWTs only.
 func withDevAuth(cp *ControlPlane) *ControlPlane {
 	strict := cp.Authn
-	cp.VerifyBearer = func(raw string) (tenant.Principal, error) {
+	cp.VerifyBearer = func(raw string) (auth.Principal, error) {
 		tok := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(raw), "Bearer "))
 		if tok == "" {
 			return testPrincipal, nil
 		}
 		if org, user, ok := strings.Cut(tok, ":"); ok && org != "" && user != "" && !strings.Contains(tok, ".") {
-			return tenant.Principal{OrgID: org, UserID: user}, nil
+			return auth.Principal{OrgID: org, UserID: user}, nil
 		}
 		return strict.VerifyBearer(raw)
 	}
@@ -77,12 +77,12 @@ func withDevAuth(cp *ControlPlane) *ControlPlane {
 
 // NewControlPlane builds a dev-auth control plane (see withDevAuth).
 func NewControlPlane(rt *agent.Runtime, runners *runner.Hub, provider llm.Provider) *ControlPlane {
-	return withDevAuth(NewAuthenticatedControlPlane(rt, runners, provider, tenant.NewAuthenticator(testJWTSecret)))
+	return withDevAuth(NewAuthenticatedControlPlane(rt, runners, provider, auth.NewAuthenticator(testJWTSecret)))
 }
 
 // newTestCP wires a control plane on a fresh runtime. runners defaults to the
 // hub when nil; an authn without a secret gives a dev-auth control plane.
-func newTestCP(t *testing.T, provider llm.Provider, hub *runner.Hub, runners agent.RunnerClient, authn *tenant.Authenticator) *ControlPlane {
+func newTestCP(t *testing.T, provider llm.Provider, hub *runner.Hub, runners agent.RunnerClient, authn *auth.Authenticator) *ControlPlane {
 	t.Helper()
 	if runners == nil && hub != nil {
 		runners = hub

@@ -6,12 +6,12 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	"github.com/curu-labs/vbot-controld/control/http/middleware"
 	"github.com/curu-labs/vbot-controld/control/http/response"
 	localauth "github.com/curu-labs/vbot-controld/control/identity/local"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/gin-gonic/gin"
 )
 
@@ -44,7 +44,7 @@ func (cp *Server) serveLocalLoginHTTP(c *gin.Context) {
 		return
 	}
 	_ = local.TouchLocalLogin(r.Context(), acc.OrgID, acc.Username, acc.IsAdmin)
-	prin := tenant.Principal{
+	prin := auth.Principal{
 		OrgID:       acc.OrgID,
 		UserID:      acc.Username,
 		Username:    acc.Username,

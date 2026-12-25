@@ -7,15 +7,15 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent/office"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/policy"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 func (cp *ControlPlane) prepareSkillsTool(
 	_ context.Context,
-	_ tenant.Principal,
+	_ auth.Principal,
 	_ office.BotRuntimeProfile,
 	toolName string,
 	rawArgs json.RawMessage,
@@ -65,7 +65,7 @@ func (cp *ControlPlane) prepareSkillsTool(
 
 func (cp *ControlPlane) executeSkillsTool(
 	ctx context.Context,
-	caller tenant.Principal,
+	caller auth.Principal,
 	sessionID, turnID string,
 	prof office.BotRuntimeProfile,
 	toolName string,

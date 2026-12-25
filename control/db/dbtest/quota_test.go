@@ -5,10 +5,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/storage/quota"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 func TestAccountAdmission(t *testing.T) {
@@ -27,7 +27,7 @@ func TestAccountAdmission(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			user := tenant.Principal{OrgID: "org", UserID: "alice"}
+			user := auth.Principal{OrgID: "org", UserID: "alice"}
 			newSession := func(org, user string) string {
 				t.Helper()
 				m, err := one.CreateSession(ctx, agent.Session{OrgID: org, UserID: user})
@@ -104,7 +104,7 @@ func TestAccountAdmission(t *testing.T) {
 			for range 12 {
 				go func() {
 					r, cap, err := limits.Reserve(ctx, gdb, user, now, 5, 5)
-					if err != nil && !errors.Is(err, tenant.ErrQuotaExceeded) {
+					if err != nil && !errors.Is(err, auth.ErrQuotaExceeded) {
 						t.Error(err)
 					}
 					if err == nil && cap != 5 {
@@ -121,11 +121,11 @@ func TestAccountAdmission(t *testing.T) {
 			if len(reservations) != 6 {
 				t.Fatal("per-user admission", len(reservations))
 			}
-			bob := tenant.Principal{OrgID: user.OrgID, UserID: "bob"}
+			bob := auth.Principal{OrgID: user.OrgID, UserID: "bob"}
 			if _, cap, err := limits.Reserve(ctx, gdb, bob, now, 5, 100); err != nil || cap != 35 {
 				t.Fatalf("org output cap %d %v", cap, err)
 			}
-			if _, _, err := limits.Reserve(ctx, gdb, bob, now, 1, 1); !errors.Is(err, tenant.ErrQuotaExceeded) {
+			if _, _, err := limits.Reserve(ctx, gdb, bob, now, 1, 1); !errors.Is(err, auth.ErrQuotaExceeded) {
 				t.Fatal("org limit", err)
 			}
 			if err := reservations[0].Settle(ctx, 6); err != nil {
@@ -141,7 +141,7 @@ func TestAccountAdmission(t *testing.T) {
 			if err := reservations[1].Settle(ctx, 0); err != nil {
 				t.Fatal(err)
 			}
-			if _, _, err := limits.Reserve(ctx, gdb, user, later, 1, 1); !errors.Is(err, tenant.ErrQuotaExceeded) {
+			if _, _, err := limits.Reserve(ctx, gdb, user, later, 1, 1); !errors.Is(err, auth.ErrQuotaExceeded) {
 				t.Fatal("late refund", err)
 			}
 		})

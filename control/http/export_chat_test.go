@@ -9,19 +9,19 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/models"
 	"github.com/curu-labs/vbot-controld/control/vault"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 func TestSessionExportMarkdown_AndBotShareWithChatTranscripts(t *testing.T) {
-	authn := tenant.NewAuthenticator("vbot6-vbot24-secret")
+	authn := auth.NewAuthenticator("vbot6-vbot24-secret")
 	exp := time.Now().Add(time.Hour).Unix()
-	alicePrin := tenant.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp}
-	bobPrin := tenant.Principal{OrgID: "org_acme", UserID: "user_bob", ExpUnix: exp}
+	alicePrin := auth.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp}
+	bobPrin := auth.Principal{OrgID: "org_acme", UserID: "user_bob", ExpUnix: exp}
 	aliceTok, _ := authn.SignToken(alicePrin)
 	bobTok, _ := authn.SignToken(bobPrin)
 

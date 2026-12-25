@@ -7,8 +7,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -19,7 +19,7 @@ type Limits struct {
 
 type Reservation struct {
 	gdb      *gorm.DB
-	owner    tenant.Principal
+	owner    auth.Principal
 	minute   int64
 	reserved int
 }
@@ -27,7 +27,7 @@ type Reservation struct {
 // Reserve locks the organization before the user on every replica, reducing
 // the output cap to the space left after estimated input. A lost process can
 // hold its estimate at most until the next UTC minute.
-func (limits Limits) Reserve(ctx context.Context, gdb *gorm.DB, p tenant.Principal, now time.Time, input, output int) (Reservation, int, error) {
+func (limits Limits) Reserve(ctx context.Context, gdb *gorm.DB, p auth.Principal, now time.Time, input, output int) (Reservation, int, error) {
 	var empty Reservation
 	if limits.PerOrg == 0 && limits.PerUser == 0 {
 		return empty, output, nil
@@ -67,12 +67,12 @@ func (limits Limits) Reserve(ctx context.Context, gdb *gorm.DB, p tenant.Princip
 				return res.Error
 			}
 			if res.RowsAffected == 0 {
-				return tenant.ErrQuotaExceeded
+				return auth.ErrQuotaExceeded
 			}
 			used := int(rec.Tokens)
 			capLeft = min(capLeft, bucket.limit-used-input)
 			if capLeft <= 0 {
-				return fmt.Errorf("%w: 模型请求超过每分钟 Token 额度", tenant.ErrQuotaExceeded)
+				return fmt.Errorf("%w: 模型请求超过每分钟 Token 额度", auth.ErrQuotaExceeded)
 			}
 		}
 		reserved := input + capLeft

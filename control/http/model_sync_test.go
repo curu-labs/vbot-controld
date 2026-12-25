@@ -8,12 +8,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/vault"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 // modelRecordingProvider records the model of every call. It answers a fresh
@@ -47,9 +47,9 @@ func (m *modelRecordingProvider) recordedModels() []string {
 }
 
 func TestAccountModelIgnoresLegacySessionAndBotOverrides(t *testing.T) {
-	authn := tenant.NewAuthenticator("model-sync-secret")
+	authn := auth.NewAuthenticator("model-sync-secret")
 	exp := time.Now().Add(time.Hour).Unix()
-	aliceTok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp})
+	aliceTok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp})
 
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	prov := &modelRecordingProvider{}

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/agent/office"
 	"github.com/curu-labs/vbot-controld/control/agent/websearch"
@@ -18,7 +19,6 @@ import (
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	providermodel "github.com/curu-labs/vbot-controld/sandbox-provider/model"
 	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 // ControlPlane is the agent.Host: it resolves employees from bots and connects
@@ -30,7 +30,7 @@ var errNoEmployee = errors.New("session has no employee")
 func (cp *ControlPlane) botProfile(ctx context.Context, st *bot.SQLStore, b bot.Bot) office.BotRuntimeProfile {
 	section := st.BuildSystemPromptSection(ctx, b)
 	if apps := cp.Apps; apps != nil {
-		section += apps.BuildBotAppsPromptSection(ctx, tenant.Principal{OrgID: b.OrgID, UserID: b.UserID}, b.BotID)
+		section += apps.BuildBotAppsPromptSection(ctx, auth.Principal{OrgID: b.OrgID, UserID: b.UserID}, b.BotID)
 	}
 	return office.BotRuntimeProfile{
 		BotID:          b.BotID,
@@ -103,7 +103,7 @@ func (cp *ControlPlane) Employee(ctx context.Context, s agent.Session) (agent.Em
 }
 
 // serviceTools are the employee's tools served by controld itself.
-func (cp *ControlPlane) serviceTools(ctx context.Context, caller tenant.Principal, runnerID string, prof office.BotRuntimeProfile) []agent.Tool {
+func (cp *ControlPlane) serviceTools(ctx context.Context, caller auth.Principal, runnerID string, prof office.BotRuntimeProfile) []agent.Tool {
 	specs := office.BotIntrinsicToolSpecs()
 	specs = append(specs, cp.ResolveBotCloudTools(ctx, caller, runnerID, prof)...)
 	seen := make(map[string]bool, len(specs))
@@ -316,7 +316,7 @@ func shouldSkipFeishuActionPush(a agent.Action) bool {
 	return false
 }
 
-func (cp *ControlPlane) isUserActiveOnFeishu(ctx context.Context, caller tenant.Principal) bool {
+func (cp *ControlPlane) isUserActiveOnFeishu(ctx context.Context, caller auth.Principal) bool {
 	if cp.Agent == nil {
 		return false
 	}
@@ -324,7 +324,7 @@ func (cp *ControlPlane) isUserActiveOnFeishu(ctx context.Context, caller tenant.
 	return strings.HasPrefix(strings.TrimSpace(latest), "【来自用户飞书私聊】")
 }
 
-func (cp *ControlPlane) pushActionToFeishu(ctx context.Context, caller tenant.Principal, sessionID, botName string, a agent.Action) bool {
+func (cp *ControlPlane) pushActionToFeishu(ctx context.Context, caller auth.Principal, sessionID, botName string, a agent.Action) bool {
 	fb := cp.Feishu
 	if fb == nil || shouldSkipFeishuActionPush(a) {
 		return false
@@ -392,7 +392,7 @@ func (cp *ControlPlane) dispatchDelayedFeishuPushes(ctx context.Context, now tim
 	nowMs := now.UnixMilli()
 	pushed := 0
 	for _, cfg := range configs {
-		caller := tenant.Principal{OrgID: cfg.OrgID, UserID: cfg.UserID}
+		caller := auth.Principal{OrgID: cfg.OrgID, UserID: cfg.UserID}
 		acts, aerr := cp.Agent.Store().PendingActionsForUser(ctx, cfg.OrgID, cfg.UserID)
 		if aerr != nil || len(acts) == 0 {
 			continue
@@ -444,7 +444,7 @@ func (cp *ControlPlane) EmitEvent(ctx context.Context, sessionID, runID, kind st
 }
 
 // AuthorizedSession loads a session the caller owns.
-func (cp *ControlPlane) AuthorizedSession(ctx context.Context, caller tenant.Principal, sessionID string) (agent.Session, error) {
+func (cp *ControlPlane) AuthorizedSession(ctx context.Context, caller auth.Principal, sessionID string) (agent.Session, error) {
 	if cp.Agent == nil {
 		return agent.Session{}, errors.New("agent runtime unavailable")
 	}
@@ -453,14 +453,14 @@ func (cp *ControlPlane) AuthorizedSession(ctx context.Context, caller tenant.Pri
 		return s, err
 	}
 	if s.OrgID != caller.OrgID || s.UserID != caller.UserID {
-		return agent.Session{}, fmt.Errorf("%w: session belongs to another user", tenant.ErrForbidden)
+		return agent.Session{}, fmt.Errorf("%w: session belongs to another user", auth.ErrForbidden)
 	}
 	return s, nil
 }
 
 // DeliverFromUser puts the user's message in an employee's inbox. A repeated
 // clientMessageID returns the item already delivered.
-func (cp *ControlPlane) DeliverFromUser(ctx context.Context, caller tenant.Principal, sessionID, text string, attachments []api.AttachmentInput, clientMessageID string) (agent.InboxItem, error) {
+func (cp *ControlPlane) DeliverFromUser(ctx context.Context, caller auth.Principal, sessionID, text string, attachments []api.AttachmentInput, clientMessageID string) (agent.InboxItem, error) {
 	name := caller.DisplayName
 	if name == "" {
 		name = "用户"

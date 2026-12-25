@@ -7,12 +7,12 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/sandbox-provider/model"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 // Provision converges onto the caller's single dedicated persistent Cloud Sandbox (`EnsureUserMachine`).
-func (m *Manager) Provision(ctx context.Context, caller tenant.Principal, req model.ProvisionRequest) (model.SandboxInstance, error) {
+func (m *Manager) Provision(ctx context.Context, caller auth.Principal, req model.ProvisionRequest) (model.SandboxInstance, error) {
 	if m == nil || m.driver == nil {
 		return model.SandboxInstance{}, errors.New("cloud sandbox pool is not configured")
 	}
@@ -24,7 +24,7 @@ func (m *Manager) Provision(ctx context.Context, caller tenant.Principal, req mo
 
 // Release destroys a Cloud Sandbox VM after strictly verifying ownership.
 // Persistent user Machines preserve their `/workspace` PVC/Docker volume (`purgeStorage=false`).
-func (m *Manager) Release(ctx context.Context, caller tenant.Principal, sandboxID string) error {
+func (m *Manager) Release(ctx context.Context, caller auth.Principal, sandboxID string) error {
 	if m == nil || m.driver == nil {
 		return model.ErrSandboxNotFound
 	}
@@ -42,7 +42,7 @@ func (m *Manager) Release(ctx context.Context, caller tenant.Principal, sandboxI
 		}
 		if found {
 			if inst.OrgID != caller.OrgID || inst.OwnerUserID != caller.UserID {
-				return tenant.ErrForbidden
+				return auth.ErrForbidden
 			}
 			_ = metaStore.DeleteSandbox(ctx, sandboxID)
 			m.removeSandboxRecord(sandboxID)
@@ -57,7 +57,7 @@ func (m *Manager) Release(ctx context.Context, caller tenant.Principal, sandboxI
 	}
 	if inst.OrgID != caller.OrgID || inst.OwnerUserID != caller.UserID {
 		m.mu.Unlock()
-		return tenant.ErrForbidden
+		return auth.ErrForbidden
 	}
 	persistent := inst.Persistent
 	delete(m.sandboxes, sandboxID)
@@ -77,7 +77,7 @@ func (m *Manager) signMachineToken(orgID, userID, sandboxID, tokenID string) (st
 	// Persistent cloud machine device tokens have no fixed time expiry; they are bound
 	// to the sandbox instance lifecycle via `SessionID` (`TokenID`) and revoked on
 	// hibernation, destruction, or recreation.
-	return m.authn.SignToken(tenant.Principal{
+	return m.authn.SignToken(auth.Principal{
 		OrgID:     orgID,
 		UserID:    userID,
 		RunnerID:  sandboxID,
@@ -92,7 +92,7 @@ func (m *Manager) VerifyDeviceToken(ctx context.Context, sandboxID, tokenID stri
 		return nil
 	}
 	if strings.TrimSpace(tokenID) == "" {
-		return fmt.Errorf("%w: missing sandbox device token_id", tenant.ErrUnauthorized)
+		return fmt.Errorf("%w: missing sandbox device token_id", auth.ErrUnauthorized)
 	}
 
 	var (
@@ -114,10 +114,10 @@ func (m *Manager) VerifyDeviceToken(ctx context.Context, sandboxID, tokenID stri
 		m.mu.Unlock()
 	}
 	if !found || inst.Status == model.StatusTerminated || inst.Status == model.StatusStopped {
-		return fmt.Errorf("%w: sandbox %s is not active", tenant.ErrUnauthorized, sandboxID)
+		return fmt.Errorf("%w: sandbox %s is not active", auth.ErrUnauthorized, sandboxID)
 	}
 	if inst.TokenID == "" || subtle.ConstantTimeCompare([]byte(inst.TokenID), []byte(tokenID)) != 1 {
-		return fmt.Errorf("%w: sandbox device token revoked", tenant.ErrUnauthorized)
+		return fmt.Errorf("%w: sandbox device token revoked", auth.ErrUnauthorized)
 	}
 	return nil
 }

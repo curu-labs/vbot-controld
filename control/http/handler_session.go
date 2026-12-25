@@ -8,9 +8,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/api"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/gin-gonic/gin"
 )
 
@@ -139,21 +139,21 @@ func (cp *Server) sessionStream(ctx context.Context, s agent.Session, beforeSeq 
 	return out, nil
 }
 
-func (cp *Server) requireSession(c *gin.Context) (context.Context, tenant.Principal, agent.Session, bool) {
+func (cp *Server) requireSession(c *gin.Context) (context.Context, auth.Principal, agent.Session, bool) {
 	if cp.Agent == nil {
 		abortHTTPError(c, internalErr("agent runtime unavailable"))
-		return nil, tenant.Principal{}, agent.Session{}, false
+		return nil, auth.Principal{}, agent.Session{}, false
 	}
 	ctx, caller := requestContext(c)
 	sessionID := strings.TrimSpace(c.Param("id"))
 	if sessionID == "" {
 		abortHTTPError(c, badRequestErr("missing session_id"))
-		return nil, tenant.Principal{}, agent.Session{}, false
+		return nil, auth.Principal{}, agent.Session{}, false
 	}
 	s, err := cp.AuthorizedSession(ctx, caller, sessionID)
 	if err != nil {
 		abortDomainError(c, err)
-		return nil, tenant.Principal{}, agent.Session{}, false
+		return nil, auth.Principal{}, agent.Session{}, false
 	}
 	return ctx, caller, s, true
 }
@@ -445,7 +445,7 @@ func (cp *Server) handleQuestionRespond(c *gin.Context) {
 	c.JSON(http.StatusOK, api.ActionRespondResult{OK: true, ActionID: p.ActionID, Status: "answered"})
 }
 
-func (cp *Server) ownedAction(ctx context.Context, caller tenant.Principal, actionID, kind string) (agent.Action, *httpError) {
+func (cp *Server) ownedAction(ctx context.Context, caller auth.Principal, actionID, kind string) (agent.Action, *httpError) {
 	a, err := cp.Agent.Store().GetAction(ctx, actionID)
 	if err != nil {
 		return a, domainHTTPError(err)
@@ -459,7 +459,7 @@ func (cp *Server) ownedAction(ctx context.Context, caller tenant.Principal, acti
 	return a, nil
 }
 
-func (cp *Server) respondApproval(ctx context.Context, caller tenant.Principal, p api.ApprovalRespondParams) (any, *httpError) {
+func (cp *Server) respondApproval(ctx context.Context, caller auth.Principal, p api.ApprovalRespondParams) (any, *httpError) {
 	if p.ActionID == "" {
 		return nil, badRequestErr("missing action_id")
 	}

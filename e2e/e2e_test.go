@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/api"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
@@ -30,7 +31,6 @@ import (
 	"github.com/curu-labs/vbot-controld/control/service"
 	"github.com/curu-labs/vbot-controld/control/storage/cluster"
 	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 // chanListener feeds both OS pipe connections (from child `vbot-runner`) and `net.Pipe()`
@@ -205,12 +205,12 @@ type e2eClient struct {
 }
 
 // e2eAuthn signs the tokens of the single-pod e2e control planes.
-var e2eAuthn = tenant.NewAuthenticator("e2e-jwt-secret-0123456789abcdefghijkl")
+var e2eAuthn = auth.NewAuthenticator("e2e-jwt-secret-0123456789abcdefghijkl")
 
 // e2eToken is a JWT for the default e2e user.
 func e2eToken(t *testing.T) string {
 	t.Helper()
-	tok, err := e2eAuthn.SignToken(tenant.Principal{OrgID: "org_default", UserID: "user_default", ExpUnix: time.Now().Add(time.Hour).Unix()})
+	tok, err := e2eAuthn.SignToken(auth.Principal{OrgID: "org_default", UserID: "user_default", ExpUnix: time.Now().Add(time.Hour).Unix()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -520,8 +520,8 @@ func TestEmployeeWaitsForCloudWithOnlyDesktopOnline(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(desk, "report.md")); !os.IsNotExist(err) {
 		t.Fatalf("unexpected desktop file: %v", err)
 	}
-	machine := providersvc.UserMachineID(tenant.Principal{OrgID: "org_default", UserID: "user_default"})
-	vmToken, err := e2eAuthn.SignToken(tenant.Principal{OrgID: "org_default", UserID: "user_default", RunnerID: machine, ExpUnix: time.Now().Add(time.Hour).Unix()})
+	machine := providersvc.UserMachineID(auth.Principal{OrgID: "org_default", UserID: "user_default"})
+	vmToken, err := e2eAuthn.SignToken(auth.Principal{OrgID: "org_default", UserID: "user_default", RunnerID: machine, ExpUnix: time.Now().Add(time.Hour).Unix()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -551,8 +551,8 @@ func TestDesktopWriteApprovalE2E(t *testing.T) {
 			token := e2eToken(t)
 			stderr := startRustRunner(t, bin, ln, "--runner-id", "desk", "--workspace", desk, "--mode", "desktop", "--token", token)
 			waitRunner(t, hub, "desk", stderr)
-			machine := providersvc.UserMachineID(tenant.Principal{OrgID: "org_default", UserID: "user_default"})
-			vmToken, err := e2eAuthn.SignToken(tenant.Principal{OrgID: "org_default", UserID: "user_default", RunnerID: machine, ExpUnix: time.Now().Add(time.Hour).Unix()})
+			machine := providersvc.UserMachineID(auth.Principal{OrgID: "org_default", UserID: "user_default"})
+			vmToken, err := e2eAuthn.SignToken(auth.Principal{OrgID: "org_default", UserID: "user_default", RunnerID: machine, ExpUnix: time.Now().Add(time.Hour).Unix()})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -842,11 +842,11 @@ func TestCrossPodEmployeeApprovalAndReadBeforeEditE2E(t *testing.T) {
 	dir := cluster.NewMemoryRunnerDirectory()
 	store := openE2EStore(t, hotBus)
 
-	authn := tenant.NewAuthenticator("acme-enterprise-jwt-secret")
+	authn := auth.NewAuthenticator("acme-enterprise-jwt-secret")
 	exp := time.Now().Add(time.Hour).Unix()
-	aliceToken, _ := authn.SignToken(tenant.Principal{OrgID: "acme", UserID: "alice", ExpUnix: exp})
-	aliceDeviceToken, _ := authn.SignToken(tenant.Principal{OrgID: "acme", UserID: "alice", RunnerID: "alice_mac_runner", ExpUnix: exp})
-	bobToken, _ := authn.SignToken(tenant.Principal{OrgID: "acme", UserID: "bob", ExpUnix: exp})
+	aliceToken, _ := authn.SignToken(auth.Principal{OrgID: "acme", UserID: "alice", ExpUnix: exp})
+	aliceDeviceToken, _ := authn.SignToken(auth.Principal{OrgID: "acme", UserID: "alice", RunnerID: "alice_mac_runner", ExpUnix: exp})
+	bobToken, _ := authn.SignToken(auth.Principal{OrgID: "acme", UserID: "bob", ExpUnix: exp})
 
 	var sawReadBeforeEdit, sawApprovedResult bool
 	scripted := llm.NewScriptedProvider(

@@ -4,10 +4,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/llm"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 func TestUsageLedgerRollback(t *testing.T) {
@@ -22,7 +22,7 @@ func TestUsageLedgerRollback(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			caller := tenant.Principal{OrgID: "test", UserID: "alice"}
+			caller := auth.Principal{OrgID: "test", UserID: "alice"}
 			employee, err := st.CreateBot(ctx, caller, "s", bot.CreateBotInput{Name: "账单测试"})
 			if err != nil {
 				t.Fatal(err)

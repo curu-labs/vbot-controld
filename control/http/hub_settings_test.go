@@ -8,19 +8,19 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/service"
 	"github.com/curu-labs/vbot-controld/control/vault"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 func newHubSettingsEnv(t *testing.T) (*ControlPlane, http.Handler, string, string) {
 	t.Helper()
-	authn := tenant.NewAuthenticator(strings.Repeat("s", 32))
+	authn := auth.NewAuthenticator(strings.Repeat("s", 32))
 	exp := time.Now().Add(time.Hour).Unix()
-	adminTok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "admin_root", ExpUnix: exp})
-	aliceTok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp})
+	adminTok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "admin_root", ExpUnix: exp})
+	aliceTok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp})
 	cp := newTestCP(t, noopProvider{}, runner.NewClusterHub("", runner.HubOptions{Authenticator: authn}), nil, authn)
 	cp.SetVault(vault.New(strings.Repeat("k", 32)))
 	cp.DefaultLocalOrg = "org_acme" // 单企业部署：限流设置和 hub 设置共用同一行

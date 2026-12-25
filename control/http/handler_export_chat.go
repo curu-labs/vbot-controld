@@ -11,11 +11,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/http/middleware"
 	"github.com/curu-labs/vbot-controld/control/http/response"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/gin-gonic/gin"
 )
 
@@ -32,7 +32,7 @@ var (
 
 // BuildSessionMarkdownExport renders a session's transcript into Markdown.
 // Strictly enforces (OrgID, UserID) session ownership: attempting to export another user's session returns ErrSessionExportNotFound (HTTP 404).
-func (cp *Server) BuildSessionMarkdownExport(ctx context.Context, caller tenant.Principal, sessionID string, now time.Time) (string, string, error) {
+func (cp *Server) BuildSessionMarkdownExport(ctx context.Context, caller auth.Principal, sessionID string, now time.Time) (string, string, error) {
 	sid := strings.TrimSpace(sessionID)
 	if sid == "" || cp.Agent == nil {
 		return "", "", ErrSessionExportNotFound
@@ -87,7 +87,7 @@ func (cp *Server) serveSessionExportHTTP(c *gin.Context) {
 	c.Data(http.StatusOK, "text/markdown; charset=utf-8", []byte(md))
 }
 
-func (cp *Server) collectRedactedBotChats(ctx context.Context, caller tenant.Principal, botID string, selectedIDs []string) ([]bot.BotSharedChatSession, error) {
+func (cp *Server) collectRedactedBotChats(ctx context.Context, caller auth.Principal, botID string, selectedIDs []string) ([]bot.BotSharedChatSession, error) {
 	bots := cp.Bots
 	if bots == nil || cp.Agent == nil {
 		return nil, bot.ErrBotNotFound

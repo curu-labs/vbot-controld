@@ -20,7 +20,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/curu-labs/vbot-controld/tenant"
+	"github.com/curu-labs/vbot-controld/auth"
 )
 
 type handlerRoundTripper struct {
@@ -117,7 +117,7 @@ func TestOIDCAuthorizationCodePKCEAndJWKSValidation(t *testing.T) {
 		})
 	})
 
-	authn := tenant.NewAuthenticator("super-secret-enterprise-hmac")
+	authn := auth.NewAuthenticator("super-secret-enterprise-hmac")
 	oidc := NewOIDCProvider(OIDCConfig{
 		ProviderName: "Enterprise SSO",
 		IssuerURL:    issuer,
@@ -147,7 +147,7 @@ func TestOIDCAuthorizationCodePKCEAndJWKSValidation(t *testing.T) {
 		t.Fatalf("unexpected return origin: %q", returnOrigin)
 	}
 
-	// Verify issued VCoder JWT passes tenant.Authenticator.VerifyBearer
+	// Verify issued VCoder JWT passes auth.Authenticator.VerifyBearer
 	verified, err := authn.VerifyBearer(vcoderJWT)
 	if err != nil || verified.UserID != "alice.wang" || verified.OrgID != "org_acme_rd" {
 		t.Fatalf("VerifyBearer failed: %v (%+v)", err, verified)
@@ -295,7 +295,7 @@ func TestOIDCEnterpriseES256BasicAuthAndUserinfoEnrichment(t *testing.T) {
 		})
 	})
 
-	authn := tenant.NewAuthenticator("shared-cluster-jwt-secret")
+	authn := auth.NewAuthenticator("shared-cluster-jwt-secret")
 	hc := &http.Client{Transport: handlerRoundTripper{handler: mux}}
 	cfg := OIDCConfig{
 		ProviderName: "Corp IAM",
@@ -401,7 +401,7 @@ func TestOIDCHS256PostFallbackAndDiscoveryLessOAuth2Mode(t *testing.T) {
 		})
 	})
 
-	authn := tenant.NewAuthenticator("vbot-jwt-secret")
+	authn := auth.NewAuthenticator("vbot-jwt-secret")
 	oidc := NewOIDCProvider(OIDCConfig{
 		IssuerURL:        issuer,
 		ClientID:         clientID,

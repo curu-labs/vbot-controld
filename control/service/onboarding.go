@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/llm"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 func DefaultOnboardingSkillForRole(role string) string {
@@ -63,7 +63,7 @@ func buildGenericFirstRunPrompt(b bot.Bot) string {
 // isLLMReadyForOnboarding reports whether either user-level BYOK or the platform default LLM provider
 // has usable credentials configured.
 // When false, `bots.first_skill` remains persisted on the Bot row and automatically fires once `user.llm.save` succeeds.
-func (cp *ControlPlane) isLLMReadyForOnboarding(ctx context.Context, caller tenant.Principal) bool {
+func (cp *ControlPlane) isLLMReadyForOnboarding(ctx context.Context, caller auth.Principal) bool {
 	if cp == nil || cp.Agent == nil {
 		return false
 	}
@@ -75,7 +75,7 @@ func (cp *ControlPlane) isLLMReadyForOnboarding(ctx context.Context, caller tena
 
 // LLMReady is the effective credential state shared by chat and onboarding.
 // A catalogue can exist even when the platform gateway has no key.
-func (cp *ControlPlane) LLMReady(ctx context.Context, caller tenant.Principal) bool {
+func (cp *ControlPlane) LLMReady(ctx context.Context, caller auth.Principal) bool {
 	gateway, err := cp.gateway(ctx, agent.Session{OrgID: caller.OrgID, UserID: caller.UserID})
 	if err != nil {
 		return false
@@ -88,7 +88,7 @@ func (cp *ControlPlane) LLMReady(ctx context.Context, caller tenant.Principal) b
 // greets the user first.
 func (cp *ControlPlane) StartBotOnboarding(
 	ctx context.Context,
-	caller tenant.Principal,
+	caller auth.Principal,
 	b *bot.Bot,
 	allowGenericFirstRun bool,
 	force bool,
@@ -162,7 +162,7 @@ func (cp *ControlPlane) StartBotOnboarding(
 
 // ResumePendingOnboarding starts deferred onboarding turns for any idle, zero-message Bots
 // once the user saves valid LLM settings (`bot-lite` `resumeFirstSkills` parity).
-func (cp *ControlPlane) ResumePendingOnboarding(ctx context.Context, caller tenant.Principal) int {
+func (cp *ControlPlane) ResumePendingOnboarding(ctx context.Context, caller auth.Principal) int {
 	if !cp.isLLMReadyForOnboarding(ctx, caller) {
 		return 0
 	}

@@ -5,9 +5,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/vault"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 func TestStore_SaveResolveAndBuildProvider(t *testing.T) {
@@ -22,7 +22,7 @@ func TestStore_SaveResolveAndBuildProvider(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	alice := tenant.Principal{OrgID: "org_acme", UserID: "alice"}
+	alice := auth.Principal{OrgID: "org_acme", UserID: "alice"}
 
 	// Empty default state
 	cfg, apiKey, ok, err := st.ResolveUserLLMSecret(ctx, alice)

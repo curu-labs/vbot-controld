@@ -20,8 +20,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -49,10 +49,10 @@ type feishuScanRuntime struct {
 	mu              sync.Mutex
 	registrationURL string
 	cancels         map[string]feishuScanCancel
-	onConnected     func(ctx context.Context, caller tenant.Principal, appID string, paired bool)
+	onConnected     func(ctx context.Context, caller auth.Principal, appID string, paired bool)
 }
 
-func feishuUserKey(caller tenant.Principal) string {
+func feishuUserKey(caller auth.Principal) string {
 	return caller.OrgID + "|" + caller.UserID
 }
 
@@ -62,13 +62,13 @@ func (b *FeishuBridge) SetRegistrationURL(raw string) {
 	b.scan.mu.Unlock()
 }
 
-func (b *FeishuBridge) SetOnScanConnected(fn func(ctx context.Context, caller tenant.Principal, appID string, paired bool)) {
+func (b *FeishuBridge) SetOnScanConnected(fn func(ctx context.Context, caller auth.Principal, appID string, paired bool)) {
 	b.scan.mu.Lock()
 	b.scan.onConnected = fn
 	b.scan.mu.Unlock()
 }
 
-func (b *FeishuBridge) SetAway(ctx context.Context, caller tenant.Principal, away bool) error {
+func (b *FeishuBridge) SetAway(ctx context.Context, caller auth.Principal, away bool) error {
 	awayInt := 0
 	if away {
 		awayInt = 1
@@ -97,7 +97,7 @@ func (b *FeishuBridge) SetAway(ctx context.Context, caller tenant.Principal, awa
 }
 
 // ClearAwayIfActive turns off `away_mode` when the user sends a message from Desktop (`bot-lite` `postMessage` parity).
-func (b *FeishuBridge) ClearAwayIfActive(ctx context.Context, caller tenant.Principal) bool {
+func (b *FeishuBridge) ClearAwayIfActive(ctx context.Context, caller auth.Principal) bool {
 	cfg, err := b.GetConfig(ctx, caller)
 	if err != nil || !cfg.Away {
 		return false
@@ -109,7 +109,7 @@ func (b *FeishuBridge) ClearAwayIfActive(ctx context.Context, caller tenant.Prin
 }
 
 // SavePushPolicy updates a user's Feishu push toggle (`push_enabled`) and timeout delay (`push_delay_sec`).
-func (b *FeishuBridge) SavePushPolicy(ctx context.Context, caller tenant.Principal, enabled *bool, delaySec *int) (FeishuConfig, error) {
+func (b *FeishuBridge) SavePushPolicy(ctx context.Context, caller auth.Principal, enabled *bool, delaySec *int) (FeishuConfig, error) {
 	cur, err := b.GetConfig(ctx, caller)
 	if err != nil {
 		return FeishuConfig{}, err
@@ -171,7 +171,7 @@ func (b *FeishuBridge) ListPushEnabledConfigs(ctx context.Context) ([]FeishuConf
 }
 
 // ClaimActionPush atomically reserves an action ID so only one pod or tick ever pushes it to Feishu.
-func (b *FeishuBridge) ClaimActionPush(ctx context.Context, caller tenant.Principal, sessionID, actionID string) bool {
+func (b *FeishuBridge) ClaimActionPush(ctx context.Context, caller auth.Principal, sessionID, actionID string) bool {
 	if b == nil || strings.TrimSpace(actionID) == "" {
 		return false
 	}
@@ -217,7 +217,7 @@ func (b *FeishuBridge) ReleaseActionPush(ctx context.Context, actionID string) {
 		Delete(&controldb.FeishuApprovalCardRecord{}).Error
 }
 
-func (b *FeishuBridge) StartQRScan(ctx context.Context, caller tenant.Principal) (FeishuQRScanStatus, error) {
+func (b *FeishuBridge) StartQRScan(ctx context.Context, caller auth.Principal) (FeishuQRScanStatus, error) {
 	b.scan.mu.Lock()
 	regURL := b.scan.registrationURL
 	b.scan.mu.Unlock()
@@ -340,7 +340,7 @@ func (b *FeishuBridge) StartQRScan(ctx context.Context, caller tenant.Principal)
 	}, nil
 }
 
-func (b *FeishuBridge) qrScanPendingForRun(ctx context.Context, caller tenant.Principal, runID string) bool {
+func (b *FeishuBridge) qrScanPendingForRun(ctx context.Context, caller auth.Principal, runID string) bool {
 	var rec controldb.FeishuQRScanRecord
 	err := b.gdb.WithContext(ctx).
 		Select("run_id, status").
@@ -349,7 +349,7 @@ func (b *FeishuBridge) qrScanPendingForRun(ctx context.Context, caller tenant.Pr
 	return err == nil && rec.RunID == runID && rec.Status == "pending"
 }
 
-func (b *FeishuBridge) updateQRScanStatus(ctx context.Context, caller tenant.Principal, runID, status, appID, openID, errMsg string) {
+func (b *FeishuBridge) updateQRScanStatus(ctx context.Context, caller auth.Principal, runID, status, appID, openID, errMsg string) {
 	_ = b.gdb.WithContext(ctx).
 		Model(&controldb.FeishuQRScanRecord{}).
 		Where("org_id = ? AND user_id = ? AND run_id = ? AND status = 'pending'", caller.OrgID, caller.UserID, runID).
@@ -362,7 +362,7 @@ func (b *FeishuBridge) updateQRScanStatus(ctx context.Context, caller tenant.Pri
 		}).Error
 }
 
-func (b *FeishuBridge) pollQRScan(ctx context.Context, caller tenant.Principal, regURL, deviceCode string, interval time.Duration, runID string, cancel context.CancelFunc) {
+func (b *FeishuBridge) pollQRScan(ctx context.Context, caller auth.Principal, regURL, deviceCode string, interval time.Duration, runID string, cancel context.CancelFunc) {
 	defer func() {
 		cancel()
 		key := feishuUserKey(caller)
@@ -497,7 +497,7 @@ func (b *FeishuBridge) pollQRScan(ctx context.Context, caller tenant.Principal, 
 	}
 }
 
-func (b *FeishuBridge) GetQRScanStatus(caller tenant.Principal) FeishuQRScanStatus {
+func (b *FeishuBridge) GetQRScanStatus(caller auth.Principal) FeishuQRScanStatus {
 	var rec controldb.FeishuQRScanRecord
 	err := b.gdb.WithContext(context.Background()).
 		Where("org_id = ? AND user_id = ?", caller.OrgID, caller.UserID).

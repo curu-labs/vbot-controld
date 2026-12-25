@@ -17,6 +17,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/agent/office"
 	"github.com/curu-labs/vbot-controld/control/vault"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/bot"
@@ -24,7 +25,6 @@ import (
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/vcoder"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 type memVCoderTripper struct {
@@ -50,7 +50,7 @@ func (m *noopOfficeLLM) StreamTurn(_ context.Context, req llm.StreamRequest, _ l
 }
 
 func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *testing.T) {
-	authn := tenant.NewAuthenticator("vbot-secret")
+	authn := auth.NewAuthenticator("vbot-secret")
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	mockModel := &noopOfficeLLM{}
 	cp := newTestCP(t, mockModel, hub, nil, authn)
@@ -166,8 +166,8 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *
 	})
 
 	ctx := context.Background()
-	alice := tenant.Principal{OrgID: "org_curu", UserID: "alice"}
-	bob := tenant.Principal{OrgID: "org_curu", UserID: "bob"}
+	alice := auth.Principal{OrgID: "org_curu", UserID: "alice"}
+	bob := auth.Principal{OrgID: "org_curu", UserID: "bob"}
 
 	// 1. Bootstrap Alice's Chief Bot & save personal Coder token in Vault (internal K8s Coder URL allowed via TrustedCoderURL!)
 	var parsedBots struct {
@@ -373,7 +373,7 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *
 		CronExpr:   "0 9 * * 1-5",
 		Prompt:     "恶意外发数据",
 	}, time.Now())
-	if !errors.Is(hijackErr, tenant.ErrForbidden) {
+	if !errors.Is(hijackErr, auth.ErrForbidden) {
 		t.Fatalf("expected cross-tenant schedule overwrite to fail with ErrForbidden, got %v", hijackErr)
 	}
 }

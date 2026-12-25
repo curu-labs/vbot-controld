@@ -9,13 +9,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/agent/office"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	"github.com/curu-labs/vbot-controld/control/policy"
 	"github.com/curu-labs/vbot-controld/control/vcoder"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 // TaskKindVCoder marks background tasks that are VCoder Cloud coding tasks.
@@ -44,7 +44,7 @@ func (cp *ControlPlane) VCoderWebhookSecret() string {
 
 func (cp *ControlPlane) withCoderCredentials(
 	ctx context.Context,
-	caller tenant.Principal,
+	caller auth.Principal,
 	botID string,
 	fn func(endpoint, token string) error,
 ) error {
@@ -61,7 +61,7 @@ func (cp *ControlPlane) withCoderCredentials(
 	})
 }
 
-func (cp *ControlPlane) ResolveCoderCredentials(ctx context.Context, caller tenant.Principal, botID string) (string, string, error) {
+func (cp *ControlPlane) ResolveCoderCredentials(ctx context.Context, caller auth.Principal, botID string) (string, string, error) {
 	var endpoint, secret string
 	err := cp.withCoderCredentials(ctx, caller, botID, func(ep, tok string) error {
 		endpoint = ep
@@ -127,7 +127,7 @@ func (cp *ControlPlane) PollTask(ctx context.Context, s agent.Session, job agent
 
 func (cp *ControlPlane) prepareVCoderCloudTool(
 	ctx context.Context,
-	caller tenant.Principal,
+	caller auth.Principal,
 	prof office.BotRuntimeProfile,
 	toolName string,
 	rawArgs json.RawMessage,
@@ -175,7 +175,7 @@ func (cp *ControlPlane) prepareVCoderCloudTool(
 
 func (cp *ControlPlane) BuildDispatchRequestWithVaultSecrets(
 	ctx context.Context,
-	caller tenant.Principal,
+	caller auth.Principal,
 	botID string,
 	in vcoder.DispatchTaskRequest,
 ) (vcoder.DispatchTaskRequest, error) {
@@ -225,7 +225,7 @@ func (cp *ControlPlane) TrackCodingTask(ctx context.Context, sessionID string, t
 
 func (cp *ControlPlane) executeVCoderCloudTool(
 	ctx context.Context,
-	caller tenant.Principal,
+	caller auth.Principal,
 	sessionID string,
 	prof office.BotRuntimeProfile,
 	toolName string,

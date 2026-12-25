@@ -4,9 +4,9 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/devices"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/gin-gonic/gin"
 )
 
@@ -56,7 +56,7 @@ func (cp *Server) handleDeviceSetGrant(c *gin.Context) {
 		}
 		gdb, ok := cp.GORMDatabase()
 		if !ok {
-			abortDomainError(c, tenant.ErrForbidden)
+			abortDomainError(c, auth.ErrForbidden)
 			return
 		}
 		if err := (devices.Registry{GDB: gdb}).Update(ctx, caller, d, "device.set_grant", p.Grant, strings.TrimSpace(p.Name), ""); err != nil {
@@ -76,7 +76,7 @@ func (cp *Server) handleDeviceSetGrant(c *gin.Context) {
 		}
 		break
 	}
-	abortDomainError(c, tenant.ErrForbidden)
+	abortDomainError(c, auth.ErrForbidden)
 }
 
 func (cp *Server) handleDeviceDelete(c *gin.Context) {
@@ -101,7 +101,7 @@ func (cp *Server) handleDeviceDelete(c *gin.Context) {
 		}
 		gdb, ok := cp.GORMDatabase()
 		if !ok {
-			abortDomainError(c, tenant.ErrForbidden)
+			abortDomainError(c, auth.ErrForbidden)
 			return
 		}
 		if err := (devices.Registry{GDB: gdb}).Update(ctx, caller, d, "device.delete", "", "", ""); err != nil {
@@ -111,7 +111,7 @@ func (cp *Server) handleDeviceDelete(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"deleted": true})
 		return
 	}
-	abortDomainError(c, tenant.ErrForbidden)
+	abortDomainError(c, auth.ErrForbidden)
 }
 
 func (cp *Server) handleDeviceRulesDelete(c *gin.Context) {
@@ -137,7 +137,7 @@ func (cp *Server) handleDeviceRulesDelete(c *gin.Context) {
 		}
 		gdb, ok := cp.GORMDatabase()
 		if !ok {
-			abortDomainError(c, tenant.ErrForbidden)
+			abortDomainError(c, auth.ErrForbidden)
 			return
 		}
 		if err := (devices.Registry{GDB: gdb}).Update(ctx, caller, d, "device.rules.delete", "", "", rule); err != nil {
@@ -157,5 +157,5 @@ func (cp *Server) handleDeviceRulesDelete(c *gin.Context) {
 		}
 		break
 	}
-	abortDomainError(c, tenant.ErrForbidden)
+	abortDomainError(c, auth.ErrForbidden)
 }

@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/curu-labs/vbot-controld/tenant"
+	"github.com/curu-labs/vbot-controld/auth"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -32,11 +32,11 @@ func TestClientFailsClosedWithoutServiceTokenOrJWTAuth(t *testing.T) {
 
 	cli := NewClient(ClientConfig{
 		BaseURL:    "http://vcoder-cloudd.internal:8788",
-		Authn:      tenant.NewAuthenticator(""), // disabled authenticator
+		Authn:      auth.NewAuthenticator(""), // disabled authenticator
 		HTTPClient: hc,
 	})
 
-	_, err := cli.ListTasks(context.Background(), tenant.Principal{OrgID: "org_acme", UserID: "alice"})
+	_, err := cli.ListTasks(context.Background(), auth.Principal{OrgID: "org_acme", UserID: "alice"})
 	if !errors.Is(err, ErrAuthNotConfigured) {
 		t.Fatalf("expected ErrAuthNotConfigured when neither serviceToken nor JWT authn is enabled, got %v", err)
 	}
@@ -57,7 +57,7 @@ func TestClientUsesServiceTokenOrSignedJWT(t *testing.T) {
 			}, nil
 		}),
 	}
-	caller := tenant.Principal{OrgID: "org_acme", UserID: "alice"}
+	caller := auth.Principal{OrgID: "org_acme", UserID: "alice"}
 
 	// 1. Service token mode
 	svcCli := NewClient(ClientConfig{
@@ -76,7 +76,7 @@ func TestClientUsesServiceTokenOrSignedJWT(t *testing.T) {
 	}
 
 	// 2. Signed JWT mode
-	authn := tenant.NewAuthenticator(strings.Repeat("j", 32))
+	authn := auth.NewAuthenticator(strings.Repeat("j", 32))
 	jwtCli := NewClient(ClientConfig{
 		BaseURL:    "http://vcoder-cloudd.internal:8788",
 		Authn:      authn,

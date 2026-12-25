@@ -8,14 +8,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	"github.com/curu-labs/vbot-controld/control/vault"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 func TestMCPConnectValidation_RejectsBlankAndInvalidHandshake(t *testing.T) {
-	authn := tenant.NewAuthenticator("vbot32-test-secret")
-	aliceTok, _ := authn.SignToken(tenant.Principal{
+	authn := auth.NewAuthenticator("vbot32-test-secret")
+	aliceTok, _ := authn.SignToken(auth.Principal{
 		OrgID:   "org_acme",
 		UserID:  "user_alice",
 		ExpUnix: time.Now().Add(time.Hour).Unix(),

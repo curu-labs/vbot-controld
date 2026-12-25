@@ -13,7 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/curu-labs/vbot-controld/tenant"
+	"github.com/curu-labs/vbot-controld/auth"
 	"hash"
 	"io"
 	"math/big"
@@ -42,10 +42,10 @@ func (p *OIDCProvider) AuthenticateExternalIDToken(ctx context.Context, rawIDTok
 
 // VerifyExternalIDToken validates an OIDC ID token (RS*/PS*/ES* against JWKS, or HS* with ClientSecret)
 // and issues a signed VBot session JWT.
-func (p *OIDCProvider) VerifyExternalIDToken(ctx context.Context, rawIDToken string) (tenant.Principal, string, error) {
+func (p *OIDCProvider) VerifyExternalIDToken(ctx context.Context, rawIDToken string) (auth.Principal, string, error) {
 	id, err := p.AuthenticateExternalIDToken(ctx, rawIDToken)
 	if err != nil {
-		return tenant.Principal{}, "", err
+		return auth.Principal{}, "", err
 	}
 	return p.mintPrincipalFromIdentity(id)
 }
@@ -53,24 +53,24 @@ func (p *OIDCProvider) VerifyExternalIDToken(ctx context.Context, rawIDToken str
 func (p *OIDCProvider) verifyIDTokenClaims(ctx context.Context, doc oidcDiscoveryDoc, rawIDToken string) (map[string]any, error) {
 	segs := strings.Split(strings.TrimSpace(rawIDToken), ".")
 	if len(segs) != 3 {
-		return nil, fmt.Errorf("%w: malformed id_token", tenant.ErrUnauthorized)
+		return nil, fmt.Errorf("%w: malformed id_token", auth.ErrUnauthorized)
 	}
 
 	hdrBytes, err := base64.RawURLEncoding.DecodeString(segs[0])
 	if err != nil {
-		return nil, tenant.ErrUnauthorized
+		return nil, auth.ErrUnauthorized
 	}
 	var hdr struct {
 		Alg string `json:"alg"`
 		Kid string `json:"kid"`
 	}
 	if err := json.Unmarshal(hdrBytes, &hdr); err != nil || strings.TrimSpace(hdr.Alg) == "" {
-		return nil, fmt.Errorf("%w: malformed id_token header", tenant.ErrUnauthorized)
+		return nil, fmt.Errorf("%w: malformed id_token header", auth.ErrUnauthorized)
 	}
 
 	sigBytes, err := base64.RawURLEncoding.DecodeString(segs[2])
 	if err != nil {
-		return nil, tenant.ErrUnauthorized
+		return nil, auth.ErrUnauthorized
 	}
 	signingInput := []byte(segs[0] + "." + segs[1])
 	if err := p.verifyJWSSignature(ctx, doc.JWKSURI, hdr.Alg, hdr.Kid, signingInput, sigBytes); err != nil {
@@ -79,13 +79,13 @@ func (p *OIDCProvider) verifyIDTokenClaims(ctx context.Context, doc oidcDiscover
 
 	payloadBytes, err := base64.RawURLEncoding.DecodeString(segs[1])
 	if err != nil {
-		return nil, tenant.ErrUnauthorized
+		return nil, auth.ErrUnauthorized
 	}
 	dec := json.NewDecoder(strings.NewReader(string(payloadBytes)))
 	dec.UseNumber()
 	var claims map[string]any
 	if err := dec.Decode(&claims); err != nil {
-		return nil, tenant.ErrUnauthorized
+		return nil, auth.ErrUnauthorized
 	}
 
 	if !p.cfg.SkipIssuerCheck {
@@ -98,19 +98,19 @@ func (p *OIDCProvider) verifyIDTokenClaims(ctx context.Context, doc oidcDiscover
 			// Also permit matching the configured IssuerURL directly when split-horizon discovery returned an internal URL.
 			cfgIss := strings.TrimRight(strings.TrimSpace(p.cfg.IssuerURL), "/")
 			if cfgIss == "" || strings.TrimRight(iss, "/") != cfgIss {
-				return nil, fmt.Errorf("%w: issuer mismatch (%q != %q)", tenant.ErrUnauthorized, iss, expectedIss)
+				return nil, fmt.Errorf("%w: issuer mismatch (%q != %q)", auth.ErrUnauthorized, iss, expectedIss)
 			}
 		}
 	}
 	if !p.cfg.SkipAudienceCheck && !audienceMatches(claims["aud"], p.cfg.ClientID) {
-		return nil, fmt.Errorf("%w: audience mismatch", tenant.ErrUnauthorized)
+		return nil, fmt.Errorf("%w: audience mismatch", auth.ErrUnauthorized)
 	}
 	expUnix, hasExp := extractUnixTimestamp(claims["exp"])
 	if !hasExp {
-		return nil, fmt.Errorf("%w: id_token missing exp claim", tenant.ErrUnauthorized)
+		return nil, fmt.Errorf("%w: id_token missing exp claim", auth.ErrUnauthorized)
 	}
 	if time.Now().Unix() > expUnix+30 {
-		return nil, fmt.Errorf("%w: id_token expired", tenant.ErrUnauthorized)
+		return nil, fmt.Errorf("%w: id_token expired", auth.ErrUnauthorized)
 	}
 	return claims, nil
 }
@@ -124,12 +124,12 @@ func (p *OIDCProvider) verifyJWSSignature(ctx context.Context, jwksURI, alg, kid
 	switch family {
 	case "hmac":
 		if p.cfg.ClientSecret == "" {
-			return fmt.Errorf("%w: %s id_token requires client_secret", tenant.ErrUnauthorized, alg)
+			return fmt.Errorf("%w: %s id_token requires client_secret", auth.ErrUnauthorized, alg)
 		}
 		mac := hmac.New(func() hash.Hash { return hashOpt.New() }, []byte(p.cfg.ClientSecret))
 		mac.Write(signingInput)
 		if !hmac.Equal(sigBytes, mac.Sum(nil)) {
-			return fmt.Errorf("%w: invalid id_token signature", tenant.ErrUnauthorized)
+			return fmt.Errorf("%w: invalid id_token signature", auth.ErrUnauthorized)
 		}
 		return nil
 
@@ -145,19 +145,19 @@ func (p *OIDCProvider) verifyJWSSignature(ctx context.Context, jwksURI, alg, kid
 			if err := rsa.VerifyPSS(pubKey, hashOpt, digest, sigBytes, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash}); err != nil {
 				// Retry with auto salt length for IdPs using non-hash-length PSS salt.
 				if err2 := rsa.VerifyPSS(pubKey, hashOpt, digest, sigBytes, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthAuto}); err2 != nil {
-					return fmt.Errorf("%w: invalid id_token signature", tenant.ErrUnauthorized)
+					return fmt.Errorf("%w: invalid id_token signature", auth.ErrUnauthorized)
 				}
 			}
 			return nil
 		}
 		if err := rsa.VerifyPKCS1v15(pubKey, hashOpt, digest, sigBytes); err != nil {
-			return fmt.Errorf("%w: invalid id_token signature", tenant.ErrUnauthorized)
+			return fmt.Errorf("%w: invalid id_token signature", auth.ErrUnauthorized)
 		}
 		return nil
 
 	case "ecdsa":
 		if len(sigBytes) != 2*ecKeySize {
-			return fmt.Errorf("%w: invalid %s signature length %d", tenant.ErrUnauthorized, alg, len(sigBytes))
+			return fmt.Errorf("%w: invalid %s signature length %d", auth.ErrUnauthorized, alg, len(sigBytes))
 		}
 		pubKey, err := p.lookupECPublicKey(ctx, jwksURI, kid)
 		if err != nil {
@@ -169,11 +169,11 @@ func (p *OIDCProvider) verifyJWSSignature(ctx context.Context, jwksURI, alg, kid
 		rInt := new(big.Int).SetBytes(sigBytes[:ecKeySize])
 		sInt := new(big.Int).SetBytes(sigBytes[ecKeySize:])
 		if !ecdsa.Verify(pubKey, digest, rInt, sInt) {
-			return fmt.Errorf("%w: invalid id_token signature", tenant.ErrUnauthorized)
+			return fmt.Errorf("%w: invalid id_token signature", auth.ErrUnauthorized)
 		}
 		return nil
 	}
-	return fmt.Errorf("%w: unsupported id_token alg %q", tenant.ErrUnauthorized, alg)
+	return fmt.Errorf("%w: unsupported id_token alg %q", auth.ErrUnauthorized, alg)
 }
 
 func classifyJWSAlgorithm(alg string) (crypto.Hash, string, int, error) {
@@ -205,7 +205,7 @@ func classifyJWSAlgorithm(alg string) (crypto.Hash, string, int, error) {
 	default:
 		// Ensure sha512 package hashes are linked into crypto.Hash table.
 		_ = sha512.New
-		return 0, "", 0, fmt.Errorf("%w: unsupported id_token alg %q", tenant.ErrUnauthorized, alg)
+		return 0, "", 0, fmt.Errorf("%w: unsupported id_token alg %q", auth.ErrUnauthorized, alg)
 	}
 }
 
@@ -250,7 +250,7 @@ func (p *OIDCProvider) extractExternalIdentity(claims map[string]any) (ExternalI
 	}
 	preferredUserID := firstStringClaim(claims, userKeys...)
 	if preferredUserID == "" {
-		return ExternalIdentity{}, fmt.Errorf("%w: OIDC claims contain no user identifier", tenant.ErrUnauthorized)
+		return ExternalIdentity{}, fmt.Errorf("%w: OIDC claims contain no user identifier", auth.ErrUnauthorized)
 	}
 
 	// Immutable subject prioritizes explicit UserClaim (e.g. emp_id) or standard
@@ -276,8 +276,8 @@ func (p *OIDCProvider) extractExternalIdentity(claims map[string]any) (ExternalI
 	}, nil
 }
 
-func (p *OIDCProvider) mintPrincipalFromIdentity(id ExternalIdentity) (tenant.Principal, string, error) {
-	prin := tenant.Principal{
+func (p *OIDCProvider) mintPrincipalFromIdentity(id ExternalIdentity) (auth.Principal, string, error) {
+	prin := auth.Principal{
 		OrgID:       id.OrgID,
 		UserID:      id.PreferredUserID,
 		Username:    id.Username,
@@ -292,7 +292,7 @@ func (p *OIDCProvider) mintPrincipalFromIdentity(id ExternalIdentity) (tenant.Pr
 	if p.authn != nil && p.authn.Enabled() {
 		signed, err = p.authn.SignToken(prin)
 		if err != nil {
-			return tenant.Principal{}, "", err
+			return auth.Principal{}, "", err
 		}
 	} else {
 		signed = prin.OrgID + ":" + prin.UserID
@@ -316,7 +316,7 @@ func (p *OIDCProvider) lookupRSAPublicKey(ctx context.Context, jwksURI, kid stri
 	if (kid == "" || len(set.rsaByKid) == 1) && set.firstRSA != nil {
 		return set.firstRSA, nil
 	}
-	return nil, fmt.Errorf("%w: RSA signing key %q not found in JWKS", tenant.ErrUnauthorized, kid)
+	return nil, fmt.Errorf("%w: RSA signing key %q not found in JWKS", auth.ErrUnauthorized, kid)
 }
 
 func (p *OIDCProvider) lookupECPublicKey(ctx context.Context, jwksURI, kid string) (*ecdsa.PublicKey, error) {
@@ -335,12 +335,12 @@ func (p *OIDCProvider) lookupECPublicKey(ctx context.Context, jwksURI, kid strin
 	if (kid == "" || len(set.ecByKid) == 1) && set.firstEC != nil {
 		return set.firstEC, nil
 	}
-	return nil, fmt.Errorf("%w: EC signing key %q not found in JWKS", tenant.ErrUnauthorized, kid)
+	return nil, fmt.Errorf("%w: EC signing key %q not found in JWKS", auth.ErrUnauthorized, kid)
 }
 
 func (p *OIDCProvider) loadJWKSet(ctx context.Context, jwksURI string, match func(parsedJWKSet) bool) (parsedJWKSet, error) {
 	if strings.TrimSpace(jwksURI) == "" {
-		return parsedJWKSet{}, fmt.Errorf("%w: jwks_uri is not configured", tenant.ErrUnauthorized)
+		return parsedJWKSet{}, fmt.Errorf("%w: jwks_uri is not configured", auth.ErrUnauthorized)
 	}
 	p.mu.Lock()
 	cached := p.jwks

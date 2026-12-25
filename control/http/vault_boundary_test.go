@@ -7,11 +7,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	"github.com/curu-labs/vbot-controld/control/service"
 	"github.com/curu-labs/vbot-controld/control/vault"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 func TestVaultBoundary_NoExportedMasterKeyAndZeroDecryptMetadataLookup(t *testing.T) {
@@ -36,7 +36,7 @@ func TestVaultBoundary_NoExportedMasterKeyAndZeroDecryptMetadataLookup(t *testin
 	cpA.SetVault(vault.New("master-key-alpha"))
 
 	ctx := context.Background()
-	alice := tenant.Principal{OrgID: "org_curu", UserID: "alice"}
+	alice := auth.Principal{OrgID: "org_curu", UserID: "alice"}
 	_, _ = cpA.Bots.SyncTemplatesFromDir(ctx, filepath.Join(resolveTestHubDir(t), "bots"))
 
 	b, err := cpA.CreateBotWithPrimarySession(ctx, alice, bot.CreateBotInput{

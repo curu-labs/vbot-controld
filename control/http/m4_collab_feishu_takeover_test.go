@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/agent/office"
 	"github.com/curu-labs/vbot-controld/control/api"
@@ -20,7 +21,6 @@ import (
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/vault"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 func TestM4_CrossBotDelegation_FeishuDualSync_AndDesktopTakeoverResume(t *testing.T) {
@@ -126,7 +126,7 @@ func TestM4_CrossBotDelegation_FeishuDualSync_AndDesktopTakeoverResume(t *testin
 		}
 	}}
 
-	authn := tenant.NewAuthenticator("")
+	authn := auth.NewAuthenticator("")
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, prov, hub, nil, authn)
 	cp.FeishuHTTPClient = feishuAPI.Client()
@@ -286,7 +286,7 @@ func TestM4_CrossBotDelegation_FeishuDualSync_AndDesktopTakeoverResume(t *testin
 	}
 	_, _, _, _, prepErr := cp.PrepareBotCloudTool(
 		ctx,
-		tenant.Principal{OrgID: "acme", UserID: "m4-user"},
+		auth.Principal{OrgID: "acme", UserID: "m4-user"},
 		sweBot.SessionID,
 		"",
 		office.BotRuntimeProfile{BotID: sweBot.BotID, Name: sweBot.Name},

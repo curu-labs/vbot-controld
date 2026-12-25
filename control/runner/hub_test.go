@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/control/storage/cluster"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/gorilla/websocket"
 )
 
@@ -269,12 +269,12 @@ func TestReconnectKeepsNewRoute(t *testing.T) {
 // it and the SHA-256 of the workspace path (the desktop's contract).
 func TestDeviceTokenWorkspaceIdentity(t *testing.T) {
 	const derived = "device::workspace::c52ddf65534b7b46035084358ab7902be4bfef220bdb503ac7039cc861905b05" // "/workspace"
-	auth := tenant.NewAuthenticator("device-secret")
-	userToken, _ := auth.SignToken(tenant.Principal{OrgID: "org", UserID: "user", ExpUnix: time.Now().Add(time.Hour).Unix()})
-	if _, err := connect(t, NewClusterHub("", HubOptions{Authenticator: auth}), nil).register(protocol.RunnerRegisterParams{RunnerID: "vm-user", Mode: protocol.RunnerModeCloudVM, AuthToken: userToken}); err == nil {
+	authn := auth.NewAuthenticator("device-secret")
+	userToken, _ := authn.SignToken(auth.Principal{OrgID: "org", UserID: "user", ExpUnix: time.Now().Add(time.Hour).Unix()})
+	if _, err := connect(t, NewClusterHub("", HubOptions{Authenticator: authn}), nil).register(protocol.RunnerRegisterParams{RunnerID: "vm-user", Mode: protocol.RunnerModeCloudVM, AuthToken: userToken}); err == nil {
 		t.Fatal("user login token registered as cloud VM")
 	}
-	token, _ := auth.SignToken(tenant.Principal{OrgID: "org", UserID: "user", RunnerID: "device", ExpUnix: time.Now().Add(time.Hour).Unix()})
+	token, _ := authn.SignToken(auth.Principal{OrgID: "org", UserID: "user", RunnerID: "device", ExpUnix: time.Now().Add(time.Hour).Unix()})
 	for _, c := range []struct {
 		name, id, root string
 		mode           protocol.RunnerMode
@@ -290,7 +290,7 @@ func TestDeviceTokenWorkspaceIdentity(t *testing.T) {
 		{"no path", derived, "", protocol.RunnerModeDesktopLocal, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			_, err := connect(t, NewClusterHub("", HubOptions{Authenticator: auth}), nil).register(protocol.RunnerRegisterParams{RunnerID: c.id, WorkspaceRoot: c.root, Mode: c.mode, AuthToken: token})
+			_, err := connect(t, NewClusterHub("", HubOptions{Authenticator: authn}), nil).register(protocol.RunnerRegisterParams{RunnerID: c.id, WorkspaceRoot: c.root, Mode: c.mode, AuthToken: token})
 			if (err == nil) != c.ok {
 				t.Fatalf("ok=%v err=%v", c.ok, err)
 			}

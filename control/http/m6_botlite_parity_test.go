@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/agent/office"
 	"github.com/curu-labs/vbot-controld/control/api"
@@ -27,7 +28,6 @@ import (
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/control/vault"
 	"github.com/curu-labs/vbot-controld/sandbox"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/gorilla/websocket"
 )
 
@@ -35,7 +35,7 @@ type m6Harness struct {
 	cp       *ControlPlane
 	handler  http.Handler
 	server   *httptest.Server
-	authn    *tenant.Authenticator
+	authn    *auth.Authenticator
 	adminTok string
 	aliceTok string
 	bobTok   string
@@ -45,11 +45,11 @@ type m6Harness struct {
 // in order (shared by every employee in the test).
 func newM6Harness(t *testing.T, steps ...llm.ScriptedStep) *m6Harness {
 	t.Helper()
-	authn := tenant.NewAuthenticator("m6-botlite-parity-secret")
+	authn := auth.NewAuthenticator("m6-botlite-parity-secret")
 	exp := time.Now().Add(2 * time.Hour).Unix()
-	adminTok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "admin_root", Email: "admin@example.com", ExpUnix: exp})
-	aliceTok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "user_alice", Email: "alice@example.com", ExpUnix: exp})
-	bobTok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "user_bob", Email: "bob@example.com", ExpUnix: exp})
+	adminTok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "admin_root", Email: "admin@example.com", ExpUnix: exp})
+	aliceTok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "user_alice", Email: "alice@example.com", ExpUnix: exp})
+	bobTok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "user_bob", Email: "bob@example.com", ExpUnix: exp})
 
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, llm.NewScriptedProvider(steps...), hub, nil, authn)
@@ -693,7 +693,7 @@ func TestM6_WorkspaceUploadDeliverablePreviewAndBrowserConfinement(t *testing.T)
 
 	// Connect an in-process WebSocket mock runner handling `fs.write_raw` and `fs.read_raw`
 	exp := time.Now().Add(time.Hour).Unix()
-	devTok, _ := h.authn.SignToken(tenant.Principal{
+	devTok, _ := h.authn.SignToken(auth.Principal{
 		OrgID:    "org_acme",
 		UserID:   "user_alice",
 		RunnerID: "runner-alice-upload",
@@ -832,8 +832,8 @@ func TestM6_WorkspaceUploadDeliverablePreviewAndBrowserConfinement(t *testing.T)
 	}
 
 	// Register deliverables for both files
-	alice := tenant.Principal{OrgID: "org_acme", UserID: "user_alice"}
-	ctxAlice := tenant.WithPrincipal(context.Background(), alice)
+	alice := auth.Principal{OrgID: "org_acme", UserID: "user_alice"}
+	ctxAlice := auth.WithPrincipal(context.Background(), alice)
 	htmlDeliv, err := h.cp.Bots.UpsertDeliverable(ctxAlice, alice, bot.UpsertDeliverableInput{
 		BotID:     fileBot.BotID,
 		SessionID: fileBot.SessionID,

@@ -7,18 +7,18 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/agent/office"
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/connectors/gitforge"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	"github.com/curu-labs/vbot-controld/control/policy"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 // AutoResolvePendingToolGate approves the user's pending toolName actions for
 // appSlug once the app got connected out of band.
-func (cp *ControlPlane) AutoResolvePendingToolGate(ctx context.Context, caller tenant.Principal, toolName, appSlug string) {
+func (cp *ControlPlane) AutoResolvePendingToolGate(ctx context.Context, caller auth.Principal, toolName, appSlug string) {
 	if cp.Agent == nil {
 		return
 	}
@@ -60,7 +60,7 @@ func (cp *ControlPlane) AutoResolvePendingToolGate(ctx context.Context, caller t
 
 // AutoResolvePendingGrantGate approves waiting app_grant actions for botID once
 // the user granted that connection out of band (e.g. from bot settings).
-func (cp *ControlPlane) AutoResolvePendingGrantGate(ctx context.Context, caller tenant.Principal, botID string, conn ecosystem.AppConnection) {
+func (cp *ControlPlane) AutoResolvePendingGrantGate(ctx context.Context, caller auth.Principal, botID string, conn ecosystem.AppConnection) {
 	if cp.Agent == nil || strings.TrimSpace(botID) == "" {
 		return
 	}
@@ -103,7 +103,7 @@ func (cp *ControlPlane) AutoResolvePendingGrantGate(ctx context.Context, caller 
 
 func (cp *ControlPlane) prepareAppCatalogTool(
 	ctx context.Context,
-	caller tenant.Principal,
+	caller auth.Principal,
 	prof office.BotRuntimeProfile,
 	toolName string,
 	rawArgs json.RawMessage,
@@ -229,7 +229,7 @@ func (cp *ControlPlane) prepareAppCatalogTool(
 
 func (cp *ControlPlane) executeAppCatalogTool(
 	ctx context.Context,
-	caller tenant.Principal,
+	caller auth.Principal,
 	_, _ string,
 	prof office.BotRuntimeProfile,
 	toolName string,

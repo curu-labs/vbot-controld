@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/sandbox-provider/model"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
 )
 
@@ -39,7 +39,7 @@ func sanitizeDNSLabelPart(raw string) string {
 
 // UserMachineID derives the deterministic per-user Cloud Sandbox ID (`vbot-sandbox-<username>-<userid>`)
 // compliant with Kubernetes DNS-1123 label naming (lowercase a-z0-9-, <= 63 chars).
-func UserMachineID(caller tenant.Principal) string {
+func UserMachineID(caller auth.Principal) string {
 	userPart := sanitizeDNSLabelPart(caller.Username)
 	idPart := sanitizeDNSLabelPart(caller.UserID)
 
@@ -78,7 +78,7 @@ func UserMachineID(caller tenant.Principal) string {
 
 // EnsureUserMachine allocates or wakes the caller's dedicated persistent Cloud Machine (`G1: 电脑是持久的`),
 // coordinating concurrent wake/create requests across goroutines and Control Plane pods.
-func (m *Manager) EnsureUserMachine(ctx context.Context, caller tenant.Principal) (model.SandboxInstance, error) {
+func (m *Manager) EnsureUserMachine(ctx context.Context, caller auth.Principal) (model.SandboxInstance, error) {
 	if m == nil || m.driver == nil {
 		return model.SandboxInstance{}, errors.New("cloud machine pool is not configured")
 	}
@@ -92,7 +92,7 @@ func (m *Manager) EnsureUserMachine(ctx context.Context, caller tenant.Principal
 	return m.ensureUserMachineOnce(bgCtx, caller, machineID)
 }
 
-func (m *Manager) ensureUserMachineOnce(ctx context.Context, caller tenant.Principal, machineID string) (model.SandboxInstance, error) {
+func (m *Manager) ensureUserMachineOnce(ctx context.Context, caller auth.Principal, machineID string) (model.SandboxInstance, error) {
 	nowMs := time.Now().UnixMilli()
 	ttlMs := m.cfg.IdleTTL.Milliseconds()
 	metaStore := m.getMetaStore()

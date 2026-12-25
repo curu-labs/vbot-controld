@@ -12,13 +12,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/http/middleware"
 	"github.com/curu-labs/vbot-controld/control/http/response"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	providermodel "github.com/curu-labs/vbot-controld/sandbox-provider/model"
 	"github.com/curu-labs/vbot-controld/telemetry"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/gin-gonic/gin"
 )
 
@@ -34,7 +34,7 @@ func (cp *Server) requireActiveUser() gin.HandlerFunc {
 			response.AbortCodeJSON(c, http.StatusUnauthorized, response.CodeUnauthorized, "未登录或登录已过期")
 			return
 		}
-		ctx := tenant.WithPrincipal(c.Request.Context(), caller)
+		ctx := auth.WithPrincipal(c.Request.Context(), caller)
 		cp.BindSandboxStore()
 		if local := cp.LocalAuth; local != nil && local.IsUserDisabled(ctx, caller) {
 			response.AbortCodeJSON(c, http.StatusForbidden, response.CodeForbidden, "账号已被管理员禁用")
@@ -78,7 +78,7 @@ func queryBool(c *gin.Context, key string) bool {
 
 func (cp *Server) restAuthWhoami(c *gin.Context) {
 	caller, _ := middleware.Principal(c)
-	ctx := tenant.WithPrincipal(c.Request.Context(), caller)
+	ctx := auth.WithPrincipal(c.Request.Context(), caller)
 	cp.BindSandboxStore()
 
 	hasLocalPass := false

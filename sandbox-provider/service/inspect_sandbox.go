@@ -6,8 +6,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/sandbox-provider/model"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 // View registers an active desktop viewer for `sandboxID`, exempting it from idle hibernation
@@ -31,7 +31,7 @@ func (m *Manager) View(sandboxID string) func() {
 	}
 }
 
-func (m *Manager) ListForUser(caller tenant.Principal) []model.SandboxInstance {
+func (m *Manager) ListForUser(caller auth.Principal) []model.SandboxInstance {
 	if m == nil {
 		return nil
 	}
@@ -143,17 +143,17 @@ func (m *Manager) Touch(runnerID string) {
 
 // AuthorizeSandbox verifies that a cloud sandbox belongs to `(caller.OrgID, caller.UserID)`
 // across shared SQL (`MetadataStore`), local cache, and shared cluster `RunnerDirectory`.
-func (m *Manager) AuthorizeSandbox(ctx context.Context, caller tenant.Principal, runnerID string) error {
+func (m *Manager) AuthorizeSandbox(ctx context.Context, caller auth.Principal, runnerID string) error {
 	if m == nil || !model.IsCloudSandboxID(runnerID) {
 		return nil
 	}
 	if metaStore := m.getMetaStore(); metaStore != nil {
 		if inst, found, err := metaStore.GetSandbox(ctx, runnerID); err == nil && found {
 			if inst.Status == model.StatusTerminated {
-				return fmt.Errorf("%w: terminated cloud sandbox %q", tenant.ErrForbidden, runnerID)
+				return fmt.Errorf("%w: terminated cloud sandbox %q", auth.ErrForbidden, runnerID)
 			}
 			if inst.OrgID != caller.OrgID || inst.OwnerUserID != caller.UserID {
-				return fmt.Errorf("%w: cloud sandbox belongs to another user", tenant.ErrForbidden)
+				return fmt.Errorf("%w: cloud sandbox belongs to another user", auth.ErrForbidden)
 			}
 			return nil
 		}
@@ -168,10 +168,10 @@ func (m *Manager) AuthorizeSandbox(ctx context.Context, caller tenant.Principal,
 	m.mu.Unlock()
 	if localExists {
 		if localCopy.Status == model.StatusTerminated {
-			return fmt.Errorf("%w: terminated cloud sandbox %q", tenant.ErrForbidden, runnerID)
+			return fmt.Errorf("%w: terminated cloud sandbox %q", auth.ErrForbidden, runnerID)
 		}
 		if localCopy.OrgID != caller.OrgID || localCopy.OwnerUserID != caller.UserID {
-			return fmt.Errorf("%w: cloud sandbox belongs to another user", tenant.ErrForbidden)
+			return fmt.Errorf("%w: cloud sandbox belongs to another user", auth.ErrForbidden)
 		}
 		return nil
 	}
@@ -179,11 +179,11 @@ func (m *Manager) AuthorizeSandbox(ctx context.Context, caller tenant.Principal,
 	if lookup, ok := m.waiter.(RunnerOwnerLookup); ok {
 		if orgID, ownerUserID, found := lookup.LookupRunnerOwner(ctx, runnerID); found {
 			if orgID != caller.OrgID || (ownerUserID != "" && ownerUserID != caller.UserID) {
-				return fmt.Errorf("%w: cloud sandbox belongs to another user", tenant.ErrForbidden)
+				return fmt.Errorf("%w: cloud sandbox belongs to another user", auth.ErrForbidden)
 			}
 			return nil
 		}
 	}
 
-	return fmt.Errorf("%w: unknown or terminated cloud sandbox %q", tenant.ErrForbidden, runnerID)
+	return fmt.Errorf("%w: unknown or terminated cloud sandbox %q", auth.ErrForbidden, runnerID)
 }
