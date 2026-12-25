@@ -13,10 +13,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/control/storage/cluster"
 	"github.com/curu-labs/vbot-controld/telemetry"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 )
@@ -63,7 +63,7 @@ type HubOptions struct {
 	PodPeerURL string
 	// Directory is shared by all pods; nil for a single pod.
 	Directory     cluster.RunnerDirectory
-	Authenticator tenant.TokenVerifier
+	Authenticator auth.TokenVerifier
 	// InternalSecret authenticates calls forwarded between pods.
 	InternalSecret string
 	PeerHTTPClient *http.Client
@@ -75,14 +75,14 @@ type Hub struct {
 	podID          string
 	podPeerURL     string
 	dir            cluster.RunnerDirectory
-	authn          tenant.TokenVerifier
+	authn          auth.TokenVerifier
 	internalSecret string
 	peerClient     *http.Client
 	upgrader       websocket.Upgrader
 
 	cloudOnline      func(orgID, userID, runnerID string)
 	registerDesktop  func(context.Context, protocol.RunnerRegisterParams) error
-	principalGuard   func(context.Context, tenant.Principal) error
+	principalGuard   func(context.Context, auth.Principal) error
 	deviceTokenGuard func(ctx context.Context, sandboxID, tokenID string) error
 	mu               sync.Mutex
 	runners          map[string]*conn
@@ -107,7 +107,7 @@ func (h *Hub) SetDesktopRegistration(f func(context.Context, protocol.RunnerRegi
 
 // SetPrincipalGuard validates authenticated user principals on desktop runner
 // connections (e.g. rejecting disabled accounts or revoked login sessions).
-func (h *Hub) SetPrincipalGuard(f func(context.Context, tenant.Principal) error) {
+func (h *Hub) SetPrincipalGuard(f func(context.Context, auth.Principal) error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.principalGuard = f
@@ -203,7 +203,7 @@ func (h *Hub) owner(ctx context.Context, runnerID string) (orgID, userID string,
 
 // AuthorizeRunnerAccess refuses a runner that belongs to another org or user.
 // Unknown runners are allowed (they may connect later and are checked then).
-func (h *Hub) AuthorizeRunnerAccess(ctx context.Context, caller tenant.Principal, runnerID string) error {
+func (h *Hub) AuthorizeRunnerAccess(ctx context.Context, caller auth.Principal, runnerID string) error {
 	if runnerID == "" {
 		return nil
 	}
@@ -267,7 +267,7 @@ func (h *Hub) ListRunnersForOrg(orgID string) []AdminRunnerSummary {
 }
 
 // ListRunners lists the caller's runners connected to this pod.
-func (h *Hub) ListRunners(_ context.Context, caller tenant.Principal) []RunnerSummary {
+func (h *Hub) ListRunners(_ context.Context, caller auth.Principal) []RunnerSummary {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	out := make([]RunnerSummary, 0, len(h.runners))
@@ -325,12 +325,12 @@ func (h *Hub) WaitForRunner(ctx context.Context, runnerID string) error {
 	}
 }
 
-func checkOwner(caller tenant.Principal, orgID, ownerUserID string) error {
+func checkOwner(caller auth.Principal, orgID, ownerUserID string) error {
 	if orgID != "" && caller.OrgID != "" && orgID != caller.OrgID {
-		return tenant.ErrForbidden
+		return auth.ErrForbidden
 	}
 	if ownerUserID != "" && caller.UserID != "" && caller.UserID != ownerUserID {
-		return fmt.Errorf("%w: runner belongs to another user", tenant.ErrForbidden)
+		return fmt.Errorf("%w: runner belongs to another user", auth.ErrForbidden)
 	}
 	return nil
 }
@@ -340,7 +340,7 @@ func (h *Hub) callerMayUse(ctx context.Context, orgID, ownerUserID string) error
 	if h.authn == nil || !h.authn.Enabled() {
 		return nil
 	}
-	if caller, ok := tenant.LookupContext(ctx); ok {
+	if caller, ok := auth.LookupContext(ctx); ok {
 		return checkOwner(caller, orgID, ownerUserID)
 	}
 	return nil

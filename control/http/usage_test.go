@@ -7,15 +7,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/vault"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 func TestUserUsageSummary_CrossBotParityTimezoneAndValidation(t *testing.T) {
-	authn := tenant.NewAuthenticator("vbot7-test-secret")
+	authn := auth.NewAuthenticator("vbot7-test-secret")
 	exp := time.Now().Add(time.Hour).Unix()
-	alicePrin := tenant.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp}
+	alicePrin := auth.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp}
 	aliceTok, _ := authn.SignToken(alicePrin)
 
 	cp := newTestCP(t, nil, nil, nil, authn)

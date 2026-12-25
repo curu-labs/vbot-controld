@@ -11,13 +11,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/agent/office"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/service"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 // scriptedTidyLLM serves both the employee's loop and the memory tidier. Loop
@@ -78,7 +78,7 @@ func TestScopedMemoryArchival_UndoJournal_AndTeamMemory_VBOT1_2_4(t *testing.T) 
 	// Lower personal active cap to 3 items so we can test archival deterministically and quickly.
 	bots.SetBotMemoryQuota(3, 4000)
 
-	alice := tenant.Principal{OrgID: "acme", UserID: "alice"}
+	alice := auth.Principal{OrgID: "acme", UserID: "alice"}
 
 	callAPI := func(method, path string, body any) apiResponse {
 		t.Helper()
@@ -289,7 +289,7 @@ func TestPostChatAutoTidyAndManualTidy_VBOT3(t *testing.T) {
 	go func() { defer close(exited); cp.RunMemoryJobs(workerCtx, 5*time.Millisecond) }()
 	defer func() { stop(); <-exited }()
 
-	alice := tenant.Principal{OrgID: "acme", UserID: "alice"}
+	alice := auth.Principal{OrgID: "acme", UserID: "alice"}
 	created, err := cp.CreateBotWithPrimarySession(ctx, alice, bot.CreateBotInput{
 		Name:         "研发管家",
 		Role:         "swe",
@@ -413,7 +413,7 @@ func TestJobsSurviveControlPlaneReplacement(t *testing.T) {
 	model := &scriptedTidyLLM{tidy: []string{`{"actions":[{"op":"add","content":"Friday releases"}]}`}}
 	a := newTestCP(t, model, runner.NewHub(""), nil, nil)
 	a.SetAutoTidy(true, time.Millisecond)
-	u := tenant.Principal{OrgID: "tenant", UserID: "alice"}
+	u := auth.Principal{OrgID: "tenant", UserID: "alice"}
 	botA, err := a.CreateBotWithPrimarySession(ctx, u, bot.CreateBotInput{Name: "A", Role: "swe", IsPrimary: true})
 	if err != nil {
 		t.Fatal(err)

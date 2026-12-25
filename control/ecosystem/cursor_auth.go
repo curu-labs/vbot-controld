@@ -16,9 +16,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/telemetry"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -177,7 +177,7 @@ func ParseGrokLink(raw string) (shareID, slug string, err error) {
 	return "", "", ErrGrokBadLink
 }
 
-func (s *AppStore) StartCursorSignIn(ctx context.Context, caller tenant.Principal) (string, error) {
+func (s *AppStore) StartCursorSignIn(ctx context.Context, caller auth.Principal) (string, error) {
 	ep := s.resolveCursorEndpoints()
 	var rawVerifier [32]byte
 	if _, err := rand.Read(rawVerifier[:]); err != nil {
@@ -236,7 +236,7 @@ func (s *AppStore) StartCursorSignIn(ctx context.Context, caller tenant.Principa
 	return loginURL, nil
 }
 
-func (s *AppStore) GetCursorStatus(ctx context.Context, caller tenant.Principal) (CursorStatus, error) {
+func (s *AppStore) GetCursorStatus(ctx context.Context, caller auth.Principal) (CursorStatus, error) {
 	var pending controldb.CursorPendingLoginRecord
 	perr := s.gdb.WithContext(ctx).
 		Where("org_id = ? AND user_id = ?", caller.OrgID, caller.UserID).
@@ -293,7 +293,7 @@ func (s *AppStore) GetCursorStatus(ctx context.Context, caller tenant.Principal)
 	return out, nil
 }
 
-func (s *AppStore) SignOutCursor(ctx context.Context, caller tenant.Principal) error {
+func (s *AppStore) SignOutCursor(ctx context.Context, caller auth.Principal) error {
 	_ = s.gdb.WithContext(ctx).
 		Where("org_id = ? AND user_id = ?", caller.OrgID, caller.UserID).
 		Delete(&controldb.CursorPendingLoginRecord{}).Error
@@ -302,7 +302,7 @@ func (s *AppStore) SignOutCursor(ctx context.Context, caller tenant.Principal) e
 		Delete(&controldb.CursorSessionRecord{}).Error
 }
 
-func (s *AppStore) hasCursorSession(ctx context.Context, caller tenant.Principal) bool {
+func (s *AppStore) hasCursorSession(ctx context.Context, caller auth.Principal) bool {
 	var rec controldb.CursorSessionRecord
 	err := s.gdb.WithContext(ctx).
 		Select("access_cipher").
@@ -311,7 +311,7 @@ func (s *AppStore) hasCursorSession(ctx context.Context, caller tenant.Principal
 	return err == nil && rec.AccessCipher != ""
 }
 
-func (s *AppStore) saveEncryptedCursorSession(ctx context.Context, caller tenant.Principal, access, refresh string) error {
+func (s *AppStore) saveEncryptedCursorSession(ctx context.Context, caller auth.Principal, access, refresh string) error {
 	accCipher, err := s.vault.Encrypt(strings.TrimSpace(access))
 	if err != nil {
 		return err
@@ -338,7 +338,7 @@ func (s *AppStore) saveEncryptedCursorSession(ctx context.Context, caller tenant
 		Create(&rec).Error
 }
 
-func (s *AppStore) getDecryptedCursorSession(ctx context.Context, caller tenant.Principal) (string, string, error) {
+func (s *AppStore) getDecryptedCursorSession(ctx context.Context, caller auth.Principal) (string, string, error) {
 	var rec controldb.CursorSessionRecord
 	err := s.gdb.WithContext(ctx).
 		Select("access_cipher, refresh_cipher").
@@ -361,7 +361,7 @@ func (s *AppStore) getDecryptedCursorSession(ctx context.Context, caller tenant.
 	return access, refresh, nil
 }
 
-func (s *AppStore) withCursorToken(ctx context.Context, caller tenant.Principal, fn func(accessToken string) error) error {
+func (s *AppStore) withCursorToken(ctx context.Context, caller auth.Principal, fn func(accessToken string) error) error {
 	access, refresh, err := s.getDecryptedCursorSession(ctx, caller)
 	if err != nil {
 		return err

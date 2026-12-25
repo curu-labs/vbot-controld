@@ -8,11 +8,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/control/service"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/gin-gonic/gin"
 )
 
@@ -144,7 +144,7 @@ func (cp *Server) handleAdminSystemStatus(c *gin.Context) {
 				if u.Disabled {
 					metrics.DisabledUsers++
 				}
-				p := tenant.Principal{OrgID: u.OrgID, UserID: u.UserID, Username: u.Username}
+				p := auth.Principal{OrgID: u.OrgID, UserID: u.UserID, Username: u.Username}
 				if u.IsAdmin || cp.IsAdminPrincipal(ctx, p) {
 					metrics.AdminUsers++
 				}

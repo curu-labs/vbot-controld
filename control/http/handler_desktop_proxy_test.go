@@ -12,11 +12,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/storage/cluster"
 	providermodel "github.com/curu-labs/vbot-controld/sandbox-provider/model"
 	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/curu-labs/vbot-controld/tunnel"
 	"github.com/gorilla/websocket"
 )
@@ -107,7 +107,7 @@ func TestMachineDesktopReverseTunnelEndToEnd(t *testing.T) {
 		seenMu.Unlock()
 	})
 
-	authn := tenant.NewAuthenticator("desktop-proxy-test-secret")
+	authn := auth.NewAuthenticator("desktop-proxy-test-secret")
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	drv := &fakeDesktopDriver{}
 	cp := newTestCP(t, nil, hub, nil, authn)
@@ -117,7 +117,7 @@ func TestMachineDesktopReverseTunnelEndToEnd(t *testing.T) {
 	})
 	hub.SetDeviceTokenGuard(cp.Sandboxes.VerifyDeviceToken)
 
-	alice := tenant.Principal{
+	alice := auth.Principal{
 		OrgID:    "acme",
 		UserID:   "u_alice",
 		Username: "alice",
@@ -172,7 +172,7 @@ func TestMachineDesktopReverseTunnelEndToEnd(t *testing.T) {
 
 	// 3. Reject tunnel dial with invalid or mismatched token.
 	tunnelWSURL := "ws" + strings.TrimPrefix(httpSrv.URL, "http") + tunnel.DefaultDesktopTunnelPath
-	wrongTok, _ := authn.SignToken(tenant.Principal{
+	wrongTok, _ := authn.SignToken(auth.Principal{
 		OrgID:    "acme",
 		UserID:   "u_alice",
 		RunnerID: "other-sandbox",
@@ -387,7 +387,7 @@ func TestMachineDesktopPeerPodForwarding(t *testing.T) {
 	})
 
 	const internalSecret = "peer-secret-test-value"
-	authn := tenant.NewAuthenticator("desktop-peer-test-secret")
+	authn := auth.NewAuthenticator("desktop-peer-test-secret")
 	dir := cluster.NewMemoryRunnerDirectory()
 
 	// Pod A holds the reverse tunnel; Pod B receives browser requests and forwards to Pod A.
@@ -420,7 +420,7 @@ func TestMachineDesktopPeerPodForwarding(t *testing.T) {
 	podBSrv := httptest.NewServer(cpB.Handler())
 	t.Cleanup(podBSrv.Close)
 
-	alice := tenant.Principal{
+	alice := auth.Principal{
 		OrgID:    "acme",
 		UserID:   "u_alice",
 		Username: "alice",
@@ -431,7 +431,7 @@ func TestMachineDesktopPeerPodForwarding(t *testing.T) {
 		t.Fatalf("EnsureUserMachine: %v", err)
 	}
 	machineID := providersvc.UserMachineID(alice)
-	deviceTok, _ := authn.SignToken(tenant.Principal{
+	deviceTok, _ := authn.SignToken(auth.Principal{
 		OrgID:    "acme",
 		UserID:   "u_alice",
 		RunnerID: machineID,

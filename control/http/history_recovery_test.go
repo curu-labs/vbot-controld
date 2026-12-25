@@ -10,13 +10,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/api"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/control/storage/cluster"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 func TestSessionHistoryRecoveryBoundaryAndDedupedSubscribe(t *testing.T) {
@@ -35,13 +35,13 @@ func TestSessionHistoryRecoveryBoundaryAndDedupedSubscribe(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	authn := tenant.NewAuthenticator("recovery-boundary-secret")
-	owner := tenant.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: time.Now().Add(time.Hour).Unix()}
+	authn := auth.NewAuthenticator("recovery-boundary-secret")
+	owner := auth.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: time.Now().Add(time.Hour).Unix()}
 	token, err := authn.SignToken(owner)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx := tenant.WithPrincipal(context.Background(), owner)
+	ctx := auth.WithPrincipal(context.Background(), owner)
 
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := NewAuthenticatedControlPlane(agent.New(store, nil, hub, agent.Config{}), hub, noopProvider{}, authn)

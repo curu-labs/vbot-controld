@@ -20,8 +20,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -282,7 +282,7 @@ func (s *SQLStore) RemoveHubPublicSkills(ctx context.Context, names []string) (i
 	return removed, nil
 }
 
-func (s *SQLStore) ListVisibleSkills(ctx context.Context, caller tenant.Principal, botID string, includeBody bool) ([]Skill, error) {
+func (s *SQLStore) ListVisibleSkills(ctx context.Context, caller auth.Principal, botID string, includeBody bool) ([]Skill, error) {
 	used := map[string]bool{}
 	if strings.TrimSpace(botID) != "" {
 		var uses []controldb.BotSkillUseRecord
@@ -318,7 +318,7 @@ func (s *SQLStore) ListVisibleSkills(ctx context.Context, caller tenant.Principa
 	return out, nil
 }
 
-func (s *SQLStore) GetVisibleSkillByName(ctx context.Context, caller tenant.Principal, name string) (Skill, error) {
+func (s *SQLStore) GetVisibleSkillByName(ctx context.Context, caller auth.Principal, name string) (Skill, error) {
 	clean := strings.TrimSpace(name)
 	var rec controldb.BotSkillRecord
 	// User skill takes precedence if enabled, otherwise public skill
@@ -336,7 +336,7 @@ func (s *SQLStore) GetVisibleSkillByName(ctx context.Context, caller tenant.Prin
 	return fromDBSkill(rec), nil
 }
 
-func (s *SQLStore) GetSkillByID(ctx context.Context, caller tenant.Principal, skillID string, allowAdminPublic bool) (Skill, error) {
+func (s *SQLStore) GetSkillByID(ctx context.Context, caller auth.Principal, skillID string, allowAdminPublic bool) (Skill, error) {
 	var rec controldb.BotSkillRecord
 	err := s.gdb.WithContext(ctx).
 		Where("skill_id = ?", strings.TrimSpace(skillID)).
@@ -374,7 +374,7 @@ func (s *SQLStore) RecordSkillUse(ctx context.Context, botID, skillID string) {
 		Create(&rec).Error
 }
 
-func (s *SQLStore) SaveUserSkill(ctx context.Context, caller tenant.Principal, in SaveSkillInput) (Skill, error) {
+func (s *SQLStore) SaveUserSkill(ctx context.Context, caller auth.Principal, in SaveSkillInput) (Skill, error) {
 	name, desc, body, err := ValidateSkill(in.Name, in.Description, in.Body)
 	if err != nil {
 		return Skill{}, err
@@ -451,7 +451,7 @@ func (s *SQLStore) SaveUserSkill(ctx context.Context, caller tenant.Principal, i
 	return s.GetSkillByID(ctx, caller, newID, false)
 }
 
-func (s *SQLStore) UndoUserSkill(ctx context.Context, caller tenant.Principal, skillID, expectSHA256 string) (Skill, error) {
+func (s *SQLStore) UndoUserSkill(ctx context.Context, caller auth.Principal, skillID, expectSHA256 string) (Skill, error) {
 	var cur controldb.BotSkillRecord
 	err := s.gdb.WithContext(ctx).
 		Select("sha256, prev_name, prev_description, prev_body").
@@ -490,7 +490,7 @@ func (s *SQLStore) UndoUserSkill(ctx context.Context, caller tenant.Principal, s
 	return s.GetSkillByID(ctx, caller, skillID, false)
 }
 
-func (s *SQLStore) DeleteUserSkill(ctx context.Context, caller tenant.Principal, idOrName string) error {
+func (s *SQLStore) DeleteUserSkill(ctx context.Context, caller auth.Principal, idOrName string) error {
 	clean := strings.TrimSpace(idOrName)
 	res := s.gdb.WithContext(ctx).
 		Where("scope = ? AND org_id = ? AND user_id = ? AND (skill_id = ? OR name = ?)",
@@ -631,7 +631,7 @@ func (s *SQLStore) DeletePublicSkillAdmin(ctx context.Context, skillID string) e
 }
 
 func (s *SQLStore) BuildSkillIndexSection(ctx context.Context, b Bot) string {
-	caller := tenant.Principal{OrgID: b.OrgID, UserID: b.UserID}
+	caller := auth.Principal{OrgID: b.OrgID, UserID: b.UserID}
 	list, err := s.ListVisibleSkills(ctx, caller, b.BotID, false)
 	if err != nil || len(list) == 0 {
 		return ""

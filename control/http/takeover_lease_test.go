@@ -9,12 +9,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 // Only the window holding the lease can hand the desktop back; an idle lease
@@ -28,7 +28,7 @@ func TestTakeoverReleaseNeedsTheLeaseHolder(t *testing.T) {
 		}
 		return llm.StreamResult{Text: "(idle)"}
 	}}
-	authn := tenant.NewAuthenticator("")
+	authn := auth.NewAuthenticator("")
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, prov, hub, nil, authn)
 	useTestHub(t, cp, resolveTestHubDir(t))

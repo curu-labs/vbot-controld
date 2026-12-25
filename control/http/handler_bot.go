@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/bot"
@@ -14,7 +15,6 @@ import (
 	"github.com/curu-labs/vbot-controld/control/service"
 	providermodel "github.com/curu-labs/vbot-controld/sandbox-provider/model"
 	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/gin-gonic/gin"
 )
 
@@ -192,7 +192,7 @@ func (cp *Server) handleBotUpdate(c *gin.Context) {
 			return
 		}
 		if *in.RunnerID != current.RunnerID || current.RunnerID == "" {
-			abortDomainError(c, fmt.Errorf("%w: 员工主电脑不可切换", tenant.ErrForbidden))
+			abortDomainError(c, fmt.Errorf("%w: 员工主电脑不可切换", auth.ErrForbidden))
 			return
 		}
 		if err := cp.CheckCloudRunner(ctx, caller, current.RunnerID); err != nil {

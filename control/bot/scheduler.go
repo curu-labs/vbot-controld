@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
 	"gorm.io/gorm/clause"
 )
@@ -55,7 +55,7 @@ func ValidateCronMinGap(cronExpr string, from time.Time) (time.Time, error) {
 
 // SaveSchedule creates or updates a Bot schedule (`cron`, `interval_minutes`, or `once_at_ms`),
 // enforcing the >= 3-minute gap rule from `bot-lite`.
-func (s *SQLStore) SaveSchedule(ctx context.Context, caller tenant.Principal, in SaveScheduleInput, now time.Time) (Schedule, error) {
+func (s *SQLStore) SaveSchedule(ctx context.Context, caller auth.Principal, in SaveScheduleInput, now time.Time) (Schedule, error) {
 	b, err := s.GetBot(ctx, caller, in.BotID)
 	if err != nil {
 		return Schedule{}, err
@@ -150,7 +150,7 @@ func (s *SQLStore) SaveSchedule(ctx context.Context, caller tenant.Principal, in
 		return Schedule{}, res.Error
 	}
 	if res.RowsAffected == 0 {
-		return Schedule{}, tenant.ErrForbidden
+		return Schedule{}, auth.ErrForbidden
 	}
 	return Schedule{
 		ScheduleID:      schedID,
@@ -168,7 +168,7 @@ func (s *SQLStore) SaveSchedule(ctx context.Context, caller tenant.Principal, in
 	}, nil
 }
 
-func (s *SQLStore) ListSchedules(ctx context.Context, caller tenant.Principal, botID string) ([]Schedule, error) {
+func (s *SQLStore) ListSchedules(ctx context.Context, caller auth.Principal, botID string) ([]Schedule, error) {
 	if _, err := s.GetBot(ctx, caller, botID); err != nil {
 		return nil, err
 	}
@@ -186,7 +186,7 @@ func (s *SQLStore) ListSchedules(ctx context.Context, caller tenant.Principal, b
 	return out, nil
 }
 
-func (s *SQLStore) DeleteSchedule(ctx context.Context, caller tenant.Principal, botID, scheduleID string) error {
+func (s *SQLStore) DeleteSchedule(ctx context.Context, caller auth.Principal, botID, scheduleID string) error {
 	if _, err := s.GetBot(ctx, caller, botID); err != nil {
 		return err
 	}

@@ -8,12 +8,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/agent/office"
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/policy"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 type scheduleCreateArgs struct {
@@ -46,7 +46,7 @@ type scheduleUpdateArgs struct {
 
 func (cp *ControlPlane) prepareScheduleTool(
 	ctx context.Context,
-	caller tenant.Principal,
+	caller auth.Principal,
 	sessionID string,
 	prof office.BotRuntimeProfile,
 	toolName string,
@@ -155,7 +155,7 @@ func (cp *ControlPlane) prepareScheduleTool(
 
 func (cp *ControlPlane) executeScheduleTool(
 	ctx context.Context,
-	caller tenant.Principal,
+	caller auth.Principal,
 	sessionID string,
 	prof office.BotRuntimeProfile,
 	toolName string,

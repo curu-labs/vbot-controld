@@ -13,9 +13,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/connectors/ssrf"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -91,7 +91,7 @@ type oauthRuntimeState struct {
 	mu                 sync.Mutex
 	deviceCancels      map[string]localFlowCancel
 	githubOAuthBaseURL string // overrideable in tests (defaults to "https://github.com")
-	onAppConnected     func(ctx context.Context, caller tenant.Principal, slug, connectionID string)
+	onAppConnected     func(ctx context.Context, caller auth.Principal, slug, connectionID string)
 }
 
 func isHubCatalogSource(src string) bool {
@@ -424,7 +424,7 @@ func (s *AppStore) invalidateCatalogConnections(ctx context.Context, slug, oldUR
 	}
 }
 
-func (s *AppStore) SetOnAppConnected(fn func(ctx context.Context, caller tenant.Principal, slug, connectionID string)) {
+func (s *AppStore) SetOnAppConnected(fn func(ctx context.Context, caller auth.Principal, slug, connectionID string)) {
 	s.oauth.mu.Lock()
 	s.oauth.onAppConnected = fn
 	s.oauth.mu.Unlock()
@@ -436,7 +436,7 @@ func (s *AppStore) SetGitHubOAuthBaseURL(raw string) {
 	s.oauth.mu.Unlock()
 }
 
-func (s *AppStore) notifyAppConnected(ctx context.Context, caller tenant.Principal, slug, connID string) {
+func (s *AppStore) notifyAppConnected(ctx context.Context, caller auth.Principal, slug, connID string) {
 	s.oauth.mu.Lock()
 	fn := s.oauth.onAppConnected
 	s.oauth.mu.Unlock()
@@ -497,7 +497,7 @@ func (s *AppStore) GetCatalogApp(ctx context.Context, idOrSlug string) (CatalogA
 	return fromDBAppCatalog(rec), nil
 }
 
-func (s *AppStore) ListCatalogForUser(ctx context.Context, caller tenant.Principal) ([]CatalogApp, error) {
+func (s *AppStore) ListCatalogForUser(ctx context.Context, caller auth.Principal) ([]CatalogApp, error) {
 	cat, err := s.ListCatalog(ctx, false)
 	if err != nil {
 		return nil, err
@@ -708,7 +708,7 @@ func (s *AppStore) DeleteCatalogAppAdmin(ctx context.Context, idOrSlug string) e
 }
 
 // ConnectCatalogApp validates required fields & live connectivity before connecting a user to a catalog app.
-func (s *AppStore) ConnectCatalogApp(ctx context.Context, caller tenant.Principal, slug, token, endpointOverride string) (AppConnection, error) {
+func (s *AppStore) ConnectCatalogApp(ctx context.Context, caller auth.Principal, slug, token, endpointOverride string) (AppConnection, error) {
 	cat, err := s.GetCatalogApp(ctx, slug)
 	if err != nil {
 		return AppConnection{}, err
@@ -753,7 +753,7 @@ func (s *AppStore) ConnectCatalogApp(ctx context.Context, caller tenant.Principa
 	return s.saveCatalogConnection(ctx, caller, cat, sec, endpoint)
 }
 
-func (s *AppStore) saveCatalogConnection(ctx context.Context, caller tenant.Principal, cat CatalogApp, token, endpointOverride string) (AppConnection, error) {
+func (s *AppStore) saveCatalogConnection(ctx context.Context, caller auth.Principal, cat CatalogApp, token, endpointOverride string) (AppConnection, error) {
 	endpoint := strings.TrimSpace(endpointOverride)
 	if endpoint == "" {
 		endpoint = cat.EndpointURL
@@ -789,7 +789,7 @@ func (s *AppStore) saveCatalogConnection(ctx context.Context, caller tenant.Prin
 
 // BuildBotAppsPromptSection summarizes granted, grantable, and connectable external apps
 // so the Bot knows when to call `app_connect`, `app_grant`, or `app_revoke` (`0002-mcp` §6.1).
-func (s *AppStore) BuildBotAppsPromptSection(ctx context.Context, caller tenant.Principal, botID string) string {
+func (s *AppStore) BuildBotAppsPromptSection(ctx context.Context, caller auth.Principal, botID string) string {
 	cat, err := s.ListCatalogForUser(ctx, caller)
 	if err != nil {
 		return ""

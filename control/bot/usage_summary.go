@@ -8,9 +8,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/llm"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -188,7 +188,7 @@ func ParseUsageWindow(rangeName, fromDate, toDate string, tzMin int, now time.Ti
 
 // QueryUserUsage aggregates a user's cross-Bot token usage from a single transactional snapshot,
 // guaranteeing exact sum parity across `by_time`, `by_model`, `by_bot`, and `cells` on both SQLite and PostgreSQL.
-func (s *SQLStore) QueryUserUsage(ctx context.Context, caller tenant.Principal, rangeName, fromDate, toDate string, tzMin int, now time.Time) (UserUsageReport, error) {
+func (s *SQLStore) QueryUserUsage(ctx context.Context, caller auth.Principal, rangeName, fromDate, toDate string, tzMin int, now time.Time) (UserUsageReport, error) {
 	normRange, since, until, byHour, normTZ, err := ParseUsageWindow(rangeName, fromDate, toDate, tzMin, now)
 	if err != nil {
 		return UserUsageReport{}, err

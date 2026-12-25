@@ -17,11 +17,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/api"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/vault"
 	"github.com/curu-labs/vbot-controld/telemetry"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -126,7 +126,7 @@ func NewFeishuBridge(gdb *gorm.DB, v *vault.Vault, client *http.Client) (*Feishu
 	}, nil
 }
 
-func (b *FeishuBridge) SaveConfig(ctx context.Context, caller tenant.Principal, in SaveFeishuConfigInput) (FeishuConfig, error) {
+func (b *FeishuBridge) SaveConfig(ctx context.Context, caller auth.Principal, in SaveFeishuConfigInput) (FeishuConfig, error) {
 	appID := strings.TrimSpace(in.AppID)
 	if appID == "" {
 		return FeishuConfig{}, errors.New("app_id is required")
@@ -186,7 +186,7 @@ func (b *FeishuBridge) SaveConfig(ctx context.Context, caller tenant.Principal, 
 	return b.GetConfig(ctx, caller)
 }
 
-func (b *FeishuBridge) GetConfig(ctx context.Context, caller tenant.Principal) (FeishuConfig, error) {
+func (b *FeishuBridge) GetConfig(ctx context.Context, caller auth.Principal) (FeishuConfig, error) {
 	var rec controldb.FeishuConfigRecord
 	err := b.gdb.WithContext(ctx).
 		Where("org_id = ? AND user_id = ?", caller.OrgID, caller.UserID).
@@ -208,7 +208,7 @@ func (b *FeishuBridge) GetConfig(ctx context.Context, caller tenant.Principal) (
 
 // GenerateBindCode creates a 10-minute one-time 6-hex-char code (`绑定 a1b2c3`) persisted in SQL
 // so a Feishu DM user can redeem it on any Control Plane replica (`0006` §3).
-func (b *FeishuBridge) GenerateBindCode(caller tenant.Principal) string {
+func (b *FeishuBridge) GenerateBindCode(caller auth.Principal) string {
 	var raw [3]byte
 	_, _ = rand.Read(raw[:])
 	code := strings.ToUpper(hex.EncodeToString(raw[:]))
@@ -231,11 +231,11 @@ func (b *FeishuBridge) GenerateBindCode(caller tenant.Principal) string {
 	return code
 }
 
-func (b *FeishuBridge) RedeemBindCode(ctx context.Context, code, openID string) (tenant.Principal, bool) {
+func (b *FeishuBridge) RedeemBindCode(ctx context.Context, code, openID string) (auth.Principal, bool) {
 	clean := strings.ToUpper(strings.TrimSpace(code))
 	cleanOpenID := strings.TrimSpace(openID)
 	if clean == "" || cleanOpenID == "" {
-		return tenant.Principal{}, false
+		return auth.Principal{}, false
 	}
 	var deleted []controldb.FeishuBindCodeRecord
 	err := b.gdb.WithContext(ctx).
@@ -243,9 +243,9 @@ func (b *FeishuBridge) RedeemBindCode(ctx context.Context, code, openID string) 
 		Where("code = ?", clean).
 		Delete(&deleted).Error
 	if err != nil || len(deleted) == 0 || time.Now().UnixMilli() > deleted[0].ExpiresAtMs {
-		return tenant.Principal{}, false
+		return auth.Principal{}, false
 	}
-	caller := tenant.Principal{OrgID: deleted[0].OrgID, UserID: deleted[0].UserID}
+	caller := auth.Principal{OrgID: deleted[0].OrgID, UserID: deleted[0].UserID}
 	_ = b.gdb.WithContext(ctx).
 		Model(&controldb.FeishuConfigRecord{}).
 		Where("org_id = ? AND user_id = ?", caller.OrgID, caller.UserID).
@@ -256,9 +256,9 @@ func (b *FeishuBridge) RedeemBindCode(ctx context.Context, code, openID string) 
 	return caller, true
 }
 
-func (b *FeishuBridge) LookupPrincipalByOpenID(ctx context.Context, appID, openID string) (tenant.Principal, bool) {
+func (b *FeishuBridge) LookupPrincipalByOpenID(ctx context.Context, appID, openID string) (auth.Principal, bool) {
 	if openID == "" {
-		return tenant.Principal{}, false
+		return auth.Principal{}, false
 	}
 	var rec controldb.FeishuConfigRecord
 	q := b.gdb.WithContext(ctx).Select("org_id, user_id").Where("bound_open_id = ?", openID)
@@ -266,9 +266,9 @@ func (b *FeishuBridge) LookupPrincipalByOpenID(ctx context.Context, appID, openI
 		q = q.Where("app_id = ?", appID)
 	}
 	if err := q.First(&rec).Error; err != nil || rec.OrgID == "" {
-		return tenant.Principal{}, false
+		return auth.Principal{}, false
 	}
-	return tenant.Principal{OrgID: rec.OrgID, UserID: rec.UserID}, true
+	return auth.Principal{OrgID: rec.OrgID, UserID: rec.UserID}, true
 }
 
 // MarkEventSeen returns `true` the first time `eventID` is seen, and `false` on duplicate retries.
@@ -343,7 +343,7 @@ func (b *FeishuBridge) tenantAccessToken(ctx context.Context, cfg FeishuConfig) 
 }
 
 // SendPrivateText pushes a message directly to the user's bound Feishu `open_id` (`notify_feishu`).
-func (b *FeishuBridge) SendPrivateText(ctx context.Context, caller tenant.Principal, botName, text string) error {
+func (b *FeishuBridge) SendPrivateText(ctx context.Context, caller auth.Principal, botName, text string) error {
 	cfg, err := b.GetConfig(ctx, caller)
 	if err != nil {
 		return err
@@ -387,7 +387,7 @@ func (b *FeishuBridge) SendPrivateText(ctx context.Context, caller tenant.Princi
 
 // PushApprovalCard sends an interactive approval card to Feishu and stores `message_id` in SQL
 // so resolving it on EITHER Desktop or Feishu updates the card state idempotently (`0006` §5).
-func (b *FeishuBridge) PushApprovalCard(ctx context.Context, caller tenant.Principal, sessionID, approvalID, botName, toolName, reason string) (string, error) {
+func (b *FeishuBridge) PushApprovalCard(ctx context.Context, caller auth.Principal, sessionID, approvalID, botName, toolName, reason string) (string, error) {
 	cfg, err := b.GetConfig(ctx, caller)
 	if err != nil || cfg.BoundOpenID == "" || !cfg.HasSecret {
 		return "", nil
@@ -462,7 +462,7 @@ func (b *FeishuBridge) SyncCardResolved(ctx context.Context, approvalID, resolve
 			"updated_at_ms": time.Now().UnixMilli(),
 		}).Error
 
-	caller := tenant.Principal{OrgID: rec.OrgID, UserID: rec.UserID}
+	caller := auth.Principal{OrgID: rec.OrgID, UserID: rec.UserID}
 	cfg, err := b.GetConfig(ctx, caller)
 	if err != nil || !cfg.HasSecret {
 		return
@@ -538,7 +538,7 @@ func (b *FeishuBridge) GetCardRecord(ctx context.Context, gateID string) (Feishu
 }
 
 // VerifyWebhookToken validates `header.token` / `token` when `verification_token` is configured for `(org_id, user_id)` or `app_id`.
-func (b *FeishuBridge) VerifyWebhookToken(ctx context.Context, caller *tenant.Principal, appID, incomingToken string) bool {
+func (b *FeishuBridge) VerifyWebhookToken(ctx context.Context, caller *auth.Principal, appID, incomingToken string) bool {
 	if b == nil {
 		return false
 	}
@@ -566,7 +566,7 @@ func (b *FeishuBridge) VerifyWebhookToken(ctx context.Context, caller *tenant.Pr
 // (card JSON 2.0): every question with its widget (single or multi select,
 // date, date-time, text) and one submit button. The answers come back through
 // the card callback; ParseQuestionForm maps them to question ids.
-func (b *FeishuBridge) PushQuestionCard(ctx context.Context, caller tenant.Principal, sessionID, actionID, botName string, questions []api.QuestionSpec) (string, error) {
+func (b *FeishuBridge) PushQuestionCard(ctx context.Context, caller auth.Principal, sessionID, actionID, botName string, questions []api.QuestionSpec) (string, error) {
 	cfg, err := b.GetConfig(ctx, caller)
 	if err != nil || cfg.BoundOpenID == "" || !cfg.HasSecret || len(questions) == 0 {
 		return "", nil
@@ -741,7 +741,7 @@ func (b *FeishuBridge) sendCard(ctx context.Context, cfg FeishuConfig, tok strin
 
 // saveCard records a pushed card so its callback can be verified and the card
 // closed later.
-func (b *FeishuBridge) saveCard(ctx context.Context, caller tenant.Principal, actionID, sessionID, messageID, schema string) {
+func (b *FeishuBridge) saveCard(ctx context.Context, caller auth.Principal, actionID, sessionID, messageID, schema string) {
 	rec := controldb.FeishuApprovalCardRecord{
 		ApprovalID:  actionID,
 		SessionID:   sessionID,

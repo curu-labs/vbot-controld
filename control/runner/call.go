@@ -13,9 +13,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/telemetry"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -92,7 +92,7 @@ func (h *Hub) waitBriefly(ctx context.Context, runnerID string) error {
 func (h *Hub) execute(ctx context.Context, c *conn, p protocol.ToolExecuteParams, onStream func(protocol.ToolStreamParams)) (protocol.ToolExecuteResult, error) {
 	// Recheck the live connection after reconnects and peer forwarding.
 	if !c.info.IsCloud() {
-		return protocol.ToolExecuteResult{}, fmt.Errorf("%w: a cloud workspace is required", tenant.ErrForbidden)
+		return protocol.ToolExecuteResult{}, fmt.Errorf("%w: a cloud workspace is required", auth.ErrForbidden)
 	}
 	return h.sendTool(ctx, c, p, onStream)
 }
@@ -146,7 +146,7 @@ func (h *Hub) WorkspaceSnapshot(ctx context.Context, runnerID string, p protocol
 				return out, err
 			}
 			if !c.info.IsCloud() {
-				return out, tenant.ErrForbidden
+				return out, auth.ErrForbidden
 			}
 			err := c.peer.Call(ctx, "workspace.snapshot", p, &out)
 			return out, err
@@ -180,13 +180,13 @@ type forwarded struct {
 // forward sends a call to the pod that holds the runner.
 func (h *Hub) forward(ctx context.Context, peerURL, runnerID, method string, params, out any) error {
 	if h.internalSecret == "" {
-		return fmt.Errorf("%w: internal peer secret is not configured", tenant.ErrForbidden)
+		return fmt.Errorf("%w: internal peer secret is not configured", auth.ErrForbidden)
 	}
 	raw, err := json.Marshal(params)
 	if err != nil {
 		return err
 	}
-	caller, _ := tenant.LookupContext(ctx)
+	caller, _ := auth.LookupContext(ctx)
 	body, _ := json.Marshal(forwarded{OrgID: caller.OrgID, UserID: caller.UserID, RunnerID: runnerID, Method: method, Params: raw})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(peerURL, "/")+"/internal/runner-rpc", bytes.NewReader(body))
 	if err != nil {
@@ -223,7 +223,7 @@ func (h *Hub) ServeInternalForward(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, ErrRunnerOffline.Error(), http.StatusNotFound)
 		return
 	}
-	if (f.Method != "desktop.execute" && f.Method != "background.execute" && !c.info.IsCloud()) || checkOwner(tenant.Principal{OrgID: f.OrgID, UserID: f.UserID}, c.reg.OrgID, c.reg.OwnerUserID) != nil {
+	if (f.Method != "desktop.execute" && f.Method != "background.execute" && !c.info.IsCloud()) || checkOwner(auth.Principal{OrgID: f.OrgID, UserID: f.UserID}, c.reg.OrgID, c.reg.OwnerUserID) != nil {
 		http.Error(w, "cloud workspace unavailable", http.StatusForbidden)
 		return
 	}
@@ -231,7 +231,7 @@ func (h *Hub) ServeInternalForward(w http.ResponseWriter, r *http.Request) {
 	switch f.Method {
 	case "desktop.execute":
 		var d desktopCall
-		if json.Unmarshal(f.Params, &d) != nil || !desktopMatch(c.route(h), tenant.Principal{OrgID: f.OrgID, UserID: f.UserID}, d.WorkspaceKey) {
+		if json.Unmarshal(f.Params, &d) != nil || !desktopMatch(c.route(h), auth.Principal{OrgID: f.OrgID, UserID: f.UserID}, d.WorkspaceKey) {
 			http.Error(w, "desktop unavailable", http.StatusForbidden)
 			return
 		}
@@ -247,7 +247,7 @@ func (h *Hub) ServeInternalForward(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "runner registration changed", http.StatusConflict)
 			return
 		}
-		if !matchesWorkspace(c.route(h), tenant.Principal{OrgID: f.OrgID, UserID: f.UserID}, d.Workspace) {
+		if !matchesWorkspace(c.route(h), auth.Principal{OrgID: f.OrgID, UserID: f.UserID}, d.Workspace) {
 			http.Error(w, "workspace unavailable", http.StatusForbidden)
 			return
 		}

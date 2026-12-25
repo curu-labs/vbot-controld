@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/curu-labs/vbot-controld/tenant"
+	"github.com/curu-labs/vbot-controld/auth"
 	"net"
 	"net/http"
 	"net/url"
@@ -13,7 +13,7 @@ import (
 )
 
 // FetchGrokBotFromLink resolves any of the 3 supported Grok Bot link formats into a card + `vcoderbot.grok/1` package JSON.
-func (s *AppStore) FetchGrokBotFromLink(ctx context.Context, caller tenant.Principal, rawLink string) (GrokCard, GrokExportPkg, []byte, error) {
+func (s *AppStore) FetchGrokBotFromLink(ctx context.Context, caller auth.Principal, rawLink string) (GrokCard, GrokExportPkg, []byte, error) {
 	if !s.hasCursorSession(ctx, caller) {
 		return GrokCard{}, GrokExportPkg{}, nil, ErrCursorNotConnected
 	}

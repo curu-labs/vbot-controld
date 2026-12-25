@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/agent/office"
 	"github.com/curu-labs/vbot-controld/control/bot"
@@ -17,7 +18,6 @@ import (
 	"github.com/curu-labs/vbot-controld/control/http/response"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/vault"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 func TestFeishuPushPolicy_DelayedTimeoutDisableAndAway(t *testing.T) {
@@ -47,12 +47,12 @@ func TestFeishuPushPolicy_DelayedTimeoutDisableAndAway(t *testing.T) {
 	}))
 	defer feishuAPI.Close()
 
-	authn := tenant.NewAuthenticator(strings.Repeat("p", 32))
+	authn := auth.NewAuthenticator(strings.Repeat("p", 32))
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
 	cp.SetVault(vault.New(strings.Repeat("v", 32)))
-	tok, _ := authn.SignToken(tenant.Principal{OrgID: "org_a", UserID: "alice", ExpUnix: time.Now().Add(time.Hour).Unix()})
-	caller := tenant.Principal{OrgID: "org_a", UserID: "alice"}
+	tok, _ := authn.SignToken(auth.Principal{OrgID: "org_a", UserID: "alice", ExpUnix: time.Now().Add(time.Hour).Unix()})
+	caller := auth.Principal{OrgID: "org_a", UserID: "alice"}
 
 	mustAPI := func(method, path string, body any) []byte {
 		t.Helper()

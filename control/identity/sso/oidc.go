@@ -23,9 +23,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/telemetry"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"gorm.io/gorm"
 )
 
@@ -88,8 +88,8 @@ type SSOProvider interface {
 	Enabled() bool
 	ProviderName() string
 	BeginAuthFlow(ctx context.Context, returnOrigin string) (redirectURL string, state string, err error)
-	HandleCallback(ctx context.Context, state, code string) (prin tenant.Principal, signedJWT string, returnOrigin string, err error)
-	VerifyExternalIDToken(ctx context.Context, rawIDToken string) (prin tenant.Principal, signedJWT string, err error)
+	HandleCallback(ctx context.Context, state, code string) (prin auth.Principal, signedJWT string, returnOrigin string, err error)
+	VerifyExternalIDToken(ctx context.Context, rawIDToken string) (prin auth.Principal, signedJWT string, err error)
 }
 
 type oidcDiscoveryDoc struct {
@@ -143,7 +143,7 @@ type parsedJWKSet struct {
 //   - Automatic `/userinfo` enrichment when ID tokens only carry `sub` or when OAuth2-style IdPs omit `id_token`
 type OIDCProvider struct {
 	cfg      OIDCConfig
-	authn    *tenant.Authenticator
+	authn    *auth.Authenticator
 	hc       *http.Client
 	stateKey [32]byte
 
@@ -158,7 +158,7 @@ type OIDCProvider struct {
 	gdb  *gorm.DB
 }
 
-func NewOIDCProvider(cfg OIDCConfig, authn *tenant.Authenticator) *OIDCProvider {
+func NewOIDCProvider(cfg OIDCConfig, authn *auth.Authenticator) *OIDCProvider {
 	if cfg.ProviderName == "" {
 		cfg.ProviderName = "Enterprise SSO"
 	}
@@ -492,10 +492,10 @@ func (p *OIDCProvider) consumeDBState(ctx context.Context, stateID string) (pend
 	gdb := p.gdb
 	p.dbMu.RUnlock()
 	if gdb == nil {
-		return pendingAuthState{}, fmt.Errorf("%w: invalid or expired OIDC state", tenant.ErrUnauthorized)
+		return pendingAuthState{}, fmt.Errorf("%w: invalid or expired OIDC state", auth.ErrUnauthorized)
 	}
 	nowMs := time.Now().UnixMilli()
-	invalidErr := fmt.Errorf("%w: invalid or expired OIDC state", tenant.ErrUnauthorized)
+	invalidErr := fmt.Errorf("%w: invalid or expired OIDC state", auth.ErrUnauthorized)
 	var st pendingAuthState
 	err := gdb.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var rec controldb.OIDCAuthStateRecord
@@ -532,11 +532,11 @@ func (p *OIDCProvider) openAndConsumeStateTicket(ctx context.Context, rawState s
 		return p.consumeDBState(ctx, trimmed)
 	}
 	if !strings.HasPrefix(trimmed, "v1.") {
-		return pendingAuthState{}, fmt.Errorf("%w: invalid or expired OIDC state", tenant.ErrUnauthorized)
+		return pendingAuthState{}, fmt.Errorf("%w: invalid or expired OIDC state", auth.ErrUnauthorized)
 	}
 	blob, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(trimmed, "v1."))
 	if err != nil {
-		return pendingAuthState{}, fmt.Errorf("%w: invalid or expired OIDC state", tenant.ErrUnauthorized)
+		return pendingAuthState{}, fmt.Errorf("%w: invalid or expired OIDC state", auth.ErrUnauthorized)
 	}
 	block, err := aes.NewCipher(p.stateKey[:])
 	if err != nil {
@@ -548,19 +548,19 @@ func (p *OIDCProvider) openAndConsumeStateTicket(ctx context.Context, rawState s
 	}
 	ns := gcm.NonceSize()
 	if len(blob) <= ns {
-		return pendingAuthState{}, fmt.Errorf("%w: invalid or expired OIDC state", tenant.ErrUnauthorized)
+		return pendingAuthState{}, fmt.Errorf("%w: invalid or expired OIDC state", auth.ErrUnauthorized)
 	}
 	plain, err := gcm.Open(nil, blob[:ns], blob[ns:], []byte("vbot-oidc-state-v1"))
 	if err != nil {
-		return pendingAuthState{}, fmt.Errorf("%w: invalid or expired OIDC state", tenant.ErrUnauthorized)
+		return pendingAuthState{}, fmt.Errorf("%w: invalid or expired OIDC state", auth.ErrUnauthorized)
 	}
 	var st pendingAuthState
 	if err := json.Unmarshal(plain, &st); err != nil || st.Nonce == "" {
-		return pendingAuthState{}, fmt.Errorf("%w: invalid or expired OIDC state", tenant.ErrUnauthorized)
+		return pendingAuthState{}, fmt.Errorf("%w: invalid or expired OIDC state", auth.ErrUnauthorized)
 	}
 	now := time.Now()
 	if now.UnixMilli() > st.ExpiresAtMs {
-		return pendingAuthState{}, fmt.Errorf("%w: invalid or expired OIDC state", tenant.ErrUnauthorized)
+		return pendingAuthState{}, fmt.Errorf("%w: invalid or expired OIDC state", auth.ErrUnauthorized)
 	}
 
 	if err := p.markStateConsumed(ctx, st.Nonce, time.UnixMilli(st.ExpiresAtMs)); err != nil {
@@ -583,7 +583,7 @@ func (p *OIDCProvider) markStateConsumed(ctx context.Context, nonce string, expi
 			ExpiresAtMs: expiresAt.UnixMilli(),
 		}
 		if err := gdb.WithContext(ctx).Create(&rec).Error; err != nil {
-			return fmt.Errorf("%w: invalid or expired OIDC state", tenant.ErrUnauthorized)
+			return fmt.Errorf("%w: invalid or expired OIDC state", auth.ErrUnauthorized)
 		}
 		return nil
 	}
@@ -596,7 +596,7 @@ func (p *OIDCProvider) markStateConsumed(ctx context.Context, nonce string, expi
 		}
 	}
 	if _, used := p.consumed[nonce]; used {
-		return fmt.Errorf("%w: invalid or expired OIDC state", tenant.ErrUnauthorized)
+		return fmt.Errorf("%w: invalid or expired OIDC state", auth.ErrUnauthorized)
 	}
 	p.consumed[nonce] = expiresAt
 	return nil
@@ -613,7 +613,7 @@ type tokenEndpointResponse struct {
 // ExternalIdentity + returnOrigin without minting a session token yet.
 func (p *OIDCProvider) AuthenticateCallback(ctx context.Context, state, code string) (ExternalIdentity, string, error) {
 	if state == "" || code == "" {
-		return ExternalIdentity{}, "", fmt.Errorf("%w: missing state or code", tenant.ErrUnauthorized)
+		return ExternalIdentity{}, "", fmt.Errorf("%w: missing state or code", auth.ErrUnauthorized)
 	}
 
 	st, err := p.openAndConsumeStateTicket(ctx, state)
@@ -654,7 +654,7 @@ func (p *OIDCProvider) AuthenticateCallback(ctx context.Context, state, code str
 				idSub := firstStringClaim(claims, "sub")
 				uiSub := firstStringClaim(uiClaims, "sub")
 				if idSub != "" && uiSub != "" && idSub != uiSub {
-					return ExternalIdentity{}, "", fmt.Errorf("%w: userinfo sub mismatch", tenant.ErrUnauthorized)
+					return ExternalIdentity{}, "", fmt.Errorf("%w: userinfo sub mismatch", auth.ErrUnauthorized)
 				}
 				for k, v := range uiClaims {
 					if k == "iss" || k == "aud" || k == "exp" || k == "sub" {
@@ -672,7 +672,7 @@ func (p *OIDCProvider) AuthenticateCallback(ctx context.Context, state, code str
 			return ExternalIdentity{}, "", err
 		}
 	} else {
-		return ExternalIdentity{}, "", fmt.Errorf("%w: missing id_token in OIDC response", tenant.ErrUnauthorized)
+		return ExternalIdentity{}, "", fmt.Errorf("%w: missing id_token in OIDC response", auth.ErrUnauthorized)
 	}
 
 	id, err := p.extractExternalIdentity(claims)
@@ -686,14 +686,14 @@ func (p *OIDCProvider) AuthenticateCallback(ctx context.Context, state, code str
 
 // HandleCallback exchanges the OAuth authorization code, verifies the OIDC ID token
 // (and/or queries `/userinfo` when needed), and mints a signed VBot session JWT.
-func (p *OIDCProvider) HandleCallback(ctx context.Context, state, code string) (tenant.Principal, string, string, error) {
+func (p *OIDCProvider) HandleCallback(ctx context.Context, state, code string) (auth.Principal, string, string, error) {
 	id, returnOrigin, err := p.AuthenticateCallback(ctx, state, code)
 	if err != nil {
-		return tenant.Principal{}, "", "", err
+		return auth.Principal{}, "", "", err
 	}
 	prin, vcoderJWT, err := p.mintPrincipalFromIdentity(id)
 	if err != nil {
-		return tenant.Principal{}, "", "", err
+		return auth.Principal{}, "", "", err
 	}
 	return prin, vcoderJWT, returnOrigin, nil
 }
@@ -846,12 +846,12 @@ func (p *OIDCProvider) doTokenExchangeRequest(ctx context.Context, tokenEndpoint
 	}
 	rawBody := strings.TrimSpace(string(bodyBytes))
 	if resp.StatusCode != http.StatusOK {
-		return tokenEndpointResponse{}, resp.StatusCode, rawBody, fmt.Errorf("%w: token endpoint returned %d", tenant.ErrUnauthorized, resp.StatusCode)
+		return tokenEndpointResponse{}, resp.StatusCode, rawBody, fmt.Errorf("%w: token endpoint returned %d", auth.ErrUnauthorized, resp.StatusCode)
 	}
 
 	tokResp, parsed := parseTokenEndpointBody(bodyBytes, rawBody)
 	if !parsed {
-		return tokenEndpointResponse{}, resp.StatusCode, rawBody, fmt.Errorf("%w: malformed OIDC token response", tenant.ErrUnauthorized)
+		return tokenEndpointResponse{}, resp.StatusCode, rawBody, fmt.Errorf("%w: malformed OIDC token response", auth.ErrUnauthorized)
 	}
 	return tokResp, resp.StatusCode, rawBody, nil
 }
@@ -930,13 +930,13 @@ func (p *OIDCProvider) fetchUserInfo(ctx context.Context, userinfoURL, accessTok
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%w: userinfo endpoint returned %d", tenant.ErrUnauthorized, resp.StatusCode)
+		return nil, fmt.Errorf("%w: userinfo endpoint returned %d", auth.ErrUnauthorized, resp.StatusCode)
 	}
 	dec := json.NewDecoder(io.LimitReader(resp.Body, 1<<20))
 	dec.UseNumber()
 	var claims map[string]any
 	if err := dec.Decode(&claims); err != nil {
-		return nil, fmt.Errorf("%w: invalid userinfo response", tenant.ErrUnauthorized)
+		return nil, fmt.Errorf("%w: invalid userinfo response", auth.ErrUnauthorized)
 	}
 	return unwrapEnterpriseClaims(claims), nil
 }

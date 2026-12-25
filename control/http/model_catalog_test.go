@@ -7,12 +7,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/service"
 	"github.com/curu-labs/vbot-controld/control/vault"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 func TestLLMReadinessForDesktop(t *testing.T) {
@@ -44,8 +44,8 @@ func TestLLMReadinessForDesktop(t *testing.T) {
 
 // Only the account gateway accepts a model. Legacy bot overrides are rejected.
 func TestPlatformModelCatalogue(t *testing.T) {
-	authn := tenant.NewAuthenticator("catalogue-secret")
-	tok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: time.Now().Add(time.Hour).Unix()})
+	authn := auth.NewAuthenticator("catalogue-secret")
+	tok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: time.Now().Add(time.Hour).Unix()})
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, &modelRecordingProvider{}, hub, nil, authn)
 	cp.AllowPrivateEndpoints = true // the user's gateway below is an httptest server

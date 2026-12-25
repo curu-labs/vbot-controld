@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/llm"
@@ -18,7 +19,6 @@ import (
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	providermodel "github.com/curu-labs/vbot-controld/sandbox-provider/model"
 	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 type inMemorySandboxDriver struct {
@@ -95,10 +95,10 @@ func TestBotFirstRPC_AutoBootstrap_PendingInbox_AndAllowWithPatch(t *testing.T) 
 	}}
 
 	hub := runner.NewHub("")
-	cp := newTestCP(t, prov, hub, fakeRun, tenant.NewAuthenticator(""))
+	cp := newTestCP(t, prov, hub, fakeRun, auth.NewAuthenticator(""))
 	cp.Sandboxes = providersvc.NewManager(
 		inMemorySandboxDriver{baseDir: t.TempDir()},
-		tenant.NewAuthenticator(""),
+		auth.NewAuthenticator(""),
 		nil,
 		providersvc.ManagerConfig{IdleTTL: 10 * time.Minute},
 	)

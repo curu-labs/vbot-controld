@@ -8,11 +8,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/runner"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 // sessionRPCHarness is an employee session of alice plus helpers for the C2
@@ -28,7 +28,7 @@ type sessionRPCHarness struct {
 
 func newSessionRPCHarness(t *testing.T) *sessionRPCHarness {
 	t.Helper()
-	authn := tenant.NewAuthenticator("")
+	authn := auth.NewAuthenticator("")
 	cp := newTestCP(t, noopProvider{}, runner.NewClusterHub("", runner.HubOptions{Authenticator: authn}), nil, authn)
 	useTestHub(t, cp, resolveTestHubDir(t))
 	created := doAPI(t, cp.Handler(), "org_acme:user_alice", http.MethodPost, "/api/v1/bots", map[string]any{"name": "周报助理"})

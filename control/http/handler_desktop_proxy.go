@@ -11,12 +11,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/http/response"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	providermodel "github.com/curu-labs/vbot-controld/sandbox-provider/model"
 	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
 	"github.com/curu-labs/vbot-controld/telemetry"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/gin-gonic/gin"
 )
 
@@ -163,7 +163,7 @@ func (cp *Server) handleMachineDesktopLaunch(c *gin.Context) {
 	)
 	c.Request = c.Request.WithContext(ctx)
 
-	caller := tenant.Principal{OrgID: claims.OrgID, UserID: claims.UserID}
+	caller := auth.Principal{OrgID: claims.OrgID, UserID: claims.UserID}
 	if local := cp.LocalAuth; local != nil && local.IsUserDisabled(ctx, caller) {
 		slog.WarnContext(ctx, "desktop launch rejected: user disabled")
 		abortHTTPError(c, forbiddenErr("账号已被管理员禁用"))
@@ -236,7 +236,7 @@ func (cp *Server) handleMachineDesktopProxy(c *gin.Context) {
 	)
 	c.Request = c.Request.WithContext(ctx)
 
-	caller := tenant.Principal{OrgID: claims.OrgID, UserID: claims.UserID}
+	caller := auth.Principal{OrgID: claims.OrgID, UserID: claims.UserID}
 	if local := cp.LocalAuth; local != nil && local.IsUserDisabled(ctx, caller) {
 		slog.WarnContext(ctx, "desktop proxy rejected: user disabled", "path", c.Request.URL.Path)
 		abortHTTPError(c, forbiddenErr("账号已被管理员禁用"))

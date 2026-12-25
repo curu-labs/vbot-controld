@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/bot"
@@ -19,7 +20,6 @@ import (
 	"github.com/curu-labs/vbot-controld/control/runner"
 	providermodel "github.com/curu-labs/vbot-controld/sandbox-provider/model"
 	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"gorm.io/gorm"
 )
 
@@ -38,7 +38,7 @@ func cpTestSharedDB(t *testing.T, name string) *gorm.DB {
 }
 
 // cpTestPodCP builds one pod's control plane on the shared database.
-func cpTestPodCP(t *testing.T, gdb *gorm.DB, hub *runner.Hub, authn *tenant.Authenticator) *ControlPlane {
+func cpTestPodCP(t *testing.T, gdb *gorm.DB, hub *runner.Hub, authn *auth.Authenticator) *ControlPlane {
 	t.Helper()
 	st, err := agent.NewStore(gdb, nil)
 	if err != nil {
@@ -50,7 +50,7 @@ func cpTestPodCP(t *testing.T, gdb *gorm.DB, hub *runner.Hub, authn *tenant.Auth
 	return NewAuthenticatedControlPlane(agent.New(st, nil, hub, agent.Config{}), hub, noopProvider{}, authn)
 }
 
-func cpTestSandboxes(t *testing.T, authn *tenant.Authenticator, hub *runner.Hub) *providersvc.Manager {
+func cpTestSandboxes(t *testing.T, authn *auth.Authenticator, hub *runner.Hub) *providersvc.Manager {
 	return providersvc.NewManager(inMemorySandboxDriver{baseDir: t.TempDir()}, authn, hub, providersvc.ManagerConfig{
 		ControlPlaneWSURL:   "ws://127.0.0.1:8787",
 		IdleTTL:             15 * time.Minute,
@@ -59,10 +59,10 @@ func cpTestSandboxes(t *testing.T, authn *tenant.Authenticator, hub *runner.Hub)
 }
 
 func TestControlPlaneWebBotEndpointsAndTenantIsolation(t *testing.T) {
-	authn := tenant.NewAuthenticator("test-web-bot-secret")
+	authn := auth.NewAuthenticator("test-web-bot-secret")
 	exp := time.Now().Add(time.Hour).Unix()
-	alice := tenant.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp}
-	bob := tenant.Principal{OrgID: "org_acme", UserID: "user_bob", ExpUnix: exp}
+	alice := auth.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp}
+	bob := auth.Principal{OrgID: "org_acme", UserID: "user_bob", ExpUnix: exp}
 	aliceTok, err := authn.SignToken(alice)
 	if err != nil {
 		t.Fatal(err)
@@ -176,7 +176,7 @@ func TestControlPlaneWebBotEndpointsAndTenantIsolation(t *testing.T) {
 }
 
 func TestControlPlaneLocalLoginAndDynamicSandboxVMProvisioning(t *testing.T) {
-	authn := tenant.NewAuthenticator("enterprise-sso-jwt-secret")
+	authn := auth.NewAuthenticator("enterprise-sso-jwt-secret")
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
 	cp.DefaultLocalOrg = "org_acme"
@@ -252,11 +252,11 @@ func TestControlPlaneLocalLoginAndDynamicSandboxVMProvisioning(t *testing.T) {
 }
 
 func TestControlPlaneDeviceTokenRejectionOriginAllowlistAndVMOwnership(t *testing.T) {
-	authn := tenant.NewAuthenticator("hardened-control-plane-secret")
+	authn := auth.NewAuthenticator("hardened-control-plane-secret")
 	exp := time.Now().Add(time.Hour).Unix()
-	aliceTok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "alice", ExpUnix: exp})
-	bobTok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "bob", ExpUnix: exp})
-	deviceTok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "alice", RunnerID: "runner-device-01", ExpUnix: exp})
+	aliceTok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "alice", ExpUnix: exp})
+	bobTok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "bob", ExpUnix: exp})
+	deviceTok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "alice", RunnerID: "runner-device-01", ExpUnix: exp})
 
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
@@ -317,10 +317,10 @@ func TestControlPlaneDeviceTokenRejectionOriginAllowlistAndVMOwnership(t *testin
 func TestCrossPodAndRestartSandboxOwnershipAuthorization(t *testing.T) {
 	db := cpTestSharedDB(t, "cluster_pods.db")
 
-	authn := tenant.NewAuthenticator("multi-pod-sandbox-secret")
+	authn := auth.NewAuthenticator("multi-pod-sandbox-secret")
 	exp := time.Now().Add(time.Hour).Unix()
-	aliceTok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "alice", ExpUnix: exp})
-	bobTok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "bob", ExpUnix: exp})
+	aliceTok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "alice", ExpUnix: exp})
+	bobTok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "bob", ExpUnix: exp})
 
 	buildPodHandler := func(podID string) http.Handler {
 		hub := runner.NewClusterHub("", runner.HubOptions{PodID: podID, Authenticator: authn})
@@ -410,7 +410,7 @@ func TestCrossPodOIDCAndLegacyBotLiteCallbackCompatibility(t *testing.T) {
 		return rec.Result(), nil
 	})}
 
-	authn := tenant.NewAuthenticator("cluster-shared-jwt-secret")
+	authn := auth.NewAuthenticator("cluster-shared-jwt-secret")
 	buildPod := func(podID, configuredRedirectURL string) http.Handler {
 		hub := runner.NewClusterHub("", runner.HubOptions{PodID: podID, Authenticator: authn})
 		cp := cpTestPodCP(t, db, hub, authn)

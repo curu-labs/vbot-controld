@@ -6,8 +6,8 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/runner"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 func TestAuthConfigClientContractBounds(t *testing.T) {
@@ -29,7 +29,7 @@ func TestAuthConfigClientContractBounds(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			authn := tenant.NewAuthenticator("auth-config-test-secret")
+			authn := auth.NewAuthenticator("auth-config-test-secret")
 			hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 			cp := newTestCP(t, noopProvider{}, hub, nil, authn)
 			cp.MinClientContract = tc.min

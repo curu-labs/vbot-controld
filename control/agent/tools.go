@@ -8,11 +8,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/policy"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 // Built-in tool names.
@@ -324,7 +324,7 @@ func (r *Runtime) runMaybeBackground(ctx context.Context, st *runState, c Call) 
 // execute runs a service or computer tool without gating (the gate already
 // passed, or the user approved it).
 func (r *Runtime) execute(ctx context.Context, sess Session, emp Employee, runID string, c Call, timeout time.Duration) Result {
-	ctx, cancel := context.WithTimeout(tenant.WithPrincipal(ctx, sess.Principal()), timeout)
+	ctx, cancel := context.WithTimeout(auth.WithPrincipal(ctx, sess.Principal()), timeout)
 	defer cancel()
 	c.Session = sess
 	if t, ok := findTool(emp.Tools, c.Name); ok {
@@ -350,7 +350,7 @@ func (r *Runtime) execute(ctx context.Context, sess Session, emp Employee, runID
 
 func (r *Runtime) runOnComputer(ctx context.Context, sess Session, runID, callID, op string, args json.RawMessage, timeout time.Duration) (protocol.ToolExecuteResult, error) {
 	execID := newID("exec_")
-	return r.runners.ExecuteTool(tenant.WithPrincipal(ctx, sess.Principal()), sess.RunnerID, protocol.ToolExecuteParams{
+	return r.runners.ExecuteTool(auth.WithPrincipal(ctx, sess.Principal()), sess.RunnerID, protocol.ToolExecuteParams{
 		ExecutionID:    execID,
 		IdempotencyKey: sess.SessionID + ":" + callID + ":" + op,
 		SessionID:      sess.SessionID,

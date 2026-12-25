@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/agent/websearch"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
@@ -29,7 +30,6 @@ import (
 	providermodel "github.com/curu-labs/vbot-controld/sandbox-provider/model"
 	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
 	"github.com/curu-labs/vbot-controld/telemetry"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 func main() {
@@ -345,7 +345,7 @@ func main() {
 		slog.Error("invalid client contract bounds", "error", err)
 		os.Exit(1)
 	}
-	authn := tenant.NewAuthenticator(*jwtSecret)
+	authn := auth.NewAuthenticator(*jwtSecret)
 	var oidcProv *sso.OIDCProvider
 	if oidcConfigured {
 		var parsedScopes []string

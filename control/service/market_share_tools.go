@@ -8,16 +8,16 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/agent/office"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/policy"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 func (cp *ControlPlane) ImportBotPackage(
 	ctx context.Context,
-	caller tenant.Principal,
+	caller auth.Principal,
 	pkg bot.BotSpecPackage,
 	runnerOverride string,
 	includeChats bool,
@@ -109,7 +109,7 @@ func (cp *ControlPlane) ImportBotPackage(
 
 func (cp *ControlPlane) prepareMarketShareTool(
 	ctx context.Context,
-	_ tenant.Principal,
+	_ auth.Principal,
 	_ office.BotRuntimeProfile,
 	toolName string,
 	rawArgs json.RawMessage,
@@ -136,7 +136,7 @@ func (cp *ControlPlane) prepareMarketShareTool(
 
 func (cp *ControlPlane) executeMarketShareTool(
 	ctx context.Context,
-	caller tenant.Principal,
+	caller auth.Principal,
 	sessionID, turnID string,
 	prof office.BotRuntimeProfile,
 	toolName string,

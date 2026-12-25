@@ -6,9 +6,9 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent/office"
 	"github.com/curu-labs/vbot-controld/control/policy"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 func (cp *ControlPlane) SyncFeishuApprovalResolved(ctx context.Context, approvalID, resolvedBy, decision string) {
@@ -19,7 +19,7 @@ func (cp *ControlPlane) SyncFeishuApprovalResolved(ctx context.Context, approval
 
 func (cp *ControlPlane) prepareFeishuTool(
 	ctx context.Context,
-	caller tenant.Principal,
+	caller auth.Principal,
 	_ office.BotRuntimeProfile,
 	toolName string,
 	rawArgs json.RawMessage,
@@ -72,7 +72,7 @@ func (cp *ControlPlane) prepareFeishuTool(
 
 func (cp *ControlPlane) executeFeishuTool(
 	ctx context.Context,
-	caller tenant.Principal,
+	caller auth.Principal,
 	_, _ string,
 	_ office.BotRuntimeProfile,
 	toolName string,

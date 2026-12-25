@@ -10,11 +10,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/http/middleware"
 	"github.com/curu-labs/vbot-controld/control/http/response"
 	localauth "github.com/curu-labs/vbot-controld/control/identity/local"
 	"github.com/curu-labs/vbot-controld/control/identity/sso"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/gin-gonic/gin"
 )
 
@@ -123,7 +123,7 @@ func (cp *Server) serveAuthLogin(c *gin.Context) {
 		}
 		if err != nil {
 			status := http.StatusInternalServerError
-			if errors.Is(err, tenant.ErrForbidden) {
+			if errors.Is(err, auth.ErrForbidden) {
 				status = http.StatusBadRequest
 			}
 			response.AbortPlainError(c, status, err.Error())
@@ -242,7 +242,7 @@ func (cp *Server) serveAuthTokenExchange(c *gin.Context) {
 	})
 }
 
-func (cp *Server) resolveExternalUserPrincipal(ctx context.Context, extID sso.ExternalIdentity) (tenant.Principal, error) {
+func (cp *Server) resolveExternalUserPrincipal(ctx context.Context, extID sso.ExternalIdentity) (auth.Principal, error) {
 	if fixed := strings.TrimSpace(cp.SingleOrgID); fixed != "" {
 		extID.OrgID = fixed
 	}
@@ -251,7 +251,7 @@ func (cp *Server) resolveExternalUserPrincipal(ctx context.Context, extID sso.Ex
 	}
 	local := cp.LocalAuth
 	if local == nil {
-		return tenant.Principal{
+		return auth.Principal{
 			OrgID:       extID.OrgID,
 			UserID:      extID.PreferredUserID,
 			Username:    extID.Username,
@@ -271,9 +271,9 @@ func (cp *Server) resolveExternalUserPrincipal(ctx context.Context, extID sso.Ex
 		Department:      extID.Department,
 	})
 	if err != nil {
-		return tenant.Principal{}, err
+		return auth.Principal{}, err
 	}
-	return tenant.Principal{
+	return auth.Principal{
 		OrgID:       rec.OrgID,
 		UserID:      rec.UserID,
 		Username:    rec.Username,
@@ -307,7 +307,7 @@ func (cp *Server) serveAuthRefresh(c *gin.Context) {
 		return
 	}
 	expiresAt := time.Now().Add(cp.AccessTokenTTLOrDefault())
-	prin := tenant.Principal{
+	prin := auth.Principal{
 		OrgID:       userRec.OrgID,
 		UserID:      userRec.UserID,
 		Username:    userRec.Username,
@@ -362,7 +362,7 @@ func (cp *Server) serveAuthLogoutAll(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"ok": true, "revoked_sessions": revoked})
 }
 
-func buildClientTokenFragmentRedirect(origin, vcoderJWT, refreshToken string, prin tenant.Principal) string {
+func buildClientTokenFragmentRedirect(origin, vcoderJWT, refreshToken string, prin auth.Principal) string {
 	frag := url.Values{}
 	frag.Set("vcoder_jwt", vcoderJWT)
 	if strings.TrimSpace(refreshToken) != "" {

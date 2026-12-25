@@ -9,13 +9,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/connectors/channel"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	"github.com/curu-labs/vbot-controld/control/vault"
 	providerdb "github.com/curu-labs/vbot-controld/sandbox-provider/db"
 	providermodel "github.com/curu-labs/vbot-controld/sandbox-provider/model"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 func TestClusterStateTablesAcrossSQLiteAndPostgres(t *testing.T) {
@@ -28,7 +28,7 @@ func TestClusterStateTablesAcrossSQLiteAndPostgres(t *testing.T) {
 			}
 
 			v := vault.New(strings.Repeat("k", 32))
-			alice := tenant.Principal{OrgID: "org_pg", UserID: "alice"}
+			alice := auth.Principal{OrgID: "org_pg", UserID: "alice"}
 
 			// 1. Feishu bind code generated on podA, redeemed atomically on podB (replay rejected).
 			fbA, err := channel.NewFeishuBridge(gdb, v, nil)

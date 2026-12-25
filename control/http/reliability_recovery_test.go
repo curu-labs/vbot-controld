@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/bot"
@@ -18,7 +19,6 @@ import (
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/gorilla/websocket"
 )
 
@@ -46,7 +46,7 @@ func TestRestartRecoveryReclaimsDeadLoopAndLostBackgroundTask(t *testing.T) {
 		}
 		return llm.StreamResult{ToolCalls: calls}
 	}}
-	authn := tenant.NewAuthenticator("")
+	authn := auth.NewAuthenticator("")
 	cp := newTestCP(t, prov, runner.NewClusterHub("", runner.HubOptions{Authenticator: authn}), nil, authn)
 	useTestHub(t, cp, resolveTestHubDir(t))
 	tok := "org_acme:user_alice"
@@ -104,7 +104,7 @@ func TestRestartRecoveryReclaimsDeadLoopAndLostBackgroundTask(t *testing.T) {
 func TestLegacyDesktopEmployeeRestoresCloudWithoutReplayingApproval(t *testing.T) {
 	h := newM6Harness(t)
 	ctx := context.Background()
-	caller := tenant.Principal{OrgID: "org_acme", UserID: "user_alice"}
+	caller := auth.Principal{OrgID: "org_acme", UserID: "user_alice"}
 	store := h.cp.Agent.Store()
 	old, err := store.CreateSession(ctx, agent.Session{OrgID: caller.OrgID, UserID: caller.UserID, RunnerID: "desktop-legacy"})
 	if err != nil {
@@ -145,7 +145,7 @@ func TestEmployeeRejectsDesktopPrimaryRunnerAndForgedCards(t *testing.T) {
 
 	// Connect two real WebSocket mock runners (`runner-cloud` and `runner-desktop`)
 	dialRunner := func(runnerID string, mode protocol.RunnerMode) func() {
-		devTok, _ := h.authn.SignToken(tenant.Principal{
+		devTok, _ := h.authn.SignToken(auth.Principal{
 			OrgID:    "org_acme",
 			UserID:   "user_alice",
 			RunnerID: runnerID,
@@ -214,7 +214,7 @@ func TestEmployeeRejectsDesktopPrimaryRunnerAndForgedCards(t *testing.T) {
 	}
 
 	// Verify `admin_intern` or `admin@customer.com` does NOT gain platform super-admin!
-	internTok, _ := h.authn.SignToken(tenant.Principal{
+	internTok, _ := h.authn.SignToken(auth.Principal{
 		OrgID:   "org_customer",
 		UserID:  "admin_intern",
 		Email:   "admin@customer.com",

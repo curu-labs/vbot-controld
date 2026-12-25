@@ -12,10 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	localauth "github.com/curu-labs/vbot-controld/control/identity/local"
 	"github.com/curu-labs/vbot-controld/control/identity/sso"
 	"github.com/curu-labs/vbot-controld/control/runner"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 type stubExternalIAM struct {
@@ -29,11 +29,11 @@ func (s *stubExternalIAM) ProviderName() string { return "Corp IAM" }
 func (s *stubExternalIAM) BeginAuthFlow(_ context.Context, returnOrigin string) (string, string, error) {
 	return "https://iam.internal/auth?state=st_stub", "st_stub", nil
 }
-func (s *stubExternalIAM) HandleCallback(_ context.Context, _, _ string) (tenant.Principal, string, string, error) {
-	return tenant.Principal{}, "", "", nil
+func (s *stubExternalIAM) HandleCallback(_ context.Context, _, _ string) (auth.Principal, string, string, error) {
+	return auth.Principal{}, "", "", nil
 }
-func (s *stubExternalIAM) VerifyExternalIDToken(_ context.Context, _ string) (tenant.Principal, string, error) {
-	return tenant.Principal{}, "", nil
+func (s *stubExternalIAM) VerifyExternalIDToken(_ context.Context, _ string) (auth.Principal, string, error) {
+	return auth.Principal{}, "", nil
 }
 func (s *stubExternalIAM) AuthenticateCallback(_ context.Context, state, code string) (sso.ExternalIdentity, string, error) {
 	s.mu.Lock()
@@ -47,7 +47,7 @@ func (s *stubExternalIAM) AuthenticateExternalIDToken(_ context.Context, _ strin
 }
 
 func TestEnterpriseSingleOrg_IAMBinding_RefreshLogout_DisableAndOrgScopedAdmin(t *testing.T) {
-	authn := tenant.NewAuthenticator("enterprise-single-org-secret-32bytes!")
+	authn := auth.NewAuthenticator("enterprise-single-org-secret-32bytes!")
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
 	cp.SingleOrgID = "corp_hq"
@@ -96,7 +96,7 @@ func TestEnterpriseSingleOrg_IAMBinding_RefreshLogout_DisableAndOrgScopedAdmin(t
 	}
 
 	// 3. IAM user immediately appears in GET /api/v1/admin/overview (even with 0 bots/sessions).
-	adminJWT, _, _, err := cp.MintSessionTokens(context.Background(), tenant.Principal{
+	adminJWT, _, _, err := cp.MintSessionTokens(context.Background(), auth.Principal{
 		OrgID:  "corp_hq",
 		UserID: "boss",
 		Email:  "boss@corp.internal",
@@ -195,7 +195,7 @@ func TestEnterpriseSingleOrg_IAMBinding_RefreshLogout_DisableAndOrgScopedAdmin(t
 		t.Fatalf("expected 403 for disabled user on /auth/callback, got %d %s", cbDisabled.Code, cbDisabled.Body.String())
 	}
 	// Disabled user without sid (legacy JWT) is ALSO rejected on client SSE / business REST with 403!
-	legacyAliceJWT, _ := authn.SignToken(tenant.Principal{OrgID: "corp_hq", UserID: "alice.li", ExpUnix: time.Now().Add(time.Hour).Unix()})
+	legacyAliceJWT, _ := authn.SignToken(auth.Principal{OrgID: "corp_hq", UserID: "alice.li", ExpUnix: time.Now().Add(time.Hour).Unix()})
 	sseReq := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/sess_1/events", nil)
 	sseReq.Header.Set("Authorization", "Bearer "+legacyAliceJWT)
 	sseRec := httptest.NewRecorder()
@@ -209,11 +209,11 @@ func TestEnterpriseSingleOrg_IAMBinding_RefreshLogout_DisableAndOrgScopedAdmin(t
 	// - admin_root backdoor MUST NOT grant admin;
 	// - foreign org_id with matching admin username MUST NOT grant admin;
 	// - admin cannot pass a foreign org_id into admin.users.update.
-	backdoorTok, _ := authn.SignToken(tenant.Principal{OrgID: "corp_hq", UserID: "admin_root", ExpUnix: time.Now().Add(time.Hour).Unix()})
+	backdoorTok, _ := authn.SignToken(auth.Principal{OrgID: "corp_hq", UserID: "admin_root", ExpUnix: time.Now().Add(time.Hour).Unix()})
 	if resp := doAPI(t, h, backdoorTok, http.MethodGet, "/api/v1/admin/overview", nil); resp.Status != http.StatusForbidden {
 		t.Fatalf("admin_root backdoor must be disabled in SingleOrgID mode, got status=%d body=%s", resp.Status, string(resp.Body))
 	}
-	foreignAdminTok, _ := authn.SignToken(tenant.Principal{OrgID: "foreign_org", UserID: "boss", ExpUnix: time.Now().Add(time.Hour).Unix()})
+	foreignAdminTok, _ := authn.SignToken(auth.Principal{OrgID: "foreign_org", UserID: "boss", ExpUnix: time.Now().Add(time.Hour).Unix()})
 	if resp := doAPI(t, h, foreignAdminTok, http.MethodGet, "/api/v1/admin/overview", nil); resp.Status != http.StatusForbidden {
 		t.Fatalf("foreign org matching VBOT_ADMIN_USERS must be rejected in SingleOrgID mode, got status=%d body=%s", resp.Status, string(resp.Body))
 	}

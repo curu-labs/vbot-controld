@@ -10,12 +10,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/storage/jobs"
 	"github.com/curu-labs/vbot-controld/telemetry"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -238,7 +238,7 @@ func (cp *ControlPlane) tidySession(ctx context.Context, sessionID string) (int,
 		return 0, nil
 	}
 
-	caller := tenant.Principal{OrgID: b.OrgID, UserID: b.UserID}
+	caller := auth.Principal{OrgID: b.OrgID, UserID: b.UserID}
 	cursorKey := "session:" + sessionID
 	// The cursor is the creation time and id of the last reviewed chat message.
 	lastMs, lastID, err := st.GetMemoryReviewCursor(ctx, cursorKey)

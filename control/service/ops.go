@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/bot"
@@ -23,7 +24,6 @@ import (
 	"github.com/curu-labs/vbot-controld/sandbox"
 	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
 	"github.com/curu-labs/vbot-controld/telemetry"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
@@ -48,7 +48,7 @@ func McpScope(rt ecosystem.ResolvedMcpRoute) Authorization {
 	return Authorization{Kind: "mcp_call", Scope: rt.ConnectionID + ":" + rt.RemoteTool}
 }
 
-func (cp *ControlPlane) botAuthorized(ctx context.Context, p tenant.Principal, botID string, a Authorization) bool {
+func (cp *ControlPlane) botAuthorized(ctx context.Context, p auth.Principal, botID string, a Authorization) bool {
 	gdb, ok := cp.GORMDatabase()
 	if !ok {
 		return false
@@ -63,10 +63,10 @@ func (cp *ControlPlane) botAuthorized(ctx context.Context, p tenant.Principal, b
 	return err == nil && count > 0
 }
 
-func WriteAuthorization(ctx context.Context, tx *gorm.DB, p tenant.Principal, botID string, a Authorization) error {
+func WriteAuthorization(ctx context.Context, tx *gorm.DB, p auth.Principal, botID string, a Authorization) error {
 	connID, tool, ok := strings.Cut(a.Scope, ":")
 	if !ok || tool == "" || a.Kind != "mcp_call" {
-		return tenant.ErrForbidden
+		return auth.ErrForbidden
 	}
 	var grant controldb.BotAppGrantRecord
 	res := tx.WithContext(ctx).
@@ -79,11 +79,11 @@ func WriteAuthorization(ctx context.Context, tx *gorm.DB, p tenant.Principal, bo
 		return res.Error
 	}
 	if res.RowsAffected == 0 {
-		return tenant.ErrForbidden
+		return auth.ErrForbidden
 	}
 	var current map[string]string
 	if json.Unmarshal([]byte(grant.ToolPermsJSON), &current) != nil || current[tool] == ecosystem.PermModeDeny {
-		return tenant.ErrForbidden
+		return auth.ErrForbidden
 	}
 	rec := controldb.BotAuthorizationRecord{
 		OrgID:       p.OrgID,
@@ -98,10 +98,10 @@ func WriteAuthorization(ctx context.Context, tx *gorm.DB, p tenant.Principal, bo
 		Create(&rec).Error
 }
 
-func (cp *ControlPlane) SaveAuthorizations(ctx context.Context, p tenant.Principal, id string, items []Authorization) error {
+func (cp *ControlPlane) SaveAuthorizations(ctx context.Context, p auth.Principal, id string, items []Authorization) error {
 	gdb, ok := cp.GORMDatabase()
 	if !ok {
-		return tenant.ErrForbidden
+		return auth.ErrForbidden
 	}
 	return gdb.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		res := tx.Model(&controldb.BotRecord{}).
@@ -111,7 +111,7 @@ func (cp *ControlPlane) SaveAuthorizations(ctx context.Context, p tenant.Princip
 			return res.Error
 		}
 		if res.RowsAffected != 1 {
-			return tenant.ErrForbidden
+			return auth.ErrForbidden
 		}
 		if err := tx.Where("org_id = ? AND user_id = ? AND bot_id = ?", p.OrgID, p.UserID, id).
 			Delete(&controldb.BotAuthorizationRecord{}).Error; err != nil {
@@ -126,13 +126,13 @@ func (cp *ControlPlane) SaveAuthorizations(ctx context.Context, p tenant.Princip
 	})
 }
 
-func (cp *ControlPlane) ResolveBotAuthScopes(ctx context.Context, caller tenant.Principal, botID string) (map[Authorization]bool, []AvailableScope, error) {
+func (cp *ControlPlane) ResolveBotAuthScopes(ctx context.Context, caller auth.Principal, botID string) (map[Authorization]bool, []AvailableScope, error) {
 	st := cp.Bots
 	if st == nil || cp.Apps == nil {
-		return nil, nil, tenant.ErrForbidden
+		return nil, nil, auth.ErrForbidden
 	}
 	if _, err := st.GetBot(ctx, caller, botID); err != nil {
-		return nil, nil, tenant.ErrForbidden
+		return nil, nil, auth.ErrForbidden
 	}
 	_, routes := cp.Apps.ResolveBotMcpTools(ctx, caller, botID)
 	allowed := map[Authorization]bool{}
@@ -201,13 +201,13 @@ func (cp *ControlPlane) TickScheduler(ctx context.Context, now time.Time) int {
 }
 
 // ResolveDefaultBotRunner resolves the persistent cloud machine for a managed employee.
-func (cp *ControlPlane) ResolveDefaultBotRunner(ctx context.Context, caller tenant.Principal, requested string) (string, error) {
+func (cp *ControlPlane) ResolveDefaultBotRunner(ctx context.Context, caller auth.Principal, requested string) (string, error) {
 	id := strings.TrimSpace(requested)
 	auto := id == "" || id == "auto:machine" || id == "auto:vm"
 	if cp.Sandboxes != nil {
 		cp.BindSandboxStore()
 		if !auto && id != providersvc.UserMachineID(caller) {
-			return "", fmt.Errorf("%w: 仅可使用用户的持久云电脑", tenant.ErrForbidden)
+			return "", fmt.Errorf("%w: 仅可使用用户的持久云电脑", auth.ErrForbidden)
 		}
 		inst, err := cp.Sandboxes.EnsureUserMachine(ctx, caller)
 		if err != nil {
@@ -226,27 +226,27 @@ func (cp *ControlPlane) ResolveDefaultBotRunner(ctx context.Context, caller tena
 	return id, nil
 }
 
-func (cp *ControlPlane) CheckCloudRunner(ctx context.Context, caller tenant.Principal, id string) error {
+func (cp *ControlPlane) CheckCloudRunner(ctx context.Context, caller auth.Principal, id string) error {
 	if err := cp.AuthorizeRunner(ctx, caller, id); err != nil {
 		return err
 	}
 	info, online := cp.Runners.RunnerInfo(ctx, id)
 	if online && !info.IsCloud() {
-		return fmt.Errorf("%w: 本机设备不能作为员工主电脑", tenant.ErrForbidden)
+		return fmt.Errorf("%w: 本机设备不能作为员工主电脑", auth.ErrForbidden)
 	}
 	if cp.Sandboxes != nil {
 		if id != providersvc.UserMachineID(caller) {
-			return fmt.Errorf("%w: 员工需绑定用户的持久云电脑", tenant.ErrForbidden)
+			return fmt.Errorf("%w: 员工需绑定用户的持久云电脑", auth.ErrForbidden)
 		}
 		return nil
 	}
 	if !online {
-		return fmt.Errorf("%w: 无法确认云电脑身份，请检查云电脑连接", tenant.ErrForbidden)
+		return fmt.Errorf("%w: 无法确认云电脑身份，请检查云电脑连接", auth.ErrForbidden)
 	}
 	return nil
 }
 
-func (cp *ControlPlane) CreateBotWithPrimarySession(ctx context.Context, caller tenant.Principal, in bot.CreateBotInput) (bot.Bot, error) {
+func (cp *ControlPlane) CreateBotWithPrimarySession(ctx context.Context, caller auth.Principal, in bot.CreateBotInput) (bot.Bot, error) {
 	st := cp.Bots
 	if st == nil {
 		return bot.Bot{}, bot.ErrBotNotFound
@@ -345,10 +345,10 @@ func (cp *ControlPlane) executeBrowserToolOnRunner(
 	return res.Output, nil
 }
 
-func (cp *ControlPlane) DesktopRecords(ctx context.Context, caller tenant.Principal) ([]devices.Record, error) {
+func (cp *ControlPlane) DesktopRecords(ctx context.Context, caller auth.Principal) ([]devices.Record, error) {
 	gdb, ok := cp.GORMDatabase()
 	if !ok {
-		return nil, tenant.ErrForbidden
+		return nil, auth.ErrForbidden
 	}
 	records, err := (devices.Registry{GDB: gdb}).List(ctx, caller)
 	if err != nil {
@@ -380,7 +380,7 @@ func (cp *ControlPlane) BootstrapAdminFromEnv(ctx context.Context, username, pas
 	return local.BootstrapLocalAdmin(ctx, cp.DefaultLocalOrgID(), username, password)
 }
 
-func (cp *ControlPlane) IsAdminPrincipal(ctx context.Context, caller tenant.Principal) bool {
+func (cp *ControlPlane) IsAdminPrincipal(ctx context.Context, caller auth.Principal) bool {
 	if fixed := strings.TrimSpace(cp.SingleOrgID); fixed != "" && caller.OrgID != fixed {
 		return false
 	}

@@ -19,12 +19,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/service"
 	"github.com/curu-labs/vbot-controld/control/vault"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 const testHubCommit = "3e01202355c866b0aef85d17c6965613e1866076"
@@ -232,9 +232,9 @@ func useTestHub(t *testing.T, cp *ControlPlane, dir string) *hubDirTransport {
 }
 
 func TestHubSync_UnconfiguredEmptyStartupAndBootstrapFallback(t *testing.T) {
-	authn := tenant.NewAuthenticator("no-hub-secret")
+	authn := auth.NewAuthenticator("no-hub-secret")
 	exp := time.Now().Add(time.Hour).Unix()
-	aliceTok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp})
+	aliceTok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp})
 
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
@@ -340,10 +340,10 @@ func TestHubSync_AutoPullAndAdminOverrideProtection(t *testing.T) {
 
 	writeHubFiles("v1", "v1", "https://mcp.plane.so/v1/mcp", "http://jira-placeholder/mcp")
 
-	authn := tenant.NewAuthenticator("hot-hub-secret")
+	authn := auth.NewAuthenticator("hot-hub-secret")
 	exp := time.Now().Add(time.Hour).Unix()
-	adminTok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "admin_root", ExpUnix: exp})
-	aliceTok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp})
+	adminTok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "admin_root", ExpUnix: exp})
+	aliceTok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp})
 
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
@@ -511,10 +511,10 @@ func TestHubSync_TombstonesRemoveHubEntriesAndPreserveAdminOverrides(t *testing.
 		"endpoint_url": "https://placeholder.example.com/mcp"
 	}`), 0o644)
 
-	authn := tenant.NewAuthenticator(strings.Repeat("t", 32))
+	authn := auth.NewAuthenticator(strings.Repeat("t", 32))
 	exp := time.Now().Add(time.Hour).Unix()
-	adminTok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "admin_root", ExpUnix: exp})
-	aliceTok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp})
+	adminTok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "admin_root", ExpUnix: exp})
+	aliceTok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp})
 
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
@@ -641,10 +641,10 @@ func TestHubSync_RejectedBatchKeepsLiveVersion(t *testing.T) {
 }
 
 func TestHubSync_SettingsAPI(t *testing.T) {
-	authn := tenant.NewAuthenticator(strings.Repeat("s", 32))
+	authn := auth.NewAuthenticator(strings.Repeat("s", 32))
 	exp := time.Now().Add(time.Hour).Unix()
-	adminTok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "admin_root", ExpUnix: exp})
-	aliceTok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp})
+	adminTok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "admin_root", ExpUnix: exp})
+	aliceTok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp})
 	cp := newTestCP(t, noopProvider{}, runner.NewClusterHub("", runner.HubOptions{Authenticator: authn}), nil, authn)
 	cp.SetVault(vault.New(strings.Repeat("k", 32)))
 	cp.DefaultLocalOrg = "org_acme" // single-enterprise: admin settings and hub settings share one row

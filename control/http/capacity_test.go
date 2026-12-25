@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/bot"
@@ -30,7 +31,6 @@ import (
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	redisstore "github.com/curu-labs/vbot-controld/control/storage/redis"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
 )
 
@@ -42,7 +42,7 @@ type loadReplica struct {
 }
 type loadClient struct {
 	sid       string
-	principal tenant.Principal
+	principal auth.Principal
 	token     string
 	baseURL   string
 	resp      *http.Response
@@ -160,7 +160,7 @@ func TestReplicaCapacity(t *testing.T) {
 	query := u.Query()
 	query.Set("search_path", key)
 	u.RawQuery = query.Encode()
-	auth := tenant.NewAuthenticator(uuid.NewString())
+	authn := auth.NewAuthenticator(uuid.NewString())
 	model := &loadModel{}
 	var pods [3]loadReplica
 	for i := range pods {
@@ -176,12 +176,12 @@ func TestReplicaCapacity(t *testing.T) {
 			t.Fatal(err)
 		}
 		id := fmt.Sprintf("load-%d", i)
-		hub := runner.NewClusterHub("", runner.HubOptions{PodID: id, Directory: bus, PodPeerURL: "http://" + srv.Listener.Addr().String(), Authenticator: auth, InternalSecret: key})
-		cp := NewAuthenticatedControlPlane(agent.New(st, nil, hub, agent.Config{Owner: id}), hub, model, auth)
+		hub := runner.NewClusterHub("", runner.HubOptions{PodID: id, Directory: bus, PodPeerURL: "http://" + srv.Listener.Addr().String(), Authenticator: authn, InternalSecret: key})
+		cp := NewAuthenticatedControlPlane(agent.New(st, nil, hub, agent.Config{Owner: id}), hub, model, authn)
 		cp.TokenLimits.PerOrg = 2500000
 		cp.TokenLimits.PerUser = 250000
 		cp.SetAutoTidy(false, 0)
-		cp.Sandboxes = cpTestSandboxes(t, auth, hub)
+		cp.Sandboxes = cpTestSandboxes(t, authn, hub)
 		srv.Config.Handler = cp.Handler()
 		srv.Start()
 		t.Cleanup(srv.Close)
@@ -199,7 +199,7 @@ func TestReplicaCapacity(t *testing.T) {
 	store := pods[0].cp.Agent.Store()
 	for i := range clients {
 		c := &clients[i]
-		c.principal = tenant.Principal{OrgID: "org", UserID: fmt.Sprintf("user%d", i), ExpUnix: time.Now().Add(time.Hour).Unix()}
+		c.principal = auth.Principal{OrgID: "org", UserID: fmt.Sprintf("user%d", i), ExpUnix: time.Now().Add(time.Hour).Unix()}
 		if i <= active {
 			b, err := pods[i%3].cp.CreateBotWithPrimarySession(ctx, c.principal, bot.CreateBotInput{Name: "Employee", Role: "swe", IsPrimary: true})
 			if err != nil {
@@ -216,7 +216,7 @@ func TestReplicaCapacity(t *testing.T) {
 	}
 	loadPhase(t, "authenticated subscribe", users, min(32, users), func(i int) error {
 		c := &clients[i]
-		tok, err := auth.SignToken(c.principal)
+		tok, err := authn.SignToken(c.principal)
 		if err != nil {
 			return err
 		}
@@ -316,7 +316,7 @@ func TestReplicaCapacity(t *testing.T) {
 	if unique != active || reports != active || backlog != 0 || model.calls.Load() != int64(active*2) {
 		t.Fatal("active work did not converge")
 	}
-	testForwardedTools(t, pods, clients[0], bin, auth)
+	testForwardedTools(t, pods, clients[0], bin, authn)
 
 	c := &clients[active]
 	// Use production timing for the full recovery drill.
@@ -351,12 +351,12 @@ func TestReplicaCapacity(t *testing.T) {
 	}
 }
 
-func testForwardedTools(t *testing.T, pods [3]loadReplica, c loadClient, bin string, auth *tenant.Authenticator) {
+func testForwardedTools(t *testing.T, pods [3]loadReplica, c loadClient, bin string, authn *auth.Authenticator) {
 	t.Helper()
 	dir := t.TempDir()
 	owner := c.principal
 	owner.RunnerID = "vm_load"
-	token, err := auth.SignToken(owner)
+	token, err := authn.SignToken(owner)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -368,7 +368,7 @@ func testForwardedTools(t *testing.T, pods [3]loadReplica, c loadClient, bin str
 		t.Fatal(err)
 	}
 	defer func() { cancel(); _ = proc.Wait() }()
-	ctx, stop := context.WithTimeout(tenant.WithPrincipal(t.Context(), c.principal), time.Minute)
+	ctx, stop := context.WithTimeout(auth.WithPrincipal(t.Context(), c.principal), time.Minute)
 	defer stop()
 	if err := pods[1].cp.Runners.WaitForRunner(ctx, owner.RunnerID); err != nil {
 		t.Fatal(err)

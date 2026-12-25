@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/api"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
@@ -24,7 +25,6 @@ import (
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/control/service"
 	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 // Use the real desktop host and embedded runner without opening a window.
@@ -43,7 +43,7 @@ func TestOfflineDelegation(t *testing.T) {
 					defer busy.Close()
 				}
 			}
-			user := tenant.Principal{OrgID: "org_default", UserID: "user_default", ExpUnix: time.Now().Add(time.Hour).Unix()}
+			user := auth.Principal{OrgID: "org_default", UserID: "user_default", ExpUnix: time.Now().Add(time.Hour).Unix()}
 			machine := providersvc.UserMachineID(user)
 			desk, cloud, state := t.TempDir(), t.TempDir(), t.TempDir()
 			dbFile := filepath.Join(state, "office.db")

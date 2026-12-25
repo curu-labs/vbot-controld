@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/http/response"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 // apiResponse captures an HTTP response from the real Gin router in unit tests.
@@ -85,10 +85,10 @@ func doAPI(t *testing.T, h http.Handler, token, method, path string, body any) a
 }
 
 // doAPIAs executes an HTTP request against cp.Handler() authenticated as caller.
-func (cp *ControlPlane) doAPIAs(t *testing.T, caller tenant.Principal, method, path string, body any) apiResponse {
+func (cp *ControlPlane) doAPIAs(t *testing.T, caller auth.Principal, method, path string, body any) apiResponse {
 	t.Helper()
 	prevVerify := cp.VerifyBearer
-	cp.VerifyBearer = func(token string) (tenant.Principal, error) {
+	cp.VerifyBearer = func(token string) (auth.Principal, error) {
 		if token == "Bearer __test_principal__" {
 			return caller, nil
 		}
@@ -98,7 +98,7 @@ func (cp *ControlPlane) doAPIAs(t *testing.T, caller tenant.Principal, method, p
 		if cp.Authn != nil {
 			return cp.Authn.VerifyBearer(token)
 		}
-		return tenant.Principal{}, tenant.ErrUnauthorized
+		return auth.Principal{}, auth.ErrUnauthorized
 	}
 	defer func() { cp.VerifyBearer = prevVerify }()
 	return doAPI(t, cp.Handler(), "__test_principal__", method, path, body)

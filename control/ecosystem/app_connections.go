@@ -14,10 +14,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/connectors/ssrf"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/vault"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -262,7 +262,7 @@ func fromDBAppConnection(rec controldb.AppConnectionRecord) AppConnection {
 	return c
 }
 
-func (s *AppStore) SaveConnection(ctx context.Context, caller tenant.Principal, in SaveConnectionInput) (AppConnection, error) {
+func (s *AppStore) SaveConnection(ctx context.Context, caller auth.Principal, in SaveConnectionInput) (AppConnection, error) {
 	kind := strings.ToLower(strings.TrimSpace(in.Kind))
 	switch kind {
 	case ConnKindMCPHTTP, ConnKindGitHub, ConnKindGitea, ConnKindCoder:
@@ -576,7 +576,7 @@ func (s *AppStore) ProbeConnection(ctx context.Context, in SaveConnectionInput, 
 }
 
 // SaveAndVerifyConnection validates required fields, probes the remote endpoint, and then encrypts & persists the connection.
-func (s *AppStore) SaveAndVerifyConnection(ctx context.Context, caller tenant.Principal, in SaveConnectionInput) (AppConnection, ProbeResult, error) {
+func (s *AppStore) SaveAndVerifyConnection(ctx context.Context, caller auth.Principal, in SaveConnectionInput) (AppConnection, ProbeResult, error) {
 	if strings.TrimSpace(in.Name) == "" {
 		return AppConnection{}, ProbeResult{}, ValidationError{Msg: "请填写连接名称"}
 	}
@@ -606,7 +606,7 @@ func (s *AppStore) SaveAndVerifyConnection(ctx context.Context, caller tenant.Pr
 	return conn, probeRes, nil
 }
 
-func (s *AppStore) GetConnection(ctx context.Context, caller tenant.Principal, connID string) (AppConnection, error) {
+func (s *AppStore) GetConnection(ctx context.Context, caller auth.Principal, connID string) (AppConnection, error) {
 	var rec controldb.AppConnectionRecord
 	err := s.gdb.WithContext(ctx).
 		Where("connection_id = ?", connID).
@@ -619,14 +619,14 @@ func (s *AppStore) GetConnection(ctx context.Context, caller tenant.Principal, c
 	}
 	c := fromDBAppConnection(rec)
 	if c.OrgID != caller.OrgID || c.UserID != caller.UserID {
-		return AppConnection{}, tenant.ErrForbidden
+		return AppConnection{}, auth.ErrForbidden
 	}
 	return c, nil
 }
 
 // DecryptConnectionSecret decrypts the stored secret strictly inside the Control Plane for an outbound
 // Git Forge or MCP call. Plaintext is NEVER sent over RPC or into a Runner/Sandbox.
-func (s *AppStore) DecryptConnectionSecret(ctx context.Context, caller tenant.Principal, connID string) (AppConnection, string, error) {
+func (s *AppStore) DecryptConnectionSecret(ctx context.Context, caller auth.Principal, connID string) (AppConnection, string, error) {
 	c, err := s.GetConnection(ctx, caller, connID)
 	if err != nil {
 		return AppConnection{}, "", err
@@ -641,7 +641,7 @@ func (s *AppStore) DecryptConnectionSecret(ctx context.Context, caller tenant.Pr
 	return c, plain, nil
 }
 
-func (s *AppStore) ListConnections(ctx context.Context, caller tenant.Principal) ([]AppConnection, error) {
+func (s *AppStore) ListConnections(ctx context.Context, caller auth.Principal) ([]AppConnection, error) {
 	var rows []controldb.AppConnectionRecord
 	if err := s.gdb.WithContext(ctx).
 		Where("org_id = ? AND user_id = ?", caller.OrgID, caller.UserID).
@@ -656,7 +656,7 @@ func (s *AppStore) ListConnections(ctx context.Context, caller tenant.Principal)
 	return out, nil
 }
 
-func (s *AppStore) DeleteConnection(ctx context.Context, caller tenant.Principal, connID string) error {
+func (s *AppStore) DeleteConnection(ctx context.Context, caller auth.Principal, connID string) error {
 	if _, err := s.GetConnection(ctx, caller, connID); err != nil {
 		return err
 	}
@@ -680,7 +680,7 @@ func (s *AppStore) DeleteConnection(ctx context.Context, caller tenant.Principal
 
 // Remove standing approvals with the grant. Reconnecting an app must not
 // silently restore approvals granted before access was revoked.
-func (s *AppStore) clearConnectionScopes(tx *gorm.DB, p tenant.Principal, connID, botID string) error {
+func (s *AppStore) clearConnectionScopes(tx *gorm.DB, p auth.Principal, connID, botID string) error {
 	prefix := connID + ":"
 	q := tx.Where("org_id = ? AND user_id = ? AND action_kind = 'mcp_call' AND substr(scope, 1, length(?)) = ?",
 		p.OrgID, p.UserID, prefix, prefix)
@@ -690,7 +690,7 @@ func (s *AppStore) clearConnectionScopes(tx *gorm.DB, p tenant.Principal, connID
 	return q.Delete(&controldb.BotAuthorizationRecord{}).Error
 }
 
-func (s *AppStore) SaveBotGrant(ctx context.Context, caller tenant.Principal, grant BotConnectionGrant) error {
+func (s *AppStore) SaveBotGrant(ctx context.Context, caller auth.Principal, grant BotConnectionGrant) error {
 	if _, err := s.GetConnection(ctx, caller, grant.ConnectionID); err != nil {
 		return err
 	}
@@ -743,7 +743,7 @@ func (s *AppStore) SaveBotGrant(ctx context.Context, caller tenant.Principal, gr
 	})
 }
 
-func (s *AppStore) ListBotGrants(ctx context.Context, caller tenant.Principal, botID string) ([]BotConnectionGrant, error) {
+func (s *AppStore) ListBotGrants(ctx context.Context, caller auth.Principal, botID string) ([]BotConnectionGrant, error) {
 	var rows []controldb.BotAppGrantRecord
 	if err := s.gdb.WithContext(ctx).
 		Where("bot_id = ? AND org_id = ? AND user_id = ?", botID, caller.OrgID, caller.UserID).
@@ -766,7 +766,7 @@ func (s *AppStore) ListBotGrants(ctx context.Context, caller tenant.Principal, b
 
 // LookupGrantedForgeConnection returns non-secret connection metadata for an enabled `github` or `gitea`
 // connection granted to `botID` WITHOUT decrypting the stored credential from the Vault.
-func (s *AppStore) LookupGrantedForgeConnection(ctx context.Context, caller tenant.Principal, botID, preferConnID string) (AppConnection, error) {
+func (s *AppStore) LookupGrantedForgeConnection(ctx context.Context, caller auth.Principal, botID, preferConnID string) (AppConnection, error) {
 	grants, err := s.ListBotGrants(ctx, caller, botID)
 	if err != nil {
 		return AppConnection{}, err
@@ -798,7 +798,7 @@ func (s *AppStore) LookupGrantedForgeConnection(ctx context.Context, caller tena
 // WithGrantedForgeSecret scopes decrypted GitHub/Gitea credentials strictly to the outbound `fn` callback.
 func (s *AppStore) WithGrantedForgeSecret(
 	ctx context.Context,
-	caller tenant.Principal,
+	caller auth.Principal,
 	botID, preferConnID string,
 	fn func(conn AppConnection, token string) error,
 ) error {
@@ -811,7 +811,7 @@ func (s *AppStore) WithGrantedForgeSecret(
 
 // FindGrantedForgeConnection finds an enabled `github` or `gitea` connection granted to `botID`
 // and decrypts its credential for outbound execution.
-func (s *AppStore) FindGrantedForgeConnection(ctx context.Context, caller tenant.Principal, botID, preferConnID string) (AppConnection, string, error) {
+func (s *AppStore) FindGrantedForgeConnection(ctx context.Context, caller auth.Principal, botID, preferConnID string) (AppConnection, string, error) {
 	c, err := s.LookupGrantedForgeConnection(ctx, caller, botID, preferConnID)
 	if err != nil {
 		return AppConnection{}, "", err
@@ -821,7 +821,7 @@ func (s *AppStore) FindGrantedForgeConnection(ctx context.Context, caller tenant
 
 // LookupGrantedCoderConnection returns non-secret metadata for an enabled `coder` connection
 // granted to `botID` (or user-scoped when `botID == ""`) WITHOUT decrypting the Vault ciphertext.
-func (s *AppStore) LookupGrantedCoderConnection(ctx context.Context, caller tenant.Principal, botID, preferConnID string) (AppConnection, error) {
+func (s *AppStore) LookupGrantedCoderConnection(ctx context.Context, caller auth.Principal, botID, preferConnID string) (AppConnection, error) {
 	grantedSet := make(map[string]bool)
 	if strings.TrimSpace(botID) != "" {
 		grants, err := s.ListBotGrants(ctx, caller, botID)
@@ -855,7 +855,7 @@ func (s *AppStore) LookupGrantedCoderConnection(ctx context.Context, caller tena
 // WithGrantedCoderSecret scopes decrypted Coder credentials strictly to the outbound `fn` callback.
 func (s *AppStore) WithGrantedCoderSecret(
 	ctx context.Context,
-	caller tenant.Principal,
+	caller auth.Principal,
 	botID, preferConnID string,
 	fn func(conn AppConnection, token string) error,
 ) error {
@@ -868,7 +868,7 @@ func (s *AppStore) WithGrantedCoderSecret(
 
 // FindGrantedCoderConnection locates an enabled `coder` connection granted to `botID`
 // (or falls back to the user's sole Coder connection when `botID == ""`).
-func (s *AppStore) FindGrantedCoderConnection(ctx context.Context, caller tenant.Principal, botID, preferConnID string) (AppConnection, string, error) {
+func (s *AppStore) FindGrantedCoderConnection(ctx context.Context, caller auth.Principal, botID, preferConnID string) (AppConnection, string, error) {
 	c, err := s.LookupGrantedCoderConnection(ctx, caller, botID, preferConnID)
 	if err != nil {
 		return AppConnection{}, "", err

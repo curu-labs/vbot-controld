@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	providerdb "github.com/curu-labs/vbot-controld/sandbox-provider/db"
 	"github.com/curu-labs/vbot-controld/sandbox-provider/model"
 	"github.com/curu-labs/vbot-controld/sandbox-provider/service"
-	"github.com/curu-labs/vbot-controld/tenant"
 	_ "modernc.org/sqlite"
 )
 
@@ -170,7 +170,7 @@ func TestWakeRestartsAReadyMachineWithoutARunner(t *testing.T) {
 	defer db.Close()
 	p := &presence{online: map[string]bool{}}
 	drv := &startingDriver{memWorkspaceDriver: newMemWorkspaceDriver(t.TempDir()), p: p}
-	mgr := service.NewManager(drv, tenant.NewAuthenticator("secret"), p, service.ManagerConfig{
+	mgr := service.NewManager(drv, auth.NewAuthenticator("secret"), p, service.ManagerConfig{
 		WaitForRunnerOnline: true,
 		ReconnectGrace:      30 * time.Millisecond,
 	})
@@ -180,7 +180,7 @@ func TestWakeRestartsAReadyMachineWithoutARunner(t *testing.T) {
 	}
 	mgr.AttachMetadataStore(st)
 
-	m, err := mgr.EnsureUserMachine(context.Background(), tenant.Principal{OrgID: "org", UserID: "alice"})
+	m, err := mgr.EnsureUserMachine(context.Background(), auth.Principal{OrgID: "org", UserID: "alice"})
 	if err != nil || m.Status != model.StatusReady || drv.startCount() != 1 {
 		t.Fatalf("EnsureUserMachine = %+v, %v (starts %d)", m, err, drv.startCount())
 	}
@@ -203,13 +203,13 @@ func TestSingleflightWakeDeduplication(t *testing.T) {
 		p:                  p,
 		delay:              40 * time.Millisecond,
 	}
-	mgr := service.NewManager(drv, tenant.NewAuthenticator("secret"), p, service.ManagerConfig{
+	mgr := service.NewManager(drv, auth.NewAuthenticator("secret"), p, service.ManagerConfig{
 		IdleTTL:             time.Minute,
 		WaitForRunnerOnline: true,
 		ReconnectGrace:      10 * time.Millisecond,
 	})
 
-	alice := tenant.Principal{OrgID: "org_acme", UserID: "alice"}
+	alice := auth.Principal{OrgID: "org_acme", UserID: "alice"}
 
 	var wg sync.WaitGroup
 	errs := make([]error, 8)
@@ -248,9 +248,9 @@ func TestOutdatedImage_HibernateWhenIdleThenWakeOnNewImage(t *testing.T) {
 
 	p := &presence{online: map[string]bool{}}
 	drv := &startingDriver{memWorkspaceDriver: newMemWorkspaceDriver(t.TempDir()), p: p}
-	alice := tenant.Principal{OrgID: "org_acme", UserID: "alice"}
+	alice := auth.Principal{OrgID: "org_acme", UserID: "alice"}
 
-	mgrV1 := service.NewManager(drv, tenant.NewAuthenticator("secret"), p, service.ManagerConfig{
+	mgrV1 := service.NewManager(drv, auth.NewAuthenticator("secret"), p, service.ManagerConfig{
 		DefaultRunnerImage:  "registry.example.com/vbot-sandbox:v1",
 		IdleTTL:             30 * time.Minute,
 		WaitForRunnerOnline: true,
@@ -267,7 +267,7 @@ func TestOutdatedImage_HibernateWhenIdleThenWakeOnNewImage(t *testing.T) {
 	}
 
 	// Roll out control plane with v2 image.
-	mgrV2 := service.NewManager(drv, tenant.NewAuthenticator("secret"), p, service.ManagerConfig{
+	mgrV2 := service.NewManager(drv, auth.NewAuthenticator("secret"), p, service.ManagerConfig{
 		DefaultRunnerImage:  "registry.example.com/vbot-sandbox:v2",
 		IdleTTL:             30 * time.Minute,
 		WaitForRunnerOnline: true,

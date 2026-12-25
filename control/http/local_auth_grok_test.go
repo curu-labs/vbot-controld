@@ -14,10 +14,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	"github.com/curu-labs/vbot-controld/control/vault"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -42,7 +42,7 @@ func mockHTTPResponse(status int, contentType, body string) *http.Response {
 
 func TestLocalAuthAndAdminUsers_VBOT9(t *testing.T) {
 	ctx := context.Background()
-	authn := tenant.NewAuthenticator("test-jwt-secret-key-for-vbot9-local-auth-32b")
+	authn := auth.NewAuthenticator("test-jwt-secret-key-for-vbot9-local-auth-32b")
 	cp := newTestCP(t, nil, nil, nil, authn)
 	cp.DefaultLocalOrg = "acme"
 	cp.SetVault(vault.New("test-vault-secret-for-vbot9"))
@@ -218,7 +218,7 @@ func TestLocalAuthAndAdminUsers_VBOT9(t *testing.T) {
 
 func TestCursorAuthAndGrokImport_VBOT8(t *testing.T) {
 	ctx := context.Background()
-	authn := tenant.NewAuthenticator("test-jwt-secret-key-for-vbot8-cursor-grok-32b")
+	authn := auth.NewAuthenticator("test-jwt-secret-key-for-vbot8-cursor-grok-32b")
 	cp := newTestCP(t, nil, nil, nil, authn)
 	testVault := vault.New("test-vault-secret-for-vbot8")
 	cp.SetVault(testVault)
@@ -306,10 +306,10 @@ func TestCursorAuthAndGrokImport_VBOT8(t *testing.T) {
 		},
 	})
 
-	alice := tenant.Principal{OrgID: "acme", UserID: "alice"}
-	bob := tenant.Principal{OrgID: "acme", UserID: "bob"}
+	alice := auth.Principal{OrgID: "acme", UserID: "alice"}
+	bob := auth.Principal{OrgID: "acme", UserID: "bob"}
 
-	callAPI := func(caller tenant.Principal, method, path string, body any) apiResponse {
+	callAPI := func(caller auth.Principal, method, path string, body any) apiResponse {
 		t.Helper()
 		return cp.doAPIAs(t, caller, method, path, body)
 	}

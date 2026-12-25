@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent/office"
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/bot"
@@ -17,7 +18,6 @@ import (
 	"github.com/curu-labs/vbot-controld/control/policy"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	providermodel "github.com/curu-labs/vbot-controld/sandbox-provider/model"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 type RunnerToolExecutor interface {
@@ -36,7 +36,7 @@ func (cp *ControlPlane) ResolveRunnerExecutor() RunnerToolExecutor {
 
 // --- M3 + M4 `office.BotHooks` Cloud Tools & MCP Methods ---
 
-func (cp *ControlPlane) ResolveBotCloudTools(ctx context.Context, caller tenant.Principal, runnerID string, prof office.BotRuntimeProfile) []llm.ToolSpec {
+func (cp *ControlPlane) ResolveBotCloudTools(ctx context.Context, caller auth.Principal, runnerID string, prof office.BotRuntimeProfile) []llm.ToolSpec {
 	apps := cp.Apps
 	var out []llm.ToolSpec
 	if apps != nil {
@@ -60,13 +60,13 @@ func (cp *ControlPlane) ResolveBotCloudTools(ctx context.Context, caller tenant.
 
 func (cp *ControlPlane) PrepareBotCloudTool(
 	ctx context.Context,
-	caller tenant.Principal,
+	caller auth.Principal,
 	sessionID, runnerID string,
 	prof office.BotRuntimeProfile,
 	toolName string,
 	rawArgs json.RawMessage,
 ) (handled bool, verdict policy.Verdict, reason string, outboundPreview any, err error) {
-	for _, prep := range []func(context.Context, tenant.Principal, office.BotRuntimeProfile, string, json.RawMessage) (bool, policy.Verdict, string, any, error){
+	for _, prep := range []func(context.Context, auth.Principal, office.BotRuntimeProfile, string, json.RawMessage) (bool, policy.Verdict, string, any, error){
 		cp.prepareSkillsTool,
 		cp.prepareMarketShareTool,
 		cp.prepareAppCatalogTool,
@@ -222,13 +222,13 @@ func (cp *ControlPlane) PrepareBotCloudTool(
 
 func (cp *ControlPlane) ExecuteBotCloudTool(
 	ctx context.Context,
-	caller tenant.Principal,
+	caller auth.Principal,
 	sessionID, turnID, runnerID string,
 	prof office.BotRuntimeProfile,
 	toolName string,
 	rawArgs json.RawMessage,
 ) (output string, isError bool, taint bool, err error) {
-	for _, exec := range []func(context.Context, tenant.Principal, string, string, office.BotRuntimeProfile, string, json.RawMessage) (bool, string, bool, bool, error){
+	for _, exec := range []func(context.Context, auth.Principal, string, string, office.BotRuntimeProfile, string, json.RawMessage) (bool, string, bool, bool, error){
 		cp.executeSkillsTool,
 		cp.executeMarketShareTool,
 		cp.executeAppCatalogTool,

@@ -10,8 +10,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -163,7 +163,7 @@ func ValidateBotName(name string) error {
 	return nil
 }
 
-func (s *SQLStore) CreateBot(ctx context.Context, caller tenant.Principal, sessionID string, in CreateBotInput) (Bot, error) {
+func (s *SQLStore) CreateBot(ctx context.Context, caller auth.Principal, sessionID string, in CreateBotInput) (Bot, error) {
 	if in.TemplateID != "" {
 		if tpl, ok := s.ResolveTemplate(ctx, in.TemplateID); ok {
 			if strings.TrimSpace(in.Name) == "" {
@@ -263,7 +263,7 @@ func (s *SQLStore) CreateBot(ctx context.Context, caller tenant.Principal, sessi
 	return fromDBBot(rec), nil
 }
 
-func (s *SQLStore) GetBot(ctx context.Context, caller tenant.Principal, botID string) (Bot, error) {
+func (s *SQLStore) GetBot(ctx context.Context, caller auth.Principal, botID string) (Bot, error) {
 	var rec controldb.BotRecord
 	err := s.gdb.WithContext(ctx).Where("bot_id = ?", botID).First(&rec).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -273,7 +273,7 @@ func (s *SQLStore) GetBot(ctx context.Context, caller tenant.Principal, botID st
 		return Bot{}, err
 	}
 	if rec.OrgID != caller.OrgID || rec.UserID != caller.UserID {
-		return Bot{}, tenant.ErrForbidden
+		return Bot{}, auth.ErrForbidden
 	}
 	return fromDBBot(rec), nil
 }
@@ -291,7 +291,7 @@ func (s *SQLStore) GetBotBySession(ctx context.Context, sessionID string) (Bot, 
 }
 
 // SetFirstSkill sets `first_skill` on a newly imported Bot if the target skill is visible to `caller`.
-func (s *SQLStore) SetFirstSkill(ctx context.Context, caller tenant.Principal, botID, skillName string) (string, error) {
+func (s *SQLStore) SetFirstSkill(ctx context.Context, caller auth.Principal, botID, skillName string) (string, error) {
 	clean := strings.TrimSpace(skillName)
 	if clean == "" {
 		return "", nil
@@ -345,7 +345,7 @@ func (s *SQLStore) ClearFirstSkillBySession(ctx context.Context, sessionID strin
 		Update("first_skill", "").Error
 }
 
-func (s *SQLStore) ListBots(ctx context.Context, caller tenant.Principal) ([]Bot, error) {
+func (s *SQLStore) ListBots(ctx context.Context, caller auth.Principal) ([]Bot, error) {
 	var rows []controldb.BotRecord
 	err := s.gdb.WithContext(ctx).
 		Where("org_id = ? AND user_id = ?", caller.OrgID, caller.UserID).
@@ -361,7 +361,7 @@ func (s *SQLStore) ListBots(ctx context.Context, caller tenant.Principal) ([]Bot
 	return out, nil
 }
 
-func (s *SQLStore) UpdateBot(ctx context.Context, caller tenant.Principal, in UpdateBotInput) (Bot, error) {
+func (s *SQLStore) UpdateBot(ctx context.Context, caller auth.Principal, in UpdateBotInput) (Bot, error) {
 	cur, err := s.GetBot(ctx, caller, in.BotID)
 	if err != nil {
 		return Bot{}, err
@@ -437,7 +437,7 @@ func (s *SQLStore) UpdateBot(ctx context.Context, caller tenant.Principal, in Up
 
 // RestoreCloudBinding moves a legacy employee and its resident session together.
 // An old approval was issued for a different workspace, so it cannot be replayed.
-func (s *SQLStore) RestoreCloudBinding(ctx context.Context, caller tenant.Principal, sessionID, previous, machineID string) error {
+func (s *SQLStore) RestoreCloudBinding(ctx context.Context, caller auth.Principal, sessionID, previous, machineID string) error {
 	now := time.Now().UnixMilli()
 	return s.gdb.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		res1 := tx.Model(&controldb.AgentSessionRecord{}).
@@ -472,7 +472,7 @@ func (s *SQLStore) RestoreCloudBinding(ctx context.Context, caller tenant.Princi
 
 // DeleteBot permanently removes a Bot and all its private memories, and schedules
 // (workspace files in shared `/workspace` remain intact, matching `bot-lite` `0001`).
-func (s *SQLStore) DeleteBot(ctx context.Context, caller tenant.Principal, botID string) (sessionID string, err error) {
+func (s *SQLStore) DeleteBot(ctx context.Context, caller auth.Principal, botID string) (sessionID string, err error) {
 	b, err := s.GetBot(ctx, caller, botID)
 	if err != nil {
 		return "", err
@@ -575,7 +575,7 @@ func (s *SQLStore) MarkTurnFinished(ctx context.Context, sessionID string, seq u
 
 // --- Two-Tier Memory (`user_facts` + `bot_memories`) ---
 
-func (s *SQLStore) ListUserFacts(ctx context.Context, caller tenant.Principal) ([]UserFact, error) {
+func (s *SQLStore) ListUserFacts(ctx context.Context, caller auth.Principal) ([]UserFact, error) {
 	var rows []controldb.UserFactRecord
 	err := s.gdb.WithContext(ctx).
 		Where("org_id = ? AND user_id = ?", caller.OrgID, caller.UserID).
@@ -595,7 +595,7 @@ func (s *SQLStore) ListUserFacts(ctx context.Context, caller tenant.Principal) (
 	return out, nil
 }
 
-func (s *SQLStore) SetUserFact(ctx context.Context, caller tenant.Principal, key, value string) error {
+func (s *SQLStore) SetUserFact(ctx context.Context, caller auth.Principal, key, value string) error {
 	k := strings.TrimSpace(key)
 	v := strings.TrimSpace(value)
 	if k == "" {
@@ -624,7 +624,7 @@ func (s *SQLStore) SetUserFact(ctx context.Context, caller tenant.Principal, key
 		Create(&rec).Error
 }
 
-func (s *SQLStore) SaveBotMemory(ctx context.Context, caller tenant.Principal, botID, content string) (BotMemory, error) {
+func (s *SQLStore) SaveBotMemory(ctx context.Context, caller auth.Principal, botID, content string) (BotMemory, error) {
 	mem, _, _, err := s.SaveScopedMemory(ctx, caller, SaveScopedMemoryInput{
 		Scope:   MemoryScopeBot,
 		BotID:   botID,
@@ -634,18 +634,18 @@ func (s *SQLStore) SaveBotMemory(ctx context.Context, caller tenant.Principal, b
 	return mem, err
 }
 
-func (s *SQLStore) DeleteBotMemory(ctx context.Context, caller tenant.Principal, botID, memoryID string) error {
+func (s *SQLStore) DeleteBotMemory(ctx context.Context, caller auth.Principal, botID, memoryID string) error {
 	return s.RemoveScopedMemory(ctx, caller, MemoryScopeBot, botID, "", memoryID, "user")
 }
 
-func (s *SQLStore) ListBotMemories(ctx context.Context, caller tenant.Principal, botID string) ([]BotMemory, error) {
+func (s *SQLStore) ListBotMemories(ctx context.Context, caller auth.Principal, botID string) ([]BotMemory, error) {
 	return s.ListScopedMemories(ctx, caller, MemoryScopeBot, botID, "", MemoryTierHot, 0)
 }
 
 // BuildSystemPromptSection renders Bot identity, instructions, colleague roster, user shared facts,
 // team shared memories (`VBOT-4`), and bounded personal memories with archival & recall hints (`VBOT-1`).
 func (s *SQLStore) BuildSystemPromptSection(ctx context.Context, b Bot) string {
-	caller := tenant.Principal{OrgID: b.OrgID, UserID: b.UserID}
+	caller := auth.Principal{OrgID: b.OrgID, UserID: b.UserID}
 	var sb strings.Builder
 
 	sb.WriteString("\n\n# 你的身份与岗位职责\n")

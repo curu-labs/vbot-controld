@@ -16,8 +16,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -239,7 +239,7 @@ func fromDBDeliverable(r controldb.BotDeliverableRecord) Deliverable {
 	}
 }
 
-func (s *SQLStore) UpsertDeliverable(ctx context.Context, caller tenant.Principal, in UpsertDeliverableInput) (Deliverable, error) {
+func (s *SQLStore) UpsertDeliverable(ctx context.Context, caller auth.Principal, in UpsertDeliverableInput) (Deliverable, error) {
 	b, err := s.GetBot(ctx, caller, in.BotID)
 	if err != nil {
 		return Deliverable{}, err
@@ -290,7 +290,7 @@ func (s *SQLStore) UpsertDeliverable(ctx context.Context, caller tenant.Principa
 	return fromDBDeliverable(stored), nil
 }
 
-func (s *SQLStore) ListDeliverables(ctx context.Context, caller tenant.Principal, botID string) ([]Deliverable, error) {
+func (s *SQLStore) ListDeliverables(ctx context.Context, caller auth.Principal, botID string) ([]Deliverable, error) {
 	if _, err := s.GetBot(ctx, caller, botID); err != nil {
 		return nil, err
 	}
@@ -310,7 +310,7 @@ func (s *SQLStore) ListDeliverables(ctx context.Context, caller tenant.Principal
 	return out, nil
 }
 
-func (s *SQLStore) DeleteDeliverable(ctx context.Context, caller tenant.Principal, botID, deliverableID string) error {
+func (s *SQLStore) DeleteDeliverable(ctx context.Context, caller auth.Principal, botID, deliverableID string) error {
 	if _, err := s.GetBot(ctx, caller, botID); err != nil {
 		return err
 	}
@@ -319,7 +319,7 @@ func (s *SQLStore) DeleteDeliverable(ctx context.Context, caller tenant.Principa
 		Delete(&controldb.BotDeliverableRecord{}).Error
 }
 
-func (s *SQLStore) GetDeliverableByID(ctx context.Context, caller tenant.Principal, deliverableID string) (Deliverable, string, error) {
+func (s *SQLStore) GetDeliverableByID(ctx context.Context, caller auth.Principal, deliverableID string) (Deliverable, string, error) {
 	var row struct {
 		controldb.BotDeliverableRecord
 		RunnerID string `gorm:"column:runner_id"`
@@ -360,7 +360,7 @@ func fromDBSchedule(r controldb.BotScheduleRecord) Schedule {
 	}
 }
 
-func (s *SQLStore) GetSchedule(ctx context.Context, caller tenant.Principal, botID, scheduleID string) (Schedule, error) {
+func (s *SQLStore) GetSchedule(ctx context.Context, caller auth.Principal, botID, scheduleID string) (Schedule, error) {
 	if _, err := s.GetBot(ctx, caller, botID); err != nil {
 		return Schedule{}, err
 	}
@@ -392,7 +392,7 @@ func (s *SQLStore) RecordSessionTurnUsage(ctx context.Context, sessionID string,
 	})
 }
 
-func (s *SQLStore) SetDailyTokenLimit(ctx context.Context, caller tenant.Principal, botID string, limit int64) error {
+func (s *SQLStore) SetDailyTokenLimit(ctx context.Context, caller auth.Principal, botID string, limit int64) error {
 	if _, err := s.GetBot(ctx, caller, botID); err != nil {
 		return err
 	}
@@ -443,7 +443,7 @@ func (s *SQLStore) CheckSessionDailyBudget(ctx context.Context, sessionID string
 	return nil
 }
 
-func (s *SQLStore) GetBotUsageSummary(ctx context.Context, caller tenant.Principal, botID string, now time.Time) (BotUsageSummary, error) {
+func (s *SQLStore) GetBotUsageSummary(ctx context.Context, caller auth.Principal, botID string, now time.Time) (BotUsageSummary, error) {
 	if _, err := s.GetBot(ctx, caller, botID); err != nil {
 		return BotUsageSummary{}, err
 	}
@@ -493,7 +493,7 @@ func (s *SQLStore) GetBotUsageSummary(ctx context.Context, caller tenant.Princip
 
 // --- G4: Declarative `BotSpec` Export / Import (`vcoderbot.grok/1`) ---
 
-func (s *SQLStore) ExportBotSpec(ctx context.Context, caller tenant.Principal, botID string, includeMemories bool) (BotSpecPackage, error) {
+func (s *SQLStore) ExportBotSpec(ctx context.Context, caller auth.Principal, botID string, includeMemories bool) (BotSpecPackage, error) {
 	b, err := s.GetBot(ctx, caller, botID)
 	if err != nil {
 		return BotSpecPackage{}, err

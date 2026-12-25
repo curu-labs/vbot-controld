@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/api"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
@@ -20,7 +21,6 @@ import (
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/control/service"
 	"github.com/curu-labs/vbot-controld/control/storage/cluster"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 // The launching pod never owns the socket. A fresh runtime with only the
@@ -48,7 +48,7 @@ func TestRunnerTaskTakeover(t *testing.T) {
 	}
 	hub, _, _ := startPod("socket", wire)
 	const rid = "vm_durable"
-	user := tenant.Principal{OrgID: "org_default", UserID: "user_default", ExpUnix: time.Now().Add(time.Hour).Unix()}
+	user := auth.Principal{OrgID: "org_default", UserID: "user_default", ExpUnix: time.Now().Add(time.Hour).Unix()}
 	device := user
 	device.RunnerID = rid
 	token, err := e2eAuthn.SignToken(device)
@@ -60,7 +60,7 @@ func TestRunnerTaskTakeover(t *testing.T) {
 	}
 	stderr := start()
 	waitRunner(t, hub, rid, stderr)
-	ctx := tenant.WithPrincipal(context.Background(), user)
+	ctx := auth.WithPrincipal(context.Background(), user)
 	lease, err := hub.BackgroundLease(ctx, rid, "")
 	if err != nil || lease == "" {
 		t.Fatalf("missing background support %q %v", lease, err)

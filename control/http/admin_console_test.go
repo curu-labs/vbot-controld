@@ -8,15 +8,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	providermodel "github.com/curu-labs/vbot-controld/sandbox-provider/model"
 	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 func TestAdminConsoleEndpoints_Auth_EmptyArrays_SettingsHotReload_AndAudit(t *testing.T) {
-	authn := tenant.NewAuthenticator("admin-console-secret")
+	authn := auth.NewAuthenticator("admin-console-secret")
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
 	cp.AdminUsers = []string{"boss"}
@@ -24,8 +24,8 @@ func TestAdminConsoleEndpoints_Auth_EmptyArrays_SettingsHotReload_AndAudit(t *te
 	cp.SingleOrgID = "acme"
 
 	exp := time.Now().Add(time.Hour).Unix()
-	adminTok, _ := authn.SignToken(tenant.Principal{OrgID: "acme", UserID: "boss", Username: "boss", ExpUnix: exp})
-	userTok, _ := authn.SignToken(tenant.Principal{OrgID: "acme", UserID: "alice", Username: "alice", ExpUnix: exp})
+	adminTok, _ := authn.SignToken(auth.Principal{OrgID: "acme", UserID: "boss", Username: "boss", ExpUnix: exp})
+	userTok, _ := authn.SignToken(auth.Principal{OrgID: "acme", UserID: "alice", Username: "alice", ExpUnix: exp})
 	handler := cp.Handler()
 
 	// 1. Non-admin must receive 403 on all 6 endpoints.
@@ -150,7 +150,7 @@ func TestAdminConsoleEndpoints_Auth_EmptyArrays_SettingsHotReload_AndAudit(t *te
 }
 
 func TestAdminMachines_ReportsDesiredImageAndOutdatedStatus(t *testing.T) {
-	authn := tenant.NewAuthenticator("admin-machines-image-secret")
+	authn := auth.NewAuthenticator("admin-machines-image-secret")
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
 	cp.AdminUsers = []string{"boss"}
@@ -164,7 +164,7 @@ func TestAdminMachines_ReportsDesiredImageAndOutdatedStatus(t *testing.T) {
 	cp.Sandboxes = mgrV1
 	cp.BindSandboxStore()
 
-	alice := tenant.Principal{OrgID: "acme", UserID: "alice", Username: "alice"}
+	alice := auth.Principal{OrgID: "acme", UserID: "alice", Username: "alice"}
 	aliceInst, err := cp.Sandboxes.EnsureUserMachine(context.Background(), alice)
 	if err != nil {
 		t.Fatalf("EnsureUserMachine(alice): %v", err)
@@ -178,13 +178,13 @@ func TestAdminMachines_ReportsDesiredImageAndOutdatedStatus(t *testing.T) {
 	cp.Sandboxes = mgrV2
 	cp.BindSandboxStore()
 
-	bob := tenant.Principal{OrgID: "acme", UserID: "bob", Username: "bob"}
+	bob := auth.Principal{OrgID: "acme", UserID: "bob", Username: "bob"}
 	bobInst, err := cp.Sandboxes.EnsureUserMachine(context.Background(), bob)
 	if err != nil {
 		t.Fatalf("EnsureUserMachine(bob): %v", err)
 	}
 
-	adminTok, _ := authn.SignToken(tenant.Principal{
+	adminTok, _ := authn.SignToken(auth.Principal{
 		OrgID: "acme", UserID: "boss", Username: "boss", ExpUnix: time.Now().Add(time.Hour).Unix(),
 	})
 	var resp adminMachinesResponse
@@ -211,7 +211,7 @@ func TestAdminMachines_ReportsDesiredImageAndOutdatedStatus(t *testing.T) {
 
 func TestReapOutdated_DoesNotHibernateActiveForegroundSession(t *testing.T) {
 	ctx := context.Background()
-	authn := tenant.NewAuthenticator("reap-foreground-secret")
+	authn := auth.NewAuthenticator("reap-foreground-secret")
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
 	cp.SingleOrgID = "acme"
@@ -223,7 +223,7 @@ func TestReapOutdated_DoesNotHibernateActiveForegroundSession(t *testing.T) {
 	})
 	cp.BindSandboxStore()
 
-	alice := tenant.Principal{OrgID: "acme", UserID: "alice", Username: "alice"}
+	alice := auth.Principal{OrgID: "acme", UserID: "alice", Username: "alice"}
 	inst, err := cp.Sandboxes.EnsureUserMachine(ctx, alice)
 	if err != nil {
 		t.Fatalf("EnsureUserMachine: %v", err)

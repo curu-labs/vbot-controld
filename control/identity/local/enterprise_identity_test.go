@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 func TestEnterpriseUsers_ImmutableIdentityBindingAndDepartmentUpdates(t *testing.T) {
@@ -153,7 +153,7 @@ func TestAuthSessions_RefreshRotationAndDisableRevocation(t *testing.T) {
 	if err := st.SetUserAdminControl(ctx, u.OrgID, u.UserID, &dis, nil); err != nil {
 		t.Fatal(err)
 	}
-	if !st.IsUserDisabled(ctx, tenant.Principal{OrgID: u.OrgID, UserID: u.UserID}) {
+	if !st.IsUserDisabled(ctx, auth.Principal{OrgID: u.OrgID, UserID: u.UserID}) {
 		t.Fatal("expected user marked disabled")
 	}
 	if active, err := st.IsSessionActive(ctx, sid, u.OrgID, u.UserID); err != nil || active {

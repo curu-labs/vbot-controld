@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/agent/office"
 	"github.com/curu-labs/vbot-controld/control/api"
@@ -22,7 +23,6 @@ import (
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/service"
 	"github.com/curu-labs/vbot-controld/control/vault"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndSWEReview(t *testing.T) {
@@ -155,7 +155,7 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndSWEReview(t *testing.T) {
 		sleepStep(),
 	)
 
-	authn := tenant.NewAuthenticator("")
+	authn := auth.NewAuthenticator("")
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, prov, hub, nil, authn)
 	cp.AllowPrivateEndpoints = true // allow local httptest servers
@@ -225,19 +225,19 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndSWEReview(t *testing.T) {
 
 	// Admission scopes come only from granted MCP routes. Read-only tools
 	// keep their own policy and never need a standing approval.
-	var auth struct {
+	var authResp struct {
 		Items  []service.Authorization  `json:"authorizations"`
 		Scopes []service.AvailableScope `json:"available_scopes"`
 	}
 	authPath := "/api/v1/bots/" + sweBot.BotID + "/authorizations"
-	if err := json.Unmarshal(apiCall(http.MethodGet, authPath, nil), &auth); err != nil || len(auth.Scopes) != 1 || len(auth.Items) != 0 {
-		t.Fatalf("scopes %+v: %v", auth, err)
+	if err := json.Unmarshal(apiCall(http.MethodGet, authPath, nil), &authResp); err != nil || len(authResp.Scopes) != 1 || len(authResp.Items) != 0 {
+		t.Fatalf("scopes %+v: %v", authResp, err)
 	}
-	scope := auth.Scopes[0].Authorization
+	scope := authResp.Scopes[0].Authorization
 	if scope.Scope != mcpConn.ConnectionID+":close_ticket" {
 		t.Fatal(scope)
 	}
-	user := tenant.Principal{OrgID: "acme", UserID: "swe-tester"}
+	user := auth.Principal{OrgID: "acme", UserID: "swe-tester"}
 	check := func(want policy.Verdict) {
 		t.Helper()
 		ok, got, _, _, err := cp.PrepareBotCloudTool(t.Context(), user, sweBot.SessionID, sweBot.RunnerID, office.BotRuntimeProfile{BotID: sweBot.BotID}, "mcp__tracker__close_ticket", json.RawMessage(`{}`))
@@ -247,8 +247,8 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndSWEReview(t *testing.T) {
 	}
 	check(policy.VerdictAsk)
 	apiCall(http.MethodPut, authPath, map[string]any{"authorizations": []service.Authorization{scope}})
-	if err := json.Unmarshal(apiCall(http.MethodGet, authPath, nil), &auth); err != nil || len(auth.Items) != 1 || auth.Items[0] != scope {
-		t.Fatalf("saved %+v: %v", auth, err)
+	if err := json.Unmarshal(apiCall(http.MethodGet, authPath, nil), &authResp); err != nil || len(authResp.Items) != 1 || authResp.Items[0] != scope {
+		t.Fatalf("saved %+v: %v", authResp, err)
 	}
 	check(policy.VerdictAllow)
 	apiCall(http.MethodPut, authPath, map[string]any{"authorizations": []service.Authorization{}})

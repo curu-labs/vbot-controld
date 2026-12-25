@@ -4,7 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
-	"github.com/curu-labs/vbot-controld/tenant"
+	"github.com/curu-labs/vbot-controld/auth"
 	"net/url"
 	"strings"
 )
@@ -36,26 +36,26 @@ func SanitizeAllowedReturnOrigin(origin string, allowedOrigins []string, enforce
 		return "/", nil
 	}
 	if strings.ContainsAny(trimmed, "\r\n\t\\") {
-		return "", fmt.Errorf("%w: invalid return origin", tenant.ErrForbidden)
+		return "", fmt.Errorf("%w: invalid return origin", auth.ErrForbidden)
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return "", fmt.Errorf("%w: malformed return origin", tenant.ErrForbidden)
+		return "", fmt.Errorf("%w: malformed return origin", auth.ErrForbidden)
 	}
 	if u.User != nil {
-		return "", fmt.Errorf("%w: userinfo not allowed in return origin", tenant.ErrForbidden)
+		return "", fmt.Errorf("%w: userinfo not allowed in return origin", auth.ErrForbidden)
 	}
 	if u.Scheme == "" {
 		if strings.HasPrefix(trimmed, "/") && !strings.HasPrefix(trimmed, "//") {
 			return trimmed, nil
 		}
-		return "", fmt.Errorf("%w: invalid relative return origin", tenant.ErrForbidden)
+		return "", fmt.Errorf("%w: invalid relative return origin", auth.ErrForbidden)
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
-		return "", fmt.Errorf("%w: unsupported return origin scheme %q", tenant.ErrForbidden, u.Scheme)
+		return "", fmt.Errorf("%w: unsupported return origin scheme %q", auth.ErrForbidden, u.Scheme)
 	}
 	if u.Host == "" {
-		return "", fmt.Errorf("%w: missing return origin host", tenant.ErrForbidden)
+		return "", fmt.Errorf("%w: missing return origin host", auth.ErrForbidden)
 	}
 
 	normalizedOrigin := strings.ToLower(u.Scheme + "://" + u.Host)
@@ -79,7 +79,7 @@ func SanitizeAllowedReturnOrigin(origin string, allowedOrigins []string, enforce
 			}
 		}
 		if !matched {
-			return "", fmt.Errorf("%w: return origin %q is not in allowed origins", tenant.ErrForbidden, normalizedOrigin)
+			return "", fmt.Errorf("%w: return origin %q is not in allowed origins", auth.ErrForbidden, normalizedOrigin)
 		}
 	}
 	return cleanTarget, nil

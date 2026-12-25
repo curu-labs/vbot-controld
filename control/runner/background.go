@@ -3,9 +3,9 @@ package runner
 import (
 	"context"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/control/storage/cluster"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 type pinnedCall struct {
@@ -30,9 +30,9 @@ func (h *Hub) BackgroundLease(ctx context.Context, id, workspace string) (string
 	if err := h.callerMayUse(ctx, route.OrgID, route.OwnerUserID); err != nil {
 		return "", err
 	}
-	caller, _ := tenant.LookupContext(ctx)
+	caller, _ := auth.LookupContext(ctx)
 	if !matchesWorkspace(route, caller, workspace) {
-		return "", tenant.ErrForbidden
+		return "", auth.ErrForbidden
 	}
 	if !protocol.Ops().Supports("bash.task_output", route.Capabilities) || !protocol.Ops().Supports("bash.task_stop", route.Capabilities) {
 		return "", nil
@@ -43,7 +43,7 @@ func (h *Hub) BackgroundLease(ctx context.Context, id, workspace string) (string
 	return route.LeaseID, nil
 }
 
-func matchesWorkspace(route cluster.RunnerRoute, caller tenant.Principal, key string) bool {
+func matchesWorkspace(route cluster.RunnerRoute, caller auth.Principal, key string) bool {
 	if key != "" {
 		return desktopMatch(route, caller, key)
 	}
@@ -53,7 +53,7 @@ func matchesWorkspace(route cluster.RunnerRoute, caller tenant.Principal, key st
 // ExecutePinned deliberately never retries a command against a new connection.
 func (h *Hub) ExecutePinned(ctx context.Context, id, workspace, lease string, p protocol.ToolExecuteParams) (protocol.ToolExecuteResult, error) {
 	var out protocol.ToolExecuteResult
-	caller, _ := tenant.LookupContext(ctx)
+	caller, _ := auth.LookupContext(ctx)
 	if lease == "" {
 		return out, ErrRunnerOffline
 	}
@@ -65,7 +65,7 @@ func (h *Hub) ExecutePinned(ctx context.Context, id, workspace, lease string, p 
 			return out, ErrRunnerOffline
 		}
 		if !matchesWorkspace(c.route(h), caller, workspace) {
-			return out, tenant.ErrForbidden
+			return out, auth.ErrForbidden
 		}
 		return h.sendTool(ctx, c, p, nil)
 	}
@@ -77,7 +77,7 @@ func (h *Hub) ExecutePinned(ctx context.Context, id, workspace, lease string, p 
 		return out, err
 	}
 	if !matchesWorkspace(route, caller, workspace) {
-		return out, tenant.ErrForbidden
+		return out, auth.ErrForbidden
 	}
 	err := h.forward(ctx, route.PodPeerURL, id, "background.execute", pinnedCall{workspace, lease, p}, &out)
 	return out, err

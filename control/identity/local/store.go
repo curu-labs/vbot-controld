@@ -16,8 +16,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -262,7 +262,7 @@ func (s *Store) AuthenticateLocalAccount(ctx context.Context, orgID, username, p
 	if !VerifyLocalPassword(rec.PassHash, password) {
 		return LocalAccount{}, ErrLocalAuthFailed
 	}
-	prin := tenant.Principal{OrgID: rec.OrgID, UserID: rec.Username, Username: rec.Username}
+	prin := auth.Principal{OrgID: rec.OrgID, UserID: rec.Username, Username: rec.Username}
 	if s.IsUserDisabled(ctx, prin) {
 		return LocalAccount{}, ErrLocalAuthFailed
 	}
@@ -275,7 +275,7 @@ func (s *Store) AuthenticateLocalAccount(ctx context.Context, orgID, username, p
 	}, nil
 }
 
-func (s *Store) HasLocalPassword(ctx context.Context, caller tenant.Principal) bool {
+func (s *Store) HasLocalPassword(ctx context.Context, caller auth.Principal) bool {
 	var rec controldb.LocalAccountRecord
 	err := s.gdb.WithContext(ctx).
 		Select("pass_hash").
@@ -285,7 +285,7 @@ func (s *Store) HasLocalPassword(ctx context.Context, caller tenant.Principal) b
 }
 
 // ChangeLocalPassword verifies `oldPassword` and updates to `newPassword` (`>= 6` chars).
-func (s *Store) ChangeLocalPassword(ctx context.Context, caller tenant.Principal, oldPassword, newPassword string) error {
+func (s *Store) ChangeLocalPassword(ctx context.Context, caller auth.Principal, oldPassword, newPassword string) error {
 	lower := strings.ToLower(strings.TrimSpace(caller.UserID))
 	var rec controldb.LocalAccountRecord
 	err := s.gdb.WithContext(ctx).
@@ -365,7 +365,7 @@ func (s *Store) SetLocalPasswordAdmin(ctx context.Context, orgID, userID, newPas
 
 // --- Platform Admin User Controls (`0004-admin` parity) ---
 
-func (s *Store) IsUserDisabled(ctx context.Context, caller tenant.Principal) bool {
+func (s *Store) IsUserDisabled(ctx context.Context, caller auth.Principal) bool {
 	var usr controldb.UserRecord
 	err := s.gdb.WithContext(ctx).
 		Select("disabled").
@@ -374,7 +374,7 @@ func (s *Store) IsUserDisabled(ctx context.Context, caller tenant.Principal) boo
 	return err == nil && usr.Disabled != 0
 }
 
-func (s *Store) IsUserAdmin(ctx context.Context, caller tenant.Principal) bool {
+func (s *Store) IsUserAdmin(ctx context.Context, caller auth.Principal) bool {
 	var usr controldb.UserRecord
 	err := s.gdb.WithContext(ctx).
 		Select("is_admin").

@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 type backgroundRunner interface {
@@ -97,7 +97,7 @@ func (t *Task) snapshot(ctx context.Context, b backgroundRunner, stop bool) (str
 
 func (r *Runtime) runShell(ctx context.Context, st *runState, c Call, b backgroundRunner, target DesktopTarget) Result {
 	sess := st.sess
-	ctx = tenant.WithPrincipal(ctx, sess.Principal())
+	ctx = auth.WithPrincipal(ctx, sess.Principal())
 	lease, err := b.BackgroundLease(ctx, target.ID, target.Workspace)
 	if err != nil {
 		return errResult("电脑不可用：%v", err)
@@ -193,7 +193,7 @@ func (r *Runtime) runShell(ctx context.Context, st *runState, c Call, b backgrou
 }
 
 type desktopAuthorizer interface {
-	DesktopTaskAuthorized(context.Context, tenant.Principal, string, string, string) (bool, error)
+	DesktopTaskAuthorized(context.Context, auth.Principal, string, string, string) (bool, error)
 }
 
 func (r *Runtime) taskAuthorized(ctx context.Context, sess Session, t Task) (bool, error) {
@@ -212,7 +212,7 @@ func (r *Runtime) pollShell(ctx context.Context, sess Session, t Task, now time.
 	if !ok {
 		return
 	}
-	ctx = tenant.WithPrincipal(ctx, sess.Principal())
+	ctx = auth.WithPrincipal(ctx, sess.Principal())
 	allowed, err := r.taskAuthorized(ctx, sess, t)
 	if err == nil {
 		err = t.verifyRunner(ctx, b)

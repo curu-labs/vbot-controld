@@ -6,18 +6,18 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/runner"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 // Client REST and SSE endpoints authenticate strictly via Authorization: Bearer <jwt>,
 // never via URL query parameters, and emit allowlisted CORS headers for desktop origins.
 func TestClientRESTAndSSEAuthentication(t *testing.T) {
-	authn := tenant.NewAuthenticator(testJWTSecret)
+	authn := auth.NewAuthenticator(testJWTSecret)
 	cp := NewAuthenticatedControlPlane(newTestRuntime(t, nil), runner.NewHub(""), noopProvider{}, authn)
 	h := cp.Handler()
 
-	tok, err := authn.SignToken(tenant.Principal{OrgID: "acme", UserID: "alice", ExpUnix: time.Now().Add(time.Hour).Unix()})
+	tok, err := authn.SignToken(auth.Principal{OrgID: "acme", UserID: "alice", ExpUnix: time.Now().Add(time.Hour).Unix()})
 	if err != nil {
 		t.Fatal(err)
 	}

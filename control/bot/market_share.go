@@ -14,8 +14,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -74,7 +74,7 @@ func generateRawShareCode() string {
 	return string(out[:])
 }
 
-func (s *SQLStore) CreateExportDraft(ctx context.Context, caller tenant.Principal, botID string, memories []string, skillNames []string, gettingStarted string) (ExportDraft, error) {
+func (s *SQLStore) CreateExportDraft(ctx context.Context, caller auth.Principal, botID string, memories []string, skillNames []string, gettingStarted string) (ExportDraft, error) {
 	pkg, err := s.ExportBotSpec(ctx, caller, botID, len(memories) == 0)
 	if err != nil {
 		return ExportDraft{}, err
@@ -135,7 +135,7 @@ func (s *SQLStore) CreateExportDraft(ctx context.Context, caller tenant.Principa
 }
 
 // GetExportDraft 取回自己生成的导出草稿（对话里的分享预览卡用）；别人的草稿一律按不存在处理。
-func (s *SQLStore) GetExportDraft(ctx context.Context, caller tenant.Principal, draftID string) (ExportDraft, error) {
+func (s *SQLStore) GetExportDraft(ctx context.Context, caller auth.Principal, draftID string) (ExportDraft, error) {
 	var rec controldb.BotExportDraftRecord
 	err := s.gdb.WithContext(ctx).
 		Select("bot_id, payload_json, created_at_ms").
@@ -161,12 +161,12 @@ func (s *SQLStore) GetExportDraft(ctx context.Context, caller tenant.Principal, 
 	}, nil
 }
 
-func (s *SQLStore) PublishBotShare(ctx context.Context, caller tenant.Principal, botID, draftID string) (string, BotSpecPackage, error) {
+func (s *SQLStore) PublishBotShare(ctx context.Context, caller auth.Principal, botID, draftID string) (string, BotSpecPackage, error) {
 	code, pkg, _, _, err := s.PublishBotShareWithChats(ctx, caller, botID, draftID, nil)
 	return code, pkg, err
 }
 
-func (s *SQLStore) PublishBotShareWithChats(ctx context.Context, caller tenant.Principal, botID, draftID string, chats []BotSharedChatSession) (string, BotSpecPackage, int, int, error) {
+func (s *SQLStore) PublishBotShareWithChats(ctx context.Context, caller auth.Principal, botID, draftID string, chats []BotSharedChatSession) (string, BotSpecPackage, int, int, error) {
 	var payloadRaw string
 	var resolvedBotID string
 	if strings.TrimSpace(draftID) != "" {
@@ -251,7 +251,7 @@ func (s *SQLStore) PublishBotShareWithChats(ctx context.Context, caller tenant.P
 	return "", BotSpecPackage{}, 0, 0, errors.New("failed to allocate unique share code")
 }
 
-func (s *SQLStore) GetBotShareStatus(ctx context.Context, caller tenant.Principal, botID string) (string, int, int, error) {
+func (s *SQLStore) GetBotShareStatus(ctx context.Context, caller auth.Principal, botID string) (string, int, int, error) {
 	if _, err := s.GetBot(ctx, caller, botID); err != nil {
 		return "", 0, 0, err
 	}
@@ -279,7 +279,7 @@ func (s *SQLStore) GetBotShareStatus(ctx context.Context, caller tenant.Principa
 	return FormatShareCode(rec.ShareCode), sessCount, msgCount, nil
 }
 
-func (s *SQLStore) GetBotShareCode(ctx context.Context, caller tenant.Principal, botID string) (string, error) {
+func (s *SQLStore) GetBotShareCode(ctx context.Context, caller auth.Principal, botID string) (string, error) {
 	if _, err := s.GetBot(ctx, caller, botID); err != nil {
 		return "", err
 	}
@@ -297,7 +297,7 @@ func (s *SQLStore) GetBotShareCode(ctx context.Context, caller tenant.Principal,
 	return FormatShareCode(rec.ShareCode), nil
 }
 
-func (s *SQLStore) RevokeBotShare(ctx context.Context, caller tenant.Principal, botID string) error {
+func (s *SQLStore) RevokeBotShare(ctx context.Context, caller auth.Principal, botID string) error {
 	if _, err := s.GetBot(ctx, caller, botID); err != nil {
 		return err
 	}

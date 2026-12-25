@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/vault"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 type memRoundTripper struct {
@@ -94,7 +94,7 @@ func TestMultiReplica_OAuthStateCallbackAcrossPods(t *testing.T) {
 		t.Fatalf("SaveCatalogAppAdmin: %v", err)
 	}
 
-	alice := tenant.Principal{OrgID: "org_acme", UserID: "alice"}
+	alice := auth.Principal{OrgID: "org_acme", UserID: "alice"}
 	authURL, err := podA.BeginOAuthFlow(ctx, alice, "feishu", "cli_123", "sec_super_secret", "https://vbot.example/cb", "https://vbot.example")
 	if err != nil {
 		t.Fatalf("BeginOAuthFlow on podA: %v", err)
@@ -169,7 +169,7 @@ func TestMultiReplica_GitHubDeviceFlowAcrossPods(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	alice := tenant.Principal{OrgID: "org_acme", UserID: "alice"}
+	alice := auth.Principal{OrgID: "org_acme", UserID: "alice"}
 	st, err := podA.StartGitHubDeviceFlow(ctx, alice, "gh_client_1")
 	if err != nil || st.State != "pending" || st.UserCode != "ABCD-1234" {
 		t.Fatalf("StartGitHubDeviceFlow: st=%+v err=%v", st, err)
@@ -254,7 +254,7 @@ func TestMultiReplica_StreamableMCPSessionAndInvalidationAcrossPods(t *testing.T
 
 	podA, podB := openSharedAppStores(t, mux)
 	ctx := context.Background()
-	alice := tenant.Principal{OrgID: "org_acme", UserID: "alice"}
+	alice := auth.Principal{OrgID: "org_acme", UserID: "alice"}
 	tok := "mcp_tok_1"
 	conn, err := podA.SaveConnection(ctx, alice, SaveConnectionInput{
 		Name:        "Docs MCP",

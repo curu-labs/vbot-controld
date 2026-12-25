@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	providerdb "github.com/curu-labs/vbot-controld/sandbox-provider/db"
 	"github.com/curu-labs/vbot-controld/sandbox-provider/model"
 	"github.com/curu-labs/vbot-controld/sandbox-provider/service"
-	"github.com/curu-labs/vbot-controld/tenant"
 	_ "modernc.org/sqlite"
 )
 
@@ -77,7 +77,7 @@ func openSharedManagers(t *testing.T, drv model.Driver, maxPerUser int) (*servic
 	cfg := service.ManagerConfig{
 		IdleTTL: 5 * time.Minute,
 	}
-	authn := tenant.NewAuthenticator("cluster-sandbox-secret-32-bytes!!")
+	authn := auth.NewAuthenticator("cluster-sandbox-secret-32-bytes!!")
 	podA := service.NewManager(drv, authn, nil, cfg)
 	podA.AttachMetadataStore(st1)
 	podB := service.NewManager(drv, authn, nil, cfg)
@@ -92,7 +92,7 @@ func TestMultiReplica_ConcurrentEnsureWakeReapAndQuota(t *testing.T) {
 	}
 	podA, podB := openSharedManagers(t, drv, 1)
 	ctx := context.Background()
-	alice := tenant.Principal{OrgID: "org_acme", UserID: "alice"}
+	alice := auth.Principal{OrgID: "org_acme", UserID: "alice"}
 
 	// 1. 6 concurrent EnsureUserMachine calls across Pod A and Pod B -> CreateSandbox runs ONCE.
 	var wg sync.WaitGroup
@@ -175,7 +175,7 @@ func TestMultiReplica_ConcurrentEnsureWakeReapAndQuota(t *testing.T) {
 	}
 
 	// 4. Concurrent Provision across Pod A & Pod B converges to a single per-user sandbox.
-	bob := tenant.Principal{OrgID: "org_acme", UserID: "bob", Username: "bob"}
+	bob := auth.Principal{OrgID: "org_acme", UserID: "bob", Username: "bob"}
 	bobIDs := make([]string, 4)
 	for i := 0; i < 4; i++ {
 		mgr := podA

@@ -4,10 +4,10 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/http/middleware"
 	"github.com/curu-labs/vbot-controld/control/http/response"
 	"github.com/curu-labs/vbot-controld/telemetry/ginmw"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/gin-gonic/gin"
 )
 
@@ -95,7 +95,7 @@ func (cp *Server) Engine() *gin.Engine {
 	return engine
 }
 
-func (cp *Server) verifyHTTPAdmin(r *http.Request, caller tenant.Principal) (int, string) {
+func (cp *Server) verifyHTTPAdmin(r *http.Request, caller auth.Principal) (int, string) {
 	if local := cp.LocalAuth; local != nil && local.IsUserDisabled(r.Context(), caller) {
 		return http.StatusForbidden, "账号已被管理员禁用"
 	}

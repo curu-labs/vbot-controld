@@ -7,20 +7,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	localauth "github.com/curu-labs/vbot-controld/control/identity/local"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/vault"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 func TestAdminPanel_UserLifecycle_Apps_Bots_AndSkills(t *testing.T) {
-	authn := tenant.NewAuthenticator("admin-panel-secret")
+	authn := auth.NewAuthenticator("admin-panel-secret")
 	exp := time.Now().Add(time.Hour).Unix()
-	adminTok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "admin_root", ExpUnix: exp})
-	aliceTok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp})
+	adminTok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "admin_root", ExpUnix: exp})
+	aliceTok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp})
 
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
@@ -175,15 +175,15 @@ func TestAdminPanel_UserLifecycle_Apps_Bots_AndSkills(t *testing.T) {
 }
 
 func TestOrdinaryUserNotGrantedAdminWithoutExplicitListing(t *testing.T) {
-	authn := tenant.NewAuthenticator("sso-admin-secret")
+	authn := auth.NewAuthenticator("sso-admin-secret")
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
 	ctx := context.Background()
-	if cp.IsAdminPrincipal(ctx, tenant.Principal{OrgID: "local", UserID: "dev@localhost", Email: "dev@localhost"}) {
+	if cp.IsAdminPrincipal(ctx, auth.Principal{OrgID: "local", UserID: "dev@localhost", Email: "dev@localhost"}) {
 		t.Fatal("ordinary user must not be admin")
 	}
 	cp.AdminUsers = []string{"dev@localhost"}
-	if !cp.IsAdminPrincipal(ctx, tenant.Principal{OrgID: "local", UserID: "dev@localhost", Email: "dev@localhost"}) {
+	if !cp.IsAdminPrincipal(ctx, auth.Principal{OrgID: "local", UserID: "dev@localhost", Email: "dev@localhost"}) {
 		t.Fatal("explicitly listed admin user must be admin")
 	}
 }

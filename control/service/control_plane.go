@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/agent/office"
 	"github.com/curu-labs/vbot-controld/control/agent/websearch"
@@ -30,7 +31,6 @@ import (
 	"github.com/curu-labs/vbot-controld/control/vcoder"
 	providerdb "github.com/curu-labs/vbot-controld/sandbox-provider/db"
 	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"gorm.io/gorm"
 )
 
@@ -49,9 +49,9 @@ type ControlPlane struct {
 	// Provider is the platform model provider for users without their own.
 	Provider    llm.Provider
 	TokenLimits quota.Limits
-	Authn       *tenant.Authenticator
+	Authn       *auth.Authenticator
 	// VerifyBearer replaces Authn's token check; only tests set it.
-	VerifyBearer          func(token string) (tenant.Principal, error)
+	VerifyBearer          func(token string) (auth.Principal, error)
 	WebSearch             *websearch.Search
 	Catalog               *llm.ModelCatalog
 	DefaultModel          string
@@ -110,9 +110,9 @@ type ControlPlane struct {
 // NewAuthenticatedControlPlane wires the control plane as the runtime's host.
 // Without an authenticator (or with one lacking a secret) every client request
 // is refused.
-func NewAuthenticatedControlPlane(rt *agent.Runtime, runners *runner.Hub, provider llm.Provider, authn *tenant.Authenticator) *ControlPlane {
+func NewAuthenticatedControlPlane(rt *agent.Runtime, runners *runner.Hub, provider llm.Provider, authn *auth.Authenticator) *ControlPlane {
 	if authn == nil {
-		authn = tenant.NewAuthenticator("")
+		authn = auth.NewAuthenticator("")
 	}
 	cat, defModel := LoadPlatformCatalogFromEnv(os.Getenv)
 	cp := &ControlPlane{
@@ -175,7 +175,7 @@ func (cp *ControlPlane) initSubsystems() {
 	}
 	if apps, err := ecosystem.NewAppStore(gdb, cp.vault, cp.AllowPrivateEndpoints); err == nil {
 		apps.SetTrustedCoderURL(cp.TrustedCoderURL)
-		apps.SetOnAppConnected(func(ctx context.Context, caller tenant.Principal, slug, _ string) {
+		apps.SetOnAppConnected(func(ctx context.Context, caller auth.Principal, slug, _ string) {
 			cp.AutoResolvePendingToolGate(ctx, caller, office.ToolAppConnect, slug)
 		})
 		cp.Apps = apps
@@ -184,7 +184,7 @@ func (cp *ControlPlane) initSubsystems() {
 		cp.Models = ms
 	}
 	if fb, err := channel.NewFeishuBridge(gdb, cp.vault, cp.FeishuHTTPClient); err == nil {
-		fb.SetOnScanConnected(func(ctx context.Context, caller tenant.Principal, _ string, paired bool) {
+		fb.SetOnScanConnected(func(ctx context.Context, caller auth.Principal, _ string, paired bool) {
 			cp.AutoResolvePendingToolGate(ctx, caller, office.ToolRequestFeishuConnect, "")
 			if paired {
 				cp.AutoResolvePendingToolGate(ctx, caller, office.ToolRequestFeishuPair, "")
@@ -208,51 +208,51 @@ func (cp *ControlPlane) SetVault(v *vault.Vault) {
 
 // AuthenticateRequest authenticates a client request by its Authorization
 // header. Tokens are never accepted in the URL.
-func (cp *ControlPlane) AuthenticateRequest(r *http.Request) (tenant.Principal, error) {
+func (cp *ControlPlane) AuthenticateRequest(r *http.Request) (auth.Principal, error) {
 	return cp.AuthenticateToken(r.Context(), r.Header.Get("Authorization"))
 }
 
-func (cp *ControlPlane) AuthenticateToken(ctx context.Context, token string) (tenant.Principal, error) {
+func (cp *ControlPlane) AuthenticateToken(ctx context.Context, token string) (auth.Principal, error) {
 	verify := cp.VerifyBearer
 	if verify == nil {
 		if cp.Authn == nil {
-			return tenant.Principal{}, tenant.ErrUnauthorized
+			return auth.Principal{}, auth.ErrUnauthorized
 		}
 		verify = cp.Authn.VerifyBearer
 	}
 	prin, err := verify(token)
 	if err != nil {
-		return tenant.Principal{}, err
+		return auth.Principal{}, err
 	}
 	if prin.RunnerID != "" {
-		return tenant.Principal{}, fmt.Errorf("%w: runner device token is not permitted on client endpoints", tenant.ErrForbidden)
+		return auth.Principal{}, fmt.Errorf("%w: runner device token is not permitted on client endpoints", auth.ErrForbidden)
 	}
 	if err := cp.verifySessionActive(ctx, prin); err != nil {
-		return tenant.Principal{}, err
+		return auth.Principal{}, err
 	}
 	return prin, nil
 }
 
-func (cp *ControlPlane) verifySessionActive(ctx context.Context, prin tenant.Principal) error {
+func (cp *ControlPlane) verifySessionActive(ctx context.Context, prin auth.Principal) error {
 	if prin.SessionID == "" || cp.LocalAuth == nil {
 		return nil
 	}
 	active, err := cp.LocalAuth.IsSessionActive(ctx, prin.SessionID, prin.OrgID, prin.UserID)
 	if err != nil {
-		return fmt.Errorf("%w: %v", tenant.ErrUnauthorized, err)
+		return fmt.Errorf("%w: %v", auth.ErrUnauthorized, err)
 	}
 	if !active {
-		return fmt.Errorf("%w: %s", tenant.ErrUnauthorized, localauth.ErrSessionRevoked.Error())
+		return fmt.Errorf("%w: %s", auth.ErrUnauthorized, localauth.ErrSessionRevoked.Error())
 	}
 	return nil
 }
 
-func (cp *ControlPlane) verifyActiveUserPrincipal(ctx context.Context, prin tenant.Principal) error {
+func (cp *ControlPlane) verifyActiveUserPrincipal(ctx context.Context, prin auth.Principal) error {
 	if err := cp.verifySessionActive(ctx, prin); err != nil {
 		return err
 	}
 	if cp.LocalAuth != nil && cp.LocalAuth.IsUserDisabled(ctx, prin) {
-		return fmt.Errorf("%w: %s", tenant.ErrForbidden, localauth.ErrUserDisabled.Error())
+		return fmt.Errorf("%w: %s", auth.ErrForbidden, localauth.ErrUserDisabled.Error())
 	}
 	return nil
 }
@@ -271,7 +271,7 @@ func (cp *ControlPlane) RefreshTokenTTLOrDefault() time.Duration {
 	return localauth.DefaultRefreshTokenTTL
 }
 
-func (cp *ControlPlane) MintSessionTokens(ctx context.Context, prin tenant.Principal, authMethod, userAgent string) (accessJWT, refreshToken string, expiresAt time.Time, err error) {
+func (cp *ControlPlane) MintSessionTokens(ctx context.Context, prin auth.Principal, authMethod, userAgent string) (accessJWT, refreshToken string, expiresAt time.Time, err error) {
 	expiresAt = time.Now().Add(cp.AccessTokenTTLOrDefault())
 	prin.ExpUnix = expiresAt.Unix()
 	if cp.LocalAuth != nil {
@@ -327,7 +327,7 @@ func (cp *ControlPlane) BindSandboxStore() {
 	}
 }
 
-func (cp *ControlPlane) AuthorizeRunner(ctx context.Context, caller tenant.Principal, runnerID string) error {
+func (cp *ControlPlane) AuthorizeRunner(ctx context.Context, caller auth.Principal, runnerID string) error {
 	if runnerID == "" {
 		return nil
 	}

@@ -11,13 +11,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/vault"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 // m5Inbox returns the newest user-role entry of a model call and whether it is
@@ -108,7 +108,7 @@ func TestM5_ColleagueDeliverables_UsageAccounting_BotSpec_AndActionExpiry(t *tes
 		return sleep
 	}}
 
-	authn := tenant.NewAuthenticator("")
+	authn := auth.NewAuthenticator("")
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, prov, hub, nil, authn)
 	cp.AllowPrivateEndpoints = true
@@ -263,7 +263,7 @@ func TestM5_DailyBudgetBreakerStopsEmployee(t *testing.T) {
 		}
 		return llm.StreamResult{Text: "(done)"}
 	}}
-	authn := tenant.NewAuthenticator("")
+	authn := auth.NewAuthenticator("")
 	cp := newTestCP(t, prov, runner.NewClusterHub("", runner.HubOptions{Authenticator: authn}), nil, authn)
 	useTestHub(t, cp, resolveTestHubDir(t))
 	h := cp.Handler()

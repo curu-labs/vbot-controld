@@ -5,8 +5,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/sandbox-provider/model"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
 )
 
@@ -43,7 +43,7 @@ type ManagerConfig struct {
 // desktop viewer exemptions, and idle TTL reaping across enterprise Web Bot & Desktop users.
 type Manager struct {
 	driver model.Driver
-	authn  *tenant.Authenticator
+	authn  *auth.Authenticator
 	waiter RunnerWaiter
 	cfg    ManagerConfig
 
@@ -55,7 +55,7 @@ type Manager struct {
 	viewers       map[string]int
 }
 
-func NewManager(driver model.Driver, authn *tenant.Authenticator, waiter RunnerWaiter, cfg ManagerConfig) *Manager {
+func NewManager(driver model.Driver, authn *auth.Authenticator, waiter RunnerWaiter, cfg ManagerConfig) *Manager {
 	if cfg.DefaultRunnerImage == "" {
 		cfg.DefaultRunnerImage = "ghcr.io/curu-labs/vbot-sandbox:latest"
 	}

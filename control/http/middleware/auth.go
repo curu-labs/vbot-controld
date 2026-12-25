@@ -4,9 +4,9 @@ import (
 	"log/slog"
 	"net/http"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/http/response"
 	"github.com/curu-labs/vbot-controld/telemetry"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/gin-gonic/gin"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
@@ -14,24 +14,24 @@ import (
 
 const contextPrincipalKey = "vbot_caller_principal"
 
-// RequestAuthenticator authenticates an HTTP request into a `tenant.Principal`.
-type RequestAuthenticator func(r *http.Request) (tenant.Principal, error)
+// RequestAuthenticator authenticates an HTTP request into a `auth.Principal`.
+type RequestAuthenticator func(r *http.Request) (auth.Principal, error)
 
-// AdminVerifier checks whether an authenticated `tenant.Principal` is an active admin.
+// AdminVerifier checks whether an authenticated `auth.Principal` is an active admin.
 // Returns `(status, errMsg)` when denied, or `(0, "")` when permitted.
-type AdminVerifier func(r *http.Request, caller tenant.Principal) (int, string)
+type AdminVerifier func(r *http.Request, caller auth.Principal) (int, string)
 
-// Principal extracts the authenticated `tenant.Principal` stored by `RequireAuth*`.
-func Principal(c *gin.Context) (tenant.Principal, bool) {
+// Principal extracts the authenticated `auth.Principal` stored by `RequireAuth*`.
+func Principal(c *gin.Context) (auth.Principal, bool) {
 	if v, ok := c.Get(contextPrincipalKey); ok {
-		if p, ok := v.(tenant.Principal); ok {
+		if p, ok := v.(auth.Principal); ok {
 			return p, true
 		}
 	}
-	return tenant.Principal{}, false
+	return auth.Principal{}, false
 }
 
-func attachCallerTelemetry(c *gin.Context, caller tenant.Principal) {
+func attachCallerTelemetry(c *gin.Context, caller auth.Principal) {
 	ctx := telemetry.WithAttrs(c.Request.Context(),
 		telemetry.OrgID(caller.OrgID),
 		telemetry.UserID(caller.UserID),

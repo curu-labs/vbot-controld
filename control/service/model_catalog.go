@@ -7,8 +7,8 @@ import (
 	"os"
 	"strings"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/llm"
-	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 const DefaultPlatformModel = "claude-haiku-5.5"
@@ -113,7 +113,7 @@ func (cp *ControlPlane) ModelCatalog() ModelCatalogResult {
 	return out
 }
 
-func (cp *ControlPlane) UsesOwnGateway(ctx context.Context, caller tenant.Principal) bool {
+func (cp *ControlPlane) UsesOwnGateway(ctx context.Context, caller auth.Principal) bool {
 	ms := cp.Models
 	if ms == nil {
 		return false

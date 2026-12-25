@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/agent/office"
 	"github.com/curu-labs/vbot-controld/control/api"
@@ -18,7 +19,6 @@ import (
 	"github.com/curu-labs/vbot-controld/control/policy"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
-	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
 )
 
@@ -27,7 +27,7 @@ var DesktopOps = map[string]string{
 	"local__glob": "search.glob", "local__grep": "search.grep", "local__bash": "bash.exec",
 }
 
-func (cp *ControlPlane) desktopTools(ctx context.Context, caller tenant.Principal, prof office.BotRuntimeProfile) ([]agent.Tool, error) {
+func (cp *ControlPlane) desktopTools(ctx context.Context, caller auth.Principal, prof office.BotRuntimeProfile) ([]agent.Tool, error) {
 	if cp.Runners == nil {
 		return nil, nil
 	}
@@ -186,7 +186,7 @@ func (cp *ControlPlane) desktopTools(ctx context.Context, caller tenant.Principa
 
 // DesktopTaskAuthorized rechecks the same device grant before exposing new
 // output. A revoked grant only permits stopping the already approved job.
-func (cp *ControlPlane) DesktopTaskAuthorized(ctx context.Context, caller tenant.Principal, id, key, revision string) (bool, error) {
+func (cp *ControlPlane) DesktopTaskAuthorized(ctx context.Context, caller auth.Principal, id, key, revision string) (bool, error) {
 	records, err := cp.DesktopRecords(ctx, caller)
 	if err != nil {
 		return false, err
