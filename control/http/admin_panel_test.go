@@ -50,11 +50,11 @@ func TestAdminPanel_UserLifecycle_Apps_Bots_AndSkills(t *testing.T) {
 	// Alice and the admin each have an employee session.
 	ctx := context.Background()
 	st := cp.Agent.Store()
-	aliceSess, err := st.CreateSession(ctx, agent.Session{OrgID: "org_acme", UserID: "user_alice", BotID: "bot_alice"})
+	aliceSess, err := st.CreateSession(ctx, agent.Session{UserID: "user_alice", BotID: "bot_alice"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	adminSess, err := st.CreateSession(ctx, agent.Session{OrgID: "org_acme", UserID: "admin_root", BotID: "bot_admin"})
+	adminSess, err := st.CreateSession(ctx, agent.Session{UserID: "admin_root", BotID: "bot_admin"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +69,7 @@ func TestAdminPanel_UserLifecycle_Apps_Bots_AndSkills(t *testing.T) {
 	if delResp := doAPI(t, handler, adminTok, http.MethodDelete, "/api/v1/admin/users/user_alice?org_id=org_acme", nil); !delResp.OK() {
 		t.Fatalf("delete disabled user failed: status=%d body=%s", delResp.Status, string(delResp.Body))
 	}
-	if left, err := st.ListSessions(ctx, "org_acme", "user_alice", 500); err != nil || len(left) != 0 {
+	if left, err := st.ListSessions(ctx, "user_alice", 500); err != nil || len(left) != 0 {
 		t.Fatalf("expected all of user_alice's sessions deleted, got %+v err=%v", left, err)
 	}
 	if _, err := st.GetSession(ctx, aliceSess.SessionID); err == nil {

@@ -46,7 +46,7 @@ func TestScheduleCreateOneTimeAndSameMinuteDelivery(t *testing.T) {
 		t.Fatalf("CreateBot: %v", err)
 	}
 	if _, err := store.CreateSession(ctx, agent.Session{
-		SessionID: b.SessionID, OrgID: caller.OrgID, UserID: caller.UserID, BotID: b.BotID, RunnerID: b.RunnerID,
+		SessionID: b.SessionID, UserID: caller.UserID, BotID: b.BotID, RunnerID: b.RunnerID,
 	}); err != nil {
 		t.Fatalf("CreateSession: %v", err)
 	}
@@ -132,7 +132,7 @@ func TestScheduleCRUDAndReminderCancel(t *testing.T) {
 		t.Fatalf("CreateBot: %v", err)
 	}
 	if _, err := store.CreateSession(ctx, agent.Session{
-		SessionID: b.SessionID, OrgID: caller.OrgID, UserID: caller.UserID, BotID: b.BotID, RunnerID: b.RunnerID,
+		SessionID: b.SessionID, UserID: caller.UserID, BotID: b.BotID, RunnerID: b.RunnerID,
 	}); err != nil {
 		t.Fatalf("CreateSession: %v", err)
 	}

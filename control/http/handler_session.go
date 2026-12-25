@@ -169,7 +169,7 @@ func (cp *Server) handleSessionList(c *gin.Context) {
 		abortHTTPError(c, badRequestErr(err.Error()))
 		return
 	}
-	list, err := cp.Agent.Store().ListSessions(ctx, caller.OrgID, caller.UserID, limit)
+	list, err := cp.Agent.Store().ListSessions(ctx, caller.UserID, limit)
 	if err != nil {
 		abortDomainError(c, err)
 		return

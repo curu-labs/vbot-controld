@@ -169,21 +169,21 @@ func (cp *Server) handleAdminSystemStatus(c *gin.Context) {
 		todayKey := now.In(cstZone).Format("2006-01-02")
 		day7AgoKey := now.In(cstZone).AddDate(0, 0, -6).Format("2006-01-02")
 
-		gdb.WithContext(ctx).Model(&controldb.BotRecord{}).Where("org_id = ?", orgID).Count(&metrics.TotalBots)
-		gdb.WithContext(ctx).Model(&controldb.AgentSessionRecord{}).Where("org_id = ?", orgID).Count(&metrics.TotalSessions)
+		gdb.WithContext(ctx).Model(&controldb.BotRecord{}).Count(&metrics.TotalBots)
+		gdb.WithContext(ctx).Model(&controldb.AgentSessionRecord{}).Count(&metrics.TotalSessions)
 		gdb.WithContext(ctx).Model(&controldb.AgentSessionRecord{}).
-			Where("org_id = ? AND loop_owner <> '' AND lease_until_ms >= ?", orgID, nowMs).
+			Where("loop_owner <> '' AND lease_until_ms >= ?", nowMs).
 			Count(&metrics.ActiveSessions)
 		gdb.WithContext(ctx).Table("agent_actions a").
 			Joins("JOIN agent_sessions s ON s.session_id = a.session_id").
-			Where("s.org_id = ? AND a.status = ?", orgID, "pending").
+			Where("a.status = ?", "pending").
 			Count(&metrics.PendingActions)
 		gdb.WithContext(ctx).Table("agent_tasks t").
 			Joins("JOIN agent_sessions s ON s.session_id = t.session_id").
-			Where("s.org_id = ? AND t.status = ?", orgID, "running").
+			Where("t.status = ?", "running").
 			Count(&metrics.RunningTasks)
 		gdb.WithContext(ctx).Model(&controldb.BotScheduleRecord{}).
-			Where("org_id = ? AND enabled <> 0", orgID).
+			Where("enabled <> 0").
 			Count(&metrics.EnabledSchedules)
 
 		var todayAgg struct {
@@ -192,7 +192,7 @@ func (cp *Server) handleAdminSystemStatus(c *gin.Context) {
 		}
 		gdb.WithContext(ctx).Model(&controldb.BotUsageDailyRecord{}).
 			Select("COALESCE(SUM(input_tokens + output_tokens), 0) AS tokens, COALESCE(SUM(turns_count), 0) AS turns").
-			Where("org_id = ? AND day_key = ?", orgID, todayKey).
+			Where("day_key = ?", todayKey).
 			Scan(&todayAgg)
 		metrics.TodayTokens = todayAgg.Tokens
 		metrics.TodayTurns = todayAgg.Turns
@@ -200,7 +200,7 @@ func (cp *Server) handleAdminSystemStatus(c *gin.Context) {
 		var tokens7d int64
 		gdb.WithContext(ctx).Model(&controldb.BotUsageDailyRecord{}).
 			Select("COALESCE(SUM(input_tokens + output_tokens), 0)").
-			Where("org_id = ? AND day_key >= ?", orgID, day7AgoKey).
+			Where("day_key >= ?", day7AgoKey).
 			Scan(&tokens7d)
 		metrics.Tokens7d = tokens7d
 
@@ -219,12 +219,12 @@ func (cp *Server) handleAdminSystemStatus(c *gin.Context) {
 					"COALESCE(SUM(turns_count), 0) AS turns_7d",
 				todayKey,
 			).
-			Where("org_id = ? AND day_key >= ?", orgID, day7AgoKey).
+			Where("day_key >= ?", day7AgoKey).
 			Group("user_id").
 			Order("tokens_7d DESC").
 			Limit(20).
 			Scan(&usageRows).Error; err != nil {
-			slog.WarnContext(ctx, "admin system status: query top users failed", "org_id", orgID, "error", err)
+			slog.WarnContext(ctx, "admin system status: query top users failed", "error", err)
 		}
 
 		botCounts := make(map[string]int64)
@@ -235,7 +235,6 @@ func (cp *Server) handleAdminSystemStatus(c *gin.Context) {
 		var bcRows []botCountRow
 		gdb.WithContext(ctx).Model(&controldb.BotRecord{}).
 			Select("user_id, COUNT(*) AS cnt").
-			Where("org_id = ?", orgID).
 			Group("user_id").
 			Scan(&bcRows)
 		for _, r := range bcRows {
@@ -343,8 +342,7 @@ func (cp *Server) handleAdminSettingsSave(c *gin.Context) {
 const adminOperationsMaxLimit = 200
 
 func (cp *Server) handleAdminOperationsList(c *gin.Context) {
-	ctx, caller := requestContext(c)
-	orgID := caller.OrgID
+	ctx, _ := requestContext(c)
 
 	schedules := make([]adminOperationSchedule, 0)
 	tasks := make([]adminOperationTask, 0)
@@ -369,11 +367,10 @@ func (cp *Server) handleAdminOperationsList(c *gin.Context) {
 		if err := gdb.WithContext(ctx).Table("bot_schedules sc").
 			Select("sc.schedule_id, sc.bot_id, COALESCE(b.name, '') AS bot_name, sc.user_id, sc.name, sc.cron_expr, sc.interval_minutes, sc.once_at_ms, sc.enabled, sc.next_run_ms, sc.last_run_ms, sc.last_status").
 			Joins("LEFT JOIN bots b ON b.bot_id = sc.bot_id").
-			Where("sc.org_id = ?", orgID).
 			Order("sc.enabled DESC, sc.next_run_ms ASC").
 			Limit(adminOperationsMaxLimit).
 			Scan(&sRows).Error; err != nil {
-			slog.WarnContext(ctx, "admin operations: query schedules failed", "org_id", orgID, "error", err)
+			slog.WarnContext(ctx, "admin operations: query schedules failed", "error", err)
 		}
 		for _, r := range sRows {
 			item := adminOperationSchedule{
@@ -414,11 +411,10 @@ func (cp *Server) handleAdminOperationsList(c *gin.Context) {
 			Select("t.handle, t.session_id, COALESCE(b.name, '') AS bot_name, s.user_id, t.kind, t.title, t.status, t.started_at_ms, t.ended_at_ms").
 			Joins("JOIN agent_sessions s ON s.session_id = t.session_id").
 			Joins("LEFT JOIN bots b ON b.bot_id = s.bot_id").
-			Where("s.org_id = ?", orgID).
 			Order("CASE WHEN t.status = 'running' THEN 0 ELSE 1 END, t.started_at_ms DESC").
 			Limit(adminOperationsMaxLimit).
 			Scan(&tRows).Error; err != nil {
-			slog.WarnContext(ctx, "admin operations: query tasks failed", "org_id", orgID, "error", err)
+			slog.WarnContext(ctx, "admin operations: query tasks failed", "error", err)
 		}
 		for _, r := range tRows {
 			tasks = append(tasks, adminOperationTask{
@@ -449,11 +445,11 @@ func (cp *Server) handleAdminOperationsList(c *gin.Context) {
 			Select("a.id AS action_id, a.session_id, COALESCE(b.name, '') AS bot_name, s.user_id, a.kind, a.tool_name, a.reason, a.created_at_ms").
 			Joins("JOIN agent_sessions s ON s.session_id = a.session_id").
 			Joins("LEFT JOIN bots b ON b.bot_id = s.bot_id").
-			Where("s.org_id = ? AND a.status = ?", orgID, "pending").
+			Where("a.status = ?", "pending").
 			Order("a.created_at_ms DESC").
 			Limit(adminOperationsMaxLimit).
 			Scan(&aRows).Error; err != nil {
-			slog.WarnContext(ctx, "admin operations: query pending actions failed", "org_id", orgID, "error", err)
+			slog.WarnContext(ctx, "admin operations: query pending actions failed", "error", err)
 		}
 		for _, r := range aRows {
 			pendingActions = append(pendingActions, adminOperationPendingAction{

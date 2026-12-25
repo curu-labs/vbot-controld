@@ -104,7 +104,6 @@ func RankMemories(mems []BotMemory, query string) []BotMemory {
 
 type MemoryJournal struct {
 	JournalID   string     `json:"journal_id"`
-	OrgID       string     `json:"-"`
 	UserID      string     `json:"-"`
 	Scope       string     `json:"scope"`
 	BotID       string     `json:"bot_id,omitempty"`
@@ -190,11 +189,11 @@ func normalizeMemoryScope(raw string) (string, error) {
 func scopedMemoryQuery(db *gorm.DB, caller auth.Principal, scope, botID, groupID string) *gorm.DB {
 	switch scope {
 	case MemoryScopeTeam:
-		return db.Where("org_id = ? AND user_id = ? AND scope = 'team'", caller.OrgID, caller.UserID)
+		return db.Where("user_id = ? AND scope = 'team'", caller.UserID)
 	case MemoryScopeGroup:
-		return db.Where("org_id = ? AND user_id = ? AND scope = 'group' AND group_id = ?", caller.OrgID, caller.UserID, groupID)
+		return db.Where("user_id = ? AND scope = 'group' AND group_id = ?", caller.UserID, groupID)
 	default:
-		return db.Where("org_id = ? AND user_id = ? AND scope = 'bot' AND bot_id = ?", caller.OrgID, caller.UserID, botID)
+		return db.Where("user_id = ? AND scope = 'bot' AND bot_id = ?", caller.UserID, botID)
 	}
 }
 
@@ -242,7 +241,6 @@ func fromDBBotMemory(r controldb.BotMemoryRecord) BotMemory {
 func fromDBMemoryJournal(r controldb.BotMemoryJournalRecord) MemoryJournal {
 	return MemoryJournal{
 		JournalID:   r.JournalID,
-		OrgID:       r.OrgID,
 		UserID:      r.UserID,
 		Scope:       r.Scope,
 		BotID:       r.BotID,
@@ -280,7 +278,6 @@ func (s *SQLStore) insertJournalTx(
 	}
 	rec := controldb.BotMemoryJournalRecord{
 		JournalID:   jid,
-		OrgID:       caller.OrgID,
 		UserID:      caller.UserID,
 		Scope:       ref.Scope,
 		BotID:       ref.BotID,
@@ -419,7 +416,6 @@ func (s *SQLStore) SaveScopedMemory(ctx context.Context, caller auth.Principal, 
 		rec := controldb.BotMemoryRecord{
 			MemoryID:    nextMemoryID(nowMs),
 			BotID:       botID,
-			OrgID:       caller.OrgID,
 			UserID:      caller.UserID,
 			Scope:       scope,
 			GroupID:     strings.TrimSpace(in.GroupID),
@@ -656,7 +652,7 @@ func (s *SQLStore) UndoMemoryJournal(ctx context.Context, caller auth.Principal,
 	var undoRec MemoryJournal
 	err := s.gdb.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var jRec controldb.BotMemoryJournalRecord
-		err := tx.Where("journal_id = ? AND org_id = ? AND user_id = ?", strings.TrimSpace(journalID), caller.OrgID, caller.UserID).
+		err := tx.Where("journal_id = ? AND user_id = ?", strings.TrimSpace(journalID), caller.UserID).
 			First(&jRec).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return ErrMemoryNotFound
@@ -675,7 +671,7 @@ func (s *SQLStore) UndoMemoryJournal(ctx context.Context, caller auth.Principal,
 		nowMs := time.Now().UnixMilli()
 		switch j.Op {
 		case MemoryOpAdd:
-			err = tx.Where("memory_id = ? AND org_id = ? AND user_id = ?", j.MemoryID, caller.OrgID, caller.UserID).
+			err = tx.Where("memory_id = ? AND user_id = ?", j.MemoryID, caller.UserID).
 				Delete(&controldb.BotMemoryRecord{}).Error
 		case MemoryOpRemove:
 			if j.Before == nil {
@@ -691,7 +687,6 @@ func (s *SQLStore) UndoMemoryJournal(ctx context.Context, caller auth.Principal,
 			memRec := controldb.BotMemoryRecord{
 				MemoryID:    b.MemoryID,
 				BotID:       b.BotID,
-				OrgID:       caller.OrgID,
 				UserID:      caller.UserID,
 				Scope:       b.Scope,
 				GroupID:     b.GroupID,
@@ -714,7 +709,7 @@ func (s *SQLStore) UndoMemoryJournal(ctx context.Context, caller auth.Principal,
 			}
 			b := *j.Before
 			err = tx.Model(&controldb.BotMemoryRecord{}).
-				Where("memory_id = ? AND org_id = ? AND user_id = ?", j.MemoryID, caller.OrgID, caller.UserID).
+				Where("memory_id = ? AND user_id = ?", j.MemoryID, caller.UserID).
 				Updates(map[string]any{
 					"content":       b.Content,
 					"actor":         b.Actor,

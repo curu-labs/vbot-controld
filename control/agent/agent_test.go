@@ -98,7 +98,7 @@ func newHarness(t *testing.T, cfg Config, steps ...llm.ScriptedStep) *harness {
 	}
 	host := &fakeHost{provider: llm.NewScriptedProvider(steps...), bots: map[string][2]string{}}
 	rt := New(st, host, nil, cfg)
-	sess, err := st.CreateSession(context.Background(), Session{OrgID: "o", UserID: "u", BotID: "b1"})
+	sess, err := st.CreateSession(context.Background(), Session{UserID: "u", BotID: "b1"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -385,7 +385,7 @@ func TestSendToColleagueAndHopLimit(t *testing.T) {
 		textStep("wait"),
 	)
 	ctx := context.Background()
-	other, _ := h.rt.store.CreateSession(ctx, Session{OrgID: "o", UserID: "u", BotID: "b2"})
+	other, _ := h.rt.store.CreateSession(ctx, Session{UserID: "u", BotID: "b2"})
 	h.host.bots["小研"] = [2]string{"b2", other.SessionID}
 	// Mark the colleague as busy elsewhere so its loop does not run in this test.
 	if ok, _ := h.rt.store.TryAcquire(ctx, other.SessionID, "other-pod", 60_000); !ok {

@@ -131,7 +131,7 @@ func TestBotFirstRPC_AutoBootstrap_PendingInbox_AndAllowWithPatch(t *testing.T) 
 	}
 	chief := bots[0]
 	chiefSess, err := cp.Agent.Store().GetSession(context.Background(), chief.SessionID)
-	if err != nil || chiefSess.BotID != chief.BotID || chiefSess.OrgID != "org_acme" || chiefSess.UserID != "alice" {
+	if err != nil || chiefSess.BotID != chief.BotID || chiefSess.UserID != "alice" {
 		t.Fatalf("expected the chief's resident session bound to the bot and owner, got %+v (%v)", chiefSess, err)
 	}
 

@@ -3,8 +3,7 @@ package db
 // AgentSessionRecord is the declarative GORM schema for `agent_sessions`.
 type AgentSessionRecord struct {
 	SessionID       string `gorm:"column:session_id;type:text;primaryKey"`
-	OrgID           string `gorm:"column:org_id;type:text;not null;index:idx_agent_sessions_user,priority:1"`
-	UserID          string `gorm:"column:user_id;type:text;not null;index:idx_agent_sessions_user,priority:2"`
+	UserID          string `gorm:"column:user_id;type:text;not null;index:idx_agent_sessions_user"`
 	BotID           string `gorm:"column:bot_id;type:text;not null;default:''"`
 	RunnerID        string `gorm:"column:runner_id;type:text;not null;default:''"`
 	Model           string `gorm:"column:model;type:text;not null;default:''"`

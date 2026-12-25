@@ -121,7 +121,7 @@ var partialIndexStatements = []string{
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_inbox_dedupe ON agent_inbox (dedupe_key) WHERE dedupe_key <> ''`,
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_active_shell ON agent_tasks (session_id, runner_id) WHERE status = 'running' AND runner_id <> ''`,
 	`CREATE INDEX IF NOT EXISTS idx_vbot_jobs_due ON vbot_jobs (kind, due_ms, lease_until_ms) WHERE due_ms > 0`,
-	`CREATE INDEX IF NOT EXISTS idx_agent_sessions_active ON agent_sessions (org_id, user_id, lease_until_ms) WHERE loop_owner <> ''`,
+	`CREATE INDEX IF NOT EXISTS idx_agent_sessions_active ON agent_sessions (user_id, lease_until_ms) WHERE loop_owner <> ''`,
 }
 
 func postMigrateHooks(tx *gorm.DB) error {

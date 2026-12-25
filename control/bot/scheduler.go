@@ -109,7 +109,6 @@ func (s *SQLStore) SaveSchedule(ctx context.Context, caller auth.Principal, in S
 	rec := controldb.BotScheduleRecord{
 		ScheduleID:      schedID,
 		BotID:           b.BotID,
-		OrgID:           caller.OrgID,
 		UserID:          caller.UserID,
 		Name:            name,
 		CronExpr:        cronExpr,
@@ -130,7 +129,7 @@ func (s *SQLStore) SaveSchedule(ctx context.Context, caller auth.Principal, in S
 			Columns:     []clause.Column{{Name: "schedule_id"}},
 			TargetWhere: clause.Where{},
 			Where: clause.Where{Exprs: []clause.Expression{
-				clause.Expr{SQL: "bot_schedules.org_id = excluded.org_id AND bot_schedules.user_id = excluded.user_id"},
+				clause.Expr{SQL: "bot_schedules.user_id = excluded.user_id"},
 			}},
 			DoUpdates: clause.Assignments(map[string]any{
 				"bot_id":           b.BotID,
@@ -155,7 +154,6 @@ func (s *SQLStore) SaveSchedule(ctx context.Context, caller auth.Principal, in S
 	return Schedule{
 		ScheduleID:      schedID,
 		BotID:           b.BotID,
-		OrgID:           caller.OrgID,
 		UserID:          caller.UserID,
 		Name:            name,
 		CronExpr:        cronExpr,

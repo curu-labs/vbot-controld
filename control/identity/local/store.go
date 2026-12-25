@@ -445,7 +445,7 @@ func (s *Store) ListUsersForOrgAdmin(ctx context.Context, orgID string) ([]Admin
 	whereClause := ""
 	var args []any
 	if orgFilter != "" {
-		whereClause = "WHERE u.org_id = ?"
+		whereClause = "WHERE (u.org_id = ? OR u.org_id = '')"
 		args = append(args, orgFilter)
 	}
 	query := `SELECT u.org_id, u.user_id,
@@ -454,8 +454,8 @@ func (s *Store) ListUsersForOrgAdmin(ctx context.Context, orgID string) ([]Admin
 			COALESCE(usr.email, '') AS email,
 			COALESCE(usr.department, '') AS department,
 			COALESCE(usr.auth_source, '') AS auth_source,
-			COALESCE((SELECT COUNT(*) FROM bots b WHERE b.org_id = u.org_id AND b.user_id = u.user_id), 0) AS bot_count,
-			COALESCE((SELECT COUNT(*) FROM agent_sessions se WHERE se.org_id = u.org_id AND se.user_id = u.user_id), 0) AS session_count,
+			COALESCE((SELECT COUNT(*) FROM bots b WHERE b.user_id = u.user_id), 0) AS bot_count,
+			COALESCE((SELECT COUNT(*) FROM agent_sessions se WHERE se.user_id = u.user_id), 0) AS session_count,
 			COALESCE(usr.disabled, 0) AS disabled,
 			COALESCE(usr.is_admin, 0) AS is_admin,
 			CASE WHEN lc.api_key_cipher IS NOT NULL AND lc.api_key_cipher <> '' AND lc.enabled <> 0 THEN 1 ELSE 0 END AS has_byok,
@@ -464,15 +464,15 @@ func (s *Store) ListUsersForOrgAdmin(ctx context.Context, orgID string) ([]Admin
 			COALESCE(usr.last_login_at_ms, 0) AS last_login_at_ms,
 			CASE WHEN COALESCE(lc.updated_at_ms, 0) > u.greatest_ts THEN lc.updated_at_ms ELSE u.greatest_ts END AS greatest_ts
 		FROM (
-			SELECT org_id, user_id, MAX(updated_at_ms) AS greatest_ts FROM (
+			SELECT COALESCE(MAX(NULLIF(org_id, '')), '') AS org_id, user_id, MAX(updated_at_ms) AS greatest_ts FROM (
 				SELECT org_id, user_id, updated_at_ms FROM users
 				UNION ALL
-				SELECT org_id, user_id, updated_at_ms FROM bots
+				SELECT '' AS org_id, user_id, updated_at_ms FROM bots
 				UNION ALL
-				SELECT org_id, user_id, updated_at_ms FROM agent_sessions
+				SELECT '' AS org_id, user_id, updated_at_ms FROM agent_sessions
 				UNION ALL
 				SELECT org_id, username AS user_id, updated_at_ms FROM local_accounts
-			) combined GROUP BY org_id, user_id
+			) combined GROUP BY user_id
 		) u
 		LEFT JOIN users usr ON usr.org_id = u.org_id AND usr.user_id = u.user_id
 		LEFT JOIN user_llm_configs lc ON lc.user_id = u.user_id

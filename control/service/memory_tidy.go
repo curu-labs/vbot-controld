@@ -238,7 +238,7 @@ func (cp *ControlPlane) tidySession(ctx context.Context, sessionID string) (int,
 		return 0, nil
 	}
 
-	caller := auth.Principal{OrgID: b.OrgID, UserID: b.UserID}
+	caller := auth.Principal{UserID: b.UserID}
 	cursorKey := "session:" + sessionID
 	// The cursor is the creation time and id of the last reviewed chat message.
 	lastMs, lastID, err := st.GetMemoryReviewCursor(ctx, cursorKey)

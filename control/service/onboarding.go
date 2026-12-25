@@ -76,7 +76,7 @@ func (cp *ControlPlane) isLLMReadyForOnboarding(ctx context.Context, caller auth
 // LLMReady is the effective credential state shared by chat and onboarding.
 // A catalogue can exist even when the platform gateway has no key.
 func (cp *ControlPlane) LLMReady(ctx context.Context, caller auth.Principal) bool {
-	gateway, err := cp.gateway(ctx, agent.Session{OrgID: caller.OrgID, UserID: caller.UserID})
+	gateway, err := cp.gateway(ctx, agent.Session{UserID: caller.UserID})
 	if err != nil {
 		return false
 	}

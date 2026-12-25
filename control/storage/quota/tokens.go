@@ -32,7 +32,7 @@ func (limits Limits) Reserve(ctx context.Context, gdb *gorm.DB, p auth.Principal
 	if limits.PerOrg == 0 && limits.PerUser == 0 {
 		return empty, output, nil
 	}
-	if gdb == nil || p.OrgID == "" || p.UserID == "" || limits.PerOrg <= 0 || limits.PerUser <= 0 || input < 0 || output < 1 {
+	if gdb == nil || p.UserID == "" || limits.PerOrg <= 0 || limits.PerUser <= 0 || input < 0 || output < 1 {
 		return empty, 0, errors.New("invalid model quota configuration or principal")
 	}
 	minute := now.Unix() / 60
@@ -45,14 +45,13 @@ func (limits Limits) Reserve(ctx context.Context, gdb *gorm.DB, p auth.Principal
 			limit int
 		}{{"", limits.PerOrg}, {p.UserID, limits.PerUser}} {
 			rec := controldb.VBotTokenLimitRecord{
-				OrgID:    p.OrgID,
 				UserID:   bucket.user,
 				MinuteID: minute,
 				Tokens:   0,
 			}
 			res := tx.Clauses(
 				clause.OnConflict{
-					Columns: []clause.Column{{Name: "org_id"}, {Name: "user_id"}},
+					Columns: []clause.Column{{Name: "user_id"}},
 					DoUpdates: clause.Assignments(map[string]any{
 						"tokens":    gorm.Expr("CASE WHEN vbot_token_limits.minute_id = excluded.minute_id THEN vbot_token_limits.tokens ELSE 0 END"),
 						"minute_id": gorm.Expr("excluded.minute_id"),
@@ -77,7 +76,7 @@ func (limits Limits) Reserve(ctx context.Context, gdb *gorm.DB, p auth.Principal
 		}
 		reserved := input + capLeft
 		if err := tx.Model(&controldb.VBotTokenLimitRecord{}).
-			Where("org_id = ? AND user_id IN ? AND minute_id = ?", p.OrgID, []string{"", p.UserID}, minute).
+			Where("user_id IN ? AND minute_id = ?", []string{"", p.UserID}, minute).
 			UpdateColumn("tokens", gorm.Expr("tokens + ?", reserved)).Error; err != nil {
 			return err
 		}
@@ -101,7 +100,7 @@ func (r Reservation) Settle(ctx context.Context, actual int) error {
 	return r.gdb.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		for _, user := range []string{"", r.owner.UserID} {
 			if err := tx.Model(&controldb.VBotTokenLimitRecord{}).
-				Where("org_id = ? AND user_id = ? AND minute_id = ?", r.owner.OrgID, user, r.minute).
+				Where("user_id = ? AND minute_id = ?", user, r.minute).
 				UpdateColumn("tokens", gorm.Expr("tokens + ?", delta)).Error; err != nil {
 				return err
 			}

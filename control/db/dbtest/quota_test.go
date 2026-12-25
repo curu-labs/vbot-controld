@@ -28,9 +28,9 @@ func TestAccountAdmission(t *testing.T) {
 				t.Fatal(err)
 			}
 			user := auth.Principal{OrgID: "org", UserID: "alice"}
-			newSession := func(org, user string) string {
+			newSession := func(user string) string {
 				t.Helper()
-				m, err := one.CreateSession(ctx, agent.Session{OrgID: org, UserID: user})
+				m, err := one.CreateSession(ctx, agent.Session{UserID: user})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -38,7 +38,7 @@ func TestAccountAdmission(t *testing.T) {
 			}
 			ids := make([]string, 12)
 			for i := range ids {
-				ids[i] = newSession(user.OrgID, user.UserID)
+				ids[i] = newSession(user.UserID)
 			}
 			held := make(chan string, len(ids))
 			for i, id := range ids {
@@ -71,9 +71,8 @@ func TestAccountAdmission(t *testing.T) {
 					t.Fatalf("acquire %v: %v", ok, err)
 				}
 			}
-			acquire(newSession("org", "bob"), true)
-			acquire(newSession("other", "alice"), true)
-			next := newSession("org", "alice")
+			acquire(newSession("bob"), true)
+			next := newSession("alice")
 			acquire(next, false)
 			if err := gdb.Model(&controldb.AgentSessionRecord{}).Where("session_id = ?", owners[0]).Update("lease_until_ms", 1).Error; err != nil {
 				t.Fatal(err)

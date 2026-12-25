@@ -84,7 +84,6 @@ type InboxItem struct {
 // Session is an employee's resident stream.
 type Session struct {
 	SessionID      string `json:"session_id"`
-	OrgID          string `json:"org_id"`
 	UserID         string `json:"user_id"`
 	BotID          string `json:"bot_id"`
 	RunnerID       string `json:"runner_id"`
@@ -98,7 +97,7 @@ type Session struct {
 }
 
 func (s Session) Principal() auth.Principal {
-	return auth.Principal{OrgID: s.OrgID, UserID: s.UserID}
+	return auth.Principal{UserID: s.UserID}
 }
 
 // Entry is one model-visible message of the stream.

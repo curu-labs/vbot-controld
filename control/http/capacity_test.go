@@ -207,7 +207,7 @@ func TestReplicaCapacity(t *testing.T) {
 			}
 			c.sid = b.SessionID
 		} else {
-			s, err := store.CreateSession(ctx, agent.Session{OrgID: "org", UserID: c.principal.UserID})
+			s, err := store.CreateSession(ctx, agent.Session{UserID: c.principal.UserID})
 			if err != nil {
 				t.Fatal(err)
 			}

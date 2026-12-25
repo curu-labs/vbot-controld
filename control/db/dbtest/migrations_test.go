@@ -105,7 +105,6 @@ func TestMigrations(t *testing.T) {
 				}
 				if _, err := store.CreateSession(ctx, agent.Session{
 					SessionID: "s",
-					OrgID:     "o",
 					UserID:    "u",
 					BotID:     "b",
 				}); err != nil {
