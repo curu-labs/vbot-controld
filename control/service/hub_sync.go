@@ -286,7 +286,7 @@ func (cp *ControlPlane) applyHubDir(ctx context.Context, s hubSettings, root str
 	err := gdb.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var rec controldb.PlatformSettingRecord
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
-			Where("org_id = ?", cp.DefaultLocalOrgID()).Limit(1).Find(&rec).Error; err != nil {
+			Where("id = ?", controldb.PlatformSettingsSingletonID).Limit(1).Find(&rec).Error; err != nil {
 			return err
 		}
 		if rec.HubRepo != s.Repo || firstNonEmpty(rec.HubRef, defaultHubRef) != s.Ref {

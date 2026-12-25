@@ -47,9 +47,9 @@ func newM6Harness(t *testing.T, steps ...llm.ScriptedStep) *m6Harness {
 	t.Helper()
 	authn := auth.NewAuthenticator("m6-botlite-parity-secret")
 	exp := time.Now().Add(2 * time.Hour).Unix()
-	adminTok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "admin_root", Email: "admin@example.com", ExpUnix: exp})
-	aliceTok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "user_alice", Email: "alice@example.com", ExpUnix: exp})
-	bobTok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "user_bob", Email: "bob@example.com", ExpUnix: exp})
+	adminTok, _ := authn.SignToken(auth.Principal{UserID: "admin_root", Email: "admin@example.com", ExpUnix: exp})
+	aliceTok, _ := authn.SignToken(auth.Principal{UserID: "user_alice", Email: "alice@example.com", ExpUnix: exp})
+	bobTok, _ := authn.SignToken(auth.Principal{UserID: "user_bob", Email: "bob@example.com", ExpUnix: exp})
 
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, llm.NewScriptedProvider(steps...), hub, nil, authn)
@@ -694,7 +694,6 @@ func TestM6_WorkspaceUploadDeliverablePreviewAndBrowserConfinement(t *testing.T)
 	// Connect an in-process WebSocket mock runner handling `fs.write_raw` and `fs.read_raw`
 	exp := time.Now().Add(time.Hour).Unix()
 	devTok, _ := h.authn.SignToken(auth.Principal{
-		OrgID:    "org_acme",
 		UserID:   "user_alice",
 		RunnerID: "runner-alice-upload",
 		ExpUnix:  exp,
@@ -832,7 +831,7 @@ func TestM6_WorkspaceUploadDeliverablePreviewAndBrowserConfinement(t *testing.T)
 	}
 
 	// Register deliverables for both files
-	alice := auth.Principal{OrgID: "org_acme", UserID: "user_alice"}
+	alice := auth.Principal{UserID: "user_alice"}
 	ctxAlice := auth.WithPrincipal(context.Background(), alice)
 	htmlDeliv, err := h.cp.Bots.UpsertDeliverable(ctxAlice, alice, bot.UpsertDeliverableInput{
 		BotID:     fileBot.BotID,
@@ -1050,7 +1049,6 @@ func TestM6_UserBYOKCustomLLMSelfEvolutionAndPlatformAdmin(t *testing.T) {
 		t.Fatalf("GET /api/v1/admin/overview failed: status=%d body=%s", adminOv.Status, string(adminOv.Body))
 	}
 	if disableBob := doAPI(t, h.handler, h.adminTok, http.MethodPatch, "/api/v1/admin/users/user_bob", map[string]any{
-		"org_id":   "org_acme",
 		"disabled": true,
 	}); !disableBob.OK() {
 		t.Fatalf("PATCH /api/v1/admin/users/user_bob failed: status=%d body=%s", disableBob.Status, string(disableBob.Body))

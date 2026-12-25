@@ -36,7 +36,7 @@ func TestVaultBoundary_NoExportedMasterKeyAndZeroDecryptMetadataLookup(t *testin
 	cpA.SetVault(vault.New("master-key-alpha"))
 
 	ctx := context.Background()
-	alice := auth.Principal{OrgID: "org_curu", UserID: "alice"}
+	alice := auth.Principal{UserID: "alice"}
 	_, _ = cpA.Bots.SyncTemplatesFromDir(ctx, filepath.Join(resolveTestHubDir(t), "bots"))
 
 	b, err := cpA.CreateBotWithPrimarySession(ctx, alice, bot.CreateBotInput{

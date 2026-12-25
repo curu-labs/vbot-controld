@@ -237,7 +237,7 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndSWEReview(t *testing.T) {
 	if scope.Scope != mcpConn.ConnectionID+":close_ticket" {
 		t.Fatal(scope)
 	}
-	user := auth.Principal{OrgID: "acme", UserID: "swe-tester"}
+	user := auth.Principal{UserID: "swe-tester"}
 	check := func(want policy.Verdict) {
 		t.Helper()
 		ok, got, _, _, err := cp.PrepareBotCloudTool(t.Context(), user, sweBot.SessionID, sweBot.RunnerID, office.BotRuntimeProfile{BotID: sweBot.BotID}, "mcp__tracker__close_ticket", json.RawMessage(`{}`))

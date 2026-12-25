@@ -220,28 +220,9 @@ func (p *OIDCProvider) providerKey() string {
 }
 
 func (p *OIDCProvider) extractExternalIdentity(claims map[string]any) (ExternalIdentity, error) {
-	var orgID string
 	deptKeys := []string{"department", "dept_name", "dept", "dept_id"}
 	if customDept := strings.TrimSpace(p.cfg.DeptClaim); customDept != "" {
 		deptKeys = append([]string{customDept}, deptKeys...)
-	}
-
-	if fixed := strings.TrimSpace(p.cfg.FixedOrgID); fixed != "" {
-		// Enterprise single-org deployment: OrgID is locked to the enterprise
-		// constant; any OrgClaim/DeptClaim is recorded as Department attribute.
-		orgID = fixed
-		if customOrg := strings.TrimSpace(p.cfg.OrgClaim); customOrg != "" {
-			deptKeys = append([]string{customOrg}, deptKeys...)
-		}
-	} else {
-		orgKeys := []string{"org_id", "tenant_id", "hd"}
-		if customOrg := strings.TrimSpace(p.cfg.OrgClaim); customOrg != "" {
-			orgKeys = append([]string{customOrg}, orgKeys...)
-		}
-		orgID = firstStringClaim(claims, orgKeys...)
-		if orgID == "" {
-			orgID = p.cfg.DefaultOrgID
-		}
 	}
 
 	userKeys := []string{"preferred_username", "email", "sub", "username", "login", "id", "uid", "userId", "user_id"}
@@ -267,7 +248,6 @@ func (p *OIDCProvider) extractExternalIdentity(claims map[string]any) (ExternalI
 	return ExternalIdentity{
 		Provider:        p.providerKey(),
 		Subject:         subject,
-		OrgID:           sanitizeSlug(orgID),
 		PreferredUserID: preferredUserID,
 		Username:        firstStringClaim(claims, "preferred_username", "username", "login", "emp_id", "email", "sub"),
 		Email:           firstStringClaim(claims, "email", "mail"),
@@ -278,7 +258,6 @@ func (p *OIDCProvider) extractExternalIdentity(claims map[string]any) (ExternalI
 
 func (p *OIDCProvider) mintPrincipalFromIdentity(id ExternalIdentity) (auth.Principal, string, error) {
 	prin := auth.Principal{
-		OrgID:       id.OrgID,
 		UserID:      id.PreferredUserID,
 		Username:    id.Username,
 		Email:       id.Email,
@@ -295,7 +274,7 @@ func (p *OIDCProvider) mintPrincipalFromIdentity(id ExternalIdentity) (auth.Prin
 			return auth.Principal{}, "", err
 		}
 	} else {
-		signed = prin.OrgID + ":" + prin.UserID
+		signed = prin.UserID
 	}
 	return prin, signed, nil
 }
@@ -560,13 +539,4 @@ func firstStringClaim(claims map[string]any, keys ...string) string {
 		}
 	}
 	return ""
-}
-
-func sanitizeSlug(raw string) string {
-	return strings.Map(func(r rune) rune {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' || r == '.' {
-			return r
-		}
-		return '_'
-	}, raw)
 }

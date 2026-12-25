@@ -94,7 +94,7 @@ func TestMultiReplica_OAuthStateCallbackAcrossPods(t *testing.T) {
 		t.Fatalf("SaveCatalogAppAdmin: %v", err)
 	}
 
-	alice := auth.Principal{OrgID: "org_acme", UserID: "alice"}
+	alice := auth.Principal{UserID: "alice"}
 	authURL, err := podA.BeginOAuthFlow(ctx, alice, "feishu", "cli_123", "sec_super_secret", "https://vbot.example/cb", "https://vbot.example")
 	if err != nil {
 		t.Fatalf("BeginOAuthFlow on podA: %v", err)
@@ -169,7 +169,7 @@ func TestMultiReplica_GitHubDeviceFlowAcrossPods(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	alice := auth.Principal{OrgID: "org_acme", UserID: "alice"}
+	alice := auth.Principal{UserID: "alice"}
 	st, err := podA.StartGitHubDeviceFlow(ctx, alice, "gh_client_1")
 	if err != nil || st.State != "pending" || st.UserCode != "ABCD-1234" {
 		t.Fatalf("StartGitHubDeviceFlow: st=%+v err=%v", st, err)
@@ -254,7 +254,7 @@ func TestMultiReplica_StreamableMCPSessionAndInvalidationAcrossPods(t *testing.T
 
 	podA, podB := openSharedAppStores(t, mux)
 	ctx := context.Background()
-	alice := auth.Principal{OrgID: "org_acme", UserID: "alice"}
+	alice := auth.Principal{UserID: "alice"}
 	tok := "mcp_tok_1"
 	conn, err := podA.SaveConnection(ctx, alice, SaveConnectionInput{
 		Name:        "Docs MCP",

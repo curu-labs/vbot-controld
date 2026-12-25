@@ -118,7 +118,6 @@ func TestMachineDesktopReverseTunnelEndToEnd(t *testing.T) {
 	hub.SetDeviceTokenGuard(cp.Sandboxes.VerifyDeviceToken)
 
 	alice := auth.Principal{
-		OrgID:    "acme",
 		UserID:   "u_alice",
 		Username: "alice",
 		ExpUnix:  time.Now().Add(time.Hour).Unix(),
@@ -173,7 +172,6 @@ func TestMachineDesktopReverseTunnelEndToEnd(t *testing.T) {
 	// 3. Reject tunnel dial with invalid or mismatched token.
 	tunnelWSURL := "ws" + strings.TrimPrefix(httpSrv.URL, "http") + tunnel.DefaultDesktopTunnelPath
 	wrongTok, _ := authn.SignToken(auth.Principal{
-		OrgID:    "acme",
 		UserID:   "u_alice",
 		RunnerID: "other-sandbox",
 		ExpUnix:  time.Now().Add(time.Hour).Unix(),
@@ -421,7 +419,6 @@ func TestMachineDesktopPeerPodForwarding(t *testing.T) {
 	t.Cleanup(podBSrv.Close)
 
 	alice := auth.Principal{
-		OrgID:    "acme",
 		UserID:   "u_alice",
 		Username: "alice",
 		ExpUnix:  time.Now().Add(time.Hour).Unix(),
@@ -432,7 +429,6 @@ func TestMachineDesktopPeerPodForwarding(t *testing.T) {
 	}
 	machineID := providersvc.UserMachineID(alice)
 	deviceTok, _ := authn.SignToken(auth.Principal{
-		OrgID:    "acme",
 		UserID:   "u_alice",
 		RunnerID: machineID,
 		ExpUnix:  time.Now().Add(time.Hour).Unix(),

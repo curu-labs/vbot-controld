@@ -37,7 +37,6 @@ var desktopTunnelWaitTimeout = 3 * time.Second
 
 type desktopTokenClaims struct {
 	Aud       string `json:"aud"`
-	OrgID     string `json:"org_id"`
 	UserID    string `json:"user_id"`
 	SandboxID string `json:"sandbox_id"`
 	ExpUnix   int64  `json:"exp"`
@@ -119,7 +118,6 @@ func (cp *Server) handleMachineDesktopSession(c *gin.Context) {
 
 	ticket, err := cp.Authn.SignScopedToken(desktopTokenClaims{
 		Aud:       desktopTicketAud,
-		OrgID:     caller.OrgID,
 		UserID:    caller.UserID,
 		SandboxID: readyInst.SandboxID,
 		ExpUnix:   time.Now().Add(desktopTicketTTL).Unix(),
@@ -150,7 +148,7 @@ func (cp *Server) handleMachineDesktopLaunch(c *gin.Context) {
 	ticket := strings.TrimSpace(c.Query("ticket"))
 	var claims desktopTokenClaims
 	if err := cp.Authn.VerifyScopedToken(ticket, desktopTicketAud, &claims); err != nil ||
-		claims.OrgID == "" || claims.UserID == "" || claims.SandboxID == "" {
+		claims.UserID == "" || claims.SandboxID == "" {
 		slog.WarnContext(ctx, "desktop launch ticket rejected", "error", err)
 		abortHTTPError(c, unauthorizedErr("invalid or expired desktop launch ticket"))
 		return
@@ -162,7 +160,7 @@ func (cp *Server) handleMachineDesktopLaunch(c *gin.Context) {
 	)
 	c.Request = c.Request.WithContext(ctx)
 
-	caller := auth.Principal{OrgID: claims.OrgID, UserID: claims.UserID}
+	caller := auth.Principal{UserID: claims.UserID}
 	if local := cp.LocalAuth; local != nil && local.IsUserDisabled(ctx, caller) {
 		slog.WarnContext(ctx, "desktop launch rejected: user disabled")
 		abortHTTPError(c, forbiddenErr("账号已被管理员禁用"))
@@ -171,7 +169,6 @@ func (cp *Server) handleMachineDesktopLaunch(c *gin.Context) {
 
 	sessionTok, err := cp.Authn.SignScopedToken(desktopTokenClaims{
 		Aud:       desktopSessionAud,
-		OrgID:     claims.OrgID,
 		UserID:    claims.UserID,
 		SandboxID: claims.SandboxID,
 		ExpUnix:   time.Now().Add(desktopSessionTTL).Unix(),
@@ -222,7 +219,7 @@ func (cp *Server) handleMachineDesktopProxy(c *gin.Context) {
 	}
 	var claims desktopTokenClaims
 	if err := cp.Authn.VerifyScopedToken(cookie.Value, desktopSessionAud, &claims); err != nil ||
-		claims.OrgID == "" || claims.UserID == "" || claims.SandboxID == "" {
+		claims.UserID == "" || claims.SandboxID == "" {
 		slog.WarnContext(ctx, "desktop proxy auth rejected: invalid cookie", "path", c.Request.URL.Path, "error", err)
 		abortHTTPError(c, unauthorizedErr("invalid or expired desktop session"))
 		return
@@ -234,7 +231,7 @@ func (cp *Server) handleMachineDesktopProxy(c *gin.Context) {
 	)
 	c.Request = c.Request.WithContext(ctx)
 
-	caller := auth.Principal{OrgID: claims.OrgID, UserID: claims.UserID}
+	caller := auth.Principal{UserID: claims.UserID}
 	if local := cp.LocalAuth; local != nil && local.IsUserDisabled(ctx, caller) {
 		slog.WarnContext(ctx, "desktop proxy rejected: user disabled", "path", c.Request.URL.Path)
 		abortHTTPError(c, forbiddenErr("账号已被管理员禁用"))

@@ -32,8 +32,8 @@ func TestKubernetesSandboxPoolProvisionQuotaOwnershipAndIdleReap(t *testing.T) {
 		IdleTTL:           10 * time.Minute,
 	})
 
-	alice := auth.Principal{OrgID: "default", UserID: "u1001", Username: "alice"}
-	bob := auth.Principal{OrgID: "default", UserID: "u1002", Username: "bob"}
+	alice := auth.Principal{UserID: "u1001", Username: "alice"}
+	bob := auth.Principal{UserID: "u1002", Username: "bob"}
 
 	// 1. Provision single dedicated sandbox for Alice
 	sb1, err := mgr.Provision(context.Background(), alice, model.ProvisionRequest{})
@@ -128,7 +128,7 @@ func TestKubernetesDriverPersistentOfficePVCHibernationStatusAndStorageRetention
 		IdleTTL:           10 * time.Minute,
 	})
 
-	alice := auth.Principal{OrgID: "default", UserID: "u1001", Username: "Alice.Li"}
+	alice := auth.Principal{UserID: "u1001", Username: "Alice.Li"}
 	inst, err := mgr.EnsureUserMachine(context.Background(), alice)
 	if err != nil || !inst.Persistent || inst.Status != model.StatusReady {
 		t.Fatalf("EnsureUserMachine failed: %+v err=%v", inst, err)

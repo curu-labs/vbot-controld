@@ -22,7 +22,7 @@ func TestStore_SaveResolveAndBuildProvider(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	alice := auth.Principal{OrgID: "org_acme", UserID: "alice"}
+	alice := auth.Principal{UserID: "alice"}
 
 	// Empty default state
 	cfg, apiKey, ok, err := st.ResolveUserLLMSecret(ctx, alice)

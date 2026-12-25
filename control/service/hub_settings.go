@@ -64,7 +64,7 @@ func (cp *ControlPlane) hubSettingsRecord(ctx context.Context) (controldb.Platfo
 	if !ok {
 		return rec, errors.New("missing database")
 	}
-	err := gdb.WithContext(ctx).Where("org_id = ?", cp.DefaultLocalOrgID()).First(&rec).Error
+	err := gdb.WithContext(ctx).Where("id = ?", controldb.PlatformSettingsSingletonID).First(&rec).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return rec, nil
 	}
@@ -146,7 +146,7 @@ func (cp *ControlPlane) SaveHubSettings(ctx context.Context, actorUserID string,
 	// 新建这一行时限流列留 0，LoadPlatformSettings 会把它当成"没保存过限流"（§6.1 第 2 条）；
 	// 已有的行只更新 hub 列，操作人和时间也记在 hub 自己的列里，不动限流设置的 updated_by / updated_at_ms。
 	rec := controldb.PlatformSettingRecord{
-		OrgID:              cp.DefaultLocalOrgID(),
+		ID:                 controldb.PlatformSettingsSingletonID,
 		HubRepo:            repo,
 		HubRef:             ref,
 		HubPollIntervalSec: in.PollIntervalSec,
@@ -155,7 +155,7 @@ func (cp *ControlPlane) SaveHubSettings(ctx context.Context, actorUserID string,
 		HubUpdatedAtMs:     time.Now().UnixMilli(),
 	}
 	if err := gdb.WithContext(ctx).Clauses(clause.OnConflict{
-		Columns: []clause.Column{{Name: "org_id"}},
+		Columns: []clause.Column{{Name: "id"}},
 		DoUpdates: clause.Assignments(map[string]any{
 			"hub_repo":              gorm.Expr("excluded.hub_repo"),
 			"hub_ref":               gorm.Expr("excluded.hub_ref"),

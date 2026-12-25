@@ -19,11 +19,10 @@ func newHubSettingsEnv(t *testing.T) (*ControlPlane, http.Handler, string, strin
 	t.Helper()
 	authn := auth.NewAuthenticator(strings.Repeat("s", 32))
 	exp := time.Now().Add(time.Hour).Unix()
-	adminTok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "admin_root", ExpUnix: exp})
-	aliceTok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp})
+	adminTok, _ := authn.SignToken(auth.Principal{UserID: "admin_root", ExpUnix: exp})
+	aliceTok, _ := authn.SignToken(auth.Principal{UserID: "user_alice", ExpUnix: exp})
 	cp := newTestCP(t, noopProvider{}, runner.NewClusterHub("", runner.HubOptions{Authenticator: authn}), nil, authn)
 	cp.SetVault(vault.New(strings.Repeat("k", 32)))
-	cp.DefaultLocalOrg = "org_acme" // 单企业部署：限流设置和 hub 设置共用同一行
 	return cp, cp.Handler(), adminTok, aliceTok
 }
 
@@ -33,7 +32,7 @@ func hubSettingsRow(t *testing.T, cp *ControlPlane) (rec controldb.PlatformSetti
 	if !ok {
 		t.Fatal("missing database")
 	}
-	err = gdb.Where("org_id = ?", cp.DefaultLocalOrgID()).First(&rec).Error
+	err = gdb.Where("id = ?", controldb.PlatformSettingsSingletonID).First(&rec).Error
 	return rec, err
 }
 
@@ -77,16 +76,16 @@ func TestHubSettingsAPI(t *testing.T) {
 		t.Fatalf("token must be stored encrypted, got %q", rec.HubTokenCipher)
 	}
 	// 先保存 hub 设置不能把限流冻住：限流继续取启动参数。
-	if err := cp.LoadPlatformSettings(ctx, cp.DefaultLocalOrgID()); err != nil || cp.EffectiveTokenLimits() != limits {
+	if err := cp.LoadPlatformSettings(ctx); err != nil || cp.EffectiveTokenLimits() != limits {
 		t.Fatalf("hub-only row must not override quotas: %+v %v", cp.EffectiveTokenLimits(), err)
 	}
-	if q := cp.GetAdminQuotas(ctx, cp.DefaultLocalOrgID()); q.UpdatedBy != "" {
+	if q := cp.GetAdminQuotas(ctx); q.UpdatedBy != "" {
 		t.Fatalf("hub save must not appear as the last quota editor: %+v", q)
 	}
 
 	// 限流设置和 hub 设置互不覆盖，各自的操作人也分开记录。
 	if res := doAPI(t, h, adminTok, http.MethodPut, "/api/v1/admin/settings", map[string]any{
-		"max_tpm_per_org": 5000, "max_tpm_per_user": 2000, "max_turns_per_user": 3,
+		"max_tpm_global": 5000, "max_tpm_per_user": 2000, "max_turns_per_user": 3,
 	}); !res.OK() {
 		t.Fatalf("save quotas: %d %s", res.Status, res.Body)
 	}
@@ -100,8 +99,8 @@ func TestHubSettingsAPI(t *testing.T) {
 	if got.TokenConfigured || got.Ref != "v1.2.0" {
 		t.Fatalf("repo change must clear the token: %+v", got)
 	}
-	q := cp.GetAdminQuotas(ctx, cp.DefaultLocalOrgID())
-	if q.MaxTPMPerOrg != 5000 || q.MaxTurnsPerUser != 3 || q.UpdatedBy != "admin_root" {
+	q := cp.GetAdminQuotas(ctx)
+	if q.MaxTPMGlobal != 5000 || q.MaxTurnsPerUser != 3 || q.UpdatedBy != "admin_root" {
 		t.Fatalf("hub save clobbered quotas: %+v", q)
 	}
 	if rec, _ := hubSettingsRow(t, cp); rec.HubUpdatedBy != "admin_root" || rec.HubUpdatedAtMs == 0 {

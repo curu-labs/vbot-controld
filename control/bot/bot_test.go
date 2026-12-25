@@ -51,7 +51,7 @@ func TestBotLifecycleMemoriesAndSchedules(t *testing.T) {
 	}
 	seedTestBotsFromHub(t, st)
 
-	alice := auth.Principal{OrgID: "org_acme", UserID: "alice"}
+	alice := auth.Principal{UserID: "alice"}
 
 	// 1. Create Chief Bot & SWE Bot; verify single-primary invariant
 	chief, err := st.CreateBot(context.Background(), alice, "sess_chief", CreateBotInput{
@@ -147,7 +147,7 @@ func TestReliableScheduleRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	seedTestBotsFromHub(t, st)
-	alice := auth.Principal{OrgID: "org_acme", UserID: "alice"}
+	alice := auth.Principal{UserID: "alice"}
 	b, err := st.CreateBot(context.Background(), alice, "sess_rel", CreateBotInput{
 		TemplateID: "oncall-sentinel",
 		RunnerID:   "vm-user-alice",
@@ -214,7 +214,7 @@ func TestZeroCompileSeedAndDirectoryHotUpdate(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	alice := auth.Principal{OrgID: "org_acme", UserID: "alice"}
+	alice := auth.Principal{UserID: "alice"}
 
 	// 1. Without hub directory, zero templates or public skills are compiled into the binary.
 	tpls, err := st.ListOfficialTemplates(ctx)

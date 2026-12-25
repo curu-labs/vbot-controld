@@ -178,7 +178,7 @@ func TestReplicaCapacity(t *testing.T) {
 		id := fmt.Sprintf("load-%d", i)
 		hub := runner.NewClusterHub("", runner.HubOptions{PodID: id, Directory: bus, PodPeerURL: "http://" + srv.Listener.Addr().String(), Authenticator: authn, InternalSecret: key})
 		cp := NewAuthenticatedControlPlane(agent.New(st, nil, hub, agent.Config{Owner: id}), hub, model, authn)
-		cp.TokenLimits.PerOrg = 2500000
+		cp.TokenLimits.Global = 2500000
 		cp.TokenLimits.PerUser = 250000
 		cp.SetAutoTidy(false, 0)
 		cp.Sandboxes = cpTestSandboxes(t, authn, hub)
@@ -199,7 +199,7 @@ func TestReplicaCapacity(t *testing.T) {
 	store := pods[0].cp.Agent.Store()
 	for i := range clients {
 		c := &clients[i]
-		c.principal = auth.Principal{OrgID: "org", UserID: fmt.Sprintf("user%d", i), ExpUnix: time.Now().Add(time.Hour).Unix()}
+		c.principal = auth.Principal{UserID: fmt.Sprintf("user%d", i), ExpUnix: time.Now().Add(time.Hour).Unix()}
 		if i <= active {
 			b, err := pods[i%3].cp.CreateBotWithPrimarySession(ctx, c.principal, bot.CreateBotInput{Name: "Employee", Role: "swe", IsPrimary: true})
 			if err != nil {

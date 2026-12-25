@@ -180,7 +180,7 @@ func TestWakeRestartsAReadyMachineWithoutARunner(t *testing.T) {
 	}
 	mgr.AttachMetadataStore(st)
 
-	m, err := mgr.EnsureUserMachine(context.Background(), auth.Principal{OrgID: "org", UserID: "alice"})
+	m, err := mgr.EnsureUserMachine(context.Background(), auth.Principal{UserID: "alice"})
 	if err != nil || m.Status != model.StatusReady || drv.startCount() != 1 {
 		t.Fatalf("EnsureUserMachine = %+v, %v (starts %d)", m, err, drv.startCount())
 	}
@@ -209,7 +209,7 @@ func TestSingleflightWakeDeduplication(t *testing.T) {
 		ReconnectGrace:      10 * time.Millisecond,
 	})
 
-	alice := auth.Principal{OrgID: "org_acme", UserID: "alice"}
+	alice := auth.Principal{UserID: "alice"}
 
 	var wg sync.WaitGroup
 	errs := make([]error, 8)
@@ -248,7 +248,7 @@ func TestOutdatedImage_HibernateWhenIdleThenWakeOnNewImage(t *testing.T) {
 
 	p := &presence{online: map[string]bool{}}
 	drv := &startingDriver{memWorkspaceDriver: newMemWorkspaceDriver(t.TempDir()), p: p}
-	alice := auth.Principal{OrgID: "org_acme", UserID: "alice"}
+	alice := auth.Principal{UserID: "alice"}
 
 	mgrV1 := service.NewManager(drv, auth.NewAuthenticator("secret"), p, service.ManagerConfig{
 		DefaultRunnerImage:  "registry.example.com/vbot-sandbox:v1",

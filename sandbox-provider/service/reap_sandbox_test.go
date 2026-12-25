@@ -33,7 +33,7 @@ func TestPersistentUserMachine_HibernateWakeAndActivityExemption(t *testing.T) {
 	}
 	mgr.AttachMetadataStore(st)
 
-	alice := auth.Principal{OrgID: "org_acme", UserID: "alice"}
+	alice := auth.Principal{UserID: "alice"}
 
 	// 1. EnsureUserMachine creates Alice's deterministic persistent Machine
 	m1, err := mgr.EnsureUserMachine(context.Background(), alice)
@@ -111,15 +111,15 @@ func TestReapExpired_HibernatesOutdatedIdlePersistentSandboxesWithBatchLimit(t *
 
 	// Provision 9 persistent sandboxes on v1 (2 busy + 7 idle to exercise the per-tick batch limit of 5).
 	users := []auth.Principal{
-		{OrgID: "org_acme", UserID: "u1"},
-		{OrgID: "org_acme", UserID: "u2"},
-		{OrgID: "org_acme", UserID: "u3"},
-		{OrgID: "org_acme", UserID: "u4"},
-		{OrgID: "org_acme", UserID: "u5"},
-		{OrgID: "org_acme", UserID: "u6"},
-		{OrgID: "org_acme", UserID: "u7"},
-		{OrgID: "org_acme", UserID: "u8"},
-		{OrgID: "org_acme", UserID: "u9"},
+		{UserID: "u1"},
+		{UserID: "u2"},
+		{UserID: "u3"},
+		{UserID: "u4"},
+		{UserID: "u5"},
+		{UserID: "u6"},
+		{UserID: "u7"},
+		{UserID: "u8"},
+		{UserID: "u9"},
 	}
 	var ids []string
 	for _, u := range users {
@@ -141,7 +141,7 @@ func TestReapExpired_HibernatesOutdatedIdlePersistentSandboxesWithBatchLimit(t *
 	mgrV2.AttachMetadataStore(st)
 
 	// Provision 1 fresh machine already on v2 (must stay ready).
-	freshUser := auth.Principal{OrgID: "org_acme", UserID: "u10"}
+	freshUser := auth.Principal{UserID: "u10"}
 	freshInst, err := mgrV2.EnsureUserMachine(context.Background(), freshUser)
 	if err != nil {
 		t.Fatalf("EnsureUserMachine(u10): %v", err)

@@ -61,8 +61,8 @@ func cpTestSandboxes(t *testing.T, authn *auth.Authenticator, hub *runner.Hub) *
 func TestControlPlaneWebBotEndpointsAndTenantIsolation(t *testing.T) {
 	authn := auth.NewAuthenticator("test-web-bot-secret")
 	exp := time.Now().Add(time.Hour).Unix()
-	alice := auth.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp}
-	bob := auth.Principal{OrgID: "org_acme", UserID: "user_bob", ExpUnix: exp}
+	alice := auth.Principal{UserID: "user_alice", ExpUnix: exp}
+	bob := auth.Principal{UserID: "user_bob", ExpUnix: exp}
 	aliceTok, err := authn.SignToken(alice)
 	if err != nil {
 		t.Fatal(err)
@@ -179,7 +179,6 @@ func TestControlPlaneLocalLoginAndDynamicSandboxVMProvisioning(t *testing.T) {
 	authn := auth.NewAuthenticator("enterprise-sso-jwt-secret")
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
-	cp.DefaultLocalOrg = "org_acme"
 	cp.Sandboxes = cpTestSandboxes(t, authn, hub)
 	if _, err := cp.BootstrapAdminFromEnv(context.Background(), "chen.li", "StrongPass#2026"); err != nil {
 		t.Fatalf("BootstrapAdminFromEnv: %v", err)
@@ -224,7 +223,7 @@ func TestControlPlaneLocalLoginAndDynamicSandboxVMProvisioning(t *testing.T) {
 	// 3. GET /api/v1/auth/me with the issued SSO JWT.
 	var who map[string]any
 	doAPI(t, h, ssoJWT, http.MethodGet, "/api/v1/auth/me", nil).Decode(t, &who)
-	if who["user_id"] != "chen.li" || who["org_id"] != "org_acme" {
+	if who["user_id"] != "chen.li" {
 		t.Fatalf("unexpected whoami: %+v", who)
 	}
 
@@ -254,9 +253,9 @@ func TestControlPlaneLocalLoginAndDynamicSandboxVMProvisioning(t *testing.T) {
 func TestControlPlaneDeviceTokenRejectionOriginAllowlistAndVMOwnership(t *testing.T) {
 	authn := auth.NewAuthenticator("hardened-control-plane-secret")
 	exp := time.Now().Add(time.Hour).Unix()
-	aliceTok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "alice", ExpUnix: exp})
-	bobTok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "bob", ExpUnix: exp})
-	deviceTok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "alice", RunnerID: "runner-device-01", ExpUnix: exp})
+	aliceTok, _ := authn.SignToken(auth.Principal{UserID: "alice", ExpUnix: exp})
+	bobTok, _ := authn.SignToken(auth.Principal{UserID: "bob", ExpUnix: exp})
+	deviceTok, _ := authn.SignToken(auth.Principal{UserID: "alice", RunnerID: "runner-device-01", ExpUnix: exp})
 
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
@@ -319,8 +318,8 @@ func TestCrossPodAndRestartSandboxOwnershipAuthorization(t *testing.T) {
 
 	authn := auth.NewAuthenticator("multi-pod-sandbox-secret")
 	exp := time.Now().Add(time.Hour).Unix()
-	aliceTok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "alice", ExpUnix: exp})
-	bobTok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "bob", ExpUnix: exp})
+	aliceTok, _ := authn.SignToken(auth.Principal{UserID: "alice", ExpUnix: exp})
+	bobTok, _ := authn.SignToken(auth.Principal{UserID: "bob", ExpUnix: exp})
 
 	buildPodHandler := func(podID string) http.Handler {
 		hub := runner.NewClusterHub("", runner.HubOptions{PodID: podID, Authenticator: authn})
