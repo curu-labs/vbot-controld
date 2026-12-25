@@ -56,7 +56,6 @@ func (s *AppStore) BeginOAuthFlow(ctx context.Context, caller auth.Principal, sl
 		Delete(&controldb.OAuthStateTicketRecord{}).Error
 	rec := controldb.OAuthStateTicketRecord{
 		State:              state,
-		OrgID:              caller.OrgID,
 		UserID:             caller.UserID,
 		AppSlug:            cat.Slug,
 		ClientID:           clientID,
@@ -101,7 +100,7 @@ func (s *AppStore) CompleteOAuthCallback(ctx context.Context, state, code string
 		return AppConnection{}, "", errors.New("OAuth state invalid or expired")
 	}
 	tkt := consumed[0]
-	caller := auth.Principal{OrgID: tkt.OrgID, UserID: tkt.UserID}
+	caller := auth.Principal{UserID: tkt.UserID}
 	returnOrigin := tkt.ReturnOrigin
 	if strings.TrimSpace(code) == "" {
 		return AppConnection{}, returnOrigin, errors.New("missing authorization code")
@@ -179,7 +178,7 @@ func (s *AppStore) CompleteOAuthCallback(ctx context.Context, state, code string
 // --- GitHub OAuth Device Code Flow (`0002-mcp` `device.go` parity) ---
 
 func deviceUserKey(caller auth.Principal, slug string) string {
-	return caller.OrgID + "|" + caller.UserID + "|" + strings.ToLower(slug)
+	return caller.UserID + "|" + strings.ToLower(slug)
 }
 
 func (s *AppStore) StartGitHubDeviceFlow(ctx context.Context, caller auth.Principal, userClientID string) (DeviceFlowStatus, error) {
@@ -255,7 +254,6 @@ func (s *AppStore) StartGitHubDeviceFlow(ctx context.Context, caller auth.Princi
 	}
 	nowMs := time.Now().UnixMilli()
 	rec := controldb.OAuthDeviceFlowRecord{
-		OrgID:           caller.OrgID,
 		UserID:          caller.UserID,
 		AppSlug:         "github",
 		RunID:           runID,
@@ -269,7 +267,7 @@ func (s *AppStore) StartGitHubDeviceFlow(ctx context.Context, caller auth.Princi
 	}
 	if err := s.gdb.WithContext(ctx).
 		Clauses(clause.OnConflict{
-			Columns: []clause.Column{{Name: "org_id"}, {Name: "user_id"}, {Name: "app_slug"}},
+			Columns: []clause.Column{{Name: "user_id"}, {Name: "app_slug"}},
 			DoUpdates: clause.AssignmentColumns([]string{
 				"run_id",
 				"state",
@@ -305,7 +303,7 @@ func (s *AppStore) deviceFlowPendingForRun(ctx context.Context, caller auth.Prin
 	var rec controldb.OAuthDeviceFlowRecord
 	err := s.gdb.WithContext(ctx).
 		Select("run_id, state").
-		Where("org_id = ? AND user_id = ? AND app_slug = ?", caller.OrgID, caller.UserID, strings.ToLower(strings.TrimSpace(slug))).
+		Where("user_id = ? AND app_slug = ?", caller.UserID, strings.ToLower(strings.TrimSpace(slug))).
 		First(&rec).Error
 	return err == nil && rec.RunID == runID && rec.State == "pending"
 }
@@ -313,8 +311,8 @@ func (s *AppStore) deviceFlowPendingForRun(ctx context.Context, caller auth.Prin
 func (s *AppStore) updateDeviceFlowStatus(ctx context.Context, caller auth.Principal, slug, runID, state, connID, errMsg string) {
 	_ = s.gdb.WithContext(ctx).
 		Model(&controldb.OAuthDeviceFlowRecord{}).
-		Where("org_id = ? AND user_id = ? AND app_slug = ? AND run_id = ? AND state = 'pending'",
-			caller.OrgID, caller.UserID, strings.ToLower(strings.TrimSpace(slug)), runID).
+		Where("user_id = ? AND app_slug = ? AND run_id = ? AND state = 'pending'",
+			caller.UserID, strings.ToLower(strings.TrimSpace(slug)), runID).
 		Updates(map[string]any{
 			"state":         state,
 			"connection_id": connID,
@@ -413,7 +411,7 @@ func (s *AppStore) GetDeviceFlowStatus(caller auth.Principal, slug string) Devic
 	}
 	var rec controldb.OAuthDeviceFlowRecord
 	err := s.gdb.WithContext(context.Background()).
-		Where("org_id = ? AND user_id = ? AND app_slug = ?", caller.OrgID, caller.UserID, slug).
+		Where("user_id = ? AND app_slug = ?", caller.UserID, slug).
 		First(&rec).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) || err != nil {
 		return DeviceFlowStatus{State: "none", AppSlug: slug}
@@ -440,7 +438,7 @@ func (s *AppStore) CancelDeviceFlow(caller auth.Principal, slug string) {
 		slug = "github"
 	}
 	_ = s.gdb.WithContext(context.Background()).
-		Where("org_id = ? AND user_id = ? AND app_slug = ?", caller.OrgID, caller.UserID, slug).
+		Where("user_id = ? AND app_slug = ?", caller.UserID, slug).
 		Delete(&controldb.OAuthDeviceFlowRecord{}).Error
 	key := deviceUserKey(caller, slug)
 	s.oauth.mu.Lock()

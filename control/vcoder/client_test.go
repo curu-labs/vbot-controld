@@ -36,12 +36,12 @@ func TestClientFailsClosedWithoutServiceTokenOrJWTAuth(t *testing.T) {
 		HTTPClient: hc,
 	})
 
-	_, err := cli.ListTasks(context.Background(), auth.Principal{OrgID: "org_acme", UserID: "alice"})
+	_, err := cli.ListTasks(context.Background(), auth.Principal{UserID: "alice"})
 	if !errors.Is(err, ErrAuthNotConfigured) {
 		t.Fatalf("expected ErrAuthNotConfigured when neither serviceToken nor JWT authn is enabled, got %v", err)
 	}
 	if called {
-		t.Fatal("client must fail closed before sending any HTTP request with plaintext org:user")
+		t.Fatal("client must fail closed before sending any HTTP request without auth")
 	}
 }
 
@@ -57,7 +57,7 @@ func TestClientUsesServiceTokenOrSignedJWT(t *testing.T) {
 			}, nil
 		}),
 	}
-	caller := auth.Principal{OrgID: "org_acme", UserID: "alice"}
+	caller := auth.Principal{UserID: "alice"}
 
 	// 1. Service token mode
 	svcCli := NewClient(ClientConfig{
@@ -69,7 +69,6 @@ func TestClientUsesServiceTokenOrSignedJWT(t *testing.T) {
 		t.Fatalf("ListTasks(serviceToken): %v", err)
 	}
 	if gotReq.Header.Get("X-VCoder-Service-Token") != strings.Repeat("s", 32) ||
-		gotReq.Header.Get("X-VCoder-Org-Id") != "org_acme" ||
 		gotReq.Header.Get("X-VCoder-User-Id") != "alice" ||
 		gotReq.Header.Get("Authorization") != "" {
 		t.Fatalf("unexpected service-token headers: %+v", gotReq.Header)
@@ -86,11 +85,11 @@ func TestClientUsesServiceTokenOrSignedJWT(t *testing.T) {
 		t.Fatalf("ListTasks(jwt): %v", err)
 	}
 	authz := gotReq.Header.Get("Authorization")
-	if !strings.HasPrefix(authz, "Bearer ") || authz == "Bearer org_acme:alice" {
+	if !strings.HasPrefix(authz, "Bearer ") {
 		t.Fatalf("expected signed Bearer JWT, got %q", authz)
 	}
 	prin, err := authn.VerifyBearer(authz)
-	if err != nil || prin.OrgID != caller.OrgID || prin.UserID != caller.UserID {
+	if err != nil || prin.UserID != caller.UserID {
 		t.Fatalf("signed bearer JWT did not verify: prin=%+v err=%v", prin, err)
 	}
 }

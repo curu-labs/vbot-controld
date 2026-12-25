@@ -462,7 +462,7 @@ func (s *Store) ListUsersForOrgAdmin(ctx context.Context, orgID string) ([]Admin
 			CASE WHEN la.pass_hash IS NOT NULL AND la.pass_hash <> '' THEN 1 ELSE 0 END AS has_local_password,
 			COALESCE(lc.default_model, '') AS default_model,
 			COALESCE(usr.last_login_at_ms, 0) AS last_login_at_ms,
-			u.greatest_ts AS greatest_ts
+			CASE WHEN COALESCE(lc.updated_at_ms, 0) > u.greatest_ts THEN lc.updated_at_ms ELSE u.greatest_ts END AS greatest_ts
 		FROM (
 			SELECT org_id, user_id, MAX(updated_at_ms) AS greatest_ts FROM (
 				SELECT org_id, user_id, updated_at_ms FROM users
@@ -471,16 +471,14 @@ func (s *Store) ListUsersForOrgAdmin(ctx context.Context, orgID string) ([]Admin
 				UNION ALL
 				SELECT org_id, user_id, updated_at_ms FROM agent_sessions
 				UNION ALL
-				SELECT org_id, user_id, updated_at_ms FROM user_llm_configs
-				UNION ALL
 				SELECT org_id, username AS user_id, updated_at_ms FROM local_accounts
 			) combined GROUP BY org_id, user_id
 		) u
 		LEFT JOIN users usr ON usr.org_id = u.org_id AND usr.user_id = u.user_id
-		LEFT JOIN user_llm_configs lc ON lc.org_id = u.org_id AND lc.user_id = u.user_id
+		LEFT JOIN user_llm_configs lc ON lc.user_id = u.user_id
 		LEFT JOIN local_accounts la ON la.org_id = u.org_id AND la.username_lower = LOWER(u.user_id)
 		` + whereClause + `
-		ORDER BY u.greatest_ts DESC`
+		ORDER BY greatest_ts DESC`
 
 	var rows []adminUserRow
 	if err := s.gdb.WithContext(ctx).Raw(query, args...).Scan(&rows).Error; err != nil {
@@ -512,19 +510,26 @@ func (s *Store) ListUsersForOrgAdmin(ctx context.Context, orgID string) ([]Admin
 
 func (s *Store) DeleteTenantUserData(ctx context.Context, orgID, userID string) error {
 	return s.gdb.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		modelsByOwner := []any{
+		modelsByUser := []any{
 			&controldb.BotAppGrantRecord{},
 			&controldb.AppConnectionRecord{},
 			&controldb.UserLLMConfigRecord{},
-			&controldb.UserIdentityRecord{},
-			&controldb.AuthSessionRecord{},
-			&controldb.UserRecord{},
 			&controldb.CursorSessionRecord{},
 			&controldb.CursorPendingLoginRecord{},
 			&controldb.OAuthStateTicketRecord{},
 			&controldb.OAuthDeviceFlowRecord{},
 			&controldb.FeishuBindCodeRecord{},
 			&controldb.FeishuQRScanRecord{},
+		}
+		for _, m := range modelsByUser {
+			if err := tx.Where("user_id = ?", userID).Delete(m).Error; err != nil {
+				return err
+			}
+		}
+		modelsByOwner := []any{
+			&controldb.UserIdentityRecord{},
+			&controldb.AuthSessionRecord{},
+			&controldb.UserRecord{},
 		}
 		for _, m := range modelsByOwner {
 			if err := tx.Where("org_id = ? AND user_id = ?", orgID, userID).Delete(m).Error; err != nil {

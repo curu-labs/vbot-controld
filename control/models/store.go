@@ -23,7 +23,6 @@ import (
 
 type UserLLMConfig struct {
 	ContextWindow int    `json:"context_window"`
-	OrgID         string `json:"org_id"`
 	UserID        string `json:"user_id"`
 	ProviderKind  string `json:"provider_kind"` // "anthropic" | "openai"
 	BaseURL       string `json:"base_url"`
@@ -70,11 +69,10 @@ func NewStore(gdb *gorm.DB, v *vault.Vault, allowPrivate bool) (*Store, error) {
 func (s *Store) GetUserLLMConfig(ctx context.Context, caller auth.Principal) (UserLLMConfig, error) {
 	var rec controldb.UserLLMConfigRecord
 	err := s.gdb.WithContext(ctx).
-		Where("org_id = ? AND user_id = ?", caller.OrgID, caller.UserID).
+		Where("user_id = ?", caller.UserID).
 		First(&rec).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return UserLLMConfig{
-			OrgID:        caller.OrgID,
 			UserID:       caller.UserID,
 			ProviderKind: "anthropic",
 			Enabled:      false,
@@ -85,7 +83,6 @@ func (s *Store) GetUserLLMConfig(ctx context.Context, caller auth.Principal) (Us
 	}
 	return UserLLMConfig{
 		ContextWindow: rec.ContextWindow,
-		OrgID:         rec.OrgID,
 		UserID:        rec.UserID,
 		ProviderKind:  rec.ProviderKind,
 		BaseURL:       rec.BaseURL,
@@ -146,7 +143,6 @@ func (s *Store) SaveUserLLMConfig(ctx context.Context, caller auth.Principal, in
 		enInt = 1
 	}
 	rec := controldb.UserLLMConfigRecord{
-		OrgID:         caller.OrgID,
 		UserID:        caller.UserID,
 		ProviderKind:  kind,
 		BaseURL:       baseURL,
@@ -160,7 +156,7 @@ func (s *Store) SaveUserLLMConfig(ctx context.Context, caller auth.Principal, in
 	err = s.gdb.WithContext(ctx).
 		Select("*").
 		Clauses(clause.OnConflict{
-			Columns: []clause.Column{{Name: "org_id"}, {Name: "user_id"}},
+			Columns: []clause.Column{{Name: "user_id"}},
 			DoUpdates: clause.Assignments(map[string]any{
 				"provider_kind":  kind,
 				"base_url":       baseURL,

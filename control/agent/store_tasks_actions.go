@@ -155,11 +155,11 @@ func (s *Store) RunningTasks(ctx context.Context, limit int) ([]Task, error) {
 	return toTasks(rows), nil
 }
 
-func (s *Store) runningRemoteTasksForUser(ctx context.Context, kind, remoteID, orgID, userID string) ([]Task, error) {
+func (s *Store) runningRemoteTasksForUser(ctx context.Context, kind, remoteID, userID string) ([]Task, error) {
 	sub := s.gdb.WithContext(ctx).
 		Model(&controldb.AgentSessionRecord{}).
 		Select("session_id").
-		Where("org_id = ? AND user_id = ?", orgID, userID)
+		Where("user_id = ?", userID)
 	var rows []controldb.AgentTaskRecord
 	if err := s.gdb.WithContext(ctx).
 		Where("status = ? AND kind = ? AND remote_id = ? AND session_id IN (?)", taskRunning, kind, remoteID, sub).
@@ -345,13 +345,13 @@ func (s *Store) PendingActions(ctx context.Context, sessionID string) ([]Action,
 }
 
 // PendingActionsForUser lists every pending action of a user's employees.
-func (s *Store) PendingActionsForUser(ctx context.Context, orgID, userID string) ([]Action, error) {
+func (s *Store) PendingActionsForUser(ctx context.Context, userID string) ([]Action, error) {
 	var rows []controldb.AgentActionRecord
 	if err := s.gdb.WithContext(ctx).
 		Table("agent_actions AS a").
 		Select("a.*").
 		Joins("JOIN agent_sessions s ON s.session_id = a.session_id").
-		Where("s.org_id = ? AND s.user_id = ? AND a.status = ?", orgID, userID, statusPending).
+		Where("s.user_id = ? AND a.status = ?", userID, statusPending).
 		Order("a.created_at_ms ASC").
 		Scan(&rows).Error; err != nil {
 		return nil, err

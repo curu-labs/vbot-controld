@@ -94,7 +94,6 @@ type ProbeResult struct {
 // (`mcp_http`, `github`, or `gitea`) stored strictly inside the Control Plane.
 type AppConnection struct {
 	ConnectionID string            `json:"connection_id"`
-	OrgID        string            `json:"org_id"`
 	UserID       string            `json:"user_id"`
 	Name         string            `json:"name"`
 	Slug         string            `json:"slug"`
@@ -243,7 +242,6 @@ func ExposedMcpToolName(slug, tool string) string {
 func fromDBAppConnection(rec controldb.AppConnectionRecord) AppConnection {
 	c := AppConnection{
 		ConnectionID: rec.ConnectionID,
-		OrgID:        rec.OrgID,
 		UserID:       rec.UserID,
 		Name:         rec.Name,
 		Slug:         rec.Slug,
@@ -368,7 +366,6 @@ func (s *AppStore) SaveConnection(ctx context.Context, caller auth.Principal, in
 	slug := normalizeSlug(in.Slug, name)
 	conn := AppConnection{
 		ConnectionID: connID,
-		OrgID:        caller.OrgID,
 		UserID:       caller.UserID,
 		Name:         name,
 		Slug:         slug,
@@ -388,7 +385,7 @@ func (s *AppStore) SaveConnection(ctx context.Context, caller auth.Principal, in
 	if existing != nil {
 		err = s.gdb.WithContext(ctx).
 			Model(&controldb.AppConnectionRecord{}).
-			Where("connection_id = ? AND org_id = ? AND user_id = ?", conn.ConnectionID, caller.OrgID, caller.UserID).
+			Where("connection_id = ? AND user_id = ?", conn.ConnectionID, caller.UserID).
 			Updates(map[string]any{
 				"name":          conn.Name,
 				"slug":          conn.Slug,
@@ -405,7 +402,6 @@ func (s *AppStore) SaveConnection(ctx context.Context, caller auth.Principal, in
 	} else {
 		rec := controldb.AppConnectionRecord{
 			ConnectionID: conn.ConnectionID,
-			OrgID:        conn.OrgID,
 			UserID:       conn.UserID,
 			Name:         conn.Name,
 			Slug:         conn.Slug,
@@ -618,7 +614,7 @@ func (s *AppStore) GetConnection(ctx context.Context, caller auth.Principal, con
 		return AppConnection{}, err
 	}
 	c := fromDBAppConnection(rec)
-	if c.OrgID != caller.OrgID || c.UserID != caller.UserID {
+	if c.UserID != caller.UserID {
 		return AppConnection{}, auth.ErrForbidden
 	}
 	return c, nil
@@ -644,7 +640,7 @@ func (s *AppStore) DecryptConnectionSecret(ctx context.Context, caller auth.Prin
 func (s *AppStore) ListConnections(ctx context.Context, caller auth.Principal) ([]AppConnection, error) {
 	var rows []controldb.AppConnectionRecord
 	if err := s.gdb.WithContext(ctx).
-		Where("org_id = ? AND user_id = ?", caller.OrgID, caller.UserID).
+		Where("user_id = ?", caller.UserID).
 		Order("created_at_ms ASC").
 		Find(&rows).Error; err != nil {
 		return nil, err
@@ -661,11 +657,11 @@ func (s *AppStore) DeleteConnection(ctx context.Context, caller auth.Principal, 
 		return err
 	}
 	err := s.gdb.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Where("connection_id = ? AND org_id = ? AND user_id = ?", connID, caller.OrgID, caller.UserID).
+		if err := tx.Where("connection_id = ? AND user_id = ?", connID, caller.UserID).
 			Delete(&controldb.BotAppGrantRecord{}).Error; err != nil {
 			return err
 		}
-		if err := tx.Where("connection_id = ? AND org_id = ? AND user_id = ?", connID, caller.OrgID, caller.UserID).
+		if err := tx.Where("connection_id = ? AND user_id = ?", connID, caller.UserID).
 			Delete(&controldb.AppConnectionRecord{}).Error; err != nil {
 			return err
 		}
@@ -682,8 +678,8 @@ func (s *AppStore) DeleteConnection(ctx context.Context, caller auth.Principal, 
 // silently restore approvals granted before access was revoked.
 func (s *AppStore) clearConnectionScopes(tx *gorm.DB, p auth.Principal, connID, botID string) error {
 	prefix := connID + ":"
-	q := tx.Where("org_id = ? AND user_id = ? AND action_kind = 'mcp_call' AND substr(scope, 1, length(?)) = ?",
-		p.OrgID, p.UserID, prefix, prefix)
+	q := tx.Where("user_id = ? AND action_kind = 'mcp_call' AND substr(scope, 1, length(?)) = ?",
+		p.UserID, prefix, prefix)
 	if botID != "" {
 		q = q.Where("bot_id = ?", botID)
 	}
@@ -711,7 +707,6 @@ func (s *AppStore) SaveBotGrant(ctx context.Context, caller auth.Principal, gran
 		rec := controldb.BotAppGrantRecord{
 			BotID:         grant.BotID,
 			ConnectionID:  grant.ConnectionID,
-			OrgID:         caller.OrgID,
 			UserID:        caller.UserID,
 			Enabled:       enabledInt,
 			ToolPermsJSON: string(permsJSON),
@@ -732,8 +727,8 @@ func (s *AppStore) SaveBotGrant(ctx context.Context, caller auth.Principal, gran
 		}
 		for tool, mode := range cleanPerms {
 			if mode == PermModeDeny {
-				if err := tx.Where("org_id = ? AND user_id = ? AND bot_id = ? AND action_kind = 'mcp_call' AND scope = ?",
-					caller.OrgID, caller.UserID, grant.BotID, grant.ConnectionID+":"+tool).
+				if err := tx.Where("user_id = ? AND bot_id = ? AND action_kind = 'mcp_call' AND scope = ?",
+					caller.UserID, grant.BotID, grant.ConnectionID+":"+tool).
 					Delete(&controldb.BotAuthorizationRecord{}).Error; err != nil {
 					return err
 				}
@@ -746,7 +741,7 @@ func (s *AppStore) SaveBotGrant(ctx context.Context, caller auth.Principal, gran
 func (s *AppStore) ListBotGrants(ctx context.Context, caller auth.Principal, botID string) ([]BotConnectionGrant, error) {
 	var rows []controldb.BotAppGrantRecord
 	if err := s.gdb.WithContext(ctx).
-		Where("bot_id = ? AND org_id = ? AND user_id = ?", botID, caller.OrgID, caller.UserID).
+		Where("bot_id = ? AND user_id = ?", botID, caller.UserID).
 		Find(&rows).Error; err != nil {
 		return nil, err
 	}

@@ -348,7 +348,7 @@ func (s *SQLStore) ClearFirstSkillBySession(ctx context.Context, sessionID strin
 func (s *SQLStore) ListBots(ctx context.Context, caller auth.Principal) ([]Bot, error) {
 	var rows []controldb.BotRecord
 	err := s.gdb.WithContext(ctx).
-		Where("org_id = ? AND user_id = ?", caller.OrgID, caller.UserID).
+		Where("user_id = ?", caller.UserID).
 		Order("is_primary DESC, created_at_ms ASC").
 		Find(&rows).Error
 	if err != nil {

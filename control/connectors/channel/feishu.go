@@ -32,9 +32,8 @@ const (
 	MaxFeishuPushDelaySec     = 86400
 )
 
-// FeishuConfig stores an organization/user's Feishu self-built app credentials (encrypted at rest).
+// FeishuConfig stores a user's Feishu self-built app credentials (encrypted at rest).
 type FeishuConfig struct {
-	OrgID             string `json:"org_id"`
 	UserID            string `json:"user_id"`
 	AppID             string `json:"app_id"`
 	HasSecret         bool   `json:"has_secret"`
@@ -55,7 +54,6 @@ func fromDBFeishuConfig(r controldb.FeishuConfigRecord) FeishuConfig {
 		delay = 0
 	}
 	return FeishuConfig{
-		OrgID:             r.OrgID,
 		UserID:            r.UserID,
 		AppID:             r.AppID,
 		HasSecret:         r.AppSecretCipher != "",
@@ -81,7 +79,6 @@ type SaveFeishuConfigInput struct {
 type FeishuCardRecord struct {
 	ApprovalID  string `json:"approval_id"`
 	SessionID   string `json:"session_id"`
-	OrgID       string `json:"org_id"`
 	UserID      string `json:"user_id"`
 	MessageID   string `json:"message_id"`
 	Status      string `json:"status"` // pending | resolved_desktop | resolved_feishu
@@ -155,7 +152,6 @@ func (b *FeishuBridge) SaveConfig(ctx context.Context, caller auth.Principal, in
 	}
 
 	rec := controldb.FeishuConfigRecord{
-		OrgID:             caller.OrgID,
 		UserID:            caller.UserID,
 		AppID:             appID,
 		AppSecretCipher:   cipher,
@@ -169,7 +165,7 @@ func (b *FeishuBridge) SaveConfig(ctx context.Context, caller auth.Principal, in
 	}
 	err := b.gdb.WithContext(ctx).
 		Clauses(clause.OnConflict{
-			Columns: []clause.Column{{Name: "org_id"}, {Name: "user_id"}},
+			Columns: []clause.Column{{Name: "user_id"}},
 			DoUpdates: clause.AssignmentColumns([]string{
 				"app_id",
 				"app_secret_cipher",
@@ -189,11 +185,10 @@ func (b *FeishuBridge) SaveConfig(ctx context.Context, caller auth.Principal, in
 func (b *FeishuBridge) GetConfig(ctx context.Context, caller auth.Principal) (FeishuConfig, error) {
 	var rec controldb.FeishuConfigRecord
 	err := b.gdb.WithContext(ctx).
-		Where("org_id = ? AND user_id = ?", caller.OrgID, caller.UserID).
+		Where("user_id = ?", caller.UserID).
 		First(&rec).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return FeishuConfig{
-			OrgID:        caller.OrgID,
 			UserID:       caller.UserID,
 			APIBaseURL:   defaultFeishuAPIBase,
 			PushEnabled:  true,
@@ -218,14 +213,13 @@ func (b *FeishuBridge) GenerateBindCode(caller auth.Principal) string {
 	_ = b.gdb.WithContext(ctx).Where("expires_at_ms <= ?", nowMs).Delete(&controldb.FeishuBindCodeRecord{}).Error
 	rec := controldb.FeishuBindCodeRecord{
 		Code:        code,
-		OrgID:       caller.OrgID,
 		UserID:      caller.UserID,
 		ExpiresAtMs: expMs,
 	}
 	_ = b.gdb.WithContext(ctx).
 		Clauses(clause.OnConflict{
 			Columns:   []clause.Column{{Name: "code"}},
-			DoUpdates: clause.AssignmentColumns([]string{"org_id", "user_id", "expires_at_ms"}),
+			DoUpdates: clause.AssignmentColumns([]string{"user_id", "expires_at_ms"}),
 		}).
 		Create(&rec).Error
 	return code
@@ -239,16 +233,16 @@ func (b *FeishuBridge) RedeemBindCode(ctx context.Context, code, openID string) 
 	}
 	var deleted []controldb.FeishuBindCodeRecord
 	err := b.gdb.WithContext(ctx).
-		Clauses(clause.Returning{Columns: []clause.Column{{Name: "org_id"}, {Name: "user_id"}, {Name: "expires_at_ms"}}}).
+		Clauses(clause.Returning{Columns: []clause.Column{{Name: "user_id"}, {Name: "expires_at_ms"}}}).
 		Where("code = ?", clean).
 		Delete(&deleted).Error
 	if err != nil || len(deleted) == 0 || time.Now().UnixMilli() > deleted[0].ExpiresAtMs {
 		return auth.Principal{}, false
 	}
-	caller := auth.Principal{OrgID: deleted[0].OrgID, UserID: deleted[0].UserID}
+	caller := auth.Principal{UserID: deleted[0].UserID}
 	_ = b.gdb.WithContext(ctx).
 		Model(&controldb.FeishuConfigRecord{}).
-		Where("org_id = ? AND user_id = ?", caller.OrgID, caller.UserID).
+		Where("user_id = ?", caller.UserID).
 		Updates(map[string]any{
 			"bound_open_id": cleanOpenID,
 			"updated_at_ms": time.Now().UnixMilli(),
@@ -261,14 +255,14 @@ func (b *FeishuBridge) LookupPrincipalByOpenID(ctx context.Context, appID, openI
 		return auth.Principal{}, false
 	}
 	var rec controldb.FeishuConfigRecord
-	q := b.gdb.WithContext(ctx).Select("org_id, user_id").Where("bound_open_id = ?", openID)
+	q := b.gdb.WithContext(ctx).Select("user_id").Where("bound_open_id = ?", openID)
 	if appID != "" {
 		q = q.Where("app_id = ?", appID)
 	}
-	if err := q.First(&rec).Error; err != nil || rec.OrgID == "" {
+	if err := q.First(&rec).Error; err != nil || rec.UserID == "" {
 		return auth.Principal{}, false
 	}
-	return auth.Principal{OrgID: rec.OrgID, UserID: rec.UserID}, true
+	return auth.Principal{UserID: rec.UserID}, true
 }
 
 // MarkEventSeen returns `true` the first time `eventID` is seen, and `false` on duplicate retries.
@@ -462,7 +456,7 @@ func (b *FeishuBridge) SyncCardResolved(ctx context.Context, approvalID, resolve
 			"updated_at_ms": time.Now().UnixMilli(),
 		}).Error
 
-	caller := auth.Principal{OrgID: rec.OrgID, UserID: rec.UserID}
+	caller := auth.Principal{UserID: rec.UserID}
 	cfg, err := b.GetConfig(ctx, caller)
 	if err != nil || !cfg.HasSecret {
 		return
@@ -529,7 +523,6 @@ func (b *FeishuBridge) GetCardRecord(ctx context.Context, gateID string) (Feishu
 	return FeishuCardRecord{
 		ApprovalID:  rec.ApprovalID,
 		SessionID:   rec.SessionID,
-		OrgID:       rec.OrgID,
 		UserID:      rec.UserID,
 		MessageID:   rec.MessageID,
 		Status:      rec.Status,
@@ -537,7 +530,7 @@ func (b *FeishuBridge) GetCardRecord(ctx context.Context, gateID string) (Feishu
 	}, true
 }
 
-// VerifyWebhookToken validates `header.token` / `token` when `verification_token` is configured for `(org_id, user_id)` or `app_id`.
+// VerifyWebhookToken validates `header.token` / `token` when `verification_token` is configured for `user_id` or `app_id`.
 func (b *FeishuBridge) VerifyWebhookToken(ctx context.Context, caller *auth.Principal, appID, incomingToken string) bool {
 	if b == nil {
 		return false
@@ -546,7 +539,7 @@ func (b *FeishuBridge) VerifyWebhookToken(ctx context.Context, caller *auth.Prin
 	if caller != nil && caller.UserID != "" {
 		_ = b.gdb.WithContext(ctx).
 			Select("verification_token").
-			Where("org_id = ? AND user_id = ?", caller.OrgID, caller.UserID).
+			Where("user_id = ?", caller.UserID).
 			First(&rec).Error
 	} else if strings.TrimSpace(appID) != "" {
 		_ = b.gdb.WithContext(ctx).
@@ -745,7 +738,6 @@ func (b *FeishuBridge) saveCard(ctx context.Context, caller auth.Principal, acti
 	rec := controldb.FeishuApprovalCardRecord{
 		ApprovalID:  actionID,
 		SessionID:   sessionID,
-		OrgID:       caller.OrgID,
 		UserID:      caller.UserID,
 		MessageID:   messageID,
 		Status:      "pending",

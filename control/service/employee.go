@@ -392,8 +392,8 @@ func (cp *ControlPlane) dispatchDelayedFeishuPushes(ctx context.Context, now tim
 	nowMs := now.UnixMilli()
 	pushed := 0
 	for _, cfg := range configs {
-		caller := auth.Principal{OrgID: cfg.OrgID, UserID: cfg.UserID}
-		acts, aerr := cp.Agent.Store().PendingActionsForUser(ctx, cfg.OrgID, cfg.UserID)
+		caller := auth.Principal{UserID: cfg.UserID}
+		acts, aerr := cp.Agent.Store().PendingActionsForUser(ctx, cfg.UserID)
 		if aerr != nil || len(acts) == 0 {
 			continue
 		}
@@ -452,7 +452,7 @@ func (cp *ControlPlane) AuthorizedSession(ctx context.Context, caller auth.Princ
 	if err != nil {
 		return s, err
 	}
-	if s.OrgID != caller.OrgID || s.UserID != caller.UserID {
+	if s.UserID != caller.UserID {
 		return agent.Session{}, fmt.Errorf("%w: session belongs to another user", auth.ErrForbidden)
 	}
 	return s, nil

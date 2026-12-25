@@ -542,7 +542,7 @@ func (cp *Server) handlePendingList(c *gin.Context) {
 		}
 	}
 	if cp.Agent != nil {
-		acts, err := cp.Agent.Store().PendingActionsForUser(ctx, caller.OrgID, caller.UserID)
+		acts, err := cp.Agent.Store().PendingActionsForUser(ctx, caller.UserID)
 		if err != nil {
 			abortDomainError(c, err)
 			return

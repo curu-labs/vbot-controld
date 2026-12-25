@@ -22,7 +22,7 @@ func (cp *ControlPlane) AutoResolvePendingToolGate(ctx context.Context, caller a
 	if cp.Agent == nil {
 		return
 	}
-	acts, err := cp.Agent.Store().PendingActionsForUser(ctx, caller.OrgID, caller.UserID)
+	acts, err := cp.Agent.Store().PendingActionsForUser(ctx, caller.UserID)
 	if err != nil {
 		return
 	}
@@ -64,7 +64,7 @@ func (cp *ControlPlane) AutoResolvePendingGrantGate(ctx context.Context, caller 
 	if cp.Agent == nil || strings.TrimSpace(botID) == "" {
 		return
 	}
-	acts, err := cp.Agent.Store().PendingActionsForUser(ctx, caller.OrgID, caller.UserID)
+	acts, err := cp.Agent.Store().PendingActionsForUser(ctx, caller.UserID)
 	if err != nil {
 		return
 	}

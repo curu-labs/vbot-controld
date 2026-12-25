@@ -75,7 +75,7 @@ func TestMultiReplica_FeishuBindCodeAcrossPods(t *testing.T) {
 		t.Fatalf("expected 6-char code, got %q", code)
 	}
 	gotPrin, ok := podB.RedeemBindCode(ctx, strings.ToLower(code), "ou_alice_99")
-	if !ok || gotPrin.OrgID != alice.OrgID || gotPrin.UserID != alice.UserID {
+	if !ok || gotPrin.UserID != alice.UserID {
 		t.Fatalf("podB.RedeemBindCode failed: prin=%+v ok=%v", gotPrin, ok)
 	}
 

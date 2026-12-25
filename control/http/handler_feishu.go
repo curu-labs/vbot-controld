@@ -331,7 +331,7 @@ func (cp *Server) serveFeishuCardAction(c *gin.Context) {
 		response.AbortPlainError(c, http.StatusForbidden, "unknown or unauthorized feishu approval card")
 		return
 	}
-	cardOwner := auth.Principal{OrgID: cardRec.OrgID, UserID: cardRec.UserID}
+	cardOwner := auth.Principal{UserID: cardRec.UserID}
 	incomingTok := payload.Header.Token
 	if incomingTok == "" {
 		incomingTok = payload.Token

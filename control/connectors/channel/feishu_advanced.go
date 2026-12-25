@@ -53,7 +53,7 @@ type feishuScanRuntime struct {
 }
 
 func feishuUserKey(caller auth.Principal) string {
-	return caller.OrgID + "|" + caller.UserID
+	return caller.UserID
 }
 
 func (b *FeishuBridge) SetRegistrationURL(raw string) {
@@ -75,7 +75,6 @@ func (b *FeishuBridge) SetAway(ctx context.Context, caller auth.Principal, away 
 	}
 	nowMs := time.Now().UnixMilli()
 	rec := controldb.FeishuConfigRecord{
-		OrgID:        caller.OrgID,
 		UserID:       caller.UserID,
 		AppID:        "",
 		APIBaseURL:   defaultFeishuAPIBase,
@@ -87,7 +86,7 @@ func (b *FeishuBridge) SetAway(ctx context.Context, caller auth.Principal, away 
 	return b.gdb.WithContext(ctx).
 		Select("*").
 		Clauses(clause.OnConflict{
-			Columns: []clause.Column{{Name: "org_id"}, {Name: "user_id"}},
+			Columns: []clause.Column{{Name: "user_id"}},
 			DoUpdates: clause.Assignments(map[string]any{
 				"away_mode":     awayInt,
 				"updated_at_ms": nowMs,
@@ -131,7 +130,6 @@ func (b *FeishuBridge) SavePushPolicy(ctx context.Context, caller auth.Principal
 	}
 	nowMs := time.Now().UnixMilli()
 	rec := controldb.FeishuConfigRecord{
-		OrgID:        caller.OrgID,
 		UserID:       caller.UserID,
 		AppID:        "",
 		APIBaseURL:   defaultFeishuAPIBase,
@@ -142,7 +140,7 @@ func (b *FeishuBridge) SavePushPolicy(ctx context.Context, caller auth.Principal
 	if err := b.gdb.WithContext(ctx).
 		Select("*").
 		Clauses(clause.OnConflict{
-			Columns: []clause.Column{{Name: "org_id"}, {Name: "user_id"}},
+			Columns: []clause.Column{{Name: "user_id"}},
 			DoUpdates: clause.Assignments(map[string]any{
 				"push_enabled":   enabledInt,
 				"push_delay_sec": nextDelay,
@@ -178,7 +176,6 @@ func (b *FeishuBridge) ClaimActionPush(ctx context.Context, caller auth.Principa
 	rec := controldb.FeishuApprovalCardRecord{
 		ApprovalID:  strings.TrimSpace(actionID),
 		SessionID:   sessionID,
-		OrgID:       caller.OrgID,
 		UserID:      caller.UserID,
 		MessageID:   "",
 		Status:      "claiming",
@@ -291,7 +288,6 @@ func (b *FeishuBridge) StartQRScan(ctx context.Context, caller auth.Principal) (
 	runID := hex.EncodeToString(runBytes[:])
 	nowMs := time.Now().UnixMilli()
 	scanRec := controldb.FeishuQRScanRecord{
-		OrgID:       caller.OrgID,
 		UserID:      caller.UserID,
 		RunID:       runID,
 		Status:      "pending",
@@ -304,7 +300,7 @@ func (b *FeishuBridge) StartQRScan(ctx context.Context, caller auth.Principal) (
 	}
 	if err := b.gdb.WithContext(ctx).
 		Clauses(clause.OnConflict{
-			Columns: []clause.Column{{Name: "org_id"}, {Name: "user_id"}},
+			Columns: []clause.Column{{Name: "user_id"}},
 			DoUpdates: clause.AssignmentColumns([]string{
 				"run_id",
 				"status",
@@ -344,7 +340,7 @@ func (b *FeishuBridge) qrScanPendingForRun(ctx context.Context, caller auth.Prin
 	var rec controldb.FeishuQRScanRecord
 	err := b.gdb.WithContext(ctx).
 		Select("run_id, status").
-		Where("org_id = ? AND user_id = ?", caller.OrgID, caller.UserID).
+		Where("user_id = ?", caller.UserID).
 		First(&rec).Error
 	return err == nil && rec.RunID == runID && rec.Status == "pending"
 }
@@ -352,7 +348,7 @@ func (b *FeishuBridge) qrScanPendingForRun(ctx context.Context, caller auth.Prin
 func (b *FeishuBridge) updateQRScanStatus(ctx context.Context, caller auth.Principal, runID, status, appID, openID, errMsg string) {
 	_ = b.gdb.WithContext(ctx).
 		Model(&controldb.FeishuQRScanRecord{}).
-		Where("org_id = ? AND user_id = ? AND run_id = ? AND status = 'pending'", caller.OrgID, caller.UserID, runID).
+		Where("user_id = ? AND run_id = ? AND status = 'pending'", caller.UserID, runID).
 		Updates(map[string]any{
 			"status":        status,
 			"app_id":        appID,
@@ -456,7 +452,7 @@ func (b *FeishuBridge) pollQRScan(ctx context.Context, caller auth.Principal, re
 				if serr == nil && openID != "" {
 					_ = b.gdb.WithContext(bg).
 						Model(&controldb.FeishuConfigRecord{}).
-						Where("org_id = ? AND user_id = ?", caller.OrgID, caller.UserID).
+						Where("user_id = ?", caller.UserID).
 						Updates(map[string]any{
 							"bound_open_id": openID,
 							"updated_at_ms": time.Now().UnixMilli(),
@@ -500,7 +496,7 @@ func (b *FeishuBridge) pollQRScan(ctx context.Context, caller auth.Principal, re
 func (b *FeishuBridge) GetQRScanStatus(caller auth.Principal) FeishuQRScanStatus {
 	var rec controldb.FeishuQRScanRecord
 	err := b.gdb.WithContext(context.Background()).
-		Where("org_id = ? AND user_id = ?", caller.OrgID, caller.UserID).
+		Where("user_id = ?", caller.UserID).
 		First(&rec).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) || err != nil {
 		return FeishuQRScanStatus{Status: "none"}
