@@ -27,7 +27,7 @@ func (h *Hub) BackgroundLease(ctx context.Context, id, workspace string) (string
 			return "", ErrRunnerOffline
 		}
 	}
-	if err := h.callerMayUse(ctx, route.OrgID, route.OwnerUserID); err != nil {
+	if err := h.callerMayUse(ctx, route.OwnerUserID); err != nil {
 		return "", err
 	}
 	caller, _ := auth.LookupContext(ctx)
@@ -58,7 +58,7 @@ func (h *Hub) ExecutePinned(ctx context.Context, id, workspace, lease string, p 
 		return out, ErrRunnerOffline
 	}
 	if c := h.local(id); c != nil {
-		if err := h.callerMayUse(ctx, c.reg.OrgID, c.reg.OwnerUserID); err != nil {
+		if err := h.callerMayUse(ctx, c.reg.OwnerUserID); err != nil {
 			return out, err
 		}
 		if c.lease != lease {
@@ -73,7 +73,7 @@ func (h *Hub) ExecutePinned(ctx context.Context, id, workspace, lease string, p 
 	if !ok || route.LeaseID != lease || route.PodID == h.podID || route.PodPeerURL == "" {
 		return out, ErrRunnerOffline
 	}
-	if err := h.callerMayUse(ctx, route.OrgID, route.OwnerUserID); err != nil {
+	if err := h.callerMayUse(ctx, route.OwnerUserID); err != nil {
 		return out, err
 	}
 	if !matchesWorkspace(route, caller, workspace) {

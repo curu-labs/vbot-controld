@@ -157,7 +157,6 @@ func (cp *Server) handleMachineDesktopLaunch(c *gin.Context) {
 	}
 
 	ctx = telemetry.WithAttrs(ctx,
-		telemetry.OrgID(claims.OrgID),
 		telemetry.UserID(claims.UserID),
 		telemetry.SandboxID(claims.SandboxID),
 	)
@@ -230,7 +229,6 @@ func (cp *Server) handleMachineDesktopProxy(c *gin.Context) {
 	}
 
 	ctx = telemetry.WithAttrs(ctx,
-		telemetry.OrgID(claims.OrgID),
 		telemetry.UserID(claims.UserID),
 		telemetry.SandboxID(claims.SandboxID),
 	)

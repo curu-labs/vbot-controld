@@ -15,7 +15,6 @@ import (
 // forward a call to it.
 type RunnerRoute struct {
 	RunnerID     string              `json:"runner_id"`
-	OrgID        string              `json:"org_id"`
 	OwnerUserID  string              `json:"owner_user_id"`
 	Mode         protocol.RunnerMode `json:"mode"`
 	PodID        string              `json:"pod_id"`

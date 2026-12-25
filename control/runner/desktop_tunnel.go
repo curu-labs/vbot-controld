@@ -25,7 +25,6 @@ var ErrDesktopTunnelOffline = errors.New("desktop tunnel is offline")
 
 type desktopTunnelConn struct {
 	sandboxID   string
-	orgID       string
 	ownerUserID string
 	lease       string
 	session     *yamux.Session
@@ -38,7 +37,6 @@ func desktopTunnelRouteKey(sandboxID string) string {
 func (c *desktopTunnelConn) route(h *Hub) cluster.RunnerRoute {
 	return cluster.RunnerRoute{
 		RunnerID:    desktopTunnelRouteKey(c.sandboxID),
-		OrgID:       c.orgID,
 		OwnerUserID: c.ownerUserID,
 		Mode:        protocol.RunnerModeCloudVM,
 		PodID:       h.podID,
@@ -80,7 +78,7 @@ func (h *Hub) ServeDesktopTunnelWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	orgID, ownerUserID, err := h.authenticateDesktopTunnel(r, sandboxID)
+	ownerUserID, err := h.authenticateDesktopTunnel(r, sandboxID)
 	if err != nil {
 		slog.WarnContext(r.Context(), "desktop tunnel authentication failed",
 			"sandbox_id", sandboxID,
@@ -111,7 +109,7 @@ func (h *Hub) ServeDesktopTunnelWS(w http.ResponseWriter, r *http.Request) {
 	}
 	defer sess.Close()
 
-	tc := h.registerDesktopTunnel(sandboxID, orgID, ownerUserID, sess)
+	tc := h.registerDesktopTunnel(sandboxID, ownerUserID, sess)
 	defer h.unregisterDesktopTunnel(tc)
 
 	stopRefresh := h.startDesktopTunnelRefresh(tc)
@@ -124,10 +122,9 @@ func (h *Hub) ServeDesktopTunnelWS(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (h *Hub) registerDesktopTunnel(sandboxID, orgID, ownerUserID string, sess *yamux.Session) *desktopTunnelConn {
+func (h *Hub) registerDesktopTunnel(sandboxID, ownerUserID string, sess *yamux.Session) *desktopTunnelConn {
 	tc := &desktopTunnelConn{
 		sandboxID:   sandboxID,
-		orgID:       orgID,
 		ownerUserID: ownerUserID,
 		lease:       uuid.NewString(),
 		session:     sess,
@@ -167,7 +164,6 @@ func (h *Hub) registerDesktopTunnel(sandboxID, orgID, ownerUserID string, sess *
 
 	slog.Info("desktop tunnel registered",
 		"sandbox_id", sandboxID,
-		"org_id", orgID,
 		"user_id", ownerUserID,
 		"lease_id", tc.lease,
 		"replaced_lease_id", replacedLease,
@@ -228,40 +224,40 @@ func (h *Hub) unregisterDesktopTunnel(tc *desktopTunnelConn) {
 	)
 }
 
-func (h *Hub) authenticateDesktopTunnel(r *http.Request, sandboxID string) (orgID, ownerUserID string, err error) {
+func (h *Hub) authenticateDesktopTunnel(r *http.Request, sandboxID string) (ownerUserID string, err error) {
 	rawAuth := strings.TrimSpace(r.Header.Get("Authorization"))
 	switch {
 	case h.authn != nil && h.authn.Enabled():
 		p, err := h.authn.VerifyBearer(rawAuth)
 		if err != nil {
-			return "", "", err
+			return "", err
 		}
 		if p.RunnerID == "" {
-			return "", "", fmt.Errorf("desktop tunnel requires a sandbox device token")
+			return "", fmt.Errorf("desktop tunnel requires a sandbox device token")
 		}
 		if p.RunnerID != sandboxID {
-			return "", "", fmt.Errorf("sandbox_id mismatch with device token")
+			return "", fmt.Errorf("sandbox_id mismatch with device token")
 		}
 		h.mu.Lock()
 		devGuard := h.deviceTokenGuard
 		h.mu.Unlock()
 		if devGuard != nil {
 			if err := devGuard(r.Context(), sandboxID, p.SessionID); err != nil {
-				return "", "", err
+				return "", err
 			}
 		}
-		return p.OrgID, p.UserID, nil
+		return p.UserID, nil
 	case h.staticToken != "":
 		tok := rawAuth
 		if len(tok) > 7 && strings.EqualFold(tok[:7], "bearer ") {
 			tok = strings.TrimSpace(tok[7:])
 		}
 		if subtle.ConstantTimeCompare([]byte(tok), []byte(h.staticToken)) != 1 {
-			return "", "", fmt.Errorf("unauthorized desktop tunnel token")
+			return "", fmt.Errorf("unauthorized desktop tunnel token")
 		}
-		return devOrgID, "", nil
+		return "", nil
 	default:
-		return devOrgID, "", nil
+		return "", nil
 	}
 }
 

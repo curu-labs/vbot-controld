@@ -41,7 +41,7 @@ func (m *Manager) Release(ctx context.Context, caller auth.Principal, sandboxID 
 			return err
 		}
 		if found {
-			if inst.OrgID != caller.OrgID || inst.OwnerUserID != caller.UserID {
+			if inst.OwnerUserID != caller.UserID {
 				return auth.ErrForbidden
 			}
 			_ = metaStore.DeleteSandbox(ctx, sandboxID)
@@ -55,7 +55,7 @@ func (m *Manager) Release(ctx context.Context, caller auth.Principal, sandboxID 
 		m.mu.Unlock()
 		return model.ErrSandboxNotFound
 	}
-	if inst.OrgID != caller.OrgID || inst.OwnerUserID != caller.UserID {
+	if inst.OwnerUserID != caller.UserID {
 		m.mu.Unlock()
 		return auth.ErrForbidden
 	}
@@ -67,18 +67,14 @@ func (m *Manager) Release(ctx context.Context, caller auth.Principal, sandboxID 
 	return model.DestroyWithStoragePolicy(ctx, m.driver, sandboxID, !persistent)
 }
 
-func (m *Manager) signMachineToken(orgID, userID, sandboxID, tokenID string) (string, error) {
+func (m *Manager) signMachineToken(userID, sandboxID, tokenID string) (string, error) {
 	if m.authn == nil || !m.authn.Enabled() {
-		if orgID != "" && userID != "" {
-			return orgID + ":" + userID, nil
-		}
-		return "", nil
+		return userID, nil
 	}
 	// Persistent cloud machine device tokens have no fixed time expiry; they are bound
 	// to the sandbox instance lifecycle via `SessionID` (`TokenID`) and revoked on
 	// hibernation, destruction, or recreation.
 	return m.authn.SignToken(auth.Principal{
-		OrgID:     orgID,
 		UserID:    userID,
 		RunnerID:  sandboxID,
 		SessionID: tokenID,

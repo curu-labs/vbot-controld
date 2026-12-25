@@ -15,7 +15,7 @@ type desktopCall struct {
 
 func desktopMatch(r cluster.RunnerRoute, p auth.Principal, key string) bool {
 	return r.Mode == protocol.RunnerModeDesktopLocal && !r.Sandboxed &&
-		p.UserID != "" && p.OrgID != "" && p.UserID == r.OwnerUserID && p.OrgID == r.OrgID &&
+		p.UserID != "" && p.UserID == r.OwnerUserID &&
 		key != "" && r.WorkspaceKey == key
 }
 

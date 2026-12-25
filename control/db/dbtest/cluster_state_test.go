@@ -138,7 +138,6 @@ func TestClusterStateTablesAcrossSQLiteAndPostgres(t *testing.T) {
 			// Expired ephemeral sandbox claimed atomically by exactly one pod.
 			if err := sbStore.SaveSandbox(ctx, providermodel.SandboxInstance{
 				SandboxID:    "vm-ephemeral-1",
-				OrgID:        alice.OrgID,
 				OwnerUserID:  alice.UserID,
 				Driver:       "docker-remote",
 				Status:       providermodel.StatusReady,

@@ -254,7 +254,6 @@ func TestRemoteDockerDriverMultiNodeAffinityFastWakeAndVolumeRetention(t *testin
 	ctx := context.Background()
 	spec := model.SandboxSpec{
 		SandboxID:         "m-alice-001",
-		OrgID:             "org_acme",
 		OwnerUserID:       "alice",
 		ControlPlaneWSURL: "ws://controld.vbot.svc:8787",
 		DeviceToken:       "jwt-token-v1",

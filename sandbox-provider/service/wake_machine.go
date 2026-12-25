@@ -134,7 +134,6 @@ func (m *Manager) ensureUserMachineOnce(ctx context.Context, caller auth.Princip
 	tokenID := uuid.NewString()
 	inst := model.SandboxInstance{
 		SandboxID:    machineID,
-		OrgID:        caller.OrgID,
 		OwnerUserID:  caller.UserID,
 		Username:     caller.Username,
 		Driver:       m.driver.Name(),
@@ -153,7 +152,7 @@ func (m *Manager) ensureUserMachineOnce(ctx context.Context, caller auth.Princip
 		_ = metaStore.SaveSandbox(ctx, inst)
 	}
 
-	deviceTok, err := m.signMachineToken(caller.OrgID, caller.UserID, machineID, tokenID)
+	deviceTok, err := m.signMachineToken(caller.UserID, machineID, tokenID)
 	if err != nil {
 		m.removeSandboxRecord(machineID)
 		return model.SandboxInstance{}, err
@@ -161,7 +160,6 @@ func (m *Manager) ensureUserMachineOnce(ctx context.Context, caller auth.Princip
 	startTime := time.Now()
 	wsDir, err := m.driver.CreateSandbox(ctx, model.SandboxSpec{
 		SandboxID:         machineID,
-		OrgID:             caller.OrgID,
 		OwnerUserID:       caller.UserID,
 		Username:          caller.Username,
 		Persistent:        true,
@@ -175,7 +173,6 @@ func (m *Manager) ensureUserMachineOnce(ctx context.Context, caller auth.Princip
 		m.removeSandboxRecord(machineID)
 		slog.ErrorContext(ctx, "persistent machine create failed",
 			"sandbox_id", machineID,
-			"org_id", caller.OrgID,
 			"user_id", caller.UserID,
 			"driver", m.driver.Name(),
 			"duration_ms", time.Since(startTime).Milliseconds(),
@@ -210,7 +207,6 @@ func (m *Manager) ensureUserMachineOnce(ctx context.Context, caller auth.Princip
 	}
 	slog.InfoContext(ctx, "persistent machine created",
 		"sandbox_id", machineID,
-		"org_id", caller.OrgID,
 		"user_id", caller.UserID,
 		"driver", m.driver.Name(),
 		"image", inst.Image,
@@ -295,14 +291,13 @@ func (m *Manager) wakeInstance(ctx context.Context, inst model.SandboxInstance) 
 		}
 	}
 
-	deviceTok, err := m.signMachineToken(inst.OrgID, inst.OwnerUserID, inst.SandboxID, tokenID)
+	deviceTok, err := m.signMachineToken(inst.OwnerUserID, inst.SandboxID, tokenID)
 	if err != nil {
 		rollbackWake()
 		return model.SandboxInstance{}, err
 	}
 	spec := model.SandboxSpec{
 		SandboxID:         inst.SandboxID,
-		OrgID:             inst.OrgID,
 		OwnerUserID:       inst.OwnerUserID,
 		Username:          inst.Username,
 		Persistent:        inst.Persistent,
@@ -362,7 +357,6 @@ func (m *Manager) wakeInstance(ctx context.Context, inst model.SandboxInstance) 
 	}
 	slog.InfoContext(ctx, "persistent machine woken",
 		"sandbox_id", inst.SandboxID,
-		"org_id", inst.OrgID,
 		"user_id", inst.OwnerUserID,
 		"driver", m.driver.Name(),
 		"image", inst.Image,

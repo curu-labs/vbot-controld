@@ -32,7 +32,6 @@ type ProvisionRequest struct {
 
 type SandboxSpec struct {
 	SandboxID         string `json:"sandbox_id"`
-	OrgID             string `json:"org_id"`
 	OwnerUserID       string `json:"owner_user_id"`
 	Username          string `json:"username,omitempty"`
 	Persistent        bool   `json:"persistent"`
@@ -47,7 +46,6 @@ type SandboxSpec struct {
 
 type SandboxInstance struct {
 	SandboxID    string        `json:"sandbox_id"`
-	OrgID        string        `json:"org_id"`
 	OwnerUserID  string        `json:"owner_user_id"`
 	Username     string        `json:"username,omitempty"`
 	Driver       string        `json:"driver"`
@@ -118,8 +116,8 @@ type StoragePreservingDestroyer interface {
 type MetadataStore interface {
 	SaveSandbox(ctx context.Context, inst SandboxInstance) error
 	GetSandbox(ctx context.Context, sandboxID string) (SandboxInstance, bool, error)
-	ListSandboxesForUser(ctx context.Context, orgID, userID string) ([]SandboxInstance, error)
-	ListSandboxesForOrg(ctx context.Context, orgID string) ([]SandboxInstance, error)
+	ListSandboxesForUser(ctx context.Context, userID string) ([]SandboxInstance, error)
+	ListAllSandboxes(ctx context.Context) ([]SandboxInstance, error)
 	TouchSandbox(ctx context.Context, sandboxID string, lastActiveMs, expiresAtMs int64) error
 	DeleteSandbox(ctx context.Context, sandboxID string) error
 	TakeExpiredSandboxes(ctx context.Context, nowMs int64) ([]string, error)

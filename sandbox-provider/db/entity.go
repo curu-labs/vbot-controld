@@ -13,8 +13,7 @@ import "github.com/curu-labs/vbot-controld/sandbox-provider/model"
 //     in `preMigrateHooks` / `postMigrateHooks` inside `migrate.go` using `gdb.Migrator()`.
 type SandboxRecord struct {
 	SandboxID    string `gorm:"column:sandbox_id;type:varchar(128);primaryKey"`
-	OrgID        string `gorm:"column:org_id;type:varchar(128);not null;index:idx_cloud_sandboxes_owner,priority:1"`
-	OwnerUserID  string `gorm:"column:owner_user_id;type:varchar(128);not null;index:idx_cloud_sandboxes_owner,priority:2"`
+	OwnerUserID  string `gorm:"column:owner_user_id;type:varchar(128);not null;index:idx_cloud_sandboxes_owner"`
 	Username     string `gorm:"column:username;type:varchar(128);not null;default:''"`
 	Driver       string `gorm:"column:driver;type:varchar(64);not null"`
 	Image        string `gorm:"column:image;type:varchar(512);not null;default:''"`
@@ -52,7 +51,6 @@ func toRecord(inst model.SandboxInstance) SandboxRecord {
 	}
 	return SandboxRecord{
 		SandboxID:    inst.SandboxID,
-		OrgID:        inst.OrgID,
 		OwnerUserID:  inst.OwnerUserID,
 		Username:     inst.Username,
 		Driver:       inst.Driver,
@@ -72,7 +70,6 @@ func toRecord(inst model.SandboxInstance) SandboxRecord {
 func (r SandboxRecord) toDomain() model.SandboxInstance {
 	return model.SandboxInstance{
 		SandboxID:    r.SandboxID,
-		OrgID:        r.OrgID,
 		OwnerUserID:  r.OwnerUserID,
 		Username:     r.Username,
 		Driver:       r.Driver,

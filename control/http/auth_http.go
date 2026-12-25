@@ -357,7 +357,7 @@ func (cp *Server) serveAuthLogoutAll(c *gin.Context) {
 		revoked, _ = local.RevokeUserSessions(c.Request.Context(), caller.OrgID, caller.UserID)
 	}
 	if cp.Runners != nil {
-		cp.Runners.DisconnectUserRunners(caller.OrgID, caller.UserID)
+		cp.Runners.DisconnectUserRunners(caller.UserID)
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "revoked_sessions": revoked})
 }
