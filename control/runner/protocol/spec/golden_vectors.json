@@ -6,7 +6,7 @@
     "id": "req_reg_vm_01",
     "method": "runner.register",
     "params": {
-      "runner_id": "vm-org_default-user_01",
+      "runner_id": "vbot-sandbox-user_01",
       "mode": "cloud_vm",
       "hostname": "vbot-office-vm-01",
       "os": "linux",

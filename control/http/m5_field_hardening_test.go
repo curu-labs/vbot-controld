@@ -118,7 +118,7 @@ func TestM5_ColleagueDeliverables_UsageAccounting_BotSpec_AndActionExpiry(t *tes
 	handler := cp.Handler()
 
 	apiCall := func(method, path string, body any) apiResponse {
-		return doAPI(t, handler, "acme:m5-user", method, path, body)
+		return doAPI(t, handler, userToken(t, cp, "m5-user"), method, path, body)
 	}
 	mustAPI := func(method, path string, body any) apiResponse {
 		t.Helper()
@@ -269,7 +269,7 @@ func TestM5_DailyBudgetBreakerStopsEmployee(t *testing.T) {
 	h := cp.Handler()
 	mustAPI := func(method, path string, body any) apiResponse {
 		t.Helper()
-		res := doAPI(t, h, "acme:m5-budget", method, path, body)
+		res := doAPI(t, h, userToken(t, cp, "m5-budget"), method, path, body)
 		if !res.OK() {
 			t.Fatalf("%s %s failed: status=%d body=%s", method, path, res.Status, string(res.Body))
 		}

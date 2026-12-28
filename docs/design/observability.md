@@ -11,7 +11,7 @@
 
 ### 1.1 现状问题
 1. **日志非结构化**：全仓多处使用标准库 `log.Printf` / `log.Fatalf`，无日志级别控制、无统一 JSON Schema、无法在日志采集系统中按字段检索。
-2. **上下文割裂**：`controld` 与 `provisionerd` 虽已有 `X-Request-ID` 中间件，但仅存入 Gin Context，未透传到 `r.Context()`、业务层、GORM 查询、出站 HTTP 或异步任务，日志无法按请求/会话/租户关联。
+2. **上下文割裂**：`controld` 与 `provisionerd` 虽已有 `X-Request-ID` 中间件，但仅存入 Gin Context，未透传到 `r.Context()`、业务层、GORM 查询、出站 HTTP 或异步任务，日志无法按请求/会话/用户关联。
 3. **跨服务与跨协议链路断层**：一次用户请求可能跨越 `Client REST -> controld -> DB agent_inbox -> 后台 Agent Loop -> peer pod -> vbot-runner -> sandboxd`，或 `controld -> provisionerd -> K8s/Docker`，目前缺少 W3C Trace Context 透传与 Span 埋点，故障排查与耗时定位困难。
 4. **长连接与流式推送边界**：客户端契约 C2 已收敛为纯 HTTP REST（`/api/v1/...`）+ SSE（`GET /api/v1/sessions/:id/events`），但 SSE 长连接与 `/ws/runner` 节点双向 WS 仍需区分“建连/断连日志”与“单次调用 Span”，避免将数小时长流混入普通慢请求告警。
 
@@ -28,13 +28,13 @@
 
 ### 2.1 新增公共叶子包 `telemetry/`（核心与框架适配分层）
 
-与 `tenant/` 同级，位于仓库根目录，零业务依赖。为避免仅依赖标准库 `net/http` 的 `sandboxd` 被迫链接 Gin（含 `sonic`/`validator`/`quic-go` 等依赖树）与 GORM，将框架适配拆分为独立子包：
+与 `auth/` 同级，位于仓库根目录，零业务依赖。为避免仅依赖标准库 `net/http` 的 `sandboxd` 被迫链接 Gin（含 `sonic`/`validator`/`quic-go` 等依赖树）与 GORM，将框架适配拆分为独立子包：
 
 ```text
 telemetry/
 ├── config.go        # Config 结构、环境变量解析、默认值与校验
 ├── init.go          # Init(ctx, Config) / Shutdown(ctx)：初始化全局 slog、OTel TracerProvider 与 W3C Propagator（不修改全局 http.DefaultTransport，避免类型断言 panic 与 OTLP 导出自激递归）
-├── context.go       # 强类型定长结构体 TraceAttrs（request_id、org_id、user_id、session_id、bot_id、run_id、runner_id、sandbox_id、execution_id）值拷贝挂载与读取，零 map 分配、零重复键
+├── context.go       # 强类型定长结构体 TraceAttrs（request_id、user_id、session_id、bot_id、run_id、runner_id、sandbox_id、execution_id）值拷贝挂载与读取，零 map 分配、零重复键
 ├── slog_handler.go  # 包装 slog.Handler，自动从 ctx 提取 trace_id、span_id 与 TraceAttrs 非空字段注入日志
 ├── http.go          # 基于 otelhttp 的 net/http 入站包装（sandboxd）+ 统一出站 NewHTTPTransport(base)（同步注入 traceparent 与 X-Request-ID）+ Header 安全注入辅助（供 curl 透传）
 ├── ginmw/           # 独立子包（仅 controld / provisionerd 引入），统一收口双服务公共 Gin 中间件
@@ -48,7 +48,7 @@ telemetry/
 保持三域单向隔离不变，引入 `telemetry` 作为底层叶子包：
 
 ```text
-control ──► sandbox-provider ──► tenant
+control ──► sandbox-provider ──► auth
    │               │
    ▼               ▼
 telemetry ◄──── sandbox
@@ -105,7 +105,7 @@ telemetry ◄──── sandbox
 | 基础 | `time`、`level`、`msg` | `slog` 原生 | 标准日志头 |
 | 资源 | `service`、`pod_id` | `Init` 静态附加 | 区分服务名与 K8s Pod 实例（`pod_id` 非空时输出） |
 | 链路 | `trace_id`、`span_id`、`request_id` | `slog_handler` 自动从 `ctx` 提取 | 32位 hex `trace_id`、16位 hex `span_id` |
-| 业务 | `org_id`、`user_id`、`session_id`、`bot_id`、`run_id`、`runner_id`、`sandbox_id`、`execution_id` | `telemetry.WithAttrs(ctx, ...)`（更新定长 `TraceAttrs` 结构体） | 仅在当前上下文存在且非空时输出，天然防多层挂载产生重复 JSON 键（单租部署时 `org_id` 为默认组织标识，多租时区分租户） |
+| 业务 | `user_id`、`session_id`、`bot_id`、`run_id`、`runner_id`、`sandbox_id`、`execution_id` | `telemetry.WithAttrs(ctx, ...)`（更新定长 `TraceAttrs` 结构体） | 仅在当前上下文存在且非空时输出，天然防多层挂载产生重复 JSON 键 |
 | HTTP | `http.method`、`http.route`、`http.path`、`http.status`、`duration_ms`、`client_ip`、`bytes_out` | Access Log 中间件 | `http.route` 使用路由模板防指标基数爆炸 |
 | RPC | `rpc.method`、`rpc.error_code` | C1 节点通道（`/ws/runner`、`/internal/runner-rpc`） | 记录控制面与 `vbot-runner` 间 JSON-RPC 调用方法与错误码 |
 | 数据库 | `db.system`、`db.operation`、`db.table`、`duration_ms`、`rows` | GORM Logger | 仅慢查询、错误或 `LogQueries=true` 时输出 |
@@ -146,7 +146,7 @@ telemetry ◄──── sandbox
   1. 客户端事件流 `GET /api/v1/sessions/:id/events`（SSE）属于可持续数小时的长连接流，不应与普通 REST 接口混用同一个慢请求阈值，也不应在单条 SSE 握手 Span 内挂载后台业务处理。
   2. `/ws/runner` 仅在 HTTP Upgrade 握手时经过 HTTP 中间件，后续数百次节点工具调用若继承 `r.Context()`，将全部挂在握手 Span 下。
 - **终态解法**：
-  1. **客户端 REST 接口（`/api/v1/...`）**：由 `otelgin` 自动生成 `<METHOD> /api/v1/...` Server Span，配合 `middleware.RequireAuthJSON` / `RequireAdminJSON` 注入 `org_id`/`user_id`，天然具备路由级可观测性与标准 HTTP 状态码语义，无需任何特殊 RPC 覆写。
+  1. **客户端 REST 接口（`/api/v1/...`）**：由 `otelgin` 自动生成 `<METHOD> /api/v1/...` Server Span，配合 `middleware.RequireAuthJSON` / `RequireAdminJSON` 注入 `user_id`，天然具备路由级可观测性与标准 HTTP 状态码语义，无需任何特殊 RPC 覆写。
   2. **长连接路由过滤与 SSE 生命周期日志**：`otelgin` 过滤器显式跳过 `/healthz`、`/readyz`、`/ws/runner` 以及 SSE 事件流（注意 `otelgin.WithFilter` 接收的是实际请求路径 `r.URL.Path` 而非 Gin 路由模板，需按路径结构匹配 `strings.HasPrefix(p, "/api/v1/sessions/") && strings.HasSuffix(p, "/events")`，或使用 `otelgin.WithGinFilter` 匹配 `c.FullPath()`），避免产生持续数小时不闭合的 HTTP Server Span；`ginmw.AccessLog` 对 SSE 路由豁免普通慢请求告警，由 `serveSessionEventsSSE` 在建连与断连时记录结构化生命周期日志（携带 `request_id`、`session_id`、`after_seq`、`duration_ms`；跳过 Server Span 后不强求 `trace_id`）。
   3. **`/ws/runner` 出站与跨 Pod 转发**：
      - 跨 Pod `/internal/runner-rpc` 转发通过 `telemetry.NewHTTPTransport` 自动携带 `traceparent` 与 `X-Request-ID`；
@@ -157,7 +157,7 @@ telemetry ◄──── sandbox
 | 链路场景 | 入口/起点 | 机制与组件 | Span 命名与关键属性 |
 | :--- | :--- | :--- | :--- |
 | **HTTP REST 入站（`controld`、`/api/v1/*`、`/auth/*`、`provisionerd`）** | Gin 路由 | `ginmw.Trace`（`otelgin`）+ `X-Trace-ID` 回写 + `ginmw.AccessLog` | `<METHOD> <gin.FullPath()>`；跳过 `/healthz`、`/readyz`、`/ws/runner` 与 SSE 事件流（按实际路径结构或 `WithGinFilter` 匹配 `FullPath`） |
-| **SSE 实时事件流（`GET /api/v1/sessions/:id/events`）** | `control/http/rest_v1.go` | 长连接建连/断连结构化日志，跳过长周期 HTTP Server Span 并豁免普通慢请求告警 | 记录 `request_id`、`session_id`、`org_id`、`user_id`、`after_seq`、`duration_ms` |
+| **SSE 实时事件流（`GET /api/v1/sessions/:id/events`）** | `control/http/rest_v1.go` | 长连接建连/断连结构化日志，跳过长周期 HTTP Server Span 并豁免普通慢请求告警 | 记录 `request_id`、`session_id`、`user_id`、`after_seq`、`duration_ms` |
 | **HTTP 入站（`sandboxd`）** | `cmd/sandboxd/main.go` | `telemetry.HTTPMiddleware`（`otelhttp.NewHandler`）+ 轻量 AccessLog/Recovery | `<METHOD> <path>`；`bot_id`、`op` |
 | **`controld -> provisionerd`** | `sandbox-provider/api/http/client` | `telemetry.NewHTTPTransport`（`otelhttp.NewTransport` 外包薄层同步注入 `X-Request-ID`） | Client Span + `provisionerd` Server Span 串联 |
 | **`controld -> peer pod`** | `control/runner/call.go` (`peerClient`) | `telemetry.NewHTTPTransport` 注入 `traceparent` + `X-Request-ID` 至 `/internal/runner-rpc` | Client Span + 对端 Server Span 自动衔接 |
@@ -175,7 +175,7 @@ telemetry ◄──── sandbox
 ### 6.1 `controld`
 - `cmd/controld/main.go`：接入 `telemetry.Init` 与优雅关闭；替换 15 处 `log.*`。
 - `control/http/router.go`：中间件链统一收口到 `telemetry/ginmw` —— `ginmw.Trace("controld")`（基于 `otelgin` + 长连接过滤 + `X-Trace-ID` 回写）→ `ginmw.RequestID()`（同步写 `r.Context()`、`gin.Context` 与 `X-Request-ID`）→ `ginmw.AccessLog()` → `ginmw.Recovery(onPanic)` → `middleware.CORS()`；消除与 `provisionerd` 重复的 `RequestID` / `Recovery` 实现。
-- `control/http/middleware/auth.go`：鉴权成功后将 `org_id`、`user_id` 写入 `TraceAttrs`（`r.Context()`）与当前 Span 属性。
+- `control/http/middleware/auth.go`：鉴权成功后将 `user_id` 写入 `TraceAttrs`（`r.Context()`）与当前 Span 属性。
 - `control/connectors/ssrf/ssrf.go`：`NewSafeHTTPClient` 内部用 `telemetry.NewHTTPTransport(transport)` 包裹带防 DNS 重绑定 `DialContext` 的 `*http.Transport`。
 - `control/identity/sso/oidc.go`、`control/ecosystem/cursor_auth.go`、`control/connectors/channel/feishu.go`、`control/vcoder/client.go`：出站 `http.Client` 显式挂载 `telemetry.NewHTTPTransport(base)`（保留各自 `TLSClientConfig` / `Proxy` 配置）。
 - `control/http/rest_v1.go`：SSE 端点 `serveSessionEventsSSE` 记录建连/断连结构化日志并豁免普通慢请求告警。

@@ -1,9 +1,9 @@
 openapi: 3.1.0
 info:
   title: VBot Control Plane Client API (C2)
-  version: 3.3.0
+  version: 3.4.0
   description: |
-    VBot 控制面客户端契约（C2 v3.3.0），覆盖 `/api/v1/*` REST API、`/api/v1/sessions/{id}/events` SSE 实时事件流、
+    VBot 控制面客户端契约（C2 v3.4.0），覆盖 `/api/v1/*` REST API、`/api/v1/sessions/{id}/events` SSE 实时事件流、
     `/auth/*` 认证与 OIDC 端点以及 `/healthz` 健康探针。
 
     - 所有 2xx 响应直接返回业务 JSON（无外层 Envelope）。
@@ -3652,8 +3652,6 @@ paths:
             schema:
               type: object
               properties:
-                org_id:
-                  type: string
                 disabled:
                   type: boolean
                 is_admin:
@@ -3729,8 +3727,6 @@ paths:
               type: object
               required: [action]
               properties:
-                org_id:
-                  type: string
                 user_id:
                   type: string
                 action:
@@ -4154,9 +4150,6 @@ components:
         - sso_enabled
         - local_login_enabled
         - refresh_enabled
-        - default_local_org
-        - enterprise_org_id
-        - single_org_mode
         - provider_name
         - auth_required
         - sandbox_pool_ready
@@ -4166,12 +4159,6 @@ components:
         local_login_enabled:
           type: boolean
         refresh_enabled:
-          type: boolean
-        default_local_org:
-          type: string
-        enterprise_org_id:
-          type: string
-        single_org_mode:
           type: boolean
         provider_name:
           type: string
@@ -4192,8 +4179,6 @@ components:
       type: object
       required: [username, password]
       properties:
-        org_id:
-          type: string
         username:
           type: string
         password:
@@ -4201,7 +4186,7 @@ components:
 
     LocalLoginResponse:
       type: object
-      required: [token, refresh_token, expires_at, org_id, user_id, username, is_admin]
+      required: [token, refresh_token, expires_at, user_id, username, is_admin]
       properties:
         token:
           type: string
@@ -4210,8 +4195,6 @@ components:
         expires_at:
           type: integer
           format: int64
-        org_id:
-          type: string
         user_id:
           type: string
         username:
@@ -4228,7 +4211,7 @@ components:
 
     AuthRefreshResponse:
       type: object
-      required: [token, refresh_token, expires_at, org_id, user_id, is_admin]
+      required: [token, refresh_token, expires_at, user_id, is_admin]
       properties:
         token:
           type: string
@@ -4237,8 +4220,6 @@ components:
         expires_at:
           type: integer
           format: int64
-        org_id:
-          type: string
         user_id:
           type: string
         is_admin:
@@ -4256,10 +4237,8 @@ components:
 
     Principal:
       type: object
-      required: [org_id, user_id]
+      required: [user_id]
       properties:
-        org_id:
-          type: string
         user_id:
           type: string
         email:
@@ -4293,7 +4272,6 @@ components:
     AuthMeResponse:
       type: object
       required:
-        - org_id
         - user_id
         - email
         - name
@@ -4302,8 +4280,6 @@ components:
         - auth_enabled
         - sandbox_pool_ready
       properties:
-        org_id:
-          type: string
         user_id:
           type: string
         email:
@@ -6580,10 +6556,8 @@ components:
 
     LocalAccount:
       type: object
-      required: [org_id, username, is_admin, disabled, created_at_ms, updated_at_ms]
+      required: [username, is_admin, disabled, created_at_ms, updated_at_ms]
       properties:
-        org_id:
-          type: string
         username:
           type: string
         is_admin:
@@ -6599,10 +6573,8 @@ components:
 
     AdminUserSummary:
       type: object
-      required: [org_id, user_id, bot_count, session_count, disabled, is_admin, has_byok, updated_at_ms, machine_id, machine_status]
+      required: [user_id, bot_count, session_count, disabled, is_admin, has_byok, updated_at_ms, machine_id, machine_status]
       properties:
-        org_id:
-          type: string
         user_id:
           type: string
         display_name:
@@ -6640,10 +6612,8 @@ components:
 
     AdminOverviewResponse:
       type: object
-      required: [self_org_id, self_user_id, users, catalog_apps, public_skills, market, hub_status]
+      required: [self_user_id, users, catalog_apps, public_skills, market, hub_status]
       properties:
-        self_org_id:
-          type: string
         self_user_id:
           type: string
         users:
@@ -6669,8 +6639,6 @@ components:
       type: object
       required: [username, password]
       properties:
-        org_id:
-          type: string
         username:
           type: string
         password:
@@ -6735,14 +6703,14 @@ components:
     AdminQuotasInfo:
       type: object
       required:
-        - max_tpm_per_org
+        - max_tpm_global
         - max_tpm_per_user
         - max_turns_per_user
         - allow_private_mcp
         - updated_by
         - updated_at_ms
       properties:
-        max_tpm_per_org:
+        max_tpm_global:
           type: integer
         max_tpm_per_user:
           type: integer
@@ -6775,7 +6743,6 @@ components:
         - oidc_enabled
         - oidc_provider_name
         - dev_sso
-        - single_org_id
         - websearch_enabled
         - allow_private_mcp
         - web_hosted
@@ -6817,8 +6784,6 @@ components:
           type: string
         dev_sso:
           type: boolean
-        single_org_id:
-          type: string
         websearch_enabled:
           type: boolean
         allow_private_mcp:
@@ -7028,12 +6993,12 @@ components:
     AdminSettingsSaveRequest:
       type: object
       required:
-        - max_tpm_per_org
+        - max_tpm_global
         - max_tpm_per_user
         - max_turns_per_user
         - allow_private_mcp
       properties:
-        max_tpm_per_org:
+        max_tpm_global:
           type: integer
           minimum: 1000
         max_tpm_per_user:
@@ -7172,7 +7137,6 @@ components:
       type: object
       required:
         - id
-        - org_id
         - actor_user_id
         - action
         - target_type
@@ -7181,8 +7145,6 @@ components:
         - created_at_ms
       properties:
         id:
-          type: string
-        org_id:
           type: string
         actor_user_id:
           type: string

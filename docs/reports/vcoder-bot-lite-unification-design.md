@@ -20,7 +20,7 @@
 | **产品与业务模型** | **成熟**：完整 Bot 实体（`0001` 身份、岗位 `instructions`、工具白名单、叠加审批、首席标记）、单 Bot 唯一主会话、双层记忆（`user_facts + bot_memories`）、`botpkg` 导入导出 | **缺口**：云端仅有临时工程 `Session`，无持久岗位同事实体与分层记忆 | `cloud/internal/bot/` 完整承载持久 Bot、1:1 主会话、双层记忆与声明式模板 |
 | **自治触发与人机协同** | **成熟**：`cron/once` 定时调度、`no_update` 静默完成、`wait_for(process_exit \| timer)` 自唤醒（`0005`）、紧急插话 1s 摘后台、统一待办表、飞书接入（`0006`） | **部分具备**：具备三档优先级队列（`now > next > later`）与零 Goroutine 占用的 `TurnCheckpoint`，但缺定时自唤醒与多入口待办同步 | 合并 `TurnCheckpoint` + 定时/自唤醒调度 + `allow_with_patch` + 桌面/飞书双向幂等同步 |
 | **SWE 编码与 PR 评审** | **瓶颈明显**：机器端仅基础 shell/文件接口，导致 `0008`（PR 评审）与 `0010`（SWE）被迫外接自建 OpenHands，产生**密钥进容器**安全风险与黑盒排障负担 | **核心长板**：原生具备 `Read/Edit/Write/Glob/Grep/Bash`、`Read-Before-Edit` 防冲突、LCS Diff、`/rewind` 原子回滚、Git Worktree 隔离与流式 Thinking | **彻底废弃外部 OpenHands**：原生 Loop + Worktree + `Vault` 盲注凭据单卡 Diff 审批推 `swe/*` 分支提 PR |
-| **水平扩展与多租户** | **瓶颈明显**：活跃状态、委派等待图、群锁 `groupMu`、桌面接管锁与 SQLite 强绑单进程内存，无法多实例扩容 | **核心长板**：Go + PostgreSQL (`pgx/v5`) + Redis Streams/Directory、跨 Pod `/internal/runner-rpc` 转发、租户与设备鉴权隔离 | 全部会话、检查点、委派防环图、凭据与飞书状态落库，支撑无状态多 Pod 水平扩展 |
+| **水平扩展** | **瓶颈明显**：活跃状态、委派等待图、群锁 `groupMu`、桌面接管锁与 SQLite 强绑单进程内存，无法多实例扩容 | **核心长板**：Go + PostgreSQL (`pgx/v5`) + Redis Streams/Directory、跨 Pod `/internal/runner-rpc` 转发、用户与设备鉴权隔离 | 全部会话、检查点、委派防环图、凭据与飞书状态落库，支撑无状态多 Pod 水平扩展 |
 | **执行环境与浏览器** | **互补性强**：`provisioner` 支持一人一机持久卷 `Stop/Start` 休眠唤醒；`machine` 内置零重依赖 CDP 可访问性树浏览器与 Xvnc 接管（`0007`） | **互补性强**：单二进制零依赖 Rust `vcoder-runner` 同构运行于本地桌面与云端 VM，但原 `sandboxpool` 偏临时销毁且无浏览器伴生 | Rust `vcoder-runner` 为主进程 + 持久 Machine 休眠唤醒 + 云端镜像伴生 `vm-browserd`（CDP + 接管） |
 
 ---

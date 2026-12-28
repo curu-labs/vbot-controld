@@ -59,7 +59,7 @@ func TestDetectDialectAndMigrateSQLite(t *testing.T) {
 
 	// Verify `user_devices.grant_mode` CHECK constraint.
 	if _, err := rawDB.Exec(
-		`INSERT INTO user_devices (org_id, user_id, runner_id, hostname, os, arch, workspace_key, grant_mode, revision, last_seen_ms) VALUES ('o', 'u', 'r1', 'h', 'linux', 'amd64', 'wk', 'invalid_mode', 'rev1', 1)`,
+		`INSERT INTO user_devices (user_id, runner_id, hostname, os, arch, workspace_key, grant_mode, revision, last_seen_ms) VALUES ('u', 'r1', 'h', 'linux', 'amd64', 'wk', 'invalid_mode', 'rev1', 1)`,
 	); err == nil {
 		t.Fatal("expected invalid grant_mode to be rejected by CHECK constraint")
 	}

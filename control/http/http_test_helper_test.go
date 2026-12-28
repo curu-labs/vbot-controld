@@ -84,22 +84,12 @@ func doAPI(t *testing.T, h http.Handler, token, method, path string, body any) a
 	return res
 }
 
-// doAPIAs executes an HTTP request against cp.Handler() authenticated as caller.
+// doAPIAs executes an HTTP request against cp.Handler() with a JWT signed for caller.
 func (cp *ControlPlane) doAPIAs(t *testing.T, caller auth.Principal, method, path string, body any) apiResponse {
 	t.Helper()
-	prevVerify := cp.VerifyBearer
-	cp.VerifyBearer = func(token string) (auth.Principal, error) {
-		if token == "Bearer __test_principal__" {
-			return caller, nil
-		}
-		if prevVerify != nil {
-			return prevVerify(token)
-		}
-		if cp.Authn != nil {
-			return cp.Authn.VerifyBearer(token)
-		}
-		return auth.Principal{}, auth.ErrUnauthorized
+	tok, err := cp.Authn.SignToken(caller)
+	if err != nil {
+		t.Fatal(err)
 	}
-	defer func() { cp.VerifyBearer = prevVerify }()
-	return doAPI(t, cp.Handler(), "__test_principal__", method, path, body)
+	return doAPI(t, cp.Handler(), tok, method, path, body)
 }

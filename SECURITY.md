@@ -16,7 +16,7 @@ When reporting an issue, please include:
 
 1. Affected component (`cmd/controld`, `cmd/provisionerd`, `cmd/sandboxd`, `control/*`, `sandbox/*`, or `sandbox-provider/*`).
 2. Step-by-step reproduction instructions or a minimal proof-of-concept test.
-3. Potential impact (e.g., cross-tenant isolation bypass, SSRF bypass, workspace path escape, credential exposure, or XSS).
+3. Potential impact (e.g., cross-user isolation bypass, SSRF bypass, workspace path escape, credential exposure, or XSS).
 
 We aim to acknowledge reports within **72 hours** and coordinate remediation before public disclosure.
 

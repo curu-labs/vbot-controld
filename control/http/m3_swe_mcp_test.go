@@ -166,7 +166,7 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndSWEReview(t *testing.T) {
 
 	apiCall := func(method, path string, body any) []byte {
 		t.Helper()
-		res := doAPI(t, handler, "acme:swe-tester", method, path, body)
+		res := doAPI(t, handler, userToken(t, cp, "swe-tester"), method, path, body)
 		if !res.OK() {
 			t.Fatalf("%s %s failed: status=%d body=%s", method, path, res.Status, string(res.Body))
 		}

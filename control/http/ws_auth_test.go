@@ -57,7 +57,7 @@ func TestClientRESTAndSSEAuthentication(t *testing.T) {
 		"rest token in url":   {"/api/v1/auth/me?token=" + tok, ""},
 		"rest no credentials": {"/api/v1/auth/me", ""},
 		"rest forged jwt":     {"/api/v1/auth/me", "Bearer " + tok + "x"},
-		"rest plain org:user": {"/api/v1/auth/me", "Bearer acme:alice"},
+		"rest plain user":     {"/api/v1/auth/me", "Bearer alice"},
 		"sse token in url":    {"/api/v1/sessions/sess_1/events?token=" + tok, ""},
 		"sse no credentials":  {"/api/v1/sessions/sess_1/events", ""},
 	} {

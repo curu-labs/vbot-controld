@@ -45,7 +45,7 @@ OpenHands（原 OpenDevin）经历了从 **V0 单体框架** 到 **V1 Software A
 
 | 维度 | OpenHands V1 远程模式 | `vbot` 设计 | 评估结论 |
 | :--- | :--- | :--- | :--- |
-| **Agent Loop 运行位置** | `agent_server` 运行在**沙箱容器内部** | Agent Loop 在**云端无状态 Go Pod**（`cloud/internal/loop/engine.go`），Machine 内仅跑极简 Rust Runner 与可选 `vm-browserd` | **坚持控制面外置**。将模型密钥、Git/MCP 凭据、多租户配额与状态机留在受信任控制面，彻底杜绝不可信代码沙箱接触敏感凭证 |
+| **Agent Loop 运行位置** | `agent_server` 运行在**沙箱容器内部** | Agent Loop 在**云端无状态 Go Pod**（`cloud/internal/loop/engine.go`），Machine 内仅跑极简 Rust Runner 与可选 `vm-browserd` | **坚持控制面外置**。将模型密钥、Git/MCP 凭据、用户与全局配额及状态机留在受信任控制面，彻底杜绝不可信代码沙箱接触敏感凭证 |
 | **等待审批/追问时的资源占用** | 依赖容器内进程挂起与容器保活 | `TurnCheckpoint` 序列化写入 SQL，**立即释放 Worker Goroutine**，任意 Pod 可原子认领恢复 | **`vbot` 明显领先**，契合 1000+ 用户长尾等待审批/接管的资源密度要求 |
 | **工具副作用容错** | HTTP/WS 请求沙箱接口 | 出站 WS + `idempotency_key` 幂等缓存 + Turn 级文件历史 `/rewind` | **`vbot` 更扎实**，可免疫网络闪断重连引发的重复写入或重复执行 |
 | **无人值守防跑飞、长程上下文降本、沙箱预热休眠** | 具备成熟 `StuckDetector`、分层 `Condenser`、Warm Pool 与休眠恢复 | 原底座仅依赖 `MaxIterations=25`、单次截断 + 全量 LLM `Autocompact`、按需建销毁型沙箱 | **重点向 OpenHands 吸收补强的区间** |

@@ -90,7 +90,7 @@ type ProbeResult struct {
 	Message string `json:"message,omitempty"`
 }
 
-// AppConnection represents a tenant user's encrypted credential & endpoint binding
+// AppConnection represents a user's encrypted credential & endpoint binding
 // (`mcp_http`, `github`, or `gitea`) stored strictly inside the Control Plane.
 type AppConnection struct {
 	ConnectionID string            `json:"connection_id"`

@@ -81,7 +81,7 @@ func TestFeishuQuestionFormCard(t *testing.T) {
 
 	apiCall := func(method, path string, body any) []byte {
 		t.Helper()
-		res := doAPI(t, handler, "acme:fq-user", method, path, body)
+		res := doAPI(t, handler, userToken(t, cp, "fq-user"), method, path, body)
 		if !res.OK() {
 			t.Fatalf("%s %s: status=%d body=%s", method, path, res.Status, string(res.Body))
 		}

@@ -122,10 +122,10 @@ func TestAccountAdmission(t *testing.T) {
 			}
 			bob := auth.Principal{UserID: "bob"}
 			if _, cap, err := limits.Reserve(ctx, gdb, bob, now, 5, 100); err != nil || cap != 35 {
-				t.Fatalf("org output cap %d %v", cap, err)
+				t.Fatalf("global output cap %d %v", cap, err)
 			}
 			if _, _, err := limits.Reserve(ctx, gdb, bob, now, 1, 1); !errors.Is(err, auth.ErrQuotaExceeded) {
-				t.Fatal("org limit", err)
+				t.Fatal("global limit", err)
 			}
 			if err := reservations[0].Settle(ctx, 6); err != nil {
 				t.Fatal(err)

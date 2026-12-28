@@ -3,9 +3,9 @@
 [![CI](https://github.com/curu-labs/vbot-controld/actions/workflows/ci.yml/badge.svg)](https://github.com/curu-labs/vbot-controld/actions/workflows/ci.yml)
 [![License: PolyForm Noncommercial](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-blue.svg)](LICENSE)
 
-**100% 纯 Go 实现的无状态多租户 AI 同事办公控制面、沙箱环境供应商与沙箱内环境服务。**
+**100% 纯 Go 实现的无状态 AI 同事办公控制面、沙箱环境供应商与沙箱内环境服务。**
 
-`vbot-controld` 承载常驻 AI 同事的会话循环（Agent Loop）、SSO 登录与租户鉴权、双层记忆、统一待办收件箱（Pending Hub）、周期与事件自唤醒调度、跨同事防环委派、AES-256-GCM 凭据金库、飞书渠道以及外部 MCP 连接；桌面客户端统一由独立仓库 **[`vbot-app`](https://github.com/curu-labs/vbot-app)** 提供，仓库级软件工程任务可委托 **[`vcoder-cloud`](https://github.com/curu-labs/vcoder-cloud)**（依托 K8s Coder）执行。
+`vbot-controld` 承载常驻 AI 同事的会话循环（Agent Loop）、SSO 登录与用户鉴权、双层记忆、统一待办收件箱（Pending Hub）、周期与事件自唤醒调度、跨同事防环委派、AES-256-GCM 凭据金库、飞书渠道以及外部 MCP 连接；桌面客户端统一由独立仓库 **[`vbot-app`](https://github.com/curu-labs/vbot-app)** 提供，仓库级软件工程任务可委托 **[`vcoder-cloud`](https://github.com/curu-labs/vcoder-cloud)**（依托 K8s Coder）执行。
 
 数字员工运行时（`control/agent`：一个员工 = 一个单线程循环 + 收件箱 + 笔记 + 一台电脑，见 [设计](docs/design/digital-employee.md)）在本仓实现；`vbot-runner` 执行器与 C1 协议规范来自纯 Rust 底层仓 **[`agent-core`](https://github.com/curu-labs/agent-core)**（后续更名为 `vbot-runner`）。
 
@@ -14,9 +14,9 @@
 本仓库为开源纯 Go 项目，按三大服务领域划分顶层目录（不使用 `internal/`，支持外部复用与扩展），保持高内聚、单向低耦合：
 
 - **`control/`（Bot 与用户管理）**：Gin 分层 HTTP/WS/JSON-RPC 控制面编排（`transport`、`transport/{middleware,response}`）、GORM 双方言（PostgreSQL / SQLite）声明式 Schema 与事务化自动演进底座（`db`）、C2 客户端契约镜像（`api`）、数字员工运行时与办公提示词/联网搜索（`agent`、`agent/office`、`agent/websearch`）、模型网关（`llm`）、审批策略（`policy`）、Runner Hub 与协议（`runner`、`runner/protocol`）、企业 OIDC 与统一身份（`identity/{sso,local}`）、岗位/记忆/技能/调度/市场（`bot`）、BYOK 模型配置（`models`）、远程桌面接管（`devices`）、飞书/GitForge/SSRF 防护（`connectors/{channel,gitforge,ssrf}`）、MCP/OAuth 应用目录与岗位包导入（`ecosystem`）、凭据金库（`vault`）、`vcoder-cloud` 远端桥接（`vcoder`）及跨 Pod 总线与 SQL/Redis 存储（`storage`）。
-- **`tenant/`**：租户主体与 JWT 鉴权原语，控制面与沙箱供应商共用的无依赖叶子包。
+- **`auth/`**：用户主体与 JWT 鉴权原语，控制面与沙箱供应商共用的无依赖叶子包。
 - **`sandbox/`（Bot 和用户沙箱环境）**：持久办公沙箱内的桌面与应用环境服务（`package sandbox`，含每 Bot 独立 Xvnc + XFCE 远程桌面生命周期、CDP 浏览器控制及后续沙箱内应用扩展），零控制面依赖。
-- **`sandbox-provider/`（沙箱环境供应商）**：沙箱核心契约（`model`）、多租户配额与休眠唤醒生命周期编排（`service`）、Gin 分层 HTTP 供给接口与零依赖客户端（`api/http`）、GORM 双方言元数据与分布式租约存储（`db`），以及 Kubernetes Pod + 持久 PVC 驱动（`kubernetes`）和远端多节点 Docker TCP `IP:Port` 驱动（`docker`）。
+- **`sandbox-provider/`（沙箱环境供应商）**：沙箱核心契约（`model`）、用户配额与休眠唤醒生命周期编排（`service`）、Gin 分层 HTTP 供给接口与零依赖客户端（`api/http`）、GORM 双方言元数据与分布式租约存储（`db`），以及 Kubernetes Pod + 持久 PVC 驱动（`kubernetes`）和远端多节点 Docker TCP `IP:Port` 驱动（`docker`）。
 
 ## 二进制入口（`cmd/`）
 
@@ -70,7 +70,7 @@ VBOT_RUNNER_BIN=/absolute/path/to/vbot-runner go test -count=1 -race ./e2e/...
 
 设置 `VBOT_VCODER_CLOUD_URL` 和服务间凭证 `VCODER_SERVICE_TOKEN`，并给员工授权 Coder 工作区。需要建 PR 时另授 GitHub 或 Gitea 连接。默认按数据库租约轮询。启用回调需同时设置 `VBOT_VCODER_WEBHOOK_URL`（本服务可达的完整 `/webhooks/vcoder` 地址）和 `VBOT_VCODER_WEBHOOK_SECRET`（独立随机密钥，至少 32 字节，各副本一致）。建议使用 HTTPS。内网地址需符合编程服务的出站限制。
 
-签名覆盖原始请求体，允许五分钟时钟差。收到回调后按租户和任务号重新读取服务端状态。用户通过 `vcoder.tasks.get` 读取 `pending_gate`，再向 `vcoder.tasks.approve` 提交相同的 `task_id`、`gate_id` 和明确的决定或回答。提问和审批期间后台任务保持运行，每个关卡只提醒一次。停用回调或更换密钥后，旧任务可通过轮询完成。
+签名覆盖原始请求体，允许五分钟时钟差。收到回调后按用户和任务号重新读取服务端状态。用户通过 `vcoder.tasks.get` 读取 `pending_gate`，再向 `vcoder.tasks.approve` 提交相同的 `task_id`、`gate_id` 和明确的决定或回答。提问和审批期间后台任务保持运行，每个关卡只提醒一次。停用回调或更换密钥后，旧任务可通过轮询完成。
 
 ### 多副本调度和配额
 
@@ -78,9 +78,9 @@ VBOT_RUNNER_BIN=/absolute/path/to/vbot-runner go test -count=1 -race ./e2e/...
 
 | 环境变量 | 参数 | 默认值 | 行为 |
 | --- | --- | ---: | --- |
-| `VBOT_MAX_TURNS_PER_USER` | `-max-turns-per-user` | 5 | 同一组织下每个用户同时持有的活跃员工租约。超出时保留收件箱，后续调度继续尝试 |
+| `VBOT_MAX_TURNS_PER_USER` | `-max-turns-per-user` | 5 | 每个用户同时持有的活跃员工租约。超出时保留收件箱，后续调度继续尝试 |
 | `VBOT_MAX_TPM_PER_USER` | `-max-tpm-per-user` | 250000 | 每用户固定 UTC 分钟的模型额度 |
-| `VBOT_MAX_TPM_PER_ORG` | `-max-tpm-per-org` | 2500000 | 全组织共享的模型额度 |
+| `VBOT_MAX_TPM_GLOBAL` | `-max-tpm-global` | 2500000 | 全局共享的模型额度 |
 
 主模型、压缩和记忆调用共用 SQL 额度。按请求内容的 UTF-8 字节数除以三向上取整估算输入，并预留输出上限。额度不足时先缩小输出，无法容纳输入则拒绝本次模型调用。返回后按服务商报告的输入与输出结算，缓存读取包含在输入中。估算误差可能让实际用量高于预留值，后续请求按结算后的余额准入。跨分钟返回的结果只调整请求开始时的窗口。进程退出后，未结算的占用最迟在下一分钟失效。账单仍以模型报告的用量为准。
 

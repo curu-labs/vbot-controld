@@ -42,7 +42,7 @@
 
 ### 1.3 与 `agent-core`、`vcoder-cloud` 的代码边界
 
-- **数字员工运行时在本仓**：`control/agent`（一个员工 = 一个单线程循环 + 收件箱 + 笔记 + 一台电脑；设计见 [数字员工设计](design/digital-employee.md)），以及 `control/{llm,policy,runner}`、`control/runner/protocol`、`control/storage/cluster`、`control/agent/websearch` 与 `tenant` 均为本仓包，**不依赖 `agent-core` Go 模块**。`ControlPlane` 通过实现 `agent.Host` 接入业务（岗位、记忆、技能、飞书、VCoder 派单等）。
+- **数字员工运行时在本仓**：`control/agent`（一个员工 = 一个单线程循环 + 收件箱 + 笔记 + 一台电脑；设计见 [数字员工设计](design/digital-employee.md)），以及 `control/{llm,policy,runner}`、`control/runner/protocol`、`control/storage/cluster`、`control/agent/websearch` 与 `auth` 均为本仓包，**不依赖 `agent-core` Go 模块**。`ControlPlane` 通过实现 `agent.Host` 接入业务（岗位、记忆、技能、飞书、VCoder 派单等）。
 - **协议兼容**：与 `vbot-runner` 之间的线上协议（C1）以 `agent-core/specs/agent-rpc/runner/` 为唯一权威源，保持单向依赖（不反向依赖 `vbot-app`）。
 - **与 `vcoder-cloud` 的关系**：仅保留运行时服务调用——`control/vcoder` 通过 HTTP 向 `vcoder-cloudd` 派发编程任务（未配置 `VBOT_VCODER_CLOUD_URL` 时不启用）。两仓之间不存在源码同步、Go module 依赖或 CI 依赖。
 - **单仓自包含构建与可选 Runner E2E**：本仓库的编译、单元测试、CI 与 Docker 镜像构建完全在本仓内部闭环，不检出或读取其他仓库；`e2e/` 可选通过 `VBOT_RUNNER_BIN` 指定外部预编译 `vbot-runner` 二进制运行，未设置时自动跳过。
@@ -51,7 +51,7 @@
 
 ## 2. 本仓模块职责与代码放置规则
 
-本仓库按三大服务领域拆分为顶层公开包（`control/`、`sandbox/`、`sandbox-provider/`），不使用 `internal/`，保持高内聚与单向低耦合。依赖方向由根目录 [`deps_test.go`](../deps_test.go) 在 `go test ./...` 中强制校验：`sandbox/*` 与 `sandbox-provider/*` 互不依赖且均不反向依赖 `control/*`；`tenant`、`control/api`、`control/db` 为无业务反向依赖的底座包；`control/http` 仅单向依赖 `control/service`；`control/service` 禁止引入 `gin` 或反向依赖 `control/http`；其余 `control/*` 领域包不得反向依赖 `control/service` 或 `control/http`。
+本仓库按三大服务领域拆分为顶层公开包（`control/`、`sandbox/`、`sandbox-provider/`），不使用 `internal/`，保持高内聚与单向低耦合。依赖方向由根目录 [`deps_test.go`](../deps_test.go) 在 `go test ./...` 中强制校验：`sandbox/*` 与 `sandbox-provider/*` 互不依赖且均不反向依赖 `control/*`；`auth`、`control/api`、`control/db` 为无业务反向依赖的底座包；`control/http` 仅单向依赖 `control/service`；`control/service` 禁止引入 `gin` 或反向依赖 `control/http`；其余 `control/*` 领域包不得反向依赖 `control/service` 或 `control/http`。
 
 | 目录 | 职责边界 | 禁止事项 |
 | :--- | :--- | :--- |
@@ -65,7 +65,7 @@
 | [`control/agent`](../control/agent/) + [`office`](../control/agent/office/) / [`websearch`](../control/agent/websearch/) | 数字员工运行时（单线程循环 + 收件箱 + 笔记 + 待批动作，见 [设计](design/digital-employee.md)）、办公提示词与工具、联网搜索 | 业务能力经 `agent.Host` 接入，禁止反向依赖 `control/service` 或 `control/http` |
 | [`control/llm`](../control/llm/)、[`control/policy`](../control/policy/) | 模型网关（流式、重试、Prompt Caching、Thinking 签名）；Effect + Taint 审批策略 | 禁止在日志或事件中输出模型密钥 |
 | [`control/runner`](../control/runner/) + [`protocol`](../control/runner/protocol/) | `vbot-runner` WSS Hub 与跨 Pod 转发；`agent-rpc` 协议类型与内嵌 spec（C1 消费方，权威定义在 `agent-core/specs/agent-rpc/runner`） | 协议变更须与 C1 规范和黄金样本保持一致 |
-| [`control/identity/sso`](../control/identity/sso/) | 企业 OIDC 登录（授权码 + PKCE、跨 Pod 无状态 state、外部 ID Token 校验），签发 `tenant` JWT | 禁止在 state 中存放明文令牌；跨 Pod 部署必须共享 `StateSecret`（默认取 JWT secret） |
+| [`control/identity/sso`](../control/identity/sso/) | 企业 OIDC 登录（授权码 + PKCE、跨 Pod 无状态 state、外部 ID Token 校验），签发 `auth` JWT | 禁止在 state 中存放明文令牌；跨 Pod 部署必须共享 `StateSecret`（默认取 JWT secret） |
 | [`control/bot`](../control/bot/) | 岗位/记忆/技能/调度/市场与用量汇总 | 禁止反向依赖 `control/service` 或 `control/http` |
 | [`control/devices`](../control/devices/) | 远程桌面接管租约协调与设备 4 档授权（`user_devices` / `device_rules`） | 接管只能由远程桌面 `takeover.release` 交还 |
 | [`control/connectors`](../control/connectors/)：[`channel`](../control/connectors/channel/) / [`gitforge`](../control/connectors/gitforge/) / [`ssrf`](../control/connectors/ssrf/) | 飞书渠道、GitHub/Gitea 只读查询与 PR 评审、外部端点校验与防 DNS 重绑定 HTTP 客户端 | 外部地址一律经 `ssrf` 校验 |
@@ -73,9 +73,9 @@
 | [`control/vault`](../control/vault/) | AES-256-GCM 凭据金库（构造即擦除原始密钥缓冲） | 明文仅在使用点解密，禁止落盘或进入沙箱 |
 | [`control/vcoder`](../control/vcoder/) | K8s Coder `/api/v2` 客户端与 `vcoder-cloud` 远端 SWE 任务派发桥接 | 仅使用用户授权凭据查询/唤醒既有常驻 Workspace，禁止擅自创建或销毁用户环境 |
 | [`control/storage`](../control/storage/)：[`cluster`](../control/storage/cluster/) / [`redis`](../control/storage/redis/) / [`jobs`](../control/storage/jobs/) / [`quota`](../control/storage/quota/) | 跨 Pod 事件总线与 Runner 路由目录（内存实现 + Redis Streams 实现）、GORM 持久化后台作业队列与分钟级 Token 配额账本 | 跨 Pod 协调状态只落 PostgreSQL / Redis |
-| [`tenant`](../tenant/) | 租户主体、JWT 签发校验与鉴权错误；控制面与沙箱供应商共用的叶子包 | 禁止依赖本仓其他包 |
+| [`auth`](../auth/) | 用户主体、JWT 签发校验与鉴权错误；控制面与沙箱供应商共用的叶子包 | 禁止依赖本仓其他包 |
 | [`sandbox`](../sandbox/) | Bot 和用户沙箱环境内服务（`package sandbox`）：每 Bot 独立 Xvnc + XFCE 桌面生命周期管理、CDP 可访问性树浏览器控制与 URL 安全边界校验 | 严禁依赖 `control/*` 或 `sandbox-provider/*` |
-| [`sandbox-provider/model`](../sandbox-provider/model/) + [`service`](../sandbox-provider/service/) / [`api/http`](../sandbox-provider/api/http/) / [`db`](../sandbox-provider/db/) / [`kubernetes`](../sandbox-provider/kubernetes/) / [`docker`](../sandbox-provider/docker/) | 沙箱环境供应商：共享领域模型与契约（`model`）、多租户生命周期编排服务（`service`）、按 Gin 标准分层的 HTTP 接口层（`api/http/{handler,middleware,response,client}`，同级预留 `api/rpc`）、基于 GORM `AutoMigrate` + `Migrator` 双方言（PostgreSQL / SQLite）声明式字段演进与分布式租约存储（`db`），以及 `client-go` K8s Pod/PVC 驱动（`kubernetes`）和远端多节点 Docker TCP `IP:Port` 驱动（`docker`） | 严禁依赖 `control/*` 或 `sandbox/*` |
+| [`sandbox-provider/model`](../sandbox-provider/model/) + [`service`](../sandbox-provider/service/) / [`api/http`](../sandbox-provider/api/http/) / [`db`](../sandbox-provider/db/) / [`kubernetes`](../sandbox-provider/kubernetes/) / [`docker`](../sandbox-provider/docker/) | 沙箱环境供应商：共享领域模型与契约（`model`）、用户配额与生命周期编排服务（`service`）、按 Gin 标准分层的 HTTP 接口层（`api/http/{handler,middleware,response,client}`，同级预留 `api/rpc`）、基于 GORM `AutoMigrate` + `Migrator` 双方言（PostgreSQL / SQLite）声明式字段演进与分布式租约存储（`db`），以及 `client-go` K8s Pod/PVC 驱动（`kubernetes`）和远端多节点 Docker TCP `IP:Port` 驱动（`docker`） | 严禁依赖 `control/*` 或 `sandbox/*` |
 | [`e2e/`](../e2e/e2e_test.go) | 控制面与外部 `vbot-runner` 二进制的可选端到端集成测试（需显式设置 `VBOT_RUNNER_BIN`，未设置时自动跳过） | 禁止依赖公网外部服务或隐式读取相邻仓库目录 |
 
 ---

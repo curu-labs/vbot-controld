@@ -31,7 +31,7 @@ func TestOfficeTemplatesAndSilentPatrol(t *testing.T) {
 	handler := cp.Handler()
 	call := func(method, path string, body any, out any) {
 		t.Helper()
-		res := doAPI(t, handler, "org:observer", method, path, body)
+		res := doAPI(t, handler, userToken(t, cp, "observer"), method, path, body)
 		res.Decode(t, out)
 	}
 	var catalog struct {
