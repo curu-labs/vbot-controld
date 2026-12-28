@@ -89,7 +89,6 @@ func TestOIDCShortDBState_EnvelopeUnwrapping_JSONToken_AndFixedEnterpriseOrg(t *
 		UserinfoEndpoint:  issuer + "/iam/userinfo",
 		TokenAuthMethod:   "post",
 		TokenBodyFormat:   "json",
-		FixedOrgID:        "corp_hq",
 		UserClaim:         "data.empNo",
 		DeptClaim:         "data.org.deptName",
 		SkipAudienceCheck: true,
@@ -110,13 +109,10 @@ func TestOIDCShortDBState_EnvelopeUnwrapping_JSONToken_AndFixedEnterpriseOrg(t *
 		t.Fatalf("state mismatch in redirect URL")
 	}
 
-	// 2. Callback decodes wrapped JSON token + wrapped userinfo + dotted paths + locks FixedOrgID.
+	// 2. Callback decodes wrapped JSON token + wrapped userinfo + dotted paths + locks identity.
 	extID, retOrigin, err := prov.AuthenticateCallback(context.Background(), state, "iam_code_99")
 	if err != nil {
 		t.Fatalf("AuthenticateCallback failed: %v", err)
-	}
-	if extID.OrgID != "corp_hq" {
-		t.Fatalf("FixedOrgID must lock OrgID to corp_hq, got %q", extID.OrgID)
 	}
 	if extID.Subject != "E0042" || extID.PreferredUserID != "E0042" || extID.DisplayName != "赵六" || extID.Email != "zhaoliu@corp.internal" || extID.Department != "智能驾驶平台部" {
 		t.Fatalf("unexpected ExternalIdentity: %+v", extID)

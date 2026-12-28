@@ -81,9 +81,6 @@ func (cp *Server) serveAuthConfig(c *gin.Context) {
 		"sso_enabled":         oidcOn,
 		"local_login_enabled": true,
 		"refresh_enabled":     true,
-		"default_local_org":   cp.DefaultLocalOrgID(),
-		"enterprise_org_id":   cp.DefaultLocalOrgID(),
-		"single_org_mode":     strings.TrimSpace(cp.SingleOrgID) != "",
 		"provider_name":       provName,
 		"auth_required":       cp.Authn != nil && cp.Authn.Enabled(),
 		"sandbox_pool_ready":  cp.Sandboxes != nil,
@@ -243,16 +240,9 @@ func (cp *Server) serveAuthTokenExchange(c *gin.Context) {
 }
 
 func (cp *Server) resolveExternalUserPrincipal(ctx context.Context, extID sso.ExternalIdentity) (auth.Principal, error) {
-	if fixed := strings.TrimSpace(cp.SingleOrgID); fixed != "" {
-		extID.OrgID = fixed
-	}
-	if strings.TrimSpace(extID.OrgID) == "" {
-		extID.OrgID = cp.DefaultLocalOrgID()
-	}
 	local := cp.LocalAuth
 	if local == nil {
 		return auth.Principal{
-			OrgID:       extID.OrgID,
 			UserID:      extID.PreferredUserID,
 			Username:    extID.Username,
 			Email:       extID.Email,
@@ -263,7 +253,6 @@ func (cp *Server) resolveExternalUserPrincipal(ctx context.Context, extID sso.Ex
 	rec, err := local.ResolveOrProvisionExternalUser(ctx, localauth.ExternalIdentityInput{
 		Provider:        extID.Provider,
 		Subject:         extID.Subject,
-		OrgID:           extID.OrgID,
 		PreferredUserID: extID.PreferredUserID,
 		Username:        extID.Username,
 		DisplayName:     extID.DisplayName,
@@ -274,7 +263,6 @@ func (cp *Server) resolveExternalUserPrincipal(ctx context.Context, extID sso.Ex
 		return auth.Principal{}, err
 	}
 	return auth.Principal{
-		OrgID:       rec.OrgID,
 		UserID:      rec.UserID,
 		Username:    rec.Username,
 		Email:       rec.Email,
@@ -308,7 +296,6 @@ func (cp *Server) serveAuthRefresh(c *gin.Context) {
 	}
 	expiresAt := time.Now().Add(cp.AccessTokenTTLOrDefault())
 	prin := auth.Principal{
-		OrgID:       userRec.OrgID,
 		UserID:      userRec.UserID,
 		Username:    userRec.Username,
 		Email:       userRec.Email,
@@ -326,7 +313,6 @@ func (cp *Server) serveAuthRefresh(c *gin.Context) {
 		"token":         accessJWT,
 		"refresh_token": nextRefresh,
 		"expires_at":    expiresAt.Unix(),
-		"org_id":        prin.OrgID,
 		"user_id":       prin.UserID,
 		"is_admin":      cp.IsAdminPrincipal(r.Context(), prin),
 	})
@@ -354,7 +340,7 @@ func (cp *Server) serveAuthLogoutAll(c *gin.Context) {
 	caller, _ := middleware.Principal(c)
 	var revoked int64
 	if local := cp.LocalAuth; local != nil {
-		revoked, _ = local.RevokeUserSessions(c.Request.Context(), caller.OrgID, caller.UserID)
+		revoked, _ = local.RevokeUserSessions(c.Request.Context(), caller.UserID)
 	}
 	if cp.Runners != nil {
 		cp.Runners.DisconnectUserRunners(caller.UserID)
@@ -368,7 +354,6 @@ func buildClientTokenFragmentRedirect(origin, vcoderJWT, refreshToken string, pr
 	if strings.TrimSpace(refreshToken) != "" {
 		frag.Set("vcoder_refresh", refreshToken)
 	}
-	frag.Set("vcoder_org", prin.OrgID)
 	frag.Set("vcoder_user", prin.UserID)
 	if prin.DisplayName != "" {
 		frag.Set("vcoder_name", prin.DisplayName)

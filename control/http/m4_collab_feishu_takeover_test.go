@@ -286,7 +286,7 @@ func TestM4_CrossBotDelegation_FeishuDualSync_AndDesktopTakeoverResume(t *testin
 	}
 	_, _, _, _, prepErr := cp.PrepareBotCloudTool(
 		ctx,
-		auth.Principal{OrgID: "acme", UserID: "m4-user"},
+		auth.Principal{UserID: "m4-user"},
 		sweBot.SessionID,
 		"",
 		office.BotRuntimeProfile{BotID: sweBot.BotID, Name: sweBot.Name},

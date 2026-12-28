@@ -9,7 +9,6 @@ import (
 func TestJWTSignVerify(t *testing.T) {
 	auth := NewAuthenticator("super-secret-enterprise-hmac-key")
 	tok, err := auth.SignToken(Principal{
-		OrgID:   "acme",
 		UserID:  "eng_alice",
 		ExpUnix: time.Now().Add(time.Hour).Unix(),
 	})
@@ -18,7 +17,7 @@ func TestJWTSignVerify(t *testing.T) {
 	}
 
 	got, err := auth.VerifyBearer("Bearer " + tok)
-	if err != nil || got.OrgID != "acme" || got.UserID != "eng_alice" {
+	if err != nil || got.UserID != "eng_alice" {
 		t.Fatalf("VerifyBearer failed: %+v, err=%v", got, err)
 	}
 
@@ -31,7 +30,6 @@ func TestScopedTokenSignVerifyAndIsolation(t *testing.T) {
 	auth := NewAuthenticator("super-secret-enterprise-hmac-key")
 	type scopedClaims struct {
 		Aud       string `json:"aud"`
-		OrgID     string `json:"org_id"`
 		UserID    string `json:"user_id"`
 		SandboxID string `json:"sandbox_id"`
 		ExpUnix   int64  `json:"exp"`
@@ -39,7 +37,6 @@ func TestScopedTokenSignVerifyAndIsolation(t *testing.T) {
 
 	tok, err := auth.SignScopedToken(scopedClaims{
 		Aud:       "desktop_ticket",
-		OrgID:     "acme",
 		UserID:    "u1",
 		SandboxID: "vbot-sandbox-u1",
 		ExpUnix:   time.Now().Add(time.Minute).Unix(),
@@ -52,7 +49,7 @@ func TestScopedTokenSignVerifyAndIsolation(t *testing.T) {
 	if err := auth.VerifyScopedToken(tok, "desktop_ticket", &got); err != nil {
 		t.Fatalf("VerifyScopedToken valid: %v", err)
 	}
-	if got.OrgID != "acme" || got.UserID != "u1" || got.SandboxID != "vbot-sandbox-u1" {
+	if got.UserID != "u1" || got.SandboxID != "vbot-sandbox-u1" {
 		t.Fatalf("unexpected claims: %+v", got)
 	}
 
@@ -66,7 +63,6 @@ func TestScopedTokenSignVerifyAndIsolation(t *testing.T) {
 
 	expiredTok, err := auth.SignScopedToken(scopedClaims{
 		Aud:       "desktop_ticket",
-		OrgID:     "acme",
 		UserID:    "u1",
 		SandboxID: "vbot-sandbox-u1",
 		ExpUnix:   time.Now().Add(-time.Second).Unix(),

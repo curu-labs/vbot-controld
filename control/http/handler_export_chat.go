@@ -31,7 +31,7 @@ var (
 )
 
 // BuildSessionMarkdownExport renders a session's transcript into Markdown.
-// Strictly enforces (OrgID, UserID) session ownership: attempting to export another user's session returns ErrSessionExportNotFound (HTTP 404).
+// Strictly enforces UserID session ownership: attempting to export another user's session returns ErrSessionExportNotFound (HTTP 404).
 func (cp *Server) BuildSessionMarkdownExport(ctx context.Context, caller auth.Principal, sessionID string, now time.Time) (string, string, error) {
 	sid := strings.TrimSpace(sessionID)
 	if sid == "" || cp.Agent == nil {

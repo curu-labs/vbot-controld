@@ -19,8 +19,8 @@ import (
 func TestAdminPanel_UserLifecycle_Apps_Bots_AndSkills(t *testing.T) {
 	authn := auth.NewAuthenticator("admin-panel-secret")
 	exp := time.Now().Add(time.Hour).Unix()
-	adminTok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "admin_root", ExpUnix: exp})
-	aliceTok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp})
+	adminTok, _ := authn.SignToken(auth.Principal{UserID: "admin_root", ExpUnix: exp})
+	aliceTok, _ := authn.SignToken(auth.Principal{UserID: "user_alice", ExpUnix: exp})
 
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
@@ -36,14 +36,13 @@ func TestAdminPanel_UserLifecycle_Apps_Bots_AndSkills(t *testing.T) {
 
 	// 1. Self-protection guards: admin cannot disable or demote self.
 	if selfDemote := doAPI(t, handler, adminTok, http.MethodPatch, "/api/v1/admin/users/admin_root", map[string]any{
-		"org_id":   "org_acme",
 		"is_admin": false,
 	}); selfDemote.OK() {
 		t.Fatalf("expected self-demotion to be rejected")
 	}
 
 	// Cannot delete active (non-disabled) user.
-	if prematureDel := doAPI(t, handler, adminTok, http.MethodDelete, "/api/v1/admin/users/user_alice?org_id=org_acme", nil); prematureDel.OK() {
+	if prematureDel := doAPI(t, handler, adminTok, http.MethodDelete, "/api/v1/admin/users/user_alice", nil); prematureDel.OK() {
 		t.Fatalf("expected deleting non-disabled user to be rejected")
 	}
 
@@ -61,12 +60,11 @@ func TestAdminPanel_UserLifecycle_Apps_Bots_AndSkills(t *testing.T) {
 
 	// Disable Alice, then permanently delete Alice -> all Alice's Bots and sessions are cleaned up.
 	if disResp := doAPI(t, handler, adminTok, http.MethodPatch, "/api/v1/admin/users/user_alice", map[string]any{
-		"org_id":   "org_acme",
 		"disabled": true,
 	}); !disResp.OK() {
 		t.Fatalf("disable user failed: status=%d body=%s", disResp.Status, string(disResp.Body))
 	}
-	if delResp := doAPI(t, handler, adminTok, http.MethodDelete, "/api/v1/admin/users/user_alice?org_id=org_acme", nil); !delResp.OK() {
+	if delResp := doAPI(t, handler, adminTok, http.MethodDelete, "/api/v1/admin/users/user_alice", nil); !delResp.OK() {
 		t.Fatalf("delete disabled user failed: status=%d body=%s", delResp.Status, string(delResp.Body))
 	}
 	if left, err := st.ListSessions(ctx, "user_alice", 500); err != nil || len(left) != 0 {
@@ -179,11 +177,11 @@ func TestOrdinaryUserNotGrantedAdminWithoutExplicitListing(t *testing.T) {
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
 	ctx := context.Background()
-	if cp.IsAdminPrincipal(ctx, auth.Principal{OrgID: "local", UserID: "dev@localhost", Email: "dev@localhost"}) {
+	if cp.IsAdminPrincipal(ctx, auth.Principal{UserID: "dev@localhost", Email: "dev@localhost"}) {
 		t.Fatal("ordinary user must not be admin")
 	}
 	cp.AdminUsers = []string{"dev@localhost"}
-	if !cp.IsAdminPrincipal(ctx, auth.Principal{OrgID: "local", UserID: "dev@localhost", Email: "dev@localhost"}) {
+	if !cp.IsAdminPrincipal(ctx, auth.Principal{UserID: "dev@localhost", Email: "dev@localhost"}) {
 		t.Fatal("explicitly listed admin user must be admin")
 	}
 }

@@ -27,7 +27,7 @@ func TestAccountAdmission(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			user := auth.Principal{OrgID: "org", UserID: "alice"}
+			user := auth.Principal{UserID: "alice"}
 			newSession := func(user string) string {
 				t.Helper()
 				m, err := one.CreateSession(ctx, agent.Session{UserID: user})
@@ -96,7 +96,7 @@ func TestAccountAdmission(t *testing.T) {
 			if err := gdb.Select("resume_at_ms").Where("session_id = ?", owners[1]).First(&rec).Error; err != nil || rec.ResumeAtMs != 0 {
 				t.Fatalf("loop would be woken repeatedly %d: %v", rec.ResumeAtMs, err)
 			}
-			limits := quota.Limits{PerOrg: 100, PerUser: 60}
+			limits := quota.Limits{Global: 100, PerUser: 60}
 			now := time.Unix(1800000000, 0)
 			var reservations []quota.Reservation
 			done := make(chan quota.Reservation, 12)
@@ -120,7 +120,7 @@ func TestAccountAdmission(t *testing.T) {
 			if len(reservations) != 6 {
 				t.Fatal("per-user admission", len(reservations))
 			}
-			bob := auth.Principal{OrgID: user.OrgID, UserID: "bob"}
+			bob := auth.Principal{UserID: "bob"}
 			if _, cap, err := limits.Reserve(ctx, gdb, bob, now, 5, 100); err != nil || cap != 35 {
 				t.Fatalf("org output cap %d %v", cap, err)
 			}

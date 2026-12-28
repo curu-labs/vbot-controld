@@ -359,29 +359,16 @@ func (cp *ControlPlane) DesktopRecords(ctx context.Context, caller auth.Principa
 	return records, nil
 }
 
-func (cp *ControlPlane) DefaultLocalOrgID() string {
-	if org := strings.TrimSpace(cp.SingleOrgID); org != "" {
-		return org
-	}
-	if org := strings.TrimSpace(cp.DefaultLocalOrg); org != "" {
-		return org
-	}
-	return "default"
-}
-
 // BootstrapAdminFromEnv ensures ADMIN_USERNAME + ADMIN_PASSWORD creates or updates the initial local admin.
 func (cp *ControlPlane) BootstrapAdminFromEnv(ctx context.Context, username, password string) (bool, error) {
 	local := cp.LocalAuth
 	if local == nil {
 		return false, nil
 	}
-	return local.BootstrapLocalAdmin(ctx, cp.DefaultLocalOrgID(), username, password)
+	return local.BootstrapLocalAdmin(ctx, username, password)
 }
 
 func (cp *ControlPlane) IsAdminPrincipal(ctx context.Context, caller auth.Principal) bool {
-	if fixed := strings.TrimSpace(cp.SingleOrgID); fixed != "" && caller.OrgID != fixed {
-		return false
-	}
 	for _, entry := range cp.AdminUsers {
 		t := strings.TrimSpace(entry)
 		if t != "" && (strings.EqualFold(t, caller.UserID) || strings.EqualFold(t, caller.Email)) {
@@ -395,9 +382,6 @@ func (cp *ControlPlane) IsAdminPrincipal(ctx context.Context, caller auth.Princi
 				return true
 			}
 		}
-	}
-	if caller.UserID == "admin_root" && cp.OIDC == nil && strings.TrimSpace(cp.SingleOrgID) == "" {
-		return true
 	}
 	if local := cp.LocalAuth; local != nil && local.IsUserAdmin(ctx, caller) {
 		return true

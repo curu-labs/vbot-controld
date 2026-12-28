@@ -49,7 +49,7 @@ func (m *modelRecordingProvider) recordedModels() []string {
 func TestAccountModelIgnoresLegacySessionAndBotOverrides(t *testing.T) {
 	authn := auth.NewAuthenticator("model-sync-secret")
 	exp := time.Now().Add(time.Hour).Unix()
-	aliceTok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp})
+	aliceTok, _ := authn.SignToken(auth.Principal{UserID: "user_alice", ExpUnix: exp})
 
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	prov := &modelRecordingProvider{}

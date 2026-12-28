@@ -48,7 +48,6 @@ func main() {
 	baseURL := flag.String("llm-base-url", "", "LLM gateway base URL")
 
 	// Enterprise Single-Org Identity & OIDC / IAM flags
-	enterpriseOrgID := flag.String("org-id", "", "Fixed single-enterprise organization ID for private deployment (env VBOT_ORG_ID, default: default)")
 	accessTokenTTL := flag.Duration("access-token-ttl", 24*time.Hour, "Access JWT lifetime (env VBOT_ACCESS_TOKEN_TTL)")
 	refreshTokenTTL := flag.Duration("refresh-token-ttl", 30*24*time.Hour, "Revocable refresh session lifetime (env VBOT_REFRESH_TOKEN_TTL)")
 	oidcIssuer := flag.String("oidc-issuer", "", "Enterprise OIDC Issuer URL")
@@ -63,9 +62,7 @@ func main() {
 	oidcScopes := flag.String("oidc-scopes", "", "Comma- or space-separated OIDC scopes (default: openid,profile,email)")
 	oidcTokenAuth := flag.String("oidc-token-auth-method", "", "Token client auth method: auto | basic | post | none")
 	oidcTokenBodyFormat := flag.String("oidc-token-body-format", "", "Token endpoint request body format: form | json")
-	oidcDefaultOrg := flag.String("oidc-default-org", "", "Legacy alias for -org-id in single-enterprise deployments")
 	oidcUserClaim := flag.String("oidc-user-claim", "", "Optional priority claim key for UserID (supports dotted paths e.g. emp_id, data.empNo)")
-	oidcOrgClaim := flag.String("oidc-org-claim", "", "Legacy org claim key (stored as department attribute in single-enterprise mode)")
 	oidcDeptClaim := flag.String("oidc-dept-claim", "", "Optional priority claim key for user department attribute (e.g. dept_id, department)")
 	oidcDisablePKCE := flag.Bool("oidc-disable-pkce", false, "Disable PKCE code_challenge for legacy OIDC/OAuth2 providers")
 	oidcSkipIssuerCheck := flag.Bool("oidc-skip-issuer-check", false, "Skip strict iss claim matching for split-horizon internal/external IdP URLs")
@@ -84,7 +81,7 @@ func main() {
 	sandboxWSURL := flag.String("sandbox-ws-url", "", "Control plane base WebSocket URL injected into sandbox VMs (e.g. ws://controld:8787)")
 	maxTurns := flag.Int("max-turns-per-user", 5, "Active employee loops per user")
 	maxUserTPM := flag.Int("max-tpm-per-user", 250000, "Model tokens per user per UTC minute")
-	maxOrgTPM := flag.Int("max-tpm-per-org", 2500000, "Model tokens per organization per UTC minute")
+	maxGlobalTPM := flag.Int("max-tpm-global", 2500000, "Model tokens across the whole platform per UTC minute")
 	sandboxIdleTTL := flag.Duration("sandbox-idle-ttl", 30*time.Minute, "Idle TTL before Cloud Sandbox VMs are reaped")
 	sandboxReadyTimeout := flag.Duration("sandbox-ready-timeout", 90*time.Second, "Timeout waiting for a newly created/woken sandbox runner to connect")
 
@@ -161,7 +158,7 @@ func main() {
 	}
 	quotaLimit("max-turns-per-user", "VBOT_MAX_TURNS_PER_USER", maxTurns)
 	quotaLimit("max-tpm-per-user", "VBOT_MAX_TPM_PER_USER", maxUserTPM)
-	quotaLimit("max-tpm-per-org", "VBOT_MAX_TPM_PER_ORG", maxOrgTPM)
+	quotaLimit("max-tpm-global", "VBOT_MAX_TPM_GLOBAL", maxGlobalTPM)
 
 	applyEnvString("pg-dsn", pgDSN, "VBOT_PG_DSN")
 	applyEnvString("db", dbPath, "VBOT_DB_PATH")
@@ -176,7 +173,6 @@ func main() {
 	applyEnvString("llm-base-url", baseURL, "VBOT_LLM_BASE_URL")
 	providerChosen := explicit["provider"] || strings.TrimSpace(getenv("VBOT_LLM_PROVIDER")) != ""
 	applyEnvString("provider", providerKind, "VBOT_LLM_PROVIDER")
-	applyEnvString("org-id", enterpriseOrgID, "VBOT_ORG_ID", "VBOT_OIDC_DEFAULT_ORG", "OIDC_DEFAULT_ORG")
 	applyEnvDuration("access-token-ttl", accessTokenTTL, "VBOT_ACCESS_TOKEN_TTL")
 	applyEnvDuration("refresh-token-ttl", refreshTokenTTL, "VBOT_REFRESH_TOKEN_TTL")
 	applyEnvString("oidc-issuer", oidcIssuer, "VBOT_OIDC_ISSUER", "OIDC_ISSUER", "OIDC_ISSUER_URL")
@@ -191,9 +187,7 @@ func main() {
 	applyEnvString("oidc-scopes", oidcScopes, "VBOT_OIDC_SCOPES", "OIDC_SCOPES")
 	applyEnvString("oidc-token-auth-method", oidcTokenAuth, "VBOT_OIDC_TOKEN_AUTH_METHOD", "OIDC_TOKEN_AUTH_METHOD")
 	applyEnvString("oidc-token-body-format", oidcTokenBodyFormat, "VBOT_OIDC_TOKEN_BODY_FORMAT", "OIDC_TOKEN_BODY_FORMAT")
-	applyEnvString("oidc-default-org", oidcDefaultOrg, "VBOT_OIDC_DEFAULT_ORG", "OIDC_DEFAULT_ORG")
 	applyEnvString("oidc-user-claim", oidcUserClaim, "VBOT_OIDC_USER_CLAIM", "OIDC_USER_CLAIM")
-	applyEnvString("oidc-org-claim", oidcOrgClaim, "VBOT_OIDC_ORG_CLAIM", "OIDC_ORG_CLAIM")
 	applyEnvString("oidc-dept-claim", oidcDeptClaim, "VBOT_OIDC_DEPT_CLAIM", "OIDC_DEPT_CLAIM")
 	applyEnvBool("oidc-disable-pkce", oidcDisablePKCE, "VBOT_OIDC_DISABLE_PKCE", "OIDC_DISABLE_PKCE")
 	applyEnvBool("oidc-skip-issuer-check", oidcSkipIssuerCheck, "VBOT_OIDC_SKIP_ISSUER_CHECK", "OIDC_SKIP_ISSUER_CHECK")
@@ -326,14 +320,6 @@ func main() {
 		}
 	}
 
-	resolvedOrgID := strings.TrimSpace(*enterpriseOrgID)
-	if resolvedOrgID == "" {
-		resolvedOrgID = strings.TrimSpace(*oidcDefaultOrg)
-	}
-	if resolvedOrgID == "" {
-		resolvedOrgID = "default"
-	}
-
 	oidcConfigured := *oidcClientID != "" && (*oidcIssuer != "" || (*oidcAuthURL != "" && *oidcTokenURL != ""))
 	if err := service.CheckServerSecrets(*jwtSecret, *vaultMasterKey, *oidcStateSecret, oidcConfigured); err != nil {
 		slog.Error("invalid server secrets", "error", err)
@@ -368,10 +354,7 @@ func main() {
 			JWKSURL:            *oidcJWKSURL,
 			TokenAuthMethod:    *oidcTokenAuth,
 			TokenBodyFormat:    *oidcTokenBodyFormat,
-			FixedOrgID:         resolvedOrgID,
-			DefaultOrgID:       resolvedOrgID,
 			UserClaim:          *oidcUserClaim,
-			OrgClaim:           *oidcOrgClaim,
 			DeptClaim:          *oidcDeptClaim,
 			Scopes:             parsedScopes,
 			AllowedOrigins:     allowedOrigins,
@@ -451,13 +434,11 @@ func main() {
 	cp.DefaultModel = defaultModel
 	cp.CompactModel = strings.TrimSpace(getenv("VBOT_COMPACT_MODEL"))
 	cp.MemoryModel = strings.TrimSpace(getenv("VBOT_MEMORY_MODEL"))
-	cp.TokenLimits.PerOrg = *maxOrgTPM
+	cp.TokenLimits.Global = *maxGlobalTPM
 	cp.TokenLimits.PerUser = *maxUserTPM
 	cp.OIDC = oidcProv
-	cp.SingleOrgID = resolvedOrgID
 	cp.MinClientContract = minClientContract
 	cp.MaxClientContract = maxClientContract
-	cp.DefaultLocalOrg = resolvedOrgID
 	cp.AccessTokenTTL = *accessTokenTTL
 	cp.RefreshTokenTTL = *refreshTokenTTL
 	cp.AdminUsers = adminUsers
@@ -472,14 +453,14 @@ func main() {
 	cp.VCoderServiceToken = strings.TrimSpace(*vcoderServiceToken)
 	cp.TrustedCoderURL = strings.TrimSpace(*trustedCoderURL)
 	cp.SetVault(vault.New(strings.TrimSpace(*vaultMasterKey)))
-	if err := cp.LoadPlatformSettings(appCtx, resolvedOrgID); err != nil {
+	if err := cp.LoadPlatformSettings(appCtx); err != nil {
 		slog.Warn("load platform settings failed", "error", err)
 	}
 	if strings.TrimSpace(*adminUsername) != "" && *adminPassword != "" {
 		if created, berr := cp.BootstrapAdminFromEnv(appCtx, *adminUsername, *adminPassword); berr != nil {
 			slog.Warn("bootstrap local admin failed", "username", *adminUsername, "error", berr)
 		} else if created {
-			slog.Info("bootstrapped initial local admin account", "username", *adminUsername, "org_id", cp.DefaultLocalOrg)
+			slog.Info("bootstrapped initial local admin account", "username", *adminUsername)
 		}
 	}
 	if err := cp.ConfigureVCoderWebhook(getenv("VBOT_VCODER_WEBHOOK_URL"), getenv("VBOT_VCODER_WEBHOOK_SECRET")); err != nil {

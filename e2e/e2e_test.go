@@ -210,7 +210,7 @@ var e2eAuthn = auth.NewAuthenticator("e2e-jwt-secret-0123456789abcdefghijkl")
 // e2eToken is a JWT for the default e2e user.
 func e2eToken(t *testing.T) string {
 	t.Helper()
-	tok, err := e2eAuthn.SignToken(auth.Principal{OrgID: "org_default", UserID: "user_default", ExpUnix: time.Now().Add(time.Hour).Unix()})
+	tok, err := e2eAuthn.SignToken(auth.Principal{UserID: "user_default", ExpUnix: time.Now().Add(time.Hour).Unix()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -520,8 +520,8 @@ func TestEmployeeWaitsForCloudWithOnlyDesktopOnline(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(desk, "report.md")); !os.IsNotExist(err) {
 		t.Fatalf("unexpected desktop file: %v", err)
 	}
-	machine := providersvc.UserMachineID(auth.Principal{OrgID: "org_default", UserID: "user_default"})
-	vmToken, err := e2eAuthn.SignToken(auth.Principal{OrgID: "org_default", UserID: "user_default", RunnerID: machine, ExpUnix: time.Now().Add(time.Hour).Unix()})
+	machine := providersvc.UserMachineID(auth.Principal{UserID: "user_default"})
+	vmToken, err := e2eAuthn.SignToken(auth.Principal{UserID: "user_default", RunnerID: machine, ExpUnix: time.Now().Add(time.Hour).Unix()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -551,8 +551,8 @@ func TestDesktopWriteApprovalE2E(t *testing.T) {
 			token := e2eToken(t)
 			stderr := startRustRunner(t, bin, ln, "--runner-id", "desk", "--workspace", desk, "--mode", "desktop", "--token", token)
 			waitRunner(t, hub, "desk", stderr)
-			machine := providersvc.UserMachineID(auth.Principal{OrgID: "org_default", UserID: "user_default"})
-			vmToken, err := e2eAuthn.SignToken(auth.Principal{OrgID: "org_default", UserID: "user_default", RunnerID: machine, ExpUnix: time.Now().Add(time.Hour).Unix()})
+			machine := providersvc.UserMachineID(auth.Principal{UserID: "user_default"})
+			vmToken, err := e2eAuthn.SignToken(auth.Principal{UserID: "user_default", RunnerID: machine, ExpUnix: time.Now().Add(time.Hour).Unix()})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -844,9 +844,9 @@ func TestCrossPodEmployeeApprovalAndReadBeforeEditE2E(t *testing.T) {
 
 	authn := auth.NewAuthenticator("acme-enterprise-jwt-secret")
 	exp := time.Now().Add(time.Hour).Unix()
-	aliceToken, _ := authn.SignToken(auth.Principal{OrgID: "acme", UserID: "alice", ExpUnix: exp})
-	aliceDeviceToken, _ := authn.SignToken(auth.Principal{OrgID: "acme", UserID: "alice", RunnerID: "alice_mac_runner", ExpUnix: exp})
-	bobToken, _ := authn.SignToken(auth.Principal{OrgID: "acme", UserID: "bob", ExpUnix: exp})
+	aliceToken, _ := authn.SignToken(auth.Principal{UserID: "alice", ExpUnix: exp})
+	aliceDeviceToken, _ := authn.SignToken(auth.Principal{UserID: "alice", RunnerID: "alice_mac_runner", ExpUnix: exp})
+	bobToken, _ := authn.SignToken(auth.Principal{UserID: "bob", ExpUnix: exp})
 
 	var sawReadBeforeEdit, sawApprovedResult bool
 	scripted := llm.NewScriptedProvider(

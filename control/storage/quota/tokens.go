@@ -14,7 +14,7 @@ import (
 )
 
 type Limits struct {
-	PerUser, PerOrg int
+	PerUser, Global int
 }
 
 type Reservation struct {
@@ -24,15 +24,15 @@ type Reservation struct {
 	reserved int
 }
 
-// Reserve locks the organization before the user on every replica, reducing
-// the output cap to the space left after estimated input. A lost process can
-// hold its estimate at most until the next UTC minute.
+// Reserve locks the global bucket before the user bucket on every replica,
+// reducing the output cap to the space left after estimated input. A lost
+// process can hold its estimate at most until the next UTC minute.
 func (limits Limits) Reserve(ctx context.Context, gdb *gorm.DB, p auth.Principal, now time.Time, input, output int) (Reservation, int, error) {
 	var empty Reservation
-	if limits.PerOrg == 0 && limits.PerUser == 0 {
+	if limits.Global == 0 && limits.PerUser == 0 {
 		return empty, output, nil
 	}
-	if gdb == nil || p.UserID == "" || limits.PerOrg <= 0 || limits.PerUser <= 0 || input < 0 || output < 1 {
+	if gdb == nil || p.UserID == "" || limits.Global <= 0 || limits.PerUser <= 0 || input < 0 || output < 1 {
 		return empty, 0, errors.New("invalid model quota configuration or principal")
 	}
 	minute := now.Unix() / 60
@@ -43,7 +43,7 @@ func (limits Limits) Reserve(ctx context.Context, gdb *gorm.DB, p auth.Principal
 		for _, bucket := range []struct {
 			user  string
 			limit int
-		}{{"", limits.PerOrg}, {p.UserID, limits.PerUser}} {
+		}{{"", limits.Global}, {p.UserID, limits.PerUser}} {
 			rec := controldb.VBotTokenLimitRecord{
 				UserID:   bucket.user,
 				MinuteID: minute,
@@ -91,7 +91,7 @@ func (limits Limits) Reserve(ctx context.Context, gdb *gorm.DB, p auth.Principal
 }
 
 // Settle replaces the estimate with observed usage. Late results cannot refund
-// a new minute. Lock the org first to preserve the same order as admission.
+// a new minute. Lock the global bucket first to preserve the same order as admission.
 func (r Reservation) Settle(ctx context.Context, actual int) error {
 	if r.gdb == nil || actual == r.reserved {
 		return nil

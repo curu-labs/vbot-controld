@@ -88,7 +88,7 @@ func (cp *Server) restAuthWhoami(c *gin.Context) {
 	authSource := ""
 	if local := cp.LocalAuth; local != nil {
 		hasLocalPass = local.HasLocalPassword(ctx, caller)
-		if rec, ok, err := local.GetUser(ctx, caller.OrgID, caller.UserID); err == nil && ok {
+		if rec, ok, err := local.GetUser(ctx, caller.UserID); err == nil && ok {
 			if rec.Email != "" {
 				email = rec.Email
 			}
@@ -102,7 +102,6 @@ func (cp *Server) restAuthWhoami(c *gin.Context) {
 		}
 	}
 	res := map[string]any{
-		"org_id":             caller.OrgID,
 		"user_id":            caller.UserID,
 		"email":              email,
 		"name":               name,

@@ -15,7 +15,6 @@ var ErrUserDisabled = errors.New("账号已被管理员禁用")
 
 // UserRecord represents a canonical row in the authoritative `users` directory.
 type UserRecord struct {
-	OrgID         string `json:"org_id"`
 	UserID        string `json:"user_id"`
 	Username      string `json:"username,omitempty"`
 	DisplayName   string `json:"display_name,omitempty"`
@@ -31,7 +30,6 @@ type UserRecord struct {
 
 func fromDBUserRecord(r controldb.UserRecord) UserRecord {
 	return UserRecord{
-		OrgID:         r.OrgID,
 		UserID:        r.UserID,
 		Username:      r.Username,
 		DisplayName:   r.DisplayName,
@@ -55,7 +53,6 @@ func toDBUserRecord(r UserRecord) controldb.UserRecord {
 		dis = 1
 	}
 	return controldb.UserRecord{
-		OrgID:         r.OrgID,
 		UserID:        r.UserID,
 		Username:      r.Username,
 		DisplayName:   r.DisplayName,
@@ -75,7 +72,6 @@ func toDBUserRecord(r UserRecord) controldb.UserRecord {
 type ExternalIdentityInput struct {
 	Provider        string
 	Subject         string // immutable IdP subject or employee ID
-	OrgID           string // fixed enterprise org_id
 	PreferredUserID string // human-friendly initial user_id when first provisioning
 	Username        string
 	DisplayName     string
@@ -84,11 +80,11 @@ type ExternalIdentityInput struct {
 }
 
 // ResolveOrProvisionExternalUser maps an immutable external `(provider, subject)`
-// to a permanent `(org_id, user_id)` in `users` + `user_identities`.
+// to a permanent `user_id` in `users` + `user_identities`.
 //
 // Once bound, changing email, username, display name, or department in the
-// enterprise IAM updates profile attributes on `users` without changing `user_id`
-// or `org_id`, eliminating identity drift and orphaned bots/machines.
+// enterprise IAM updates profile attributes on `users` without changing `user_id`,
+// eliminating identity drift and orphaned bots/machines.
 // Disabled accounts are rejected before any session or JWT is minted.
 func (s *Store) ResolveOrProvisionExternalUser(ctx context.Context, in ExternalIdentityInput) (UserRecord, error) {
 	provider := strings.ToLower(strings.TrimSpace(in.Provider))
@@ -101,10 +97,6 @@ func (s *Store) ResolveOrProvisionExternalUser(ctx context.Context, in ExternalI
 	}
 	if subject == "" {
 		return UserRecord{}, ValidationError{Msg: "external identity subject is required"}
-	}
-	org := strings.TrimSpace(in.OrgID)
-	if org == "" {
-		org = "default"
 	}
 	preferred := strings.TrimSpace(in.PreferredUserID)
 	if preferred == "" {
@@ -130,8 +122,8 @@ func (s *Store) ResolveOrProvisionExternalUser(ctx context.Context, in ExternalI
 		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
-		if err == nil && idRec.OrgID != "" && idRec.UserID != "" {
-			rec, found, gerr := getUserGORM(tx, idRec.OrgID, idRec.UserID)
+		if err == nil && idRec.UserID != "" {
+			rec, found, gerr := getUserGORM(tx, idRec.UserID)
 			if gerr != nil {
 				return gerr
 			}
@@ -140,7 +132,6 @@ func (s *Store) ResolveOrProvisionExternalUser(ctx context.Context, in ExternalI
 			}
 			if !found {
 				rec = UserRecord{
-					OrgID:         idRec.OrgID,
 					UserID:        idRec.UserID,
 					Username:      username,
 					DisplayName:   displayName,
@@ -171,7 +162,7 @@ func (s *Store) ResolveOrProvisionExternalUser(ctx context.Context, in ExternalI
 				rec.UpdatedAtMs = nowMs
 				rec.LastLoginAtMs = nowMs
 				if err := tx.Model(&controldb.UserRecord{}).
-					Where("org_id = ? AND user_id = ?", rec.OrgID, rec.UserID).
+					Where("user_id = ?", rec.UserID).
 					Updates(map[string]any{
 						"username":         rec.Username,
 						"display_name":     rec.DisplayName,
@@ -198,8 +189,8 @@ func (s *Store) ResolveOrProvisionExternalUser(ctx context.Context, in ExternalI
 		}
 
 		// 2. First time seeing (provider, subject): check whether the canonical user
-		// already exists in the single enterprise org (e.g. pre-created or local user).
-		existing, found, err := getUserGORM(tx, org, preferred)
+		// already exists (e.g. pre-created or local user).
+		existing, found, err := getUserGORM(tx, preferred)
 		if err != nil {
 			return err
 		}
@@ -229,7 +220,7 @@ func (s *Store) ResolveOrProvisionExternalUser(ctx context.Context, in ExternalI
 			rec.UpdatedAtMs = nowMs
 			rec.LastLoginAtMs = nowMs
 			if err := tx.Model(&controldb.UserRecord{}).
-				Where("org_id = ? AND user_id = ?", rec.OrgID, rec.UserID).
+				Where("user_id = ?", rec.UserID).
 				Updates(map[string]any{
 					"username":         rec.Username,
 					"display_name":     rec.DisplayName,
@@ -243,7 +234,6 @@ func (s *Store) ResolveOrProvisionExternalUser(ctx context.Context, in ExternalI
 			}
 		} else {
 			rec = UserRecord{
-				OrgID:         org,
 				UserID:        preferred,
 				Username:      username,
 				DisplayName:   displayName,
@@ -265,7 +255,6 @@ func (s *Store) ResolveOrProvisionExternalUser(ctx context.Context, in ExternalI
 		newID := controldb.UserIdentityRecord{
 			Provider:         provider,
 			Subject:          subject,
-			OrgID:            rec.OrgID,
 			UserID:           rec.UserID,
 			ExternalUsername: username,
 			Email:            email,
@@ -286,13 +275,13 @@ func (s *Store) ResolveOrProvisionExternalUser(ctx context.Context, in ExternalI
 }
 
 // GetUser looks up a user from the authoritative `users` table.
-func (s *Store) GetUser(ctx context.Context, orgID, userID string) (UserRecord, bool, error) {
-	return getUserGORM(s.gdb.WithContext(ctx), orgID, userID)
+func (s *Store) GetUser(ctx context.Context, userID string) (UserRecord, bool, error) {
+	return getUserGORM(s.gdb.WithContext(ctx), userID)
 }
 
-func getUserGORM(gdb *gorm.DB, orgID, userID string) (UserRecord, bool, error) {
+func getUserGORM(gdb *gorm.DB, userID string) (UserRecord, bool, error) {
 	var rec controldb.UserRecord
-	err := gdb.Where("org_id = ? AND user_id = ?", orgID, userID).First(&rec).Error
+	err := gdb.Where("user_id = ?", userID).First(&rec).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return UserRecord{}, false, nil
 	}
@@ -302,7 +291,7 @@ func getUserGORM(gdb *gorm.DB, orgID, userID string) (UserRecord, bool, error) {
 	return fromDBUserRecord(rec), true, nil
 }
 
-func (s *Store) upsertUserControlSync(ctx context.Context, orgID, userID string, disabled, isAdmin bool, authSource string) error {
+func (s *Store) upsertUserControlSync(ctx context.Context, userID string, disabled, isAdmin bool, authSource string) error {
 	nowMs := time.Now().UnixMilli()
 	admInt, disInt := 0, 0
 	if isAdmin {
@@ -315,7 +304,6 @@ func (s *Store) upsertUserControlSync(ctx context.Context, orgID, userID string,
 		authSource = "local"
 	}
 	rec := controldb.UserRecord{
-		OrgID:         orgID,
 		UserID:        userID,
 		Username:      userID,
 		DisplayName:   userID,
@@ -328,21 +316,20 @@ func (s *Store) upsertUserControlSync(ctx context.Context, orgID, userID string,
 	}
 	return s.gdb.WithContext(ctx).
 		Clauses(clause.OnConflict{
-			Columns:   []clause.Column{{Name: "org_id"}, {Name: "user_id"}},
+			Columns:   []clause.Column{{Name: "user_id"}},
 			DoUpdates: clause.AssignmentColumns([]string{"is_admin", "disabled", "updated_at_ms"}),
 		}).
 		Create(&rec).Error
 }
 
 // TouchLocalLogin updates `last_login_at_ms` and ensures a `users` row exists for a local account.
-func (s *Store) TouchLocalLogin(ctx context.Context, orgID, username string, isAdmin bool) error {
+func (s *Store) TouchLocalLogin(ctx context.Context, username string, isAdmin bool) error {
 	nowMs := time.Now().UnixMilli()
 	admInt := 0
 	if isAdmin {
 		admInt = 1
 	}
 	rec := controldb.UserRecord{
-		OrgID:         orgID,
 		UserID:        username,
 		Username:      username,
 		DisplayName:   username,
@@ -355,7 +342,7 @@ func (s *Store) TouchLocalLogin(ctx context.Context, orgID, username string, isA
 	}
 	return s.gdb.WithContext(ctx).
 		Clauses(clause.OnConflict{
-			Columns:   []clause.Column{{Name: "org_id"}, {Name: "user_id"}},
+			Columns:   []clause.Column{{Name: "user_id"}},
 			DoUpdates: clause.AssignmentColumns([]string{"last_login_at_ms", "updated_at_ms"}),
 		}).
 		Create(&rec).Error

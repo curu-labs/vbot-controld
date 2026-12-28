@@ -104,7 +104,7 @@ func (cp *Server) handleAdminOverview(c *gin.Context) {
 		abortHTTPError(c, internalErr("localauth store unavailable"))
 		return
 	}
-	users, err := local.ListUsersForOrgAdmin(ctx, caller.OrgID)
+	users, err := local.ListUsersAdmin(ctx)
 	if err != nil {
 		abortDomainError(c, err)
 		return
@@ -116,7 +116,7 @@ func (cp *Server) handleAdminOverview(c *gin.Context) {
 	}
 	enriched := make([]adminUserWithMachine, 0, len(users))
 	for _, u := range users {
-		p := auth.Principal{OrgID: u.OrgID, UserID: u.UserID, Username: u.Username}
+		p := auth.Principal{UserID: u.UserID, Username: u.Username}
 		u.IsAdmin = u.IsAdmin || cp.IsAdminPrincipal(ctx, p)
 		mid := providersvc.UserMachineID(p)
 		mStatus := "absent"
@@ -146,7 +146,6 @@ func (cp *Server) handleAdminOverview(c *gin.Context) {
 		market, _ = bots.ListMarketTemplates(ctx, true)
 	}
 	c.JSON(http.StatusOK, gin.H{
-		"self_org_id":   caller.OrgID,
 		"self_user_id":  caller.UserID,
 		"users":         enriched,
 		"catalog_apps":  catalog,
@@ -185,7 +184,7 @@ func (cp *Server) handleAdminHubSync(c *gin.Context) {
 			detail["repo"], detail["ref"] = s.Repo, s.Ref
 		}
 	}
-	cp.RecordAdminAudit(ctx, caller.OrgID, caller.UserID, "hub.sync", "hub", "default", detail)
+	cp.RecordAdminAudit(ctx, caller.UserID, "hub.sync", "hub", "default", detail)
 	switch {
 	case errors.Is(err, service.ErrHubSyncBusy), errors.Is(err, service.ErrHubSettingsChanged):
 		abortHTTPError(c, conflictErr(err.Error()))
@@ -232,7 +231,7 @@ func (cp *Server) handleAdminHubSettingsSave(c *gin.Context) {
 	if strings.TrimSpace(in.Token) != "" {
 		detail["token"] = "updated"
 	}
-	cp.RecordAdminAudit(ctx, caller.OrgID, caller.UserID, "hub.settings.save", "hub", "settings", detail)
+	cp.RecordAdminAudit(ctx, caller.UserID, "hub.settings.save", "hub", "settings", detail)
 	c.JSON(http.StatusOK, after)
 }
 
@@ -244,7 +243,6 @@ func (cp *Server) handleAdminUsersUpdate(c *gin.Context) {
 		return
 	}
 	var p struct {
-		OrgID    string  `json:"org_id"`
 		UserID   string  `json:"user_id"`
 		Disabled *bool   `json:"disabled"`
 		IsAdmin  *bool   `json:"is_admin"`
@@ -261,35 +259,30 @@ func (cp *Server) handleAdminUsersUpdate(c *gin.Context) {
 		abortHTTPError(c, badRequestErr("user_id is required"))
 		return
 	}
-	if p.OrgID != "" && p.OrgID != caller.OrgID {
-		abortHTTPError(c, forbiddenErr("cross-org admin action denied"))
-		return
-	}
-	p.OrgID = caller.OrgID
-	if p.Disabled != nil && *p.Disabled && p.OrgID == caller.OrgID && p.UserID == caller.UserID {
+	if p.Disabled != nil && *p.Disabled && p.UserID == caller.UserID {
 		abortHTTPError(c, badRequestErr("不能禁用当前管理员自身账号"))
 		return
 	}
-	if p.IsAdmin != nil && !*p.IsAdmin && p.OrgID == caller.OrgID && p.UserID == caller.UserID {
+	if p.IsAdmin != nil && !*p.IsAdmin && p.UserID == caller.UserID {
 		abortHTTPError(c, badRequestErr("不能取消当前管理员自身的管理员权限"))
 		return
 	}
 	if p.Password != nil && *p.Password != "" {
-		if err := local.SetLocalPasswordAdmin(ctx, p.OrgID, p.UserID, *p.Password); err != nil {
+		if err := local.SetLocalPasswordAdmin(ctx, p.UserID, *p.Password); err != nil {
 			abortDomainError(c, err)
 			return
 		}
 	}
 	if p.Disabled != nil || p.IsAdmin != nil {
-		if err := local.SetUserAdminControl(ctx, p.OrgID, p.UserID, p.Disabled, p.IsAdmin); err != nil {
+		if err := local.SetUserAdminControl(ctx, p.UserID, p.Disabled, p.IsAdmin); err != nil {
 			abortDomainError(c, err)
 			return
 		}
 	}
 	if p.Disabled != nil && *p.Disabled {
 		if cp.Sandboxes != nil {
-			target := auth.Principal{OrgID: p.OrgID, UserID: p.UserID}
-			if urec, ok, _ := local.GetUser(ctx, p.OrgID, p.UserID); ok {
+			target := auth.Principal{UserID: p.UserID}
+			if urec, ok, _ := local.GetUser(ctx, p.UserID); ok {
 				target.Username = urec.Username
 			}
 			mid := providersvc.UserMachineID(target)
@@ -309,7 +302,7 @@ func (cp *Server) handleAdminUsersUpdate(c *gin.Context) {
 	if p.Password != nil && *p.Password != "" {
 		detail["password_reset"] = true
 	}
-	cp.RecordAdminAudit(ctx, caller.OrgID, caller.UserID, "user.update", "user", p.UserID, detail)
+	cp.RecordAdminAudit(ctx, caller.UserID, "user.update", "user", p.UserID, detail)
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
@@ -325,8 +318,7 @@ func (cp *Server) handleAdminUsersRevokeSessions(c *gin.Context) {
 		abortHTTPError(c, badRequestErr("user_id is required"))
 		return
 	}
-	org := caller.OrgID
-	n, err := local.RevokeUserSessions(ctx, org, uid)
+	n, err := local.RevokeUserSessions(ctx, uid)
 	if err != nil {
 		abortDomainError(c, err)
 		return
@@ -334,7 +326,7 @@ func (cp *Server) handleAdminUsersRevokeSessions(c *gin.Context) {
 	if cp.Runners != nil {
 		cp.Runners.DisconnectUserRunners(uid)
 	}
-	cp.RecordAdminAudit(ctx, org, caller.UserID, "user.revoke_sessions", "user", uid, map[string]any{
+	cp.RecordAdminAudit(ctx, caller.UserID, "user.revoke_sessions", "user", uid, map[string]any{
 		"revoked_sessions": n,
 	})
 	c.JSON(http.StatusOK, gin.H{"ok": true, "revoked_sessions": n})
@@ -352,8 +344,8 @@ func (cp *Server) handleAdminUsersDelete(c *gin.Context) {
 		abortHTTPError(c, badRequestErr("user_id is required"))
 		return
 	}
-	target := auth.Principal{OrgID: caller.OrgID, UserID: uid}
-	if target.OrgID == caller.OrgID && target.UserID == caller.UserID {
+	target := auth.Principal{UserID: uid}
+	if target.UserID == caller.UserID {
 		abortHTTPError(c, badRequestErr("不能删除当前管理员自身账号"))
 		return
 	}
@@ -378,11 +370,11 @@ func (cp *Server) handleAdminUsersDelete(c *gin.Context) {
 			}
 		}
 	}
-	if err := local.DeleteTenantUserData(ctx, target.OrgID, target.UserID); err != nil {
+	if err := local.DeleteUserData(ctx, target.UserID); err != nil {
 		abortDomainError(c, err)
 		return
 	}
-	cp.RecordAdminAudit(ctx, caller.OrgID, caller.UserID, "user.delete", "user", target.UserID, nil)
+	cp.RecordAdminAudit(ctx, caller.UserID, "user.delete", "user", target.UserID, nil)
 	c.JSON(http.StatusOK, gin.H{"deleted": true})
 }
 
@@ -393,7 +385,6 @@ func (cp *Server) handleAdminMachinesControl(c *gin.Context) {
 		return
 	}
 	var p struct {
-		OrgID     string `json:"org_id"`
 		UserID    string `json:"user_id"`
 		MachineID string `json:"machine_id"`
 		Action    string `json:"action"`
@@ -405,14 +396,9 @@ func (cp *Server) handleAdminMachinesControl(c *gin.Context) {
 	if id := strings.TrimSpace(c.Param("id")); id != "" {
 		p.MachineID = id
 	}
-	if p.OrgID != "" && p.OrgID != caller.OrgID {
-		abortHTTPError(c, forbiddenErr("cross-org admin action denied"))
-		return
-	}
-	p.OrgID = caller.OrgID
-	target := auth.Principal{OrgID: caller.OrgID, UserID: p.UserID}
+	target := auth.Principal{UserID: p.UserID}
 	if p.UserID != "" && cp.LocalAuth != nil {
-		if urec, ok, _ := cp.LocalAuth.GetUser(ctx, caller.OrgID, p.UserID); ok {
+		if urec, ok, _ := cp.LocalAuth.GetUser(ctx, p.UserID); ok {
 			target.Username = urec.Username
 		}
 	}
@@ -428,7 +414,7 @@ func (cp *Server) handleAdminMachinesControl(c *gin.Context) {
 				abortDomainError(c, err)
 				return
 			}
-			cp.RecordAdminAudit(ctx, caller.OrgID, caller.UserID, "machine.start", "machine", inst.SandboxID, map[string]any{"user_id": p.UserID})
+			cp.RecordAdminAudit(ctx, caller.UserID, "machine.start", "machine", inst.SandboxID, map[string]any{"user_id": p.UserID})
 			c.JSON(http.StatusOK, inst)
 			return
 		}
@@ -437,14 +423,14 @@ func (cp *Server) handleAdminMachinesControl(c *gin.Context) {
 			abortDomainError(c, err)
 			return
 		}
-		cp.RecordAdminAudit(ctx, caller.OrgID, caller.UserID, "machine.start", "machine", inst.SandboxID, nil)
+		cp.RecordAdminAudit(ctx, caller.UserID, "machine.start", "machine", inst.SandboxID, nil)
 		c.JSON(http.StatusOK, inst)
 	case "stop":
 		if err := cp.Sandboxes.Hibernate(ctx, mid); err != nil {
 			abortDomainError(c, err)
 			return
 		}
-		cp.RecordAdminAudit(ctx, caller.OrgID, caller.UserID, "machine.stop", "machine", mid, nil)
+		cp.RecordAdminAudit(ctx, caller.UserID, "machine.stop", "machine", mid, nil)
 		c.JSON(http.StatusOK, gin.H{"machine_id": mid, "status": "stopped"})
 	default:
 		abortHTTPError(c, badRequestErr("action must be start or stop"))
@@ -483,7 +469,7 @@ func (cp *Server) handleAdminSkillsSave(c *gin.Context) {
 		abortDomainError(c, err)
 		return
 	}
-	cp.RecordAdminAudit(ctx, caller.OrgID, caller.UserID, "skill.save", "skill", sk.SkillID, map[string]any{"name": sk.Name})
+	cp.RecordAdminAudit(ctx, caller.UserID, "skill.save", "skill", sk.SkillID, map[string]any{"name": sk.Name})
 	c.JSON(http.StatusOK, sk)
 }
 
@@ -514,7 +500,7 @@ func (cp *Server) handleAdminSkillsToggle(c *gin.Context) {
 		abortDomainError(c, err)
 		return
 	}
-	cp.RecordAdminAudit(ctx, caller.OrgID, caller.UserID, "skill.toggle", "skill", p.SkillID, map[string]any{"enabled": p.Enabled})
+	cp.RecordAdminAudit(ctx, caller.UserID, "skill.toggle", "skill", p.SkillID, map[string]any{"enabled": p.Enabled})
 	c.JSON(http.StatusOK, sk)
 }
 
@@ -530,7 +516,7 @@ func (cp *Server) handleAdminSkillsDelete(c *gin.Context) {
 		abortDomainError(c, err)
 		return
 	}
-	cp.RecordAdminAudit(ctx, caller.OrgID, caller.UserID, "skill.delete", "skill", id, nil)
+	cp.RecordAdminAudit(ctx, caller.UserID, "skill.delete", "skill", id, nil)
 	c.JSON(http.StatusOK, gin.H{"deleted": true})
 }
 
@@ -566,7 +552,7 @@ func (cp *Server) handleAdminMCPCatalogSave(c *gin.Context) {
 		abortDomainError(c, err)
 		return
 	}
-	cp.RecordAdminAudit(ctx, caller.OrgID, caller.UserID, "mcp_catalog.save", "mcp_catalog", saved.AppID, map[string]any{"title": saved.Title})
+	cp.RecordAdminAudit(ctx, caller.UserID, "mcp_catalog.save", "mcp_catalog", saved.AppID, map[string]any{"title": saved.Title})
 	c.JSON(http.StatusOK, saved)
 }
 
@@ -597,7 +583,7 @@ func (cp *Server) handleAdminMCPCatalogToggle(c *gin.Context) {
 		abortDomainError(c, err)
 		return
 	}
-	cp.RecordAdminAudit(ctx, caller.OrgID, caller.UserID, "mcp_catalog.toggle", "mcp_catalog", p.AppID, map[string]any{"enabled": p.Enabled})
+	cp.RecordAdminAudit(ctx, caller.UserID, "mcp_catalog.toggle", "mcp_catalog", p.AppID, map[string]any{"enabled": p.Enabled})
 	c.JSON(http.StatusOK, saved)
 }
 
@@ -613,7 +599,7 @@ func (cp *Server) handleAdminMCPCatalogDelete(c *gin.Context) {
 		abortDomainError(c, err)
 		return
 	}
-	cp.RecordAdminAudit(ctx, caller.OrgID, caller.UserID, "mcp_catalog.delete", "mcp_catalog", id, nil)
+	cp.RecordAdminAudit(ctx, caller.UserID, "mcp_catalog.delete", "mcp_catalog", id, nil)
 	c.JSON(http.StatusOK, gin.H{"deleted": true})
 }
 
@@ -670,7 +656,7 @@ func (cp *Server) handleAdminMarketSave(c *gin.Context) {
 		abortDomainError(c, err)
 		return
 	}
-	cp.RecordAdminAudit(ctx, caller.OrgID, caller.UserID, "market.save", "market_template", saved.TemplateID, map[string]any{"name": saved.Name, "enabled": enabled})
+	cp.RecordAdminAudit(ctx, caller.UserID, "market.save", "market_template", saved.TemplateID, map[string]any{"name": saved.Name, "enabled": enabled})
 	c.JSON(http.StatusOK, saved)
 }
 
@@ -701,7 +687,7 @@ func (cp *Server) handleAdminMarketToggle(c *gin.Context) {
 		abortDomainError(c, err)
 		return
 	}
-	cp.RecordAdminAudit(ctx, caller.OrgID, caller.UserID, "market.toggle", "market_template", p.TemplateID, map[string]any{"enabled": p.Enabled})
+	cp.RecordAdminAudit(ctx, caller.UserID, "market.toggle", "market_template", p.TemplateID, map[string]any{"enabled": p.Enabled})
 	c.JSON(http.StatusOK, saved)
 }
 
@@ -770,7 +756,7 @@ func (cp *Server) handleAdminMarketImportBatch(c *gin.Context) {
 			Name:       saved.Name,
 		})
 	}
-	cp.RecordAdminAudit(ctx, caller.OrgID, caller.UserID, "market.import_batch", "market_template", "batch", map[string]any{
+	cp.RecordAdminAudit(ctx, caller.UserID, "market.import_batch", "market_template", "batch", map[string]any{
 		"total":    len(p.Files),
 		"imported": imported,
 	})
@@ -792,6 +778,6 @@ func (cp *Server) handleAdminMarketDelete(c *gin.Context) {
 		abortDomainError(c, err)
 		return
 	}
-	cp.RecordAdminAudit(ctx, caller.OrgID, caller.UserID, "market.delete", "market_template", id, nil)
+	cp.RecordAdminAudit(ctx, caller.UserID, "market.delete", "market_template", id, nil)
 	c.JSON(http.StatusOK, gin.H{"deleted": true})
 }

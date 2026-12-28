@@ -16,7 +16,6 @@ import (
 func TestMCPConnectValidation_RejectsBlankAndInvalidHandshake(t *testing.T) {
 	authn := auth.NewAuthenticator("vbot32-test-secret")
 	aliceTok, _ := authn.SignToken(auth.Principal{
-		OrgID:   "org_acme",
 		UserID:  "user_alice",
 		ExpUnix: time.Now().Add(time.Hour).Unix(),
 	})

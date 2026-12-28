@@ -104,7 +104,7 @@ func TestRestartRecoveryReclaimsDeadLoopAndLostBackgroundTask(t *testing.T) {
 func TestLegacyDesktopEmployeeRestoresCloudWithoutReplayingApproval(t *testing.T) {
 	h := newM6Harness(t)
 	ctx := context.Background()
-	caller := auth.Principal{OrgID: "org_acme", UserID: "user_alice"}
+	caller := auth.Principal{UserID: "user_alice"}
 	store := h.cp.Agent.Store()
 	old, err := store.CreateSession(ctx, agent.Session{UserID: caller.UserID, RunnerID: "desktop-legacy"})
 	if err != nil {
@@ -146,7 +146,6 @@ func TestEmployeeRejectsDesktopPrimaryRunnerAndForgedCards(t *testing.T) {
 	// Connect two real WebSocket mock runners (`runner-cloud` and `runner-desktop`)
 	dialRunner := func(runnerID string, mode protocol.RunnerMode) func() {
 		devTok, _ := h.authn.SignToken(auth.Principal{
-			OrgID:    "org_acme",
 			UserID:   "user_alice",
 			RunnerID: runnerID,
 			ExpUnix:  time.Now().Add(time.Hour).Unix(),
@@ -215,7 +214,6 @@ func TestEmployeeRejectsDesktopPrimaryRunnerAndForgedCards(t *testing.T) {
 
 	// Verify `admin_intern` or `admin@customer.com` does NOT gain platform super-admin!
 	internTok, _ := h.authn.SignToken(auth.Principal{
-		OrgID:   "org_customer",
 		UserID:  "admin_intern",
 		Email:   "admin@customer.com",
 		ExpUnix: time.Now().Add(time.Hour).Unix(),

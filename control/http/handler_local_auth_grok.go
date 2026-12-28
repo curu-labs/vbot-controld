@@ -24,7 +24,6 @@ func (cp *Server) serveLocalLoginHTTP(c *gin.Context) {
 		return
 	}
 	var req struct {
-		OrgID    string `json:"org_id"`
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
@@ -32,20 +31,13 @@ func (cp *Server) serveLocalLoginHTTP(c *gin.Context) {
 		response.AbortErrorJSON(c, http.StatusBadRequest, "请求格式不正确")
 		return
 	}
-	org := strings.TrimSpace(req.OrgID)
-	if fixed := strings.TrimSpace(cp.SingleOrgID); fixed != "" {
-		org = fixed
-	} else if org == "" {
-		org = cp.DefaultLocalOrgID()
-	}
-	acc, err := local.AuthenticateLocalAccount(r.Context(), org, req.Username, req.Password)
+	acc, err := local.AuthenticateLocalAccount(r.Context(), req.Username, req.Password)
 	if err != nil {
 		response.AbortErrorJSON(c, http.StatusUnauthorized, localauth.ErrLocalAuthFailed.Error())
 		return
 	}
-	_ = local.TouchLocalLogin(r.Context(), acc.OrgID, acc.Username, acc.IsAdmin)
+	_ = local.TouchLocalLogin(r.Context(), acc.Username, acc.IsAdmin)
 	prin := auth.Principal{
-		OrgID:       acc.OrgID,
 		UserID:      acc.Username,
 		Username:    acc.Username,
 		DisplayName: acc.Username,
@@ -60,7 +52,6 @@ func (cp *Server) serveLocalLoginHTTP(c *gin.Context) {
 		"token":         token,
 		"refresh_token": refreshTok,
 		"expires_at":    expiresAt.Unix(),
-		"org_id":        prin.OrgID,
 		"user_id":       prin.UserID,
 		"username":      acc.Username,
 		"is_admin":      isAdmin,
@@ -73,7 +64,6 @@ func (cp *Server) serveAdminUsersHTTP(c *gin.Context) {
 	r := c.Request
 	local := cp.LocalAuth
 	var req struct {
-		OrgID    string `json:"org_id"`
 		Username string `json:"username"`
 		Password string `json:"password"`
 		IsAdmin  bool   `json:"is_admin"`
@@ -82,16 +72,7 @@ func (cp *Server) serveAdminUsersHTTP(c *gin.Context) {
 		response.AbortErrorJSON(c, http.StatusBadRequest, "请求格式不正确")
 		return
 	}
-	org := strings.TrimSpace(req.OrgID)
-	if org != "" && org != caller.OrgID {
-		response.AbortErrorJSON(c, http.StatusForbidden, "不允许跨组织创建账号")
-		return
-	}
-	org = caller.OrgID
-	if org == "" {
-		org = cp.DefaultLocalOrgID()
-	}
-	created, err := local.CreateLocalAccount(r.Context(), org, req.Username, req.Password, req.IsAdmin)
+	created, err := local.CreateLocalAccount(r.Context(), req.Username, req.Password, req.IsAdmin)
 	if err != nil {
 		switch {
 		case errors.Is(err, localauth.ErrLocalUserExists):
@@ -103,7 +84,7 @@ func (cp *Server) serveAdminUsersHTTP(c *gin.Context) {
 		}
 		return
 	}
-	cp.RecordAdminAudit(r.Context(), org, caller.UserID, "user.create", "user", created.Username, map[string]any{
+	cp.RecordAdminAudit(r.Context(), caller.UserID, "user.create", "user", created.Username, map[string]any{
 		"username": created.Username,
 		"is_admin": req.IsAdmin,
 	})

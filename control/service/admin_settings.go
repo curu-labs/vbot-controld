@@ -18,7 +18,7 @@ import (
 
 // AdminQuotasInfo represents the mutable platform quota & policy settings returned to admins.
 type AdminQuotasInfo struct {
-	MaxTPMPerOrg    int    `json:"max_tpm_per_org"`
+	MaxTPMGlobal    int    `json:"max_tpm_global"`
 	MaxTPMPerUser   int    `json:"max_tpm_per_user"`
 	MaxTurnsPerUser int    `json:"max_turns_per_user"`
 	AllowPrivateMCP bool   `json:"allow_private_mcp"`
@@ -28,7 +28,7 @@ type AdminQuotasInfo struct {
 
 // SaveAdminSettingsInput is the request payload for PUT /api/v1/admin/settings.
 type SaveAdminSettingsInput struct {
-	MaxTPMPerOrg    int  `json:"max_tpm_per_org"`
+	MaxTPMGlobal    int  `json:"max_tpm_global"`
 	MaxTPMPerUser   int  `json:"max_tpm_per_user"`
 	MaxTurnsPerUser int  `json:"max_turns_per_user"`
 	AllowPrivateMCP bool `json:"allow_private_mcp"`
@@ -52,7 +52,6 @@ type AdminRuntimeInfo struct {
 	OIDCEnabled         bool           `json:"oidc_enabled"`
 	OIDCProviderName    string         `json:"oidc_provider_name"`
 	DevSSO              bool           `json:"dev_sso"`
-	SingleOrgID         string         `json:"single_org_id"`
 	WebSearchEnabled    bool           `json:"websearch_enabled"`
 	AllowPrivateMCP     bool           `json:"allow_private_mcp"`
 	WebHosted           bool           `json:"web_hosted"`
@@ -62,7 +61,6 @@ type AdminRuntimeInfo struct {
 // AdminAuditLogItem represents one administrative audit entry.
 type AdminAuditLogItem struct {
 	ID          string         `json:"id"`
-	OrgID       string         `json:"org_id"`
 	ActorUserID string         `json:"actor_user_id"`
 	Action      string         `json:"action"`
 	TargetType  string         `json:"target_type"`
@@ -71,7 +69,7 @@ type AdminAuditLogItem struct {
 	CreatedAtMs int64          `json:"created_at_ms"`
 }
 
-// EffectiveTokenLimits returns the active per-org / per-user token limits under lock.
+// EffectiveTokenLimits returns the active global / per-user token limits under lock.
 func (cp *ControlPlane) EffectiveTokenLimits() quota.Limits {
 	if cp == nil {
 		return quota.Limits{}
@@ -158,7 +156,6 @@ func (cp *ControlPlane) GetAdminRuntimeInfo() AdminRuntimeInfo {
 		OIDCEnabled:         oidcEnabled,
 		OIDCProviderName:    cp.OIDCProviderName,
 		DevSSO:              cp.DevSSO,
-		SingleOrgID:         cp.SingleOrgID,
 		WebSearchEnabled:    webSearchEnabled,
 		AllowPrivateMCP:     cp.EffectiveAllowPrivateMCP(),
 		WebHosted:           cp.WebHosted,
@@ -167,19 +164,19 @@ func (cp *ControlPlane) GetAdminRuntimeInfo() AdminRuntimeInfo {
 }
 
 // GetAdminQuotas returns the effective platform quotas plus persistence metadata if saved.
-func (cp *ControlPlane) GetAdminQuotas(ctx context.Context, orgID string) AdminQuotasInfo {
+func (cp *ControlPlane) GetAdminQuotas(ctx context.Context) AdminQuotasInfo {
 	limits := cp.EffectiveTokenLimits()
 	out := AdminQuotasInfo{
-		MaxTPMPerOrg:    limits.PerOrg,
+		MaxTPMGlobal:    limits.Global,
 		MaxTPMPerUser:   limits.PerUser,
 		MaxTurnsPerUser: cp.EffectiveMaxTurnsPerUser(),
 		AllowPrivateMCP: cp.EffectiveAllowPrivateMCP(),
 	}
 	if gdb, ok := cp.GORMDatabase(); ok {
 		var rec controldb.PlatformSettingRecord
-		err := gdb.WithContext(ctx).Where("org_id = ?", orgID).First(&rec).Error
+		err := gdb.WithContext(ctx).Where("id = ?", controldb.PlatformSettingsSingletonID).First(&rec).Error
 		if err == nil && quotasSaved(rec) {
-			out.MaxTPMPerOrg = rec.MaxTPMPerOrg
+			out.MaxTPMGlobal = rec.MaxTPMGlobal
 			out.MaxTPMPerUser = rec.MaxTPMPerUser
 			out.MaxTurnsPerUser = rec.MaxTurnsPerUser
 			out.AllowPrivateMCP = rec.AllowPrivateMCP != 0
@@ -191,13 +188,13 @@ func (cp *ControlPlane) GetAdminQuotas(ctx context.Context, orgID string) AdminQ
 }
 
 // LoadPlatformSettings restores persisted platform quotas from SQL into live memory at startup.
-func (cp *ControlPlane) LoadPlatformSettings(ctx context.Context, orgID string) error {
+func (cp *ControlPlane) LoadPlatformSettings(ctx context.Context) error {
 	gdb, ok := cp.GORMDatabase()
 	if !ok {
 		return nil
 	}
 	var rec controldb.PlatformSettingRecord
-	err := gdb.WithContext(ctx).Where("org_id = ?", orgID).First(&rec).Error
+	err := gdb.WithContext(ctx).Where("id = ?", controldb.PlatformSettingsSingletonID).First(&rec).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil
 	}
@@ -207,20 +204,20 @@ func (cp *ControlPlane) LoadPlatformSettings(ctx context.Context, orgID string) 
 	if !quotasSaved(rec) {
 		return nil
 	}
-	cp.applyPlatformSettings(rec.MaxTPMPerOrg, rec.MaxTPMPerUser, rec.MaxTurnsPerUser, rec.AllowPrivateMCP != 0)
+	cp.applyPlatformSettings(rec.MaxTPMGlobal, rec.MaxTPMPerUser, rec.MaxTurnsPerUser, rec.AllowPrivateMCP != 0)
 	return nil
 }
 
 // quotasSaved reports whether an admin ever saved quotas into this row. The row may have been
-// created by SaveHubSettings with zero quotas; SaveAdminSettings never stores max_tpm_per_org < 1000.
+// created by SaveHubSettings with zero quotas; SaveAdminSettings never stores max_tpm_global < 1000.
 func quotasSaved(rec controldb.PlatformSettingRecord) bool {
-	return rec.MaxTPMPerOrg > 0
+	return rec.MaxTPMGlobal > 0
 }
 
 // SaveAdminSettings validates, persists, and immediately applies platform quota settings.
-func (cp *ControlPlane) SaveAdminSettings(ctx context.Context, orgID, actorUserID string, in SaveAdminSettingsInput) (AdminQuotasInfo, error) {
-	if in.MaxTPMPerOrg < 1000 {
-		return AdminQuotasInfo{}, fmt.Errorf("max_tpm_per_org must be >= 1000")
+func (cp *ControlPlane) SaveAdminSettings(ctx context.Context, actorUserID string, in SaveAdminSettingsInput) (AdminQuotasInfo, error) {
+	if in.MaxTPMGlobal < 1000 {
+		return AdminQuotasInfo{}, fmt.Errorf("max_tpm_global must be >= 1000")
 	}
 	if in.MaxTPMPerUser < 1000 {
 		return AdminQuotasInfo{}, fmt.Errorf("max_tpm_per_user must be >= 1000")
@@ -235,8 +232,8 @@ func (cp *ControlPlane) SaveAdminSettings(ctx context.Context, orgID, actorUserI
 	}
 	if gdb, ok := cp.GORMDatabase(); ok {
 		rec := controldb.PlatformSettingRecord{
-			OrgID:           orgID,
-			MaxTPMPerOrg:    in.MaxTPMPerOrg,
+			ID:              controldb.PlatformSettingsSingletonID,
+			MaxTPMGlobal:    in.MaxTPMGlobal,
 			MaxTPMPerUser:   in.MaxTPMPerUser,
 			MaxTurnsPerUser: in.MaxTurnsPerUser,
 			AllowPrivateMCP: allowInt,
@@ -244,9 +241,9 @@ func (cp *ControlPlane) SaveAdminSettings(ctx context.Context, orgID, actorUserI
 			UpdatedAtMs:     nowMs,
 		}
 		if err := gdb.WithContext(ctx).Clauses(clause.OnConflict{
-			Columns: []clause.Column{{Name: "org_id"}},
+			Columns: []clause.Column{{Name: "id"}},
 			DoUpdates: clause.AssignmentColumns([]string{
-				"max_tpm_per_org",
+				"max_tpm_global",
 				"max_tpm_per_user",
 				"max_turns_per_user",
 				"allow_private_mcp",
@@ -257,17 +254,16 @@ func (cp *ControlPlane) SaveAdminSettings(ctx context.Context, orgID, actorUserI
 			return AdminQuotasInfo{}, err
 		}
 	}
-	cp.applyPlatformSettings(in.MaxTPMPerOrg, in.MaxTPMPerUser, in.MaxTurnsPerUser, in.AllowPrivateMCP)
+	cp.applyPlatformSettings(in.MaxTPMGlobal, in.MaxTPMPerUser, in.MaxTurnsPerUser, in.AllowPrivateMCP)
 	slog.InfoContext(ctx, "admin platform settings updated",
-		"org_id", orgID,
 		"actor_user_id", actorUserID,
-		"max_tpm_per_org", in.MaxTPMPerOrg,
+		"max_tpm_global", in.MaxTPMGlobal,
 		"max_tpm_per_user", in.MaxTPMPerUser,
 		"max_turns_per_user", in.MaxTurnsPerUser,
 		"allow_private_mcp", in.AllowPrivateMCP,
 	)
 	return AdminQuotasInfo{
-		MaxTPMPerOrg:    in.MaxTPMPerOrg,
+		MaxTPMGlobal:    in.MaxTPMGlobal,
 		MaxTPMPerUser:   in.MaxTPMPerUser,
 		MaxTurnsPerUser: in.MaxTurnsPerUser,
 		AllowPrivateMCP: in.AllowPrivateMCP,
@@ -276,9 +272,9 @@ func (cp *ControlPlane) SaveAdminSettings(ctx context.Context, orgID, actorUserI
 	}, nil
 }
 
-func (cp *ControlPlane) applyPlatformSettings(maxOrgTPM, maxUserTPM, maxTurns int, allowPrivateMCP bool) {
+func (cp *ControlPlane) applyPlatformSettings(maxGlobalTPM, maxUserTPM, maxTurns int, allowPrivateMCP bool) {
 	cp.settingsMu.Lock()
-	cp.TokenLimits.PerOrg = maxOrgTPM
+	cp.TokenLimits.Global = maxGlobalTPM
 	cp.TokenLimits.PerUser = maxUserTPM
 	cp.AllowPrivateEndpoints = allowPrivateMCP
 	cp.settingsMu.Unlock()
@@ -292,7 +288,7 @@ func (cp *ControlPlane) applyPlatformSettings(maxOrgTPM, maxUserTPM, maxTurns in
 }
 
 // RecordAdminAudit appends an administrative audit log entry (best-effort; never blocks mutations).
-func (cp *ControlPlane) RecordAdminAudit(ctx context.Context, orgID, actorUserID, action, targetType, targetID string, detail map[string]any) {
+func (cp *ControlPlane) RecordAdminAudit(ctx context.Context, actorUserID, action, targetType, targetID string, detail map[string]any) {
 	gdb, ok := cp.GORMDatabase()
 	if !ok {
 		return
@@ -305,7 +301,6 @@ func (cp *ControlPlane) RecordAdminAudit(ctx context.Context, orgID, actorUserID
 	}
 	rec := controldb.AdminAuditLogRecord{
 		ID:          "aud_" + strings.ReplaceAll(uuid.NewString(), "-", ""),
-		OrgID:       orgID,
 		ActorUserID: actorUserID,
 		Action:      action,
 		TargetType:  targetType,
@@ -315,7 +310,6 @@ func (cp *ControlPlane) RecordAdminAudit(ctx context.Context, orgID, actorUserID
 	}
 	if err := gdb.WithContext(ctx).Create(&rec).Error; err != nil {
 		slog.WarnContext(ctx, "admin audit log write failed",
-			"org_id", orgID,
 			"actor_user_id", actorUserID,
 			"action", action,
 			"target_type", targetType,
@@ -326,7 +320,7 @@ func (cp *ControlPlane) RecordAdminAudit(ctx context.Context, orgID, actorUserID
 }
 
 // ListAdminAuditLogs returns recent administrative audit logs ordered by created_at_ms DESC.
-func (cp *ControlPlane) ListAdminAuditLogs(ctx context.Context, orgID string, limit int) ([]AdminAuditLogItem, error) {
+func (cp *ControlPlane) ListAdminAuditLogs(ctx context.Context, limit int) ([]AdminAuditLogItem, error) {
 	if limit <= 0 {
 		limit = 100
 	}
@@ -338,11 +332,7 @@ func (cp *ControlPlane) ListAdminAuditLogs(ctx context.Context, orgID string, li
 		return []AdminAuditLogItem{}, nil
 	}
 	var recs []controldb.AdminAuditLogRecord
-	q := gdb.WithContext(ctx)
-	if orgID != "" {
-		q = q.Where("org_id = ?", orgID)
-	}
-	if err := q.Order("created_at_ms DESC").Limit(limit).Find(&recs).Error; err != nil {
+	if err := gdb.WithContext(ctx).Order("created_at_ms DESC").Limit(limit).Find(&recs).Error; err != nil {
 		return nil, err
 	}
 	out := make([]AdminAuditLogItem, 0, len(recs))
@@ -356,7 +346,6 @@ func (cp *ControlPlane) ListAdminAuditLogs(ctx context.Context, orgID string, li
 		}
 		out = append(out, AdminAuditLogItem{
 			ID:          r.ID,
-			OrgID:       r.OrgID,
 			ActorUserID: r.ActorUserID,
 			Action:      r.Action,
 			TargetType:  r.TargetType,

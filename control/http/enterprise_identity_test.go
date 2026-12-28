@@ -46,12 +46,10 @@ func (s *stubExternalIAM) AuthenticateExternalIDToken(_ context.Context, _ strin
 	return s.identity, nil
 }
 
-func TestEnterpriseSingleOrg_IAMBinding_RefreshLogout_DisableAndOrgScopedAdmin(t *testing.T) {
+func TestEnterprise_IAMBinding_RefreshLogout_DisableAndAdminGuard(t *testing.T) {
 	authn := auth.NewAuthenticator("enterprise-single-org-secret-32bytes!")
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
-	cp.SingleOrgID = "corp_hq"
-	cp.DefaultLocalOrg = "corp_hq"
 	cp.AdminUsers = []string{"boss"}
 
 	iam := &stubExternalIAM{
@@ -59,7 +57,6 @@ func TestEnterpriseSingleOrg_IAMBinding_RefreshLogout_DisableAndOrgScopedAdmin(t
 		identity: sso.ExternalIdentity{
 			Provider:        "oidc:https://iam.corp.internal",
 			Subject:         "emp_9001",
-			OrgID:           "dept_old_ignored", // SingleOrgID MUST override this to corp_hq!
 			PreferredUserID: "alice.li",
 			Username:        "alice.li",
 			Email:           "alice.li@corp.internal",
@@ -70,7 +67,7 @@ func TestEnterpriseSingleOrg_IAMBinding_RefreshLogout_DisableAndOrgScopedAdmin(t
 	cp.SSO = iam
 	h := cp.Handler()
 
-	// 1. IAM callback locks org_id to SingleOrgID ("corp_hq"), provisions users table, and mints JWT + refresh token.
+	// 1. IAM callback provisions users table, and mints JWT + refresh token.
 	cbRec := httptest.NewRecorder()
 	h.ServeHTTP(cbRec, httptest.NewRequest(http.MethodGet, "/auth/callback?state=st_stub&code=ok", nil))
 	if cbRec.Code != http.StatusFound {
@@ -84,20 +81,19 @@ func TestEnterpriseSingleOrg_IAMBinding_RefreshLogout_DisableAndOrgScopedAdmin(t
 	frag, _ := url.ParseQuery(loc[fragIdx+1:])
 	aliceJWT := frag.Get("vcoder_jwt")
 	aliceRefresh := frag.Get("vcoder_refresh")
-	if aliceJWT == "" || aliceRefresh == "" || frag.Get("vcoder_org") != "corp_hq" || frag.Get("vcoder_user") != "alice.li" {
+	if aliceJWT == "" || aliceRefresh == "" || frag.Get("vcoder_user") != "alice.li" {
 		t.Fatalf("unexpected callback fragment: %v", frag)
 	}
 
-	// 2. GET /api/v1/auth/me reports fixed enterprise org_id, department, and auth_source="sso".
+	// 2. GET /api/v1/auth/me reports department, and auth_source="sso".
 	var who map[string]any
 	doAPI(t, h, aliceJWT, http.MethodGet, "/api/v1/auth/me", nil).Decode(t, &who)
-	if who["org_id"] != "corp_hq" || who["user_id"] != "alice.li" || who["department"] != "产品研发部" || who["auth_source"] != "sso" {
+	if who["user_id"] != "alice.li" || who["department"] != "产品研发部" || who["auth_source"] != "sso" {
 		t.Fatalf("unexpected whoami: %+v", who)
 	}
 
 	// 3. IAM user immediately appears in GET /api/v1/admin/overview (even with 0 bots/sessions).
 	adminJWT, _, _, err := cp.MintSessionTokens(context.Background(), auth.Principal{
-		OrgID:  "corp_hq",
 		UserID: "boss",
 		Email:  "boss@corp.internal",
 	}, "sso", "test")
@@ -112,7 +108,7 @@ func TestEnterpriseSingleOrg_IAMBinding_RefreshLogout_DisableAndOrgScopedAdmin(t
 	for _, u := range ov.Users {
 		if u.UserID == "alice.li" {
 			foundAlice = true
-			if u.OrgID != "corp_hq" || u.Department != "产品研发部" || u.AuthSource != "sso" {
+			if u.Department != "产品研发部" || u.AuthSource != "sso" {
 				t.Fatalf("unexpected alice summary in admin.overview: %+v", u)
 			}
 		}
@@ -121,7 +117,7 @@ func TestEnterpriseSingleOrg_IAMBinding_RefreshLogout_DisableAndOrgScopedAdmin(t
 		t.Fatalf("newly logged-in IAM user missing from admin.overview: %+v", ov.Users)
 	}
 
-	// 4. Employee changes department & email in IAM -> relogin keeps exact same user_id/org_id and updates profile!
+	// 4. Employee changes department & email in IAM -> relogin keeps exact same user_id and updates profile!
 	iam.mu.Lock()
 	iam.identity.PreferredUserID = "alice.renamed"
 	iam.identity.Email = "alice.renamed@corp.internal"
@@ -134,8 +130,8 @@ func TestEnterpriseSingleOrg_IAMBinding_RefreshLogout_DisableAndOrgScopedAdmin(t
 		t.Fatalf("second callback failed: %d %s", cbRec2.Code, cbRec2.Body.String())
 	}
 	frag2, _ := url.ParseQuery(strings.SplitN(cbRec2.Header().Get("Location"), "#", 2)[1])
-	if frag2.Get("vcoder_user") != "alice.li" || frag2.Get("vcoder_org") != "corp_hq" {
-		t.Fatalf("relogin drifted user_id/org_id: %v", frag2)
+	if frag2.Get("vcoder_user") != "alice.li" {
+		t.Fatalf("relogin drifted user_id: %v", frag2)
 	}
 	aliceJWT2 := frag2.Get("vcoder_jwt")
 	who2 := map[string]any{}
@@ -195,7 +191,7 @@ func TestEnterpriseSingleOrg_IAMBinding_RefreshLogout_DisableAndOrgScopedAdmin(t
 		t.Fatalf("expected 403 for disabled user on /auth/callback, got %d %s", cbDisabled.Code, cbDisabled.Body.String())
 	}
 	// Disabled user without sid (legacy JWT) is ALSO rejected on client SSE / business REST with 403!
-	legacyAliceJWT, _ := authn.SignToken(auth.Principal{OrgID: "corp_hq", UserID: "alice.li", ExpUnix: time.Now().Add(time.Hour).Unix()})
+	legacyAliceJWT, _ := authn.SignToken(auth.Principal{UserID: "alice.li", ExpUnix: time.Now().Add(time.Hour).Unix()})
 	sseReq := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/sess_1/events", nil)
 	sseReq.Header.Set("Authorization", "Bearer "+legacyAliceJWT)
 	sseRec := httptest.NewRecorder()
@@ -204,25 +200,7 @@ func TestEnterpriseSingleOrg_IAMBinding_RefreshLogout_DisableAndOrgScopedAdmin(t
 		t.Fatalf("expected 403 on SSE for disabled user, got %d %s", sseRec.Code, sseRec.Body.String())
 	}
 
-	// 8. Single-org admin guard & cross-org admin isolation.
-	// In SingleOrgID mode:
-	// - admin_root backdoor MUST NOT grant admin;
-	// - foreign org_id with matching admin username MUST NOT grant admin;
-	// - admin cannot pass a foreign org_id into admin.users.update.
-	backdoorTok, _ := authn.SignToken(auth.Principal{OrgID: "corp_hq", UserID: "admin_root", ExpUnix: time.Now().Add(time.Hour).Unix()})
-	if resp := doAPI(t, h, backdoorTok, http.MethodGet, "/api/v1/admin/overview", nil); resp.Status != http.StatusForbidden {
-		t.Fatalf("admin_root backdoor must be disabled in SingleOrgID mode, got status=%d body=%s", resp.Status, string(resp.Body))
-	}
-	foreignAdminTok, _ := authn.SignToken(auth.Principal{OrgID: "foreign_org", UserID: "boss", ExpUnix: time.Now().Add(time.Hour).Unix()})
-	if resp := doAPI(t, h, foreignAdminTok, http.MethodGet, "/api/v1/admin/overview", nil); resp.Status != http.StatusForbidden {
-		t.Fatalf("foreign org matching VBOT_ADMIN_USERS must be rejected in SingleOrgID mode, got status=%d body=%s", resp.Status, string(resp.Body))
-	}
-	if crossOrgUpdate := doAPI(t, h, adminJWT, http.MethodPatch, "/api/v1/admin/users/someone", map[string]any{
-		"org_id":   "other_org",
-		"disabled": true,
-	}); crossOrgUpdate.Status != http.StatusForbidden {
-		t.Fatalf("expected 403 on cross-org PATCH /api/v1/admin/users/:user_id, got status=%d body=%s", crossOrgUpdate.Status, string(crossOrgUpdate.Body))
-	}
+	// 8. 管理员守卫见 admin_console 相关用例（org 概念已移除，此处不再校验跨组织）。
 
 	// 9. Local login issues expiring Access JWT (non-zero ExpUnix) + refresh_token!
 	if _, err := cp.BootstrapAdminFromEnv(context.Background(), "local_admin", "StrongPass123"); err != nil {
@@ -237,11 +215,10 @@ func TestEnterpriseSingleOrg_IAMBinding_RefreshLogout_DisableAndOrgScopedAdmin(t
 		Token        string `json:"token"`
 		RefreshToken string `json:"refresh_token"`
 		ExpiresAt    int64  `json:"expires_at"`
-		OrgID        string `json:"org_id"`
 	}
 	_ = json.Unmarshal(locLoginRec.Body.Bytes(), &locOut)
-	if locOut.OrgID != "corp_hq" || locOut.RefreshToken == "" || locOut.ExpiresAt <= time.Now().Unix() {
-		t.Fatalf("expected local login bound to corp_hq with refresh & expiry, got %+v", locOut)
+	if locOut.RefreshToken == "" || locOut.ExpiresAt <= time.Now().Unix() {
+		t.Fatalf("expected local login with refresh & expiry, got %+v", locOut)
 	}
 	verifiedLoc, err := authn.VerifyBearer(locOut.Token)
 	if err != nil || verifiedLoc.ExpUnix <= time.Now().Unix() || verifiedLoc.SessionID == "" {

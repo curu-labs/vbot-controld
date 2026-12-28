@@ -15,7 +15,7 @@ import (
 func TestUserUsageSummary_CrossBotParityTimezoneAndValidation(t *testing.T) {
 	authn := auth.NewAuthenticator("vbot7-test-secret")
 	exp := time.Now().Add(time.Hour).Unix()
-	alicePrin := auth.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp}
+	alicePrin := auth.Principal{UserID: "user_alice", ExpUnix: exp}
 	aliceTok, _ := authn.SignToken(alicePrin)
 
 	cp := newTestCP(t, nil, nil, nil, authn)

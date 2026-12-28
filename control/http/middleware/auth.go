@@ -70,7 +70,6 @@ func RequireAdminJSON(authn RequestAuthenticator, checkAdmin AdminVerifier) gin.
 		if status, msg := checkAdmin(c.Request, caller); status != 0 {
 			slog.WarnContext(c.Request.Context(), "http admin permission denied",
 				"path", c.Request.URL.Path,
-				"org_id", caller.OrgID,
 				"user_id", caller.UserID,
 				"status", status,
 			)

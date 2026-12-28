@@ -60,7 +60,7 @@ func openSharedFeishuBridges(t *testing.T, handler http.Handler) (*FeishuBridge,
 func TestMultiReplica_FeishuBindCodeAcrossPods(t *testing.T) {
 	podA, podB := openSharedFeishuBridges(t, nil)
 	ctx := context.Background()
-	alice := auth.Principal{OrgID: "org_acme", UserID: "alice"}
+	alice := auth.Principal{UserID: "alice"}
 	sec := "cli_sec_123"
 	if _, err := podA.SaveConfig(ctx, alice, SaveFeishuConfigInput{
 		AppID:     "cli_app_1",
@@ -121,7 +121,7 @@ func TestMultiReplica_FeishuQRScanAcrossPods(t *testing.T) {
 	podB.SetRegistrationURL("http://127.0.0.1/oauth/v1/app/registration")
 
 	ctx := context.Background()
-	alice := auth.Principal{OrgID: "org_acme", UserID: "alice"}
+	alice := auth.Principal{UserID: "alice"}
 
 	st, err := podA.StartQRScan(ctx, alice)
 	if err != nil || st.Status != "pending" || st.QRURL != "https://open.feishu.cn/qr/scan-1" {

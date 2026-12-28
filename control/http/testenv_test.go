@@ -55,7 +55,7 @@ func newTestRuntime(t *testing.T, runners agent.RunnerClient) *agent.Runtime {
 const testJWTSecret = "controld-test-jwt-secret-0123456789abcdef"
 
 // testPrincipal is the caller of requests without credentials in dev-auth tests.
-var testPrincipal = auth.Principal{OrgID: "org_default", UserID: "user_default"}
+var testPrincipal = auth.Principal{UserID: "user_default"}
 
 // withDevAuth lets tests authenticate with short "org:user" bearer tokens, or
 // none at all (testPrincipal), besides tokens signed by the control plane.
@@ -68,7 +68,7 @@ func withDevAuth(cp *ControlPlane) *ControlPlane {
 			return testPrincipal, nil
 		}
 		if org, user, ok := strings.Cut(tok, ":"); ok && org != "" && user != "" && !strings.Contains(tok, ".") {
-			return auth.Principal{OrgID: org, UserID: user}, nil
+			return auth.Principal{UserID: user}, nil
 		}
 		return strict.VerifyBearer(raw)
 	}
@@ -94,6 +94,7 @@ func newTestCP(t *testing.T, provider llm.Provider, hub *runner.Hub, runners age
 		cp = NewAuthenticatedControlPlane(newTestRuntime(t, runners), hub, provider, authn)
 	}
 	cp.Sandboxes = cpTestSandboxes(t, cp.Authn, hub)
+	cp.AdminUsers = []string{"admin_root"}
 	return cp
 }
 

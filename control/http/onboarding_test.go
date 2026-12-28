@@ -70,7 +70,7 @@ func TestOnboarding_DeferredUntilLLMReady_AndOneShotBootstrap(t *testing.T) {
 	ctx := context.Background()
 	authn := auth.NewAuthenticator("onboarding-secret")
 	exp := time.Now().Add(time.Hour).Unix()
-	alice := auth.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp}
+	alice := auth.Principal{UserID: "user_alice", ExpUnix: exp}
 	aliceTok, _ := authn.SignToken(alice)
 
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
@@ -305,7 +305,7 @@ func TestOnboarding_GrantAndFeishuAutoResolve(t *testing.T) {
 	waitSessionIdle(t, h.cp, pmBot.SessionID)
 
 	// Already-granted app_grant short-circuits with VerdictAllow instead of asking again.
-	alice := auth.Principal{OrgID: "org_acme", UserID: "user_alice"}
+	alice := auth.Principal{UserID: "user_alice"}
 	handled, verdict, _, _, err := h.cp.PrepareBotCloudTool(ctx, alice, pmBot.SessionID, pmBot.RunnerID, office.BotRuntimeProfile{BotID: pmBot.BotID, Name: pmBot.Name}, office.ToolAppGrant, json.RawMessage(`{"app":"plane"}`))
 	if !handled || err != nil || verdict != policy.VerdictAllow {
 		t.Fatalf("expected already-granted app_grant to allow immediately, got handled=%v verdict=%q err=%v", handled, verdict, err)

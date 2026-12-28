@@ -28,7 +28,7 @@ func TestClusterStateTablesAcrossSQLiteAndPostgres(t *testing.T) {
 			}
 
 			v := vault.New(strings.Repeat("k", 32))
-			alice := auth.Principal{OrgID: "org_pg", UserID: "alice"}
+			alice := auth.Principal{UserID: "alice"}
 
 			// 1. Feishu bind code generated on podA, redeemed atomically on podB (replay rejected).
 			fbA, err := channel.NewFeishuBridge(gdb, v, nil)

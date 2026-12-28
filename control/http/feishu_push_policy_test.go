@@ -51,8 +51,8 @@ func TestFeishuPushPolicy_DelayedTimeoutDisableAndAway(t *testing.T) {
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
 	cp.SetVault(vault.New(strings.Repeat("v", 32)))
-	tok, _ := authn.SignToken(auth.Principal{OrgID: "org_a", UserID: "alice", ExpUnix: time.Now().Add(time.Hour).Unix()})
-	caller := auth.Principal{OrgID: "org_a", UserID: "alice"}
+	tok, _ := authn.SignToken(auth.Principal{UserID: "alice", ExpUnix: time.Now().Add(time.Hour).Unix()})
+	caller := auth.Principal{UserID: "alice"}
 
 	mustAPI := func(method, path string, body any) []byte {
 		t.Helper()

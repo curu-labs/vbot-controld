@@ -29,7 +29,7 @@ func TestPurposeRoutesAndLedger(t *testing.T) {
 		}
 		return llm.StreamResult{Usage: llm.Usage{InputTokens: 30, CacheReadTokens: 12, OutputTokens: 6}}, nil
 	}
-	h.cp.TokenLimits.PerOrg = 150
+	h.cp.TokenLimits.Global = 150
 	h.cp.TokenLimits.PerUser = 150
 	h.cp.Provider = llm.NewScriptedProvider(call, call, call, func(req llm.StreamRequest) (llm.StreamResult, error) {
 		return llm.StreamResult{Usage: llm.Usage{InputTokens: 10}}, context.Canceled

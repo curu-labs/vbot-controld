@@ -45,7 +45,7 @@ func TestLLMReadinessForDesktop(t *testing.T) {
 // Only the account gateway accepts a model. Legacy bot overrides are rejected.
 func TestPlatformModelCatalogue(t *testing.T) {
 	authn := auth.NewAuthenticator("catalogue-secret")
-	tok, _ := authn.SignToken(auth.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: time.Now().Add(time.Hour).Unix()})
+	tok, _ := authn.SignToken(auth.Principal{UserID: "user_alice", ExpUnix: time.Now().Add(time.Hour).Unix()})
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, &modelRecordingProvider{}, hub, nil, authn)
 	cp.AllowPrivateEndpoints = true // the user's gateway below is an httptest server

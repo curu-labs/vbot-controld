@@ -86,10 +86,13 @@ type VBotTokenLimitRecord struct {
 
 func (VBotTokenLimitRecord) TableName() string { return "vbot_token_limits" }
 
+// PlatformSettingsSingletonID is the fixed primary key of the single row in `platform_settings`.
+const PlatformSettingsSingletonID = 1
+
 // PlatformSettingRecord is the declarative GORM schema for `platform_settings`.
 type PlatformSettingRecord struct {
-	OrgID           string `gorm:"column:org_id;type:text;primaryKey"`
-	MaxTPMPerOrg    int    `gorm:"column:max_tpm_per_org;not null;default:0"`
+	ID              int    `gorm:"column:id;primaryKey;autoIncrement:false"`
+	MaxTPMGlobal    int    `gorm:"column:max_tpm_global;not null;default:0"`
 	MaxTPMPerUser   int    `gorm:"column:max_tpm_per_user;not null;default:0"`
 	MaxTurnsPerUser int    `gorm:"column:max_turns_per_user;not null;default:5"`
 	AllowPrivateMCP int    `gorm:"column:allow_private_mcp;not null;default:0"`
@@ -110,13 +113,12 @@ func (PlatformSettingRecord) TableName() string { return "platform_settings" }
 // AdminAuditLogRecord is the declarative GORM schema for `admin_audit_logs`.
 type AdminAuditLogRecord struct {
 	ID          string `gorm:"column:id;type:text;primaryKey"`
-	OrgID       string `gorm:"column:org_id;type:text;not null;index:idx_admin_audit_org_time,priority:1"`
 	ActorUserID string `gorm:"column:actor_user_id;type:text;not null;default:''"`
 	Action      string `gorm:"column:action;type:text;not null"`
 	TargetType  string `gorm:"column:target_type;type:text;not null;default:''"`
 	TargetID    string `gorm:"column:target_id;type:text;not null;default:''"`
 	DetailJSON  string `gorm:"column:detail_json;type:text;not null;default:'{}'"`
-	CreatedAtMs int64  `gorm:"column:created_at_ms;not null;index:idx_admin_audit_org_time,priority:2,sort:desc"`
+	CreatedAtMs int64  `gorm:"column:created_at_ms;not null;index:idx_admin_audit_time,sort:desc"`
 }
 
 func (AdminAuditLogRecord) TableName() string { return "admin_audit_logs" }

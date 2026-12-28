@@ -270,11 +270,11 @@ func TestReconnectKeepsNewRoute(t *testing.T) {
 func TestDeviceTokenWorkspaceIdentity(t *testing.T) {
 	const derived = "device::workspace::c52ddf65534b7b46035084358ab7902be4bfef220bdb503ac7039cc861905b05" // "/workspace"
 	authn := auth.NewAuthenticator("device-secret")
-	userToken, _ := authn.SignToken(auth.Principal{OrgID: "org", UserID: "user", ExpUnix: time.Now().Add(time.Hour).Unix()})
+	userToken, _ := authn.SignToken(auth.Principal{UserID: "user", ExpUnix: time.Now().Add(time.Hour).Unix()})
 	if _, err := connect(t, NewClusterHub("", HubOptions{Authenticator: authn}), nil).register(protocol.RunnerRegisterParams{RunnerID: "vm-user", Mode: protocol.RunnerModeCloudVM, AuthToken: userToken}); err == nil {
 		t.Fatal("user login token registered as cloud VM")
 	}
-	token, _ := authn.SignToken(auth.Principal{OrgID: "org", UserID: "user", RunnerID: "device", ExpUnix: time.Now().Add(time.Hour).Unix()})
+	token, _ := authn.SignToken(auth.Principal{UserID: "user", RunnerID: "device", ExpUnix: time.Now().Add(time.Hour).Unix()})
 	for _, c := range []struct {
 		name, id, root string
 		mode           protocol.RunnerMode

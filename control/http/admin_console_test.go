@@ -21,11 +21,10 @@ func TestAdminConsoleEndpoints_Auth_EmptyArrays_SettingsHotReload_AndAudit(t *te
 	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
 	cp.AdminUsers = []string{"boss"}
 	cp.ProviderKind = "anthropic"
-	cp.SingleOrgID = "acme"
 
 	exp := time.Now().Add(time.Hour).Unix()
-	adminTok, _ := authn.SignToken(auth.Principal{OrgID: "acme", UserID: "boss", Username: "boss", ExpUnix: exp})
-	userTok, _ := authn.SignToken(auth.Principal{OrgID: "acme", UserID: "alice", Username: "alice", ExpUnix: exp})
+	adminTok, _ := authn.SignToken(auth.Principal{UserID: "boss", Username: "boss", ExpUnix: exp})
+	userTok, _ := authn.SignToken(auth.Principal{UserID: "alice", Username: "alice", ExpUnix: exp})
 	handler := cp.Handler()
 
 	// 1. Non-admin must receive 403 on all 6 endpoints.
@@ -38,7 +37,7 @@ func TestAdminConsoleEndpoints_Auth_EmptyArrays_SettingsHotReload_AndAudit(t *te
 		{http.MethodGet, "/api/v1/admin/machines", nil},
 		{http.MethodGet, "/api/v1/admin/settings", nil},
 		{http.MethodPut, "/api/v1/admin/settings", map[string]any{
-			"max_tpm_per_org": 10000, "max_tpm_per_user": 5000, "max_turns_per_user": 5, "allow_private_mcp": false,
+			"max_tpm_global": 10000, "max_tpm_per_user": 5000, "max_turns_per_user": 5, "allow_private_mcp": false,
 		}},
 		{http.MethodGet, "/api/v1/admin/operations", nil},
 		{http.MethodGet, "/api/v1/admin/audit-logs?limit=150", nil},
@@ -102,10 +101,10 @@ func TestAdminConsoleEndpoints_Auth_EmptyArrays_SettingsHotReload_AndAudit(t *te
 
 	// 3. PUT /api/v1/admin/settings validation bounds.
 	for _, bad := range []map[string]any{
-		{"max_tpm_per_org": 999, "max_tpm_per_user": 2000, "max_turns_per_user": 5, "allow_private_mcp": false},
-		{"max_tpm_per_org": 2000, "max_tpm_per_user": 500, "max_turns_per_user": 5, "allow_private_mcp": false},
-		{"max_tpm_per_org": 2000, "max_tpm_per_user": 2000, "max_turns_per_user": 0, "allow_private_mcp": false},
-		{"max_tpm_per_org": 2000, "max_tpm_per_user": 2000, "max_turns_per_user": 101, "allow_private_mcp": false},
+		{"max_tpm_global": 999, "max_tpm_per_user": 2000, "max_turns_per_user": 5, "allow_private_mcp": false},
+		{"max_tpm_global": 2000, "max_tpm_per_user": 500, "max_turns_per_user": 5, "allow_private_mcp": false},
+		{"max_tpm_global": 2000, "max_tpm_per_user": 2000, "max_turns_per_user": 0, "allow_private_mcp": false},
+		{"max_tpm_global": 2000, "max_tpm_per_user": 2000, "max_turns_per_user": 101, "allow_private_mcp": false},
 	} {
 		rec := doAPI(t, handler, adminTok, http.MethodPut, "/api/v1/admin/settings", bad)
 		if rec.Status != http.StatusBadRequest {
@@ -115,7 +114,7 @@ func TestAdminConsoleEndpoints_Auth_EmptyArrays_SettingsHotReload_AndAudit(t *te
 
 	// 4. PUT /api/v1/admin/settings persists and takes effect immediately.
 	saveRec := doAPI(t, handler, adminTok, http.MethodPut, "/api/v1/admin/settings", map[string]any{
-		"max_tpm_per_org":    500000,
+		"max_tpm_global":     500000,
 		"max_tpm_per_user":   100000,
 		"max_turns_per_user": 12,
 		"allow_private_mcp":  true,
@@ -123,7 +122,7 @@ func TestAdminConsoleEndpoints_Auth_EmptyArrays_SettingsHotReload_AndAudit(t *te
 	if saveRec.Status != http.StatusOK {
 		t.Fatalf("PUT settings: %d %s", saveRec.Status, string(saveRec.Body))
 	}
-	if lim := cp.EffectiveTokenLimits(); lim.PerOrg != 500000 || lim.PerUser != 100000 {
+	if lim := cp.EffectiveTokenLimits(); lim.Global != 500000 || lim.PerUser != 100000 {
 		t.Fatalf("expected token limits hot-reloaded, got %+v", lim)
 	}
 	if turns := cp.EffectiveMaxTurnsPerUser(); turns != 12 {
@@ -135,7 +134,7 @@ func TestAdminConsoleEndpoints_Auth_EmptyArrays_SettingsHotReload_AndAudit(t *te
 
 	var settingsOut adminSettingsResponse
 	doAPI(t, handler, adminTok, http.MethodGet, "/api/v1/admin/settings", nil).Decode(t, &settingsOut)
-	if settingsOut.Quotas.MaxTPMPerOrg != 500000 || settingsOut.Quotas.MaxTPMPerUser != 100000 ||
+	if settingsOut.Quotas.MaxTPMGlobal != 500000 || settingsOut.Quotas.MaxTPMPerUser != 100000 ||
 		settingsOut.Quotas.MaxTurnsPerUser != 12 || !settingsOut.Quotas.AllowPrivateMCP ||
 		settingsOut.Quotas.UpdatedBy != "boss" || settingsOut.Quotas.UpdatedAtMs <= 0 {
 		t.Fatalf("unexpected GET settings quotas: %+v", settingsOut.Quotas)
@@ -154,7 +153,6 @@ func TestAdminMachines_ReportsDesiredImageAndOutdatedStatus(t *testing.T) {
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
 	cp.AdminUsers = []string{"boss"}
-	cp.SingleOrgID = "acme"
 
 	drv := inMemorySandboxDriver{baseDir: t.TempDir()}
 	mgrV1 := providersvc.NewManager(drv, authn, nil, providersvc.ManagerConfig{
@@ -164,7 +162,7 @@ func TestAdminMachines_ReportsDesiredImageAndOutdatedStatus(t *testing.T) {
 	cp.Sandboxes = mgrV1
 	cp.BindSandboxStore()
 
-	alice := auth.Principal{OrgID: "acme", UserID: "alice", Username: "alice"}
+	alice := auth.Principal{UserID: "alice", Username: "alice"}
 	aliceInst, err := cp.Sandboxes.EnsureUserMachine(context.Background(), alice)
 	if err != nil {
 		t.Fatalf("EnsureUserMachine(alice): %v", err)
@@ -178,14 +176,14 @@ func TestAdminMachines_ReportsDesiredImageAndOutdatedStatus(t *testing.T) {
 	cp.Sandboxes = mgrV2
 	cp.BindSandboxStore()
 
-	bob := auth.Principal{OrgID: "acme", UserID: "bob", Username: "bob"}
+	bob := auth.Principal{UserID: "bob", Username: "bob"}
 	bobInst, err := cp.Sandboxes.EnsureUserMachine(context.Background(), bob)
 	if err != nil {
 		t.Fatalf("EnsureUserMachine(bob): %v", err)
 	}
 
 	adminTok, _ := authn.SignToken(auth.Principal{
-		OrgID: "acme", UserID: "boss", Username: "boss", ExpUnix: time.Now().Add(time.Hour).Unix(),
+		UserID: "boss", Username: "boss", ExpUnix: time.Now().Add(time.Hour).Unix(),
 	})
 	var resp adminMachinesResponse
 	rec := doAPI(t, cp.Handler(), adminTok, http.MethodGet, "/api/v1/admin/machines", nil)
@@ -214,7 +212,6 @@ func TestReapOutdated_DoesNotHibernateActiveForegroundSession(t *testing.T) {
 	authn := auth.NewAuthenticator("reap-foreground-secret")
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
-	cp.SingleOrgID = "acme"
 
 	drv := inMemorySandboxDriver{baseDir: t.TempDir()}
 	cp.Sandboxes = providersvc.NewManager(drv, authn, nil, providersvc.ManagerConfig{
@@ -223,7 +220,7 @@ func TestReapOutdated_DoesNotHibernateActiveForegroundSession(t *testing.T) {
 	})
 	cp.BindSandboxStore()
 
-	alice := auth.Principal{OrgID: "acme", UserID: "alice", Username: "alice"}
+	alice := auth.Principal{UserID: "alice", Username: "alice"}
 	inst, err := cp.Sandboxes.EnsureUserMachine(ctx, alice)
 	if err != nil {
 		t.Fatalf("EnsureUserMachine: %v", err)

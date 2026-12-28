@@ -22,7 +22,7 @@ func TestUsageLedgerRollback(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			caller := auth.Principal{OrgID: "test", UserID: "alice"}
+			caller := auth.Principal{UserID: "alice"}
 			employee, err := st.CreateBot(ctx, caller, "s", bot.CreateBotInput{Name: "账单测试"})
 			if err != nil {
 				t.Fatal(err)

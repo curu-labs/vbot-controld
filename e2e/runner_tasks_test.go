@@ -48,7 +48,7 @@ func TestRunnerTaskTakeover(t *testing.T) {
 	}
 	hub, _, _ := startPod("socket", wire)
 	const rid = "vm_durable"
-	user := auth.Principal{OrgID: "org_default", UserID: "user_default", ExpUnix: time.Now().Add(time.Hour).Unix()}
+	user := auth.Principal{UserID: "user_default", ExpUnix: time.Now().Add(time.Hour).Unix()}
 	device := user
 	device.RunnerID = rid
 	token, err := e2eAuthn.SignToken(device)

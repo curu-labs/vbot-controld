@@ -41,10 +41,7 @@ type OIDCConfig struct {
 	JWKSURL            string
 	TokenAuthMethod    string // ""/"auto" | "client_secret_basic"/"basic" | "client_secret_post"/"post" | "none"
 	TokenBodyFormat    string // ""/"form" (RFC 6749 default) | "json" (enterprise JSON token endpoints)
-	FixedOrgID         string // when non-empty (enterprise single-org mode), locks Principal.OrgID and never lets IAM claims change OrgID
-	DefaultOrgID       string
 	UserClaim          string // optional priority claim for UserID (supports dotted paths e.g. "emp_id", "data.empNo")
-	OrgClaim           string // optional priority claim for OrgID (ignored when FixedOrgID is set; treated as DeptClaim fallback)
 	DeptClaim          string // optional priority claim for user Department attribute (e.g. "dept_id", "department")
 	Scopes             []string
 	AllowedOrigins     []string
@@ -67,7 +64,6 @@ type OIDCConfig struct {
 type ExternalIdentity struct {
 	Provider        string
 	Subject         string
-	OrgID           string
 	PreferredUserID string
 	Username        string
 	Email           string
@@ -161,13 +157,6 @@ type OIDCProvider struct {
 func NewOIDCProvider(cfg OIDCConfig, authn *auth.Authenticator) *OIDCProvider {
 	if cfg.ProviderName == "" {
 		cfg.ProviderName = "Enterprise SSO"
-	}
-	if cfg.DefaultOrgID == "" {
-		if strings.TrimSpace(cfg.FixedOrgID) != "" {
-			cfg.DefaultOrgID = strings.TrimSpace(cfg.FixedOrgID)
-		} else {
-			cfg.DefaultOrgID = "default"
-		}
 	}
 	if len(cfg.Scopes) == 0 {
 		cfg.Scopes = []string{"openid", "profile", "email"}
@@ -900,9 +889,6 @@ func parseTokenEndpointBody(bodyBytes []byte, rawBody string) (tokenEndpointResp
 
 func (p *OIDCProvider) needsUserinfoEnrichment(claims map[string]any) bool {
 	if p.cfg.UserClaim != "" && firstStringClaim(claims, p.cfg.UserClaim) == "" {
-		return true
-	}
-	if p.cfg.OrgClaim != "" && firstStringClaim(claims, p.cfg.OrgClaim) == "" {
 		return true
 	}
 	if p.cfg.DeptClaim != "" && firstStringClaim(claims, p.cfg.DeptClaim) == "" {
