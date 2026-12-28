@@ -58,7 +58,7 @@ func cpTestSandboxes(t *testing.T, authn *auth.Authenticator, hub *runner.Hub) *
 	})
 }
 
-func TestControlPlaneWebBotEndpointsAndTenantIsolation(t *testing.T) {
+func TestControlPlaneWebBotEndpointsAndUserIsolation(t *testing.T) {
 	authn := auth.NewAuthenticator("test-web-bot-secret")
 	exp := time.Now().Add(time.Hour).Unix()
 	alice := auth.Principal{UserID: "user_alice", ExpUnix: exp}
@@ -106,7 +106,7 @@ func TestControlPlaneWebBotEndpointsAndTenantIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, m := range []agent.ChatMessage{
-		{SessionID: aliceSess.SessionID, Direction: "in", Peer: agent.SenderUser, Text: "重构 Web Bot 网关与多租户连接池"},
+		{SessionID: aliceSess.SessionID, Direction: "in", Peer: agent.SenderUser, Text: "重构 Web Bot 网关与连接池"},
 		{SessionID: aliceSess.SessionID, Direction: "out", Peer: agent.SenderUser, Text: "收到，先对齐 RPC 协议"},
 	} {
 		if _, err := st.AppendMessage(ctx, m); err != nil {
@@ -153,7 +153,7 @@ func TestControlPlaneWebBotEndpointsAndTenantIsolation(t *testing.T) {
 	var hist api.SessionHistoryResult
 	doAPI(t, handler, aliceTok, http.MethodGet, "/api/v1/sessions/"+aliceSess.SessionID+"/history", nil).Decode(t, &hist)
 	if hist.Session.SessionID != aliceSess.SessionID || len(hist.Messages) != 2 ||
-		hist.Messages[0].Direction != "in" || hist.Messages[0].Peer != "user" || hist.Messages[0].Text != "重构 Web Bot 网关与多租户连接池" ||
+		hist.Messages[0].Direction != "in" || hist.Messages[0].Peer != "user" || hist.Messages[0].Text != "重构 Web Bot 网关与连接池" ||
 		hist.Messages[1].Direction != "out" || hist.Messages[1].Peer != "user" || hist.Messages[1].Text != "收到，先对齐 RPC 协议" {
 		t.Fatalf("unexpected history payload: %+v", hist)
 	}
@@ -296,7 +296,7 @@ func TestControlPlaneDeviceTokenRejectionOriginAllowlistAndVMOwnership(t *testin
 		t.Fatalf("expected 302 Found for loopback desktop origin, got %d", goodLoginRec.Code)
 	}
 
-	// 3. Alice's employee gets her Cloud Machine; Bob in the same org cannot bind an employee to it or read its files.
+	// 3. Alice's employee gets her Cloud Machine; Bob cannot bind an employee to it or read its files.
 	var created bot.Bot
 	doAPI(t, h, aliceTok, http.MethodPost, "/api/v1/bots", map[string]any{"name": "Alice 助理", "runner_id": "auto:vm"}).Decode(t, &created)
 	if !strings.HasPrefix(created.RunnerID, "vbot-sandbox-") {

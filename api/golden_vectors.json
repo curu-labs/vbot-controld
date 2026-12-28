@@ -1,6 +1,6 @@
 {
   "contract": "vbot-client-api-c2",
-  "version": "3.3.0",
+  "version": "3.4.0",
   "rest_examples": {
     "turn_submit_request": {
       "method": "POST",
@@ -24,7 +24,7 @@
         "session": {
           "session_id": "sess_chief_01",
           "bot_id": "bot_chief_01",
-          "runner_id": "vm-org_default-user_01",
+          "runner_id": "vbot-sandbox-user_01",
           "turn_status": "awaiting_action",
           "notes_version": 4,
           "created_at_ms": 1765420000000,

@@ -33,7 +33,7 @@ func TestTakeoverReleaseNeedsTheLeaseHolder(t *testing.T) {
 	cp := newTestCP(t, prov, hub, nil, authn)
 	useTestHub(t, cp, resolveTestHubDir(t))
 	h := cp.Handler()
-	const tok = "acme:tk-user"
+	tok := userToken(t, cp, "tk-user")
 	ok := func(method, path string, body any) []byte {
 		t.Helper()
 		resp := doAPI(t, h, tok, method, path, body)

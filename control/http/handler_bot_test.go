@@ -108,7 +108,7 @@ func TestBotFirstRPC_AutoBootstrap_PendingInbox_AndAllowWithPatch(t *testing.T) 
 
 	apiCall := func(method, path string, body any) map[string]any {
 		t.Helper()
-		res := doAPI(t, handler, "org_acme:alice", method, path, body)
+		res := doAPI(t, handler, userToken(t, cp, "alice"), method, path, body)
 		if !res.OK() {
 			t.Fatalf("%s %s error: status=%d body=%s", method, path, res.Status, string(res.Body))
 		}

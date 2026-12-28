@@ -47,7 +47,7 @@ func (s *stubExternalIAM) AuthenticateExternalIDToken(_ context.Context, _ strin
 }
 
 func TestEnterprise_IAMBinding_RefreshLogout_DisableAndAdminGuard(t *testing.T) {
-	authn := auth.NewAuthenticator("enterprise-single-org-secret-32bytes!")
+	authn := auth.NewAuthenticator("enterprise-identity-secret-32bytes!")
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
 	cp.AdminUsers = []string{"boss"}
@@ -200,7 +200,7 @@ func TestEnterprise_IAMBinding_RefreshLogout_DisableAndAdminGuard(t *testing.T) 
 		t.Fatalf("expected 403 on SSE for disabled user, got %d %s", sseRec.Code, sseRec.Body.String())
 	}
 
-	// 8. 管理员守卫见 admin_console 相关用例（org 概念已移除，此处不再校验跨组织）。
+	// 8. 管理员守卫见 admin_console 相关用例。
 
 	// 9. Local login issues expiring Access JWT (non-zero ExpUnix) + refresh_token!
 	if _, err := cp.BootstrapAdminFromEnv(context.Background(), "local_admin", "StrongPass123"); err != nil {

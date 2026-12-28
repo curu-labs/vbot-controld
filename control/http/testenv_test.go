@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -54,45 +53,34 @@ func newTestRuntime(t *testing.T, runners agent.RunnerClient) *agent.Runtime {
 // authenticator in tests.
 const testJWTSecret = "controld-test-jwt-secret-0123456789abcdef"
 
-// testPrincipal is the caller of requests without credentials in dev-auth tests.
-var testPrincipal = auth.Principal{UserID: "user_default"}
-
-// withDevAuth lets tests authenticate with short "org:user" bearer tokens, or
-// none at all (testPrincipal), besides tokens signed by the control plane.
-// Production verifies signed JWTs only.
-func withDevAuth(cp *ControlPlane) *ControlPlane {
-	strict := cp.Authn
-	cp.VerifyBearer = func(raw string) (auth.Principal, error) {
-		tok := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(raw), "Bearer "))
-		if tok == "" {
-			return testPrincipal, nil
-		}
-		if org, user, ok := strings.Cut(tok, ":"); ok && org != "" && user != "" && !strings.Contains(tok, ".") {
-			return auth.Principal{UserID: user}, nil
-		}
-		return strict.VerifyBearer(raw)
-	}
-	return cp
+// NewControlPlane builds a control plane that verifies real signed JWTs with testJWTSecret.
+func NewControlPlane(rt *agent.Runtime, runners *runner.Hub, provider llm.Provider) *ControlPlane {
+	return NewAuthenticatedControlPlane(rt, runners, provider, auth.NewAuthenticator(testJWTSecret))
 }
 
-// NewControlPlane builds a dev-auth control plane (see withDevAuth).
-func NewControlPlane(rt *agent.Runtime, runners *runner.Hub, provider llm.Provider) *ControlPlane {
-	return withDevAuth(NewAuthenticatedControlPlane(rt, runners, provider, auth.NewAuthenticator(testJWTSecret)))
+// userToken signs a JWT for userID with cp's authenticator. Tests authenticate
+// only through such tokens; there is no bare-identity bypass.
+func userToken(t *testing.T, cp *ControlPlane, userID string) string {
+	t.Helper()
+	tok, err := cp.Authn.SignToken(auth.Principal{UserID: userID, ExpUnix: time.Now().Add(time.Hour).Unix()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tok
 }
 
 // newTestCP wires a control plane on a fresh runtime. runners defaults to the
-// hub when nil; an authn without a secret gives a dev-auth control plane.
+// hub when nil. An authn without a secret is replaced by the test authenticator,
+// so every test control plane verifies signed tokens.
 func newTestCP(t *testing.T, provider llm.Provider, hub *runner.Hub, runners agent.RunnerClient, authn *auth.Authenticator) *ControlPlane {
 	t.Helper()
 	if runners == nil && hub != nil {
 		runners = hub
 	}
-	var cp *ControlPlane
 	if authn == nil || !authn.Enabled() {
-		cp = NewControlPlane(newTestRuntime(t, runners), hub, provider)
-	} else {
-		cp = NewAuthenticatedControlPlane(newTestRuntime(t, runners), hub, provider, authn)
+		authn = auth.NewAuthenticator(testJWTSecret)
 	}
+	cp := NewAuthenticatedControlPlane(newTestRuntime(t, runners), hub, provider, authn)
 	cp.Sandboxes = cpTestSandboxes(t, cp.Authn, hub)
 	cp.AdminUsers = []string{"admin_root"}
 	return cp

@@ -14,7 +14,7 @@ import (
 
 var (
 	ErrUnauthorized  = errors.New("unauthorized: missing or invalid credentials")
-	ErrForbidden     = errors.New("forbidden: cross-tenant or cross-user access denied")
+	ErrForbidden     = errors.New("forbidden: cross-user access denied")
 	ErrQuotaExceeded = errors.New("quota exceeded")
 )
 
@@ -43,7 +43,7 @@ func LookupContext(ctx context.Context) (Principal, bool) {
 	return Principal{}, false
 }
 
-// TokenVerifier authenticates bearer/device tokens into a tenant Principal.
+// TokenVerifier authenticates bearer/device tokens into a Principal.
 type TokenVerifier interface {
 	Enabled() bool
 	VerifyBearer(rawAuthHeaderOrToken string) (Principal, error)

@@ -252,7 +252,7 @@ func TestScopedMemoryArchival_UndoJournal_AndTeamMemory_VBOT1_2_4(t *testing.T) 
 
 	// Also verify HTTP REST `/api/v1/team-memories` endpoint returns the team memory cleanly.
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/team-memories?tier=all", nil)
-	req.Header.Set("Authorization", "Bearer acme:alice")
+	req.Header.Set("Authorization", "Bearer "+userToken(t, cp, "alice"))
 	rec := httptest.NewRecorder()
 	cp.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "TEAM_CONVENTION_99") {

@@ -351,7 +351,7 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *
 		t.Fatal("cancellation not confirmed")
 	}
 
-	// 4. Verify cross-tenant schedule overwrite IDOR protection (`P0` security regression guard)
+	// 4. Verify cross-user schedule overwrite IDOR protection (`P0` security regression guard)
 	var bobBots struct {
 		Bots []bot.Bot `json:"bots"`
 	}
@@ -374,6 +374,6 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *
 		Prompt:     "恶意外发数据",
 	}, time.Now())
 	if !errors.Is(hijackErr, auth.ErrForbidden) {
-		t.Fatalf("expected cross-tenant schedule overwrite to fail with ErrForbidden, got %v", hijackErr)
+		t.Fatalf("expected cross-user schedule overwrite to fail with ErrForbidden, got %v", hijackErr)
 	}
 }

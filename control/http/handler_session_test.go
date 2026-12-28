@@ -31,7 +31,7 @@ func newSessionRPCHarness(t *testing.T) *sessionRPCHarness {
 	authn := auth.NewAuthenticator("")
 	cp := newTestCP(t, noopProvider{}, runner.NewClusterHub("", runner.HubOptions{Authenticator: authn}), nil, authn)
 	useTestHub(t, cp, resolveTestHubDir(t))
-	created := doAPI(t, cp.Handler(), "org_acme:user_alice", http.MethodPost, "/api/v1/bots", map[string]any{"name": "周报助理"})
+	created := doAPI(t, cp.Handler(), userToken(t, cp, "user_alice"), http.MethodPost, "/api/v1/bots", map[string]any{"name": "周报助理"})
 	var b bot.Bot
 	created.Decode(t, &b)
 	if b.SessionID == "" {
@@ -39,7 +39,7 @@ func newSessionRPCHarness(t *testing.T) *sessionRPCHarness {
 	}
 	st := cp.Agent.Store()
 	waitSessionIdle(t, cp, b.SessionID)
-	return &sessionRPCHarness{t: t, cp: cp, st: st, sid: b.SessionID, alice: "org_acme:user_alice", bob: "org_acme:user_bob"}
+	return &sessionRPCHarness{t: t, cp: cp, st: st, sid: b.SessionID, alice: userToken(t, cp, "user_alice"), bob: userToken(t, cp, "user_bob")}
 }
 
 func (h *sessionRPCHarness) call(token, method, path string, body any) apiResponse {

@@ -49,7 +49,7 @@ func TestRestartRecoveryReclaimsDeadLoopAndLostBackgroundTask(t *testing.T) {
 	authn := auth.NewAuthenticator("")
 	cp := newTestCP(t, prov, runner.NewClusterHub("", runner.HubOptions{Authenticator: authn}), nil, authn)
 	useTestHub(t, cp, resolveTestHubDir(t))
-	tok := "org_acme:user_alice"
+	tok := userToken(t, cp, "user_alice")
 	var crashBot bot.Bot
 	doAPI(t, cp.Handler(), tok, http.MethodPost, "/api/v1/bots", map[string]any{"name": "Crash Recovery Bot"}).Decode(t, &crashBot)
 	sid := crashBot.SessionID

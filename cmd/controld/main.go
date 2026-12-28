@@ -41,13 +41,13 @@ func main() {
 	redisPass := flag.String("redis-pass", "", "Optional Redis password")
 	podID := flag.String("pod-id", "", "Unique pod identifier in K8s cluster")
 	podPeerURL := flag.String("pod-peer-url", "", "Internal HTTP URL reachable by peer pods")
-	jwtSecret := flag.String("jwt-secret", "", "HMAC-SHA256 JWT secret for multi-tenant auth")
+	jwtSecret := flag.String("jwt-secret", "", "HMAC-SHA256 JWT secret for auth")
 	internalSecret := flag.String("internal-secret", "", "Shared secret for /internal/runner-rpc")
 	runnerToken := flag.String("runner-token", "", "Static runner token (when jwt-secret is unset)")
 	providerKind := flag.String("provider", "anthropic", "LLM provider: anthropic | openai (env VBOT_LLM_PROVIDER)")
 	baseURL := flag.String("llm-base-url", "", "LLM gateway base URL")
 
-	// Enterprise Single-Org Identity & OIDC / IAM flags
+	// Enterprise Identity & OIDC / IAM flags
 	accessTokenTTL := flag.Duration("access-token-ttl", 24*time.Hour, "Access JWT lifetime (env VBOT_ACCESS_TOKEN_TTL)")
 	refreshTokenTTL := flag.Duration("refresh-token-ttl", 30*24*time.Hour, "Revocable refresh session lifetime (env VBOT_REFRESH_TOKEN_TTL)")
 	oidcIssuer := flag.String("oidc-issuer", "", "Enterprise OIDC Issuer URL")
