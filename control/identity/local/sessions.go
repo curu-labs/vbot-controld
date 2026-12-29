@@ -17,6 +17,11 @@ import (
 const (
 	DefaultAccessTokenTTL  = 24 * time.Hour
 	DefaultRefreshTokenTTL = 30 * 24 * time.Hour
+	// DefaultAbsoluteSessionTTL is the longest lifetime of a session, counted from login.
+	// After it, the user must sign in again even if the session keeps refreshing.
+	DefaultAbsoluteSessionTTL = 90 * 24 * time.Hour
+	// authCleanupBatchSize bounds the rows deleted per statement by PurgeExpiredAuth.
+	authCleanupBatchSize = 500
 )
 
 var (
@@ -57,9 +62,10 @@ func hashRefreshToken(raw string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// CreateSession persists a revocable server-side session and returns the
-// session ID (embedded in JWT `sid`) plus the one-time raw refresh token.
-func (s *Store) CreateSession(ctx context.Context, userID, authMethod, userAgent string, ttl time.Duration) (sessionID, rawRefresh string, expiresAt time.Time, err error) {
+// CreateSession persists a revocable server-side session and returns the session ID
+// (embedded in JWT `sid`) plus the one-time raw refresh token.
+// `ttl` is the idle lifetime; the absolute lifetime is DefaultAbsoluteSessionTTL.
+func (s *Store) CreateSession(ctx context.Context, userID, authMethod, userAgent, ipAddress string, ttl time.Duration) (sessionID, rawRefresh string, expiresAt time.Time, err error) {
 	if ttl <= 0 {
 		ttl = DefaultRefreshTokenTTL
 	}
@@ -78,22 +84,21 @@ func (s *Store) CreateSession(ctx context.Context, userID, authMethod, userAgent
 	now := time.Now()
 	nowMs := now.UnixMilli()
 	expiresAt = now.Add(ttl)
-	ua := strings.TrimSpace(userAgent)
-	if len(ua) > 256 {
-		ua = ua[:256]
+	absoluteMs := now.Add(DefaultAbsoluteSessionTTL).UnixMilli()
+	if expiresAt.UnixMilli() > absoluteMs {
+		expiresAt = time.UnixMilli(absoluteMs)
 	}
-
-	_ = s.gdb.WithContext(ctx).Where("expires_at_ms < ?", nowMs).Delete(&controldb.AuthSessionRecord{}).Error
 	rec := controldb.AuthSessionRecord{
-		SessionID:    sessionID,
-		UserID:       strings.TrimSpace(userID),
-		AuthMethod:   authMethod,
-		RefreshHash:  hashRefreshToken(rawRefresh),
-		UserAgent:    ua,
-		CreatedAtMs:  nowMs,
-		LastUsedAtMs: nowMs,
-		ExpiresAtMs:  expiresAt.UnixMilli(),
-		RevokedAtMs:  0,
+		SessionID:           sessionID,
+		UserID:              strings.TrimSpace(userID),
+		AuthMethod:          authMethod,
+		RefreshHash:         hashRefreshToken(rawRefresh),
+		UserAgent:           truncate(strings.TrimSpace(userAgent), 256),
+		IPAddress:           strings.TrimSpace(ipAddress),
+		CreatedAtMs:         nowMs,
+		LastUsedAtMs:        nowMs,
+		ExpiresAtMs:         expiresAt.UnixMilli(),
+		AbsoluteExpiresAtMs: absoluteMs,
 	}
 	if err := s.gdb.WithContext(ctx).Create(&rec).Error; err != nil {
 		return "", "", time.Time{}, err
@@ -101,8 +106,15 @@ func (s *Store) CreateSession(ctx context.Context, userID, authMethod, userAgent
 	return sessionID, rawRefresh, expiresAt, nil
 }
 
-// IsSessionActive reports whether a server-tracked session exists, belongs to
-// `userID`, has not been revoked, and has not expired.
+func truncate(s string, n int) string {
+	if len(s) > n {
+		return s[:n]
+	}
+	return s
+}
+
+// IsSessionActive reports whether a session exists, belongs to `userID`, is not revoked,
+// and is inside both its idle and absolute lifetimes.
 func (s *Store) IsSessionActive(ctx context.Context, sessionID, userID string) (bool, error) {
 	sid := strings.TrimSpace(sessionID)
 	if sid == "" {
@@ -110,7 +122,7 @@ func (s *Store) IsSessionActive(ctx context.Context, sessionID, userID string) (
 	}
 	var rec controldb.AuthSessionRecord
 	err := s.gdb.WithContext(ctx).
-		Select("user_id, expires_at_ms, revoked_at_ms").
+		Select("user_id, expires_at_ms, absolute_expires_at_ms, revoked_at_ms").
 		Where("session_id = ?", sid).
 		First(&rec).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -119,19 +131,17 @@ func (s *Store) IsSessionActive(ctx context.Context, sessionID, userID string) (
 	if err != nil {
 		return false, err
 	}
-	if rec.RevokedAtMs != 0 || rec.ExpiresAtMs <= time.Now().UnixMilli() {
+	nowMs := time.Now().UnixMilli()
+	if rec.RevokedAtMs != 0 || rec.ExpiresAtMs <= nowMs || rec.AbsoluteExpiresAtMs <= nowMs {
 		return false, nil
 	}
-	if rec.UserID != userID {
-		return false, nil
-	}
-	return true, nil
+	return rec.UserID == userID, nil
 }
 
-// RotateRefreshToken atomically verifies a refresh token, checks the account is
-// not disabled, rotates the refresh hash, extends session expiry, and returns
-// the session + fresh refresh token.
-func (s *Store) RotateRefreshToken(ctx context.Context, rawRefresh string, ttl time.Duration) (AuthSession, UserRecord, string, error) {
+// RotateRefreshToken verifies a refresh token, checks the account is not disabled, rotates
+// the refresh hash, and extends the idle expiry up to the absolute expiry. It returns the
+// session, the user, and the fresh refresh token.
+func (s *Store) RotateRefreshToken(ctx context.Context, rawRefresh, ipAddress string, ttl time.Duration) (AuthSession, UserRecord, string, error) {
 	trimmed := strings.TrimSpace(rawRefresh)
 	if trimmed == "" {
 		return AuthSession{}, UserRecord{}, "", ErrInvalidRefresh
@@ -146,7 +156,6 @@ func (s *Store) RotateRefreshToken(ctx context.Context, rawRefresh string, ttl t
 	}
 	now := time.Now()
 	nowMs := now.UnixMilli()
-	newExpMs := now.Add(ttl).UnixMilli()
 
 	var sess AuthSession
 	var userRec UserRecord
@@ -161,7 +170,7 @@ func (s *Store) RotateRefreshToken(ctx context.Context, rawRefresh string, ttl t
 		if err != nil {
 			return err
 		}
-		if rec.RevokedAtMs != 0 || rec.ExpiresAtMs <= nowMs {
+		if rec.RevokedAtMs != 0 || rec.ExpiresAtMs <= nowMs || rec.AbsoluteExpiresAtMs <= nowMs {
 			return ErrSessionRevoked
 		}
 
@@ -169,20 +178,25 @@ func (s *Store) RotateRefreshToken(ctx context.Context, rawRefresh string, ttl t
 		if uerr != nil {
 			return uerr
 		}
-		if found && uRec.Disabled {
+		if !found {
+			return ErrSessionRevoked
+		}
+		if uRec.Disabled {
 			disabledSessionID = rec.SessionID
 			return ErrUserDisabled
 		}
-		if !found {
-			uRec = UserRecord{UserID: rec.UserID, DisplayName: rec.UserID}
-		}
 
+		newExpMs := now.Add(ttl).UnixMilli()
+		if newExpMs > rec.AbsoluteExpiresAtMs {
+			newExpMs = rec.AbsoluteExpiresAtMs
+		}
 		res := tx.Model(&controldb.AuthSessionRecord{}).
 			Where("session_id = ? AND refresh_hash = ? AND revoked_at_ms = 0", rec.SessionID, oldHash).
 			Updates(map[string]any{
 				"refresh_hash":    hashRefreshToken(nextRefresh),
 				"last_used_at_ms": nowMs,
 				"expires_at_ms":   newExpMs,
+				"ip_address":      strings.TrimSpace(ipAddress),
 			})
 		if res.Error != nil {
 			return res.Error
@@ -205,7 +219,7 @@ func (s *Store) RotateRefreshToken(ctx context.Context, rawRefresh string, ttl t
 		return nil
 	})
 	if errors.Is(txErr, ErrUserDisabled) && disabledSessionID != "" {
-		_ = s.RevokeSession(ctx, disabledSessionID)
+		_ = s.RevokeSession(ctx, disabledSessionID, RevokeReasonUserDisabled)
 	}
 	if txErr != nil {
 		return AuthSession{}, UserRecord{}, "", txErr
@@ -213,8 +227,8 @@ func (s *Store) RotateRefreshToken(ctx context.Context, rawRefresh string, ttl t
 	return sess, userRec, nextRefresh, nil
 }
 
-// RevokeSession invalidates a single session by ID.
-func (s *Store) RevokeSession(ctx context.Context, sessionID string) error {
+// RevokeSession invalidates a single session by ID, recording why.
+func (s *Store) RevokeSession(ctx context.Context, sessionID, reason string) error {
 	sid := strings.TrimSpace(sessionID)
 	if sid == "" {
 		return nil
@@ -222,10 +236,13 @@ func (s *Store) RevokeSession(ctx context.Context, sessionID string) error {
 	return s.gdb.WithContext(ctx).
 		Model(&controldb.AuthSessionRecord{}).
 		Where("session_id = ? AND revoked_at_ms = 0", sid).
-		Update("revoked_at_ms", time.Now().UnixMilli()).Error
+		Updates(map[string]any{
+			"revoked_at_ms":  time.Now().UnixMilli(),
+			"revoked_reason": reason,
+		}).Error
 }
 
-// RevokeSessionByRefreshToken invalidates the session matching rawRefresh.
+// RevokeSessionByRefreshToken invalidates the session matching rawRefresh (logout).
 func (s *Store) RevokeSessionByRefreshToken(ctx context.Context, rawRefresh string) error {
 	trimmed := strings.TrimSpace(rawRefresh)
 	if trimmed == "" {
@@ -234,14 +251,73 @@ func (s *Store) RevokeSessionByRefreshToken(ctx context.Context, rawRefresh stri
 	return s.gdb.WithContext(ctx).
 		Model(&controldb.AuthSessionRecord{}).
 		Where("refresh_hash = ? AND revoked_at_ms = 0", hashRefreshToken(trimmed)).
-		Update("revoked_at_ms", time.Now().UnixMilli()).Error
+		Updates(map[string]any{
+			"revoked_at_ms":  time.Now().UnixMilli(),
+			"revoked_reason": RevokeReasonLogout,
+		}).Error
 }
 
-// RevokeUserSessions invalidates every active session owned by `userID`.
-func (s *Store) RevokeUserSessions(ctx context.Context, userID string) (int64, error) {
-	res := s.gdb.WithContext(ctx).
-		Model(&controldb.AuthSessionRecord{}).
-		Where("user_id = ? AND revoked_at_ms = 0", strings.TrimSpace(userID)).
-		Update("revoked_at_ms", time.Now().UnixMilli())
+// RevokeUserSessions invalidates every active session owned by `userID`, recording `reason`.
+func (s *Store) RevokeUserSessions(ctx context.Context, userID, reason string) (int64, error) {
+	var n int64
+	err := s.gdb.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var err error
+		n, err = revokeUserSessionsCountTx(tx, strings.TrimSpace(userID), reason)
+		return err
+	})
+	return n, err
+}
+
+// revokeUserSessionsTx is used inside a caller's transaction (password change, disable).
+func revokeUserSessionsTx(tx *gorm.DB, userID, reason string) error {
+	_, err := revokeUserSessionsCountTx(tx, userID, reason)
+	return err
+}
+
+func revokeUserSessionsCountTx(tx *gorm.DB, userID, reason string) (int64, error) {
+	res := tx.Model(&controldb.AuthSessionRecord{}).
+		Where("user_id = ? AND revoked_at_ms = 0", userID).
+		Updates(map[string]any{
+			"revoked_at_ms":  time.Now().UnixMilli(),
+			"revoked_reason": reason,
+		})
 	return res.RowsAffected, res.Error
+}
+
+// PurgeExpiredAuth deletes expired OIDC authorization tickets and sessions that are past
+// their idle or absolute expiry, in bounded batches. It is run periodically by a background
+// goroutine rather than on each login request.
+func (s *Store) PurgeExpiredAuth(ctx context.Context, nowMs int64) error {
+	gdb := s.gdb.WithContext(ctx)
+	for {
+		res := gdb.Where("state_id IN (?)",
+			gdb.Model(&controldb.OIDCAuthStateRecord{}).
+				Select("state_id").
+				Where("expires_at_ms < ?", nowMs).
+				Limit(authCleanupBatchSize)).
+			Delete(&controldb.OIDCAuthStateRecord{})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected < authCleanupBatchSize {
+			break
+		}
+	}
+	for {
+		res := gdb.Where("session_id IN (?)",
+			gdb.Model(&controldb.AuthSessionRecord{}).
+				Select("session_id").
+				// expires_at_ms <= absolute_expires_at_ms always holds (see CreateSession / RotateRefreshToken),
+				// so expiry by the idle deadline alone covers both limits and uses idx_auth_sessions_exp.
+				Where("expires_at_ms < ?", nowMs).
+				Limit(authCleanupBatchSize)).
+			Delete(&controldb.AuthSessionRecord{})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected < authCleanupBatchSize {
+			break
+		}
+	}
+	return nil
 }

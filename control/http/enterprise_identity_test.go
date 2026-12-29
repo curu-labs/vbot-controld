@@ -20,7 +20,6 @@ import (
 
 type stubExternalIAM struct {
 	mu       sync.Mutex
-	provider string
 	identity sso.ExternalIdentity
 }
 
@@ -28,12 +27,6 @@ func (s *stubExternalIAM) Enabled() bool        { return true }
 func (s *stubExternalIAM) ProviderName() string { return "Corp IAM" }
 func (s *stubExternalIAM) BeginAuthFlow(_ context.Context, returnOrigin string) (string, string, error) {
 	return "https://iam.internal/auth?state=st_stub", "st_stub", nil
-}
-func (s *stubExternalIAM) HandleCallback(_ context.Context, _, _ string) (auth.Principal, string, string, error) {
-	return auth.Principal{}, "", "", nil
-}
-func (s *stubExternalIAM) VerifyExternalIDToken(_ context.Context, _ string) (auth.Principal, string, error) {
-	return auth.Principal{}, "", nil
 }
 func (s *stubExternalIAM) AuthenticateCallback(_ context.Context, state, code string) (sso.ExternalIdentity, string, error) {
 	s.mu.Lock()
@@ -53,21 +46,19 @@ func TestEnterprise_IAMBinding_RefreshLogout_DisableAndAdminGuard(t *testing.T) 
 	cp.AdminUsers = []string{"boss"}
 
 	iam := &stubExternalIAM{
-		provider: "corp-iam",
 		identity: sso.ExternalIdentity{
-			Provider:        "oidc:https://iam.corp.internal",
-			Subject:         "emp_9001",
-			PreferredUserID: "alice.li",
-			Username:        "alice.li",
-			Email:           "alice.li@corp.internal",
-			DisplayName:     "李爱丽",
-			Department:      "产品研发部",
+			Issuer:       "https://iam.corp.internal",
+			Subject:      "emp_9001",
+			ProviderName: "Corp IAM",
+			Username:     "alice.li",
+			Email:        "alice.li@corp.internal",
+			DisplayName:  "李爱丽",
 		},
 	}
 	cp.SSO = iam
 	h := cp.Handler()
 
-	// 1. IAM callback provisions users table, and mints JWT + refresh token.
+	// 1. IAM callback provisions a users row (fresh UUIDv7 user_id) and mints JWT + refresh token.
 	cbRec := httptest.NewRecorder()
 	h.ServeHTTP(cbRec, httptest.NewRequest(http.MethodGet, "/auth/callback?state=st_stub&code=ok", nil))
 	if cbRec.Code != http.StatusFound {
@@ -81,22 +72,25 @@ func TestEnterprise_IAMBinding_RefreshLogout_DisableAndAdminGuard(t *testing.T) 
 	frag, _ := url.ParseQuery(loc[fragIdx+1:])
 	aliceJWT := frag.Get("vcoder_jwt")
 	aliceRefresh := frag.Get("vcoder_refresh")
-	if aliceJWT == "" || aliceRefresh == "" || frag.Get("vcoder_user") != "alice.li" {
-		t.Fatalf("unexpected callback fragment: %v", frag)
+	aliceID := frag.Get("vcoder_user")
+	if aliceJWT == "" || aliceRefresh == "" || aliceID == "" || aliceID == "alice.li" {
+		t.Fatalf("unexpected callback fragment (user_id must be an internal id, not the IAM name): %v", frag)
 	}
 
-	// 2. GET /api/v1/auth/me reports department, and auth_source="sso".
+	// 2. GET /api/v1/auth/me reports the internal user_id, username and auth_source="sso".
 	var who map[string]any
 	doAPI(t, h, aliceJWT, http.MethodGet, "/api/v1/auth/me", nil).Decode(t, &who)
-	if who["user_id"] != "alice.li" || who["department"] != "产品研发部" || who["auth_source"] != "sso" {
+	if who["user_id"] != aliceID || who["username"] != "alice.li" || who["auth_source"] != "sso" {
 		t.Fatalf("unexpected whoami: %+v", who)
 	}
 
 	// 3. IAM user immediately appears in GET /api/v1/admin/overview (even with 0 bots/sessions).
+	// The admin's session row references users(user_id), so the admin must exist in the directory.
+	seedUserRecords(t, cp, "boss")
 	adminJWT, _, _, err := cp.MintSessionTokens(context.Background(), auth.Principal{
 		UserID: "boss",
 		Email:  "boss@corp.internal",
-	}, "sso", "test")
+	}, "sso", "test", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,9 +100,9 @@ func TestEnterprise_IAMBinding_RefreshLogout_DisableAndAdminGuard(t *testing.T) 
 	doAPI(t, h, adminJWT, http.MethodGet, "/api/v1/admin/overview", nil).Decode(t, &ov)
 	foundAlice := false
 	for _, u := range ov.Users {
-		if u.UserID == "alice.li" {
+		if u.UserID == aliceID {
 			foundAlice = true
-			if u.Department != "产品研发部" || u.AuthSource != "sso" {
+			if u.Username != "alice.li" || u.AuthSource != "sso" {
 				t.Fatalf("unexpected alice summary in admin.overview: %+v", u)
 			}
 		}
@@ -117,11 +111,10 @@ func TestEnterprise_IAMBinding_RefreshLogout_DisableAndAdminGuard(t *testing.T) 
 		t.Fatalf("newly logged-in IAM user missing from admin.overview: %+v", ov.Users)
 	}
 
-	// 4. Employee changes department & email in IAM -> relogin keeps exact same user_id and updates profile!
+	// 4. Employee changes username & email in IAM -> relogin keeps the same user_id and updates profile.
 	iam.mu.Lock()
-	iam.identity.PreferredUserID = "alice.renamed"
+	iam.identity.Username = "alice.renamed"
 	iam.identity.Email = "alice.renamed@corp.internal"
-	iam.identity.Department = "AI 平台部"
 	iam.mu.Unlock()
 
 	cbRec2 := httptest.NewRecorder()
@@ -130,13 +123,13 @@ func TestEnterprise_IAMBinding_RefreshLogout_DisableAndAdminGuard(t *testing.T) 
 		t.Fatalf("second callback failed: %d %s", cbRec2.Code, cbRec2.Body.String())
 	}
 	frag2, _ := url.ParseQuery(strings.SplitN(cbRec2.Header().Get("Location"), "#", 2)[1])
-	if frag2.Get("vcoder_user") != "alice.li" {
-		t.Fatalf("relogin drifted user_id: %v", frag2)
+	if frag2.Get("vcoder_user") != aliceID {
+		t.Fatalf("relogin drifted user_id: want %s, got %v", aliceID, frag2)
 	}
 	aliceJWT2 := frag2.Get("vcoder_jwt")
 	who2 := map[string]any{}
 	doAPI(t, h, aliceJWT2, http.MethodGet, "/api/v1/auth/me", nil).Decode(t, &who2)
-	if who2["department"] != "AI 平台部" || who2["email"] != "alice.renamed@corp.internal" {
+	if who2["email"] != "alice.renamed@corp.internal" {
 		t.Fatalf("expected updated profile in whoami, got %+v", who2)
 	}
 
@@ -162,7 +155,7 @@ func TestEnterprise_IAMBinding_RefreshLogout_DisableAndAdminGuard(t *testing.T) 
 		t.Fatalf("expected 401 on refresh token replay, got %d", replayRec.Code)
 	}
 
-	// 6. POST /auth/logout immediately revokes the session so its Access JWT is rejected!
+	// 6. POST /auth/logout immediately revokes the session so its Access JWT is rejected.
 	logoutReq := httptest.NewRequest(http.MethodPost, "/auth/logout", strings.NewReader(`{}`))
 	logoutReq.Header.Set("Authorization", "Bearer "+refOut.Token)
 	logoutRec := httptest.NewRecorder()
@@ -174,8 +167,8 @@ func TestEnterprise_IAMBinding_RefreshLogout_DisableAndAdminGuard(t *testing.T) 
 		t.Fatalf("expected 401 after /auth/logout, got status=%d body=%s", revokedResp.Status, string(revokedResp.Body))
 	}
 
-	// 7. Admin disables Alice -> revokes her remaining session, blocks /auth/callback with 403, and blocks SSE with 403!
-	if disResp := doAPI(t, h, adminJWT, http.MethodPatch, "/api/v1/admin/users/alice.li", map[string]any{
+	// 7. Admin disables Alice -> revokes her remaining session and blocks /auth/callback with 403.
+	if disResp := doAPI(t, h, adminJWT, http.MethodPatch, "/api/v1/admin/users/"+aliceID, map[string]any{
 		"disabled": true,
 	}); !disResp.OK() {
 		t.Fatalf("admin disable failed: status=%d body=%s", disResp.Status, string(disResp.Body))
@@ -190,8 +183,8 @@ func TestEnterprise_IAMBinding_RefreshLogout_DisableAndAdminGuard(t *testing.T) 
 	if cbDisabled.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for disabled user on /auth/callback, got %d %s", cbDisabled.Code, cbDisabled.Body.String())
 	}
-	// Disabled user without sid (legacy JWT) is ALSO rejected on client SSE / business REST with 403!
-	legacyAliceJWT, _ := authn.SignToken(auth.Principal{UserID: "alice.li", ExpUnix: time.Now().Add(time.Hour).Unix()})
+	// Disabled user without sid (legacy JWT) is ALSO rejected on client SSE / business REST with 403.
+	legacyAliceJWT, _ := authn.SignToken(auth.Principal{UserID: aliceID, ExpUnix: time.Now().Add(time.Hour).Unix()})
 	sseReq := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/sess_1/events", nil)
 	sseReq.Header.Set("Authorization", "Bearer "+legacyAliceJWT)
 	sseRec := httptest.NewRecorder()
@@ -200,10 +193,8 @@ func TestEnterprise_IAMBinding_RefreshLogout_DisableAndAdminGuard(t *testing.T) 
 		t.Fatalf("expected 403 on SSE for disabled user, got %d %s", sseRec.Code, sseRec.Body.String())
 	}
 
-	// 8. 管理员守卫见 admin_console 相关用例。
-
-	// 9. Local login issues expiring Access JWT (non-zero ExpUnix) + refresh_token!
-	if _, err := cp.BootstrapAdminFromEnv(context.Background(), "local_admin", "StrongPass123"); err != nil {
+	// 8. Local login issues expiring Access JWT (non-zero ExpUnix) + refresh_token.
+	if _, err := cp.LocalAuth.CreateLocalAccount(context.Background(), "local_admin", "StrongPass123", true); err != nil {
 		t.Fatal(err)
 	}
 	locLoginRec := httptest.NewRecorder()
@@ -215,10 +206,11 @@ func TestEnterprise_IAMBinding_RefreshLogout_DisableAndAdminGuard(t *testing.T) 
 		Token        string `json:"token"`
 		RefreshToken string `json:"refresh_token"`
 		ExpiresAt    int64  `json:"expires_at"`
+		UserID       string `json:"user_id"`
 	}
 	_ = json.Unmarshal(locLoginRec.Body.Bytes(), &locOut)
-	if locOut.RefreshToken == "" || locOut.ExpiresAt <= time.Now().Unix() {
-		t.Fatalf("expected local login with refresh & expiry, got %+v", locOut)
+	if locOut.RefreshToken == "" || locOut.ExpiresAt <= time.Now().Unix() || locOut.UserID == "" || locOut.UserID == "local_admin" {
+		t.Fatalf("expected local login with refresh, expiry and internal user_id, got %+v", locOut)
 	}
 	verifiedLoc, err := authn.VerifyBearer(locOut.Token)
 	if err != nil || verifiedLoc.ExpUnix <= time.Now().Unix() || verifiedLoc.SessionID == "" {

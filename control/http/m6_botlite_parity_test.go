@@ -57,6 +57,7 @@ func newM6Harness(t *testing.T, steps ...llm.ScriptedStep) *m6Harness {
 	cp.SetVault(vault.New("m6-vault-master-key"))
 	useTestHub(t, cp, resolveTestHubDir(t))
 	h := cp.Handler()
+	seedUserRecords(t, cp, "admin_root", "user_alice", "user_bob")
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
 

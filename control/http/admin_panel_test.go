@@ -28,6 +28,9 @@ func TestAdminPanel_UserLifecycle_Apps_Bots_AndSkills(t *testing.T) {
 	useTestHub(t, cp, resolveTestHubDir(t))
 	handler := cp.Handler()
 
+	// Users are listed and managed from the `users` directory, so the fixtures need rows there.
+	seedUserRecords(t, cp, "admin_root", "user_alice")
+
 	// Alice bootstraps a Bot; non-admin must be rejected from GET /api/v1/admin/overview.
 	_ = doAPI(t, handler, aliceTok, http.MethodGet, "/api/v1/bots?auto_bootstrap=true", nil)
 	if nonAdminResp := doAPI(t, handler, aliceTok, http.MethodGet, "/api/v1/admin/overview", nil); nonAdminResp.OK() {

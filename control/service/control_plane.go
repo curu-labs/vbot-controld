@@ -269,11 +269,33 @@ func (cp *ControlPlane) RefreshTokenTTLOrDefault() time.Duration {
 	return localauth.DefaultRefreshTokenTTL
 }
 
-func (cp *ControlPlane) MintSessionTokens(ctx context.Context, prin auth.Principal, authMethod, userAgent string) (accessJWT, refreshToken string, expiresAt time.Time, err error) {
+// StartAuthCleanup runs a low-frequency background purge of expired OIDC states and sessions.
+// It replaces per-request deletes so that login latency does not depend on table size.
+func (cp *ControlPlane) StartAuthCleanup(ctx context.Context, interval time.Duration) {
+	if cp.LocalAuth == nil || interval <= 0 {
+		return
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case now := <-ticker.C:
+				if err := cp.LocalAuth.PurgeExpiredAuth(ctx, now.UnixMilli()); err != nil {
+					slog.WarnContext(ctx, "auth cleanup failed", "error", err)
+				}
+			}
+		}
+	}()
+}
+
+func (cp *ControlPlane) MintSessionTokens(ctx context.Context, prin auth.Principal, authMethod, userAgent, clientIP string) (accessJWT, refreshToken string, expiresAt time.Time, err error) {
 	expiresAt = time.Now().Add(cp.AccessTokenTTLOrDefault())
 	prin.ExpUnix = expiresAt.Unix()
 	if cp.LocalAuth != nil {
-		sid, rawRefresh, _, serr := cp.LocalAuth.CreateSession(ctx, prin.UserID, authMethod, userAgent, cp.RefreshTokenTTLOrDefault())
+		sid, rawRefresh, _, serr := cp.LocalAuth.CreateSession(ctx, prin.UserID, authMethod, userAgent, clientIP, cp.RefreshTokenTTLOrDefault())
 		if serr != nil {
 			return "", "", time.Time{}, serr
 		}

@@ -146,40 +146,26 @@ func (cp *Server) serveAuthCallback(c *gin.Context) {
 	state := c.Query("state")
 	code := c.Query("code")
 
-	if extProv, ok := provider.(sso.ExternalIdentityProvider); ok {
-		extID, returnOrigin, err := extProv.AuthenticateCallback(r.Context(), state, code)
-		if err != nil {
-			response.AbortPlainError(c, http.StatusUnauthorized, err.Error())
-			return
-		}
-		prin, err := cp.resolveExternalUserPrincipal(r.Context(), extID)
-		if err != nil {
-			status := http.StatusInternalServerError
-			if errors.Is(err, localauth.ErrUserDisabled) {
-				status = http.StatusForbidden
-			}
-			response.AbortPlainError(c, status, err.Error())
-			return
-		}
-		accessJWT, refreshTok, _, err := cp.MintSessionTokens(r.Context(), prin, "sso", r.UserAgent())
-		if err != nil {
-			response.AbortPlainError(c, http.StatusInternalServerError, err.Error())
-			return
-		}
-		c.Redirect(http.StatusFound, buildClientTokenFragmentRedirect(returnOrigin, accessJWT, refreshTok, prin))
-		return
-	}
-
-	prin, vcoderJWT, returnOrigin, err := provider.HandleCallback(r.Context(), state, code)
+	extID, returnOrigin, err := provider.AuthenticateCallback(r.Context(), state, code)
 	if err != nil {
 		response.AbortPlainError(c, http.StatusUnauthorized, err.Error())
 		return
 	}
-	if local := cp.LocalAuth; local != nil && local.IsUserDisabled(r.Context(), prin) {
-		response.AbortPlainError(c, http.StatusForbidden, localauth.ErrUserDisabled.Error())
+	prin, err := cp.resolveExternalUserPrincipal(r.Context(), extID)
+	if err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, localauth.ErrUserDisabled) {
+			status = http.StatusForbidden
+		}
+		response.AbortPlainError(c, status, err.Error())
 		return
 	}
-	c.Redirect(http.StatusFound, buildClientTokenFragmentRedirect(returnOrigin, vcoderJWT, "", prin))
+	accessJWT, refreshTok, _, err := cp.MintSessionTokens(r.Context(), prin, "sso", r.UserAgent(), c.ClientIP())
+	if err != nil {
+		response.AbortPlainError(c, http.StatusInternalServerError, err.Error())
+		return
+	}
+	c.Redirect(http.StatusFound, buildClientTokenFragmentRedirect(returnOrigin, accessJWT, refreshTok, prin))
 }
 
 func (cp *Server) serveAuthTokenExchange(c *gin.Context) {
@@ -196,68 +182,52 @@ func (cp *Server) serveAuthTokenExchange(c *gin.Context) {
 		response.AbortErrorJSON(c, http.StatusBadRequest, "missing id_token")
 		return
 	}
-	if extProv, ok := provider.(sso.ExternalIdentityProvider); ok {
-		extID, err := extProv.AuthenticateExternalIDToken(r.Context(), req.IDToken)
-		if err != nil {
-			response.AbortErrorJSON(c, http.StatusUnauthorized, err.Error())
-			return
-		}
-		prin, err := cp.resolveExternalUserPrincipal(r.Context(), extID)
-		if err != nil {
-			status := http.StatusInternalServerError
-			if errors.Is(err, localauth.ErrUserDisabled) {
-				status = http.StatusForbidden
-			}
-			response.AbortErrorJSON(c, status, err.Error())
-			return
-		}
-		accessJWT, refreshTok, expiresAt, err := cp.MintSessionTokens(r.Context(), prin, "token_exchange", r.UserAgent())
-		if err != nil {
-			response.AbortErrorJSON(c, http.StatusInternalServerError, err.Error())
-			return
-		}
-		c.JSON(http.StatusOK, gin.H{
-			"token":         accessJWT,
-			"refresh_token": refreshTok,
-			"expires_at":    expiresAt.Unix(),
-			"principal":     prin,
-		})
-		return
-	}
-	prin, vcoderJWT, err := provider.VerifyExternalIDToken(r.Context(), req.IDToken)
+	extID, err := provider.AuthenticateExternalIDToken(r.Context(), req.IDToken)
 	if err != nil {
 		response.AbortErrorJSON(c, http.StatusUnauthorized, err.Error())
 		return
 	}
-	if local := cp.LocalAuth; local != nil && local.IsUserDisabled(r.Context(), prin) {
-		response.AbortErrorJSON(c, http.StatusForbidden, localauth.ErrUserDisabled.Error())
+	prin, err := cp.resolveExternalUserPrincipal(r.Context(), extID)
+	if err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, localauth.ErrUserDisabled) {
+			status = http.StatusForbidden
+		}
+		response.AbortErrorJSON(c, status, err.Error())
+		return
+	}
+	accessJWT, refreshTok, expiresAt, err := cp.MintSessionTokens(r.Context(), prin, "token_exchange", r.UserAgent(), c.ClientIP())
+	if err != nil {
+		response.AbortErrorJSON(c, http.StatusInternalServerError, err.Error())
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
-		"token":     vcoderJWT,
-		"principal": prin,
+		"token":         accessJWT,
+		"refresh_token": refreshTok,
+		"expires_at":    expiresAt.Unix(),
+		"principal":     prin,
 	})
 }
 
+// resolveExternalUserPrincipal binds the verified external identity to an internal user_id.
+// Without a database there is no user directory, so the IdP subject is used as the id.
 func (cp *Server) resolveExternalUserPrincipal(ctx context.Context, extID sso.ExternalIdentity) (auth.Principal, error) {
 	local := cp.LocalAuth
 	if local == nil {
 		return auth.Principal{
-			UserID:      extID.PreferredUserID,
+			UserID:      extID.Subject,
 			Username:    extID.Username,
 			Email:       extID.Email,
 			DisplayName: extID.DisplayName,
-			Department:  extID.Department,
 		}, nil
 	}
 	rec, err := local.ResolveOrProvisionExternalUser(ctx, localauth.ExternalIdentityInput{
-		Provider:        extID.Provider,
-		Subject:         extID.Subject,
-		PreferredUserID: extID.PreferredUserID,
-		Username:        extID.Username,
-		DisplayName:     extID.DisplayName,
-		Email:           extID.Email,
-		Department:      extID.Department,
+		Issuer:       extID.Issuer,
+		Subject:      extID.Subject,
+		ProviderName: extID.ProviderName,
+		Username:     extID.Username,
+		DisplayName:  extID.DisplayName,
+		Email:        extID.Email,
 	})
 	if err != nil {
 		return auth.Principal{}, err
@@ -267,7 +237,6 @@ func (cp *Server) resolveExternalUserPrincipal(ctx context.Context, extID sso.Ex
 		Username:    rec.Username,
 		Email:       rec.Email,
 		DisplayName: rec.DisplayName,
-		Department:  rec.Department,
 	}, nil
 }
 
@@ -285,7 +254,7 @@ func (cp *Server) serveAuthRefresh(c *gin.Context) {
 		response.AbortErrorJSON(c, http.StatusBadRequest, "缺少 refresh_token")
 		return
 	}
-	sess, userRec, nextRefresh, err := local.RotateRefreshToken(r.Context(), req.RefreshToken, cp.RefreshTokenTTLOrDefault())
+	sess, userRec, nextRefresh, err := local.RotateRefreshToken(r.Context(), req.RefreshToken, c.ClientIP(), cp.RefreshTokenTTLOrDefault())
 	if err != nil {
 		status := http.StatusUnauthorized
 		if errors.Is(err, localauth.ErrUserDisabled) {
@@ -300,7 +269,6 @@ func (cp *Server) serveAuthRefresh(c *gin.Context) {
 		Username:    userRec.Username,
 		Email:       userRec.Email,
 		DisplayName: userRec.DisplayName,
-		Department:  userRec.Department,
 		SessionID:   sess.SessionID,
 		ExpUnix:     expiresAt.Unix(),
 	}
@@ -314,6 +282,7 @@ func (cp *Server) serveAuthRefresh(c *gin.Context) {
 		"refresh_token": nextRefresh,
 		"expires_at":    expiresAt.Unix(),
 		"user_id":       prin.UserID,
+		"username":      prin.Username,
 		"is_admin":      cp.IsAdminPrincipal(r.Context(), prin),
 	})
 }
@@ -330,7 +299,7 @@ func (cp *Server) serveAuthLogout(c *gin.Context) {
 			_ = local.RevokeSessionByRefreshToken(r.Context(), req.RefreshToken)
 		}
 		if prin, err := cp.AuthenticateRequest(r); err == nil && prin.SessionID != "" {
-			_ = local.RevokeSession(r.Context(), prin.SessionID)
+			_ = local.RevokeSession(r.Context(), prin.SessionID, localauth.RevokeReasonLogout)
 		}
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})
@@ -340,7 +309,7 @@ func (cp *Server) serveAuthLogoutAll(c *gin.Context) {
 	caller, _ := middleware.Principal(c)
 	var revoked int64
 	if local := cp.LocalAuth; local != nil {
-		revoked, _ = local.RevokeUserSessions(c.Request.Context(), caller.UserID)
+		revoked, _ = local.RevokeUserSessions(c.Request.Context(), caller.UserID, localauth.RevokeReasonLogoutAll)
 	}
 	if cp.Runners != nil {
 		cp.Runners.DisconnectUserRunners(caller.UserID)

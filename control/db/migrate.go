@@ -23,11 +23,10 @@ const pgMigrationAdvisoryLockID int64 = 876209571465
 var schemaModels = []any{
 	// Enterprise identity & accounts
 	&UserRecord{},
+	&UserPasswordRecord{},
 	&UserIdentityRecord{},
 	&AuthSessionRecord{},
 	&OIDCAuthStateRecord{},
-	&OIDCConsumedStateRecord{},
-	&LocalAccountRecord{},
 
 	// Digital employee runtime (`control/agent`)
 	&AgentSessionRecord{},
@@ -118,6 +117,8 @@ func preMigrateHooks(_ *gorm.DB) error {
 }
 
 var partialIndexStatements = []string{
+	`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower ON users (username_lower) WHERE username_lower <> ''`,
+	`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_lower ON users (email_lower) WHERE email_lower <> ''`,
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_inbox_dedupe ON agent_inbox (dedupe_key) WHERE dedupe_key <> ''`,
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_active_shell ON agent_tasks (session_id, runner_id) WHERE status = 'running' AND runner_id <> ''`,
 	`CREATE INDEX IF NOT EXISTS idx_vbot_jobs_due ON vbot_jobs (kind, due_ms, lease_until_ms) WHERE due_ms > 0`,

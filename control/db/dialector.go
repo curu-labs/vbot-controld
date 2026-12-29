@@ -81,9 +81,16 @@ func openPostgresSQLDB(pgDSN string, maxOpen, maxIdle int, maxLifetime time.Dura
 
 func openSQLiteSQLDB(dsn string, maxOpen int) (*sql.DB, error) {
 	trimmed := strings.TrimSpace(dsn)
-	if trimmed == "" || trimmed == "local" {
-		trimmed = ":memory:"
+	if trimmed == "" || trimmed == "local" || trimmed == ":memory:" {
+		trimmed = "file::memory:"
 	}
+	// Foreign keys are per-connection in SQLite; pass the pragma through the DSN so
+	// every pooled connection enables them (modernc `_pragma` parameter).
+	sep := "?"
+	if strings.Contains(trimmed, "?") {
+		sep = "&"
+	}
+	trimmed += sep + "_pragma=foreign_keys(1)"
 	rawDB, err := sql.Open("sqlite", trimmed)
 	if err != nil {
 		return nil, err
