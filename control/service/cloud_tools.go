@@ -12,7 +12,6 @@ import (
 	"github.com/curu-labs/vbot-controld/control/agent/office"
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/bot"
-	"github.com/curu-labs/vbot-controld/control/connectors/gitforge"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/policy"
@@ -42,9 +41,6 @@ func (cp *ControlPlane) ResolveBotCloudTools(ctx context.Context, caller auth.Pr
 	if apps != nil {
 		mcpSpecs, _ := apps.ResolveBotMcpTools(ctx, caller, prof.BotID)
 		out = append(out, mcpSpecs...)
-		if _, err := apps.LookupGrantedForgeConnection(ctx, caller, prof.BotID, ""); err == nil {
-			out = append(out, office.BotForgeToolSpecs()...)
-		}
 		if _, err := apps.LookupGrantedCoderConnection(ctx, caller, prof.BotID, ""); err == nil {
 			out = append(out, office.BotVCoderCloudToolSpecs()...)
 		}
@@ -117,104 +113,36 @@ func (cp *ControlPlane) PrepareBotCloudTool(
 		return false, "", "", nil, nil
 	}
 
-	switch toolName {
-	case office.ToolRepoList:
-		var p struct {
-			ConnectionID string `json:"connection_id"`
-		}
-		_ = json.Unmarshal(rawArgs, &p)
-		if _, ferr := apps.LookupGrantedForgeConnection(ctx, caller, prof.BotID, p.ConnectionID); ferr != nil {
-			return true, "", "", nil, ferr
-		}
-		return true, policy.VerdictAllow, "", nil, nil
-
-	case office.ToolPRList:
-		var p struct {
-			ConnectionID string `json:"connection_id"`
-			gitforge.ListPullRequestsInput
-		}
-		if jerr := json.Unmarshal(rawArgs, &p); jerr != nil {
-			return true, "", "", nil, fmt.Errorf("invalid pr_list arguments: %w", jerr)
-		}
-		if _, _, rerr := gitforge.ValidateRepoSlug(p.Repo); rerr != nil {
-			return true, "", "", nil, rerr
-		}
-		if _, ferr := apps.LookupGrantedForgeConnection(ctx, caller, prof.BotID, p.ConnectionID); ferr != nil {
-			return true, "", "", nil, ferr
-		}
-		return true, policy.VerdictAllow, "", nil, nil
-
-	case office.ToolPRFetch:
-		var p struct {
-			Repo         string `json:"repo"`
-			PRNumber     int    `json:"pr_number"`
-			ConnectionID string `json:"connection_id"`
-		}
-		if jerr := json.Unmarshal(rawArgs, &p); jerr != nil {
-			return true, "", "", nil, fmt.Errorf("invalid pr_fetch arguments: %w", jerr)
-		}
-		if _, _, rerr := gitforge.ValidateRepoSlug(p.Repo); rerr != nil {
-			return true, "", "", nil, rerr
-		}
-		if p.PRNumber <= 0 {
-			return true, "", "", nil, errors.New("pr_number must be > 0")
-		}
-		if _, ferr := apps.LookupGrantedForgeConnection(ctx, caller, prof.BotID, p.ConnectionID); ferr != nil {
-			return true, "", "", nil, ferr
-		}
-		return true, policy.VerdictAllow, "", nil, nil
-
-	case office.ToolPRComment:
-		var p struct {
-			ConnectionID string `json:"connection_id"`
-			gitforge.CreateReviewInput
-		}
-		if jerr := json.Unmarshal(rawArgs, &p); jerr != nil {
-			return true, "", "", nil, fmt.Errorf("invalid pr_comment arguments: %w", jerr)
-		}
-		if _, _, rerr := gitforge.ValidateRepoSlug(p.Repo); rerr != nil {
-			return true, "", "", nil, rerr
-		}
-		if p.PRNumber <= 0 || strings.TrimSpace(p.Body) == "" {
-			return true, "", "", nil, errors.New("repo, pr_number, and body are required for pr_comment")
-		}
-		conn, ferr := apps.LookupGrantedForgeConnection(ctx, caller, prof.BotID, p.ConnectionID)
-		if ferr != nil {
-			return true, "", "", nil, ferr
-		}
-		event := strings.ToUpper(strings.TrimSpace(p.Event))
-		if event == "" {
-			event = "COMMENT"
+	// 外部应用工具：通用 MCP 直连（mcp__ 前缀）和 hub 声明的插件工具（可能是别名，如 pr_fetch）。
+	_, routes := apps.ResolveBotMcpTools(ctx, caller, prof.BotID)
+	if route, ok := routes[toolName]; ok {
+		rt, _, perr := route.Pick(rawArgs)
+		if perr != nil {
+			return true, "", "", nil, perr
 		}
 		preview := map[string]any{
-			"kind":            "pr_comment",
-			"connection_name": conn.Name,
-			"forge_kind":      conn.Kind,
-			"repo":            p.Repo,
-			"pr_number":       p.PRNumber,
-			"event":           event,
-			"inline_count":    len(p.Comments),
+			"kind":          "mcp_call",
+			"connection_id": rt.ConnectionID,
+			"bot_id":        prof.BotID,
+			"server_name":   rt.ServerName,
+			"tool_name":     rt.RemoteTool,
+			"description":   rt.Description,
+			"write":         rt.Write,
 		}
-		return true, policy.VerdictAsk, fmt.Sprintf("向 %s#%d 发布代码评审结论（%s）", p.Repo, p.PRNumber, event), preview, nil
-	}
-
-	if strings.HasPrefix(toolName, "mcp__") {
-		_, routes := apps.ResolveBotMcpTools(ctx, caller, prof.BotID)
-		if rt, ok := routes[toolName]; ok {
-			preview := map[string]any{
-				"kind":          "mcp_call",
-				"connection_id": rt.ConnectionID,
-				"bot_id":        prof.BotID,
-				"server_name":   rt.ServerName,
-				"tool_name":     rt.RemoteTool,
-				"description":   rt.Description,
-				"write":         rt.Write,
-			}
-			if rt.Mode == ecosystem.PermModeAllow || cp.botAuthorized(ctx, caller, prof.BotID, McpScope(rt)) {
-				return true, policy.VerdictAllow, "", preview, nil
-			}
-			return true, policy.VerdictAsk, fmt.Sprintf("调用外部应用 [%s] 写操作工具 %s", rt.ServerName, rt.RemoteTool), preview, nil
+		if rt.Plugin && !rt.Write {
+			// 平台声明的插件只读工具和原先内置的只读工具一样，不受"读过外部内容"的限制。
+			preview["read_only"] = true
 		}
+		if rt.AlwaysConfirm {
+			// 必须确认的工具：每次都问，"自动"模式和常驻授权都不算数，也不允许"记住"。
+			preview["always_confirm"] = true
+			preview["can_remember"] = false
+			return true, policy.VerdictAsk, fmt.Sprintf("调用外部应用 [%s] 的 %s（每次都需要你确认）", rt.ServerName, rt.RemoteTool), preview, nil
+		}
+		if rt.Mode == ecosystem.PermModeAllow || cp.botAuthorized(ctx, caller, prof.BotID, McpScope(rt)) {
+			return true, policy.VerdictAllow, "", preview, nil
+		}
+		return true, policy.VerdictAsk, fmt.Sprintf("调用外部应用 [%s] 写操作工具 %s", rt.ServerName, rt.RemoteTool), preview, nil
 	}
 
 	return false, "", "", nil, nil
@@ -313,101 +241,21 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 	}
 
 	apps := cp.Apps
-	forge := cp.Forge
-	if apps == nil || forge == nil {
+	if apps == nil {
 		return "", true, false, errors.New("ecosystem store unavailable")
 	}
-
-	switch toolName {
-	case office.ToolRepoList:
-		var p struct {
-			ConnectionID string `json:"connection_id"`
-			Limit        int    `json:"limit"`
+	_, routes := apps.ResolveBotMcpTools(ctx, caller, prof.BotID)
+	if route, ok := routes[toolName]; ok {
+		rt, args, perr := route.Pick(rawArgs)
+		if perr != nil {
+			return "", true, false, perr
 		}
-		_ = json.Unmarshal(rawArgs, &p)
-		var out string
-		err := apps.WithGrantedForgeSecret(ctx, caller, prof.BotID, p.ConnectionID, func(conn ecosystem.AppConnection, secret string) error {
-			repos, lerr := forge.ListRepos(ctx, conn, secret, p.Limit)
-			if lerr != nil {
-				return lerr
-			}
-			out = gitforge.FormatRepoList(conn.Name, repos)
-			return nil
-		})
-		if err != nil {
-			return "", true, false, err
-		}
-		return out, false, false, nil
-
-	case office.ToolPRList:
-		var p struct {
-			ConnectionID string `json:"connection_id"`
-			gitforge.ListPullRequestsInput
-		}
-		if err := json.Unmarshal(rawArgs, &p); err != nil {
-			return "", true, false, err
-		}
-		var formatted string
-		err := apps.WithGrantedForgeSecret(ctx, caller, prof.BotID, p.ConnectionID, func(conn ecosystem.AppConnection, secret string) error {
-			var lerr error
-			_, formatted, lerr = forge.ListPullRequests(ctx, conn, secret, p.ListPullRequestsInput)
-			return lerr
-		})
-		if err != nil {
-			return "", true, false, err
-		}
-		return formatted, false, false, nil
-
-	case office.ToolPRFetch:
-		var p struct {
-			Repo         string `json:"repo"`
-			PRNumber     int    `json:"pr_number"`
-			ConnectionID string `json:"connection_id"`
-		}
-		if err := json.Unmarshal(rawArgs, &p); err != nil {
-			return "", true, false, err
-		}
-		var view gitforge.PullRequestView
-		err := apps.WithGrantedForgeSecret(ctx, caller, prof.BotID, p.ConnectionID, func(conn ecosystem.AppConnection, secret string) error {
-			var ferr error
-			view, ferr = forge.FetchPullRequest(ctx, conn, secret, p.Repo, p.PRNumber)
-			return ferr
-		})
-		if err != nil {
-			return "", true, false, err
-		}
-		formatted, _ := json.MarshalIndent(view, "", "  ")
-		// PR bodies and diffs come from external repository contributors -> mark turn tainted!
-		return string(formatted), false, true, nil
-
-	case office.ToolPRComment:
-		var p struct {
-			ConnectionID string `json:"connection_id"`
-			gitforge.CreateReviewInput
-		}
-		if err := json.Unmarshal(rawArgs, &p); err != nil {
-			return "", true, false, err
-		}
-		var reviewURL string
-		err := apps.WithGrantedForgeSecret(ctx, caller, prof.BotID, p.ConnectionID, func(conn ecosystem.AppConnection, secret string) error {
-			var serr error
-			reviewURL, serr = forge.SubmitReview(ctx, conn, secret, p.CreateReviewInput)
-			return serr
-		})
-		if err != nil {
-			return "", true, false, err
-		}
-		return fmt.Sprintf("Published PR review to %s#%d: %s", p.Repo, p.PRNumber, reviewURL), false, false, nil
-	}
-
-	if strings.HasPrefix(toolName, "mcp__") {
-		_, routes := apps.ResolveBotMcpTools(ctx, caller, prof.BotID)
-		rt, ok := routes[toolName]
-		if !ok {
-			return "", true, false, fmt.Errorf("MCP tool %q is not granted to this Bot", toolName)
-		}
-		out, isErr, err := apps.CallGrantedMcpTool(ctx, caller, prof.BotID, rt, rawArgs)
+		out, isErr, err := apps.CallGrantedMcpTool(ctx, caller, prof.BotID, rt, args)
+		// 外部应用返回的内容（PR 描述、diff、评论……）来自第三方，一律标记为不可信。
 		return out, isErr, true, err
+	}
+	if strings.HasPrefix(toolName, "mcp__") {
+		return "", true, false, fmt.Errorf("MCP tool %q is not granted to this Bot", toolName)
 	}
 
 	return "", true, false, fmt.Errorf("unknown cloud tool %q", toolName)

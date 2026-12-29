@@ -42,9 +42,21 @@ func TestOfficeTemplatesAndSilentPatrol(t *testing.T) {
 		t.Fatal("empty template catalog")
 	}
 	known := map[string]bool{agent.ToolSend: true, agent.ToolHistory: true, agent.ToolTasks: true, agent.ToolNotesUpdate: true, agent.ToolRemindMe: true, agent.ToolAskUserQuestion: true}
-	for _, specs := range [][]llm.ToolSpec{office.ComputerToolSpecs(), office.BotIntrinsicToolSpecs(), office.BotFeishuOnboardingToolSpecs(), office.BotForgeToolSpecs(), office.BotBrowserToolSpecs(), office.BotVCoderCloudToolSpecs()} {
+	for _, specs := range [][]llm.ToolSpec{office.ComputerToolSpecs(), office.BotIntrinsicToolSpecs(), office.BotFeishuOnboardingToolSpecs(), office.BotBrowserToolSpecs(), office.BotVCoderCloudToolSpecs()} {
 		for _, s := range specs {
 			known[s.Name] = true
+		}
+	}
+	// 插件工具的别名（如 pr_fetch）来自 hub 目录声明。
+	catalogApps, cerr := cp.Apps.ListCatalog(t.Context(), true)
+	if cerr != nil {
+		t.Fatal(cerr)
+	}
+	for _, app := range catalogApps {
+		if app.Plugin != nil {
+			for _, alias := range app.Plugin.ToolAliases {
+				known[alias] = true
+			}
 		}
 	}
 	for _, tpl := range catalog.Templates {

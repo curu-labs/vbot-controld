@@ -145,8 +145,21 @@ func (cp *Server) rememberApproval(ctx context.Context, p auth.Principal, a agen
 			return nil, domainHTTPError(auth.ErrForbidden)
 		}
 		_, routes := cp.Apps.ResolveBotMcpTools(ctx, p, b.BotID)
-		rt, ok := routes[a.ToolName]
-		if !ok || rt.ConnectionID != frozen.ConnectionID || rt.RemoteTool != pv.ToolName || rt.Mode != ecosystem.PermModeAsk {
+		route, ok := routes[a.ToolName]
+		if !ok {
+			return nil, domainHTTPError(auth.ErrForbidden)
+		}
+		// 别名工具可能合并了多个连接，按预览里冻结的连接找到实际调用的那个。
+		var rt ecosystem.ResolvedMcpRoute
+		for _, t := range route.Targets() {
+			if t.ConnectionID == frozen.ConnectionID {
+				rt, ok = t, true
+				break
+			}
+			ok = false
+		}
+		// 必须确认的工具（插件声明或危险操作）永远不能"记住"。
+		if !ok || rt.RemoteTool != pv.ToolName || rt.Mode != ecosystem.PermModeAsk || rt.AlwaysConfirm {
 			return nil, domainHTTPError(auth.ErrForbidden)
 		}
 		if policy.Decide(policy.Call{Name: a.ToolName, Args: a.Arguments, Effect: protocol.EffectSandbox}, rules).Verdict != policy.VerdictAllow {

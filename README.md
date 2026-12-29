@@ -13,7 +13,7 @@
 
 本仓库为开源纯 Go 项目，按三大服务领域划分顶层目录（不使用 `internal/`，支持外部复用与扩展），保持高内聚、单向低耦合：
 
-- **`control/`（Bot 与用户管理）**：Gin 分层 HTTP/WS/JSON-RPC 控制面编排（`transport`、`transport/{middleware,response}`）、GORM 双方言（PostgreSQL / SQLite）声明式 Schema 与事务化自动演进底座（`db`）、C2 客户端契约镜像（`api`）、数字员工运行时与办公提示词/联网搜索（`agent`、`agent/office`、`agent/websearch`）、模型网关（`llm`）、审批策略（`policy`）、Runner Hub 与协议（`runner`、`runner/protocol`）、企业 OIDC 与统一身份（`identity/{sso,local}`）、岗位/记忆/技能/调度/市场（`bot`）、BYOK 模型配置（`models`）、远程桌面接管（`devices`）、飞书/GitForge/SSRF 防护（`connectors/{channel,gitforge,ssrf}`）、MCP/OAuth 应用目录与岗位包导入（`ecosystem`）、凭据金库（`vault`）、`vcoder-cloud` 远端桥接（`vcoder`）及跨 Pod 总线与 SQL/Redis 存储（`storage`）。
+- **`control/`（Bot 与用户管理）**：Gin 分层 HTTP/WS/JSON-RPC 控制面编排（`transport`、`transport/{middleware,response}`）、GORM 双方言（PostgreSQL / SQLite）声明式 Schema 与事务化自动演进底座（`db`）、C2 客户端契约镜像（`api`）、数字员工运行时与办公提示词/联网搜索（`agent`、`agent/office`、`agent/websearch`）、模型网关（`llm`）、审批策略（`policy`）、Runner Hub 与协议（`runner`、`runner/protocol`）、企业 OIDC 与统一身份（`identity/{sso,local}`）、岗位/记忆/技能/调度/市场（`bot`）、BYOK 模型配置（`models`）、远程桌面接管（`devices`）、飞书与 SSRF 防护（`connectors/{channel,ssrf}`）、MCP/OAuth 应用目录与岗位包导入（`ecosystem`）、凭据金库（`vault`）、`vcoder-cloud` 远端桥接（`vcoder`）及跨 Pod 总线与 SQL/Redis 存储（`storage`）。
 - **`auth/`**：用户主体与 JWT 鉴权原语，控制面与沙箱供应商共用的无依赖叶子包。
 - **`sandbox/`（Bot 和用户沙箱环境）**：持久办公沙箱内的桌面与应用环境服务（`package sandbox`，含每 Bot 独立 Xvnc + XFCE 远程桌面生命周期、CDP 浏览器控制及后续沙箱内应用扩展），零控制面依赖。
 - **`sandbox-provider/`（沙箱环境供应商）**：沙箱核心契约（`model`）、用户配额与休眠唤醒生命周期编排（`service`）、Gin 分层 HTTP 供给接口与零依赖客户端（`api/http`）、GORM 双方言元数据与分布式租约存储（`db`），以及 Kubernetes Pod + 持久 PVC 驱动（`kubernetes`）和远端多节点 Docker TCP `IP:Port` 驱动（`docker`）。
@@ -68,7 +68,7 @@ VBOT_RUNNER_BIN=/absolute/path/to/vbot-runner go test -count=1 -race ./e2e/...
 
 ### 研发派单
 
-设置 `VBOT_VCODER_CLOUD_URL` 和服务间凭证 `VCODER_SERVICE_TOKEN`，并给员工授权 Coder 工作区。需要建 PR 时另授 GitHub 或 Gitea 连接。默认按数据库租约轮询。启用回调需同时设置 `VBOT_VCODER_WEBHOOK_URL`（本服务可达的完整 `/webhooks/vcoder` 地址）和 `VBOT_VCODER_WEBHOOK_SECRET`（独立随机密钥，至少 32 字节，各副本一致）。建议使用 HTTPS。内网地址需符合编程服务的出站限制。
+设置 `VBOT_VCODER_CLOUD_URL` 和服务间凭证 `VCODER_SERVICE_TOKEN`，并给员工授权 Coder 工作区。需要建 PR 时另授 GitHub 或 Gitea 连接，并配置 `VBOT_FORGE_MCP_TOKEN`（forge-mcp 的服务令牌，随任务交给 vcoder-cloud 调 `pr_publish`；forge-mcp 的地址来自 hub 插件声明，不需要另外配置）。默认按数据库租约轮询。启用回调需同时设置 `VBOT_VCODER_WEBHOOK_URL`（本服务可达的完整 `/webhooks/vcoder` 地址）和 `VBOT_VCODER_WEBHOOK_SECRET`（独立随机密钥，至少 32 字节，各副本一致）。建议使用 HTTPS。内网地址需符合编程服务的出站限制。
 
 签名覆盖原始请求体，允许五分钟时钟差。收到回调后按用户和任务号重新读取服务端状态。用户通过 `vcoder.tasks.get` 读取 `pending_gate`，再向 `vcoder.tasks.approve` 提交相同的 `task_id`、`gate_id` 和明确的决定或回答。提问和审批期间后台任务保持运行，每个关卡只提醒一次。停用回调或更换密钥后，旧任务可通过轮询完成。
 

@@ -23,7 +23,6 @@ var (
 	hubSlugRE    = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
 	hubIconRE    = regexp.MustCompile(`^icons/[a-z0-9]+(-[a-z0-9]+)*\.svg$`)
 	hubSecretRE  = regexp.MustCompile(`\b(sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|PMAK-[A-Za-z0-9-]{20,}|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,})\b`)
-	hubMCPKinds  = map[string]bool{"github": true, "gitea": true, "coder": true, "mcp_http": true}
 	hubAuthTypes = map[string]bool{"token": true, "oauth": true, "none": true}
 )
 
@@ -237,8 +236,6 @@ func validateHubMCP(root, rel, slug string, raw []byte) (icon, appID string, err
 		return "", "", fmt.Errorf("%s: slug %q 需与文件名一致", rel, in.Slug)
 	case in.AppID == "" || in.Title == "" || in.Description == "" || in.EndpointURL == "":
 		return "", "", fmt.Errorf("%s: app_id、title、description、endpoint_url 必填", rel)
-	case !hubMCPKinds[in.Kind]:
-		return "", "", fmt.Errorf("%s: 不支持的 kind %q", rel, in.Kind)
 	case !hubAuthTypes[in.AuthType]:
 		return "", "", fmt.Errorf("%s: 不支持的 auth_type %q", rel, in.AuthType)
 	case in.OAuthClientSecret != nil && *in.OAuthClientSecret != "":
@@ -246,6 +243,10 @@ func validateHubMCP(root, rel, slug string, raw []byte) (icon, appID string, err
 	}
 	if u, err := url.Parse(in.EndpointURL); err != nil || u.Scheme == "" || u.Host == "" {
 		return "", "", fmt.Errorf("%s: endpoint_url 不是合法地址", rel)
+	}
+	// kind 与 plugin / connection 声明的校验和同步入库共用一套规则。
+	if err := ecosystem.ValidateHubCatalogApp(in); err != nil {
+		return "", "", fmt.Errorf("%s: %w", rel, err)
 	}
 	if in.Icon == "" {
 		return "", in.AppID, nil

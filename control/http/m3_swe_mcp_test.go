@@ -174,11 +174,12 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndSWEReview(t *testing.T) {
 	}
 
 	// 5. Save encrypted GitHub connection & Streamable HTTP MCP connection; verify secret is masked!
+	startTestForgeMCP(t, cp)
 	pat := secretPAT
 	rawGH := apiCall(http.MethodPut, "/api/v1/ecosystem/connections", ecosystem.SaveConnectionInput{
 		Name:        "GitHub Enterprise",
 		Slug:        "github",
-		Kind:        ecosystem.ConnKindGitHub,
+		Kind:        "github",
 		EndpointURL: ghServer.URL,
 		Secret:      &pat,
 	})

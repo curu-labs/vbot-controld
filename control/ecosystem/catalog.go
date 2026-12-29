@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -26,7 +27,7 @@ type CatalogApp struct {
 	Title              string            `json:"title"`
 	Icon               string            `json:"icon,omitempty"` // 内嵌 SVG（data:image/svg+xml;base64,…）；为空时客户端回退显示首字母
 	Description        string            `json:"description"`
-	Kind               string            `json:"kind"`      // github | gitea | mcp_http
+	Kind               string            `json:"kind"`      // mcp_http | coder | hub 声明的平台类型（github、gitea……）
 	AuthType           string            `json:"auth_type"` // token | oauth | none
 	EndpointURL        string            `json:"endpoint_url"`
 	TokenHeader        string            `json:"token_header"`
@@ -46,6 +47,13 @@ type CatalogApp struct {
 	ConnectionCount    int               `json:"connection_count,omitempty"`
 	UpdatedAtMs        int64             `json:"updated_at_ms"`
 	Connected          *AppConnection    `json:"connected,omitempty"`
+
+	// 以下来自 hub 声明（见 plugin.go）：插件、建连接规则、用途、提供方、同平台分组。
+	Plugin     *PluginSpec     `json:"plugin,omitempty"`
+	Connection *ConnectionSpec `json:"connection,omitempty"`
+	Provides   []string        `json:"provides,omitempty"`
+	Provider   string          `json:"provider,omitempty"` // vbot = 平台提供；official = 平台官方 MCP
+	Family     string          `json:"family,omitempty"`   // 同一平台的条目写同一个值，前端据此分组
 
 	oauthClientSecretCipher string
 }
@@ -70,6 +78,13 @@ type SaveCatalogAppInput struct {
 	OAuthClientID     string            `json:"oauth_client_id,omitempty"`
 	OAuthClientSecret *string           `json:"oauth_client_secret,omitempty"`
 	Enabled           *bool             `json:"enabled,omitempty"`
+
+	// 插件相关声明。plugin / connection 块严格解析，有不认识的字段就拒绝（兼容规则 1）。
+	Plugin     json.RawMessage `json:"plugin,omitempty"`
+	Connection json.RawMessage `json:"connection,omitempty"`
+	Provides   []string        `json:"provides,omitempty"`
+	Provider   string          `json:"provider,omitempty"`
+	Family     string          `json:"family,omitempty"`
 }
 
 type DeviceFlowStatus struct {
@@ -88,10 +103,23 @@ type localFlowCancel struct {
 }
 
 type oauthRuntimeState struct {
-	mu                 sync.Mutex
-	deviceCancels      map[string]localFlowCancel
-	githubOAuthBaseURL string // overrideable in tests (defaults to "https://github.com")
-	onAppConnected     func(ctx context.Context, caller auth.Principal, slug, connectionID string)
+	mu             sync.Mutex
+	deviceCancels  map[string]localFlowCancel
+	onAppConnected func(ctx context.Context, caller auth.Principal, slug, connectionID string)
+}
+
+// catalogKindRE 限定目录条目的类型名：小写字母开头，只含小写字母、数字、下划线和连字符。
+var catalogKindRE = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
+
+// pluginJSON / connectionJSON 把已解析的声明重新编码成存库格式（与 encodeCatalogDeclarations 一致）。
+func (a CatalogApp) pluginJSON() string {
+	p, _ := encodeCatalogDeclarations(a.Plugin, catalogProfile{})
+	return p
+}
+
+func (a CatalogApp) connectionJSON() string {
+	_, c := encodeCatalogDeclarations(nil, catalogProfile{Connection: a.Connection, Provides: a.Provides, Provider: a.Provider, Family: a.Family})
+	return c
 }
 
 func isHubCatalogSource(src string) bool {
@@ -177,8 +205,21 @@ func fromDBAppCatalog(r controldb.AppCatalogRecord) CatalogApp {
 	}
 	a.HasClientSecret = a.oauthClientSecretCipher != ""
 	a.NeedsUserClient = a.AuthType == "oauth" && a.OAuthClientID == ""
-	a.SupportsDeviceFlow = a.Slug == "github"
 	_ = json.Unmarshal([]byte(r.HeadersJSON), &a.Headers)
+	// 存库前已严格校验过，这里正常解析即可。
+	if r.PluginJSON != "" {
+		var p PluginSpec
+		if json.Unmarshal([]byte(r.PluginJSON), &p) == nil {
+			a.Plugin = &p
+		}
+	}
+	if r.ConnectionJSON != "" {
+		var prof catalogProfile
+		if json.Unmarshal([]byte(r.ConnectionJSON), &prof) == nil {
+			a.Connection, a.Provides, a.Provider, a.Family = prof.Connection, prof.Provides, prof.Provider, prof.Family
+		}
+	}
+	a.SupportsDeviceFlow = a.Connection != nil && a.Connection.DeviceFlow != nil
 	return a
 }
 
@@ -228,7 +269,13 @@ func (s *AppStore) SyncCatalogFromDir(ctx context.Context, dir string) (int, err
 			slog.Warn("hub mcp ignoring icon", "file", ent.Name(), "error", ierr)
 		}
 		in.Icon = icon
-		changed, uerr := s.upsertHubCatalogApp(ctx, in, nowMs)
+		pluginJSON, connJSON, derr := hubCatalogDeclarations(in)
+		if derr != nil {
+			// 类型或声明不合法（含不认识的字段）：这次不更新这个条目（已有记录保持上一版有效声明），并报警。
+			slog.Warn("skipping hub mcp with invalid plugin/connection declaration", "file", ent.Name(), "error", derr)
+			continue
+		}
+		changed, uerr := s.upsertHubCatalogApp(ctx, in, pluginJSON, connJSON, nowMs)
 		if uerr != nil {
 			return synced, uerr
 		}
@@ -276,7 +323,7 @@ func (s *AppStore) RemoveHubCatalogApps(ctx context.Context, slugs []string) (in
 	return removed, nil
 }
 
-func (s *AppStore) upsertHubCatalogApp(ctx context.Context, in SaveCatalogAppInput, nowMs int64) (bool, error) {
+func (s *AppStore) upsertHubCatalogApp(ctx context.Context, in SaveCatalogAppInput, pluginJSON, connJSON string, nowMs int64) (bool, error) {
 	hdrs, _ := json.Marshal(in.Headers)
 	if len(hdrs) == 0 || string(hdrs) == "null" {
 		hdrs = []byte("{}")
@@ -290,7 +337,7 @@ func (s *AppStore) upsertHubCatalogApp(ctx context.Context, in SaveCatalogAppInp
 	if in.TokenPrefix != nil {
 		prefix = *in.TokenPrefix
 	}
-	kind := strings.TrimSpace(in.Kind)
+	kind := strings.ToLower(strings.TrimSpace(in.Kind))
 	if kind == "" {
 		kind = ConnKindMCPHTTP
 	}
@@ -336,6 +383,8 @@ func (s *AppStore) upsertHubCatalogApp(ctx context.Context, in SaveCatalogAppInp
 			OAuthClientSecretCipher: "",
 			Source:                  src,
 			Enabled:                 enabledInt,
+			PluginJSON:              pluginJSON,
+			ConnectionJSON:          connJSON,
 			UpdatedAtMs:             nowMs,
 		}
 		ierr := s.gdb.WithContext(ctx).Select("*").Create(&rec).Error
@@ -363,6 +412,8 @@ func (s *AppStore) upsertHubCatalogApp(ctx context.Context, in SaveCatalogAppInp
 		old.OAuthTokenURL == strings.TrimSpace(in.OAuthTokenURL) &&
 		old.OAuthTokenBody == tokBody &&
 		old.OAuthScopes == strings.TrimSpace(in.OAuthScopes) &&
+		old.PluginJSON == pluginJSON &&
+		old.ConnectionJSON == connJSON &&
 		old.Source == src {
 		return false, nil
 	}
@@ -385,13 +436,16 @@ func (s *AppStore) upsertHubCatalogApp(ctx context.Context, in SaveCatalogAppInp
 			"oauth_token_url":     strings.TrimSpace(in.OAuthTokenURL),
 			"oauth_token_body":    tokBody,
 			"oauth_scopes":        strings.TrimSpace(in.OAuthScopes),
+			"plugin_json":         pluginJSON,
+			"connection_json":     connJSON,
 			"source":              src,
 			"updated_at_ms":       nowMs,
 		}).Error
 	if uerr != nil {
 		return false, uerr
 	}
-	if old.EndpointURL != in.EndpointURL || old.HeadersJSON != hdrStr || old.TokenHeader != tokHdr || old.TokenPrefix != prefix {
+	// 工具服务地址或别名变了，已缓存的工具列表也要作废。
+	if old.EndpointURL != in.EndpointURL || old.HeadersJSON != hdrStr || old.TokenHeader != tokHdr || old.TokenPrefix != prefix || old.PluginJSON != pluginJSON {
 		s.invalidateCatalogConnections(ctx, in.Slug, old.EndpointURL, in.EndpointURL, hdrStr)
 	}
 	return true, nil
@@ -427,12 +481,6 @@ func (s *AppStore) invalidateCatalogConnections(ctx context.Context, slug, oldUR
 func (s *AppStore) SetOnAppConnected(fn func(ctx context.Context, caller auth.Principal, slug, connectionID string)) {
 	s.oauth.mu.Lock()
 	s.oauth.onAppConnected = fn
-	s.oauth.mu.Unlock()
-}
-
-func (s *AppStore) SetGitHubOAuthBaseURL(raw string) {
-	s.oauth.mu.Lock()
-	s.oauth.githubOAuthBaseURL = strings.TrimRight(strings.TrimSpace(raw), "/")
 	s.oauth.mu.Unlock()
 }
 
@@ -532,13 +580,11 @@ func (s *AppStore) SaveCatalogAppAdmin(ctx context.Context, in SaveCatalogAppInp
 	if _, err := ssrf.ValidateExternalEndpoint(endpoint, true); err != nil {
 		return CatalogApp{}, ValidationError{Msg: "应用服务端地址不合法：" + err.Error()}
 	}
-	kind := strings.TrimSpace(in.Kind)
+	kind := strings.ToLower(strings.TrimSpace(in.Kind))
 	if kind == "" {
 		kind = ConnKindMCPHTTP
 	}
-	switch kind {
-	case ConnKindMCPHTTP, ConnKindGitHub, ConnKindGitea, ConnKindCoder:
-	default:
+	if !catalogKindRE.MatchString(kind) {
 		return CatalogApp{}, ValidationError{Msg: fmt.Sprintf("不支持的应用类型 %q", kind)}
 	}
 	authType := strings.TrimSpace(in.AuthType)
@@ -571,6 +617,20 @@ func (s *AppStore) SaveCatalogAppAdmin(ctx context.Context, in SaveCatalogAppInp
 	}
 	if appID == "" {
 		appID = "cat_" + slug
+	}
+	// 插件声明：编辑器传了就严格校验后替换，没传就沿用原值（管理员只改描述时不能把 hub 的插件声明冲掉）。
+	pluginJSON, connJSON, derr := catalogDeclarations(in)
+	if derr != nil {
+		return CatalogApp{}, ValidationError{Msg: "插件声明不合法：" + derr.Error()}
+	}
+	if isEmptyJSON(in.Plugin) {
+		pluginJSON = cur.pluginJSON()
+	}
+	if isEmptyJSON(in.Connection) && len(in.Provides) == 0 && strings.TrimSpace(in.Provider) == "" && strings.TrimSpace(in.Family) == "" {
+		connJSON = cur.connectionJSON()
+	}
+	if !isBuiltinKind(kind) && pluginJSON == "" {
+		return CatalogApp{}, ValidationError{Msg: fmt.Sprintf("类型 %q 不是内置类型（mcp_http / coder），必须声明 plugin", kind)}
 	}
 	// 编辑器没传图标时沿用原图标，避免管理员只改描述就把图标冲掉。
 	icon := cur.Icon
@@ -636,6 +696,8 @@ func (s *AppStore) SaveCatalogAppAdmin(ctx context.Context, in SaveCatalogAppInp
 		OAuthClientSecretCipher: secretCipher,
 		Source:                  "admin",
 		Enabled:                 enInt,
+		PluginJSON:              pluginJSON,
+		ConnectionJSON:          connJSON,
 		UpdatedAtMs:             nowMs,
 	}
 	err := s.gdb.WithContext(ctx).
@@ -659,6 +721,8 @@ func (s *AppStore) SaveCatalogAppAdmin(ctx context.Context, in SaveCatalogAppInp
 				"oauth_scopes",
 				"oauth_client_id",
 				"oauth_client_secret_cipher",
+				"plugin_json",
+				"connection_json",
 				"source",
 				"enabled",
 				"updated_at_ms",
@@ -673,7 +737,7 @@ func (s *AppStore) SaveCatalogAppAdmin(ctx context.Context, in SaveCatalogAppInp
 		if len(curHdrJSON) == 0 || string(curHdrJSON) == "null" {
 			curHdrJSON = []byte("{}")
 		}
-		if cur.EndpointURL != endpoint || string(curHdrJSON) != string(hdrJSON) || cur.TokenHeader != tokHdr || cur.TokenPrefix != tokPrefix {
+		if cur.EndpointURL != endpoint || string(curHdrJSON) != string(hdrJSON) || cur.TokenHeader != tokHdr || cur.TokenPrefix != tokPrefix || cur.pluginJSON() != pluginJSON {
 			s.invalidateCatalogConnections(ctx, slug, cur.EndpointURL, endpoint, string(hdrJSON))
 		}
 	}
@@ -708,7 +772,8 @@ func (s *AppStore) DeleteCatalogAppAdmin(ctx context.Context, idOrSlug string) e
 }
 
 // ConnectCatalogApp validates required fields & live connectivity before connecting a user to a catalog app.
-func (s *AppStore) ConnectCatalogApp(ctx context.Context, caller auth.Principal, slug, token, endpointOverride string) (AppConnection, error) {
+// toolServiceURLOverride 非空时用它作为插件连接的 MCP 服务地址（用户在"高级设置"里改的地址）。
+func (s *AppStore) ConnectCatalogApp(ctx context.Context, caller auth.Principal, slug, token, endpointOverride, toolServiceURLOverride string) (AppConnection, error) {
 	cat, err := s.GetCatalogApp(ctx, slug)
 	if err != nil {
 		return AppConnection{}, err
@@ -750,10 +815,10 @@ func (s *AppStore) ConnectCatalogApp(ctx context.Context, caller auth.Principal,
 	}, ""); perr != nil {
 		return AppConnection{}, perr
 	}
-	return s.saveCatalogConnection(ctx, caller, cat, sec, endpoint)
+	return s.saveCatalogConnection(ctx, caller, cat, sec, endpoint, toolServiceURLOverride)
 }
 
-func (s *AppStore) saveCatalogConnection(ctx context.Context, caller auth.Principal, cat CatalogApp, token, endpointOverride string) (AppConnection, error) {
+func (s *AppStore) saveCatalogConnection(ctx context.Context, caller auth.Principal, cat CatalogApp, token, endpointOverride, toolServiceURLOverride string) (AppConnection, error) {
 	endpoint := strings.TrimSpace(endpointOverride)
 	if endpoint == "" {
 		endpoint = cat.EndpointURL
@@ -769,7 +834,7 @@ func (s *AppStore) saveCatalogConnection(ctx context.Context, caller auth.Princi
 	}
 	prefix := cat.TokenPrefix
 	sec := strings.TrimSpace(token)
-	conn, err := s.SaveConnection(ctx, caller, SaveConnectionInput{
+	in := SaveConnectionInput{
 		ConnectionID: existingID,
 		Name:         cat.Title,
 		Slug:         cat.Slug,
@@ -779,7 +844,11 @@ func (s *AppStore) saveCatalogConnection(ctx context.Context, caller auth.Princi
 		AuthPrefix:   &prefix,
 		Secret:       &sec,
 		Headers:      cat.Headers,
-	})
+	}
+	if override := strings.TrimSpace(toolServiceURLOverride); override != "" {
+		in.ToolServiceURL = &override
+	}
+	conn, err := s.SaveConnection(ctx, caller, in)
 	if err != nil {
 		return AppConnection{}, err
 	}

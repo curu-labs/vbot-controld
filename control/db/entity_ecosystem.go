@@ -14,8 +14,10 @@ type AppConnectionRecord struct {
 	SecretCipher string `gorm:"column:secret_cipher;type:text;not null;default:''"`
 	SecretMask   string `gorm:"column:secret_mask;type:text;not null;default:''"`
 	Status       string `gorm:"column:status;type:text;not null;default:''"`
-	CreatedAtMs  int64  `gorm:"column:created_at_ms;not null"`
-	UpdatedAtMs  int64  `gorm:"column:updated_at_ms;not null"`
+	// ToolServiceURL 是用户自己改过的插件 MCP 服务地址；为空表示用 hub 声明里的默认地址。
+	ToolServiceURL string `gorm:"column:tool_service_url;type:text;not null;default:''"`
+	CreatedAtMs    int64  `gorm:"column:created_at_ms;not null"`
+	UpdatedAtMs    int64  `gorm:"column:updated_at_ms;not null"`
 }
 
 func (AppConnectionRecord) TableName() string { return "app_connections" }
@@ -54,7 +56,11 @@ type AppCatalogRecord struct {
 	OAuthClientSecretCipher string `gorm:"column:oauth_client_secret_cipher;type:text;not null;default:''"`
 	Source                  string `gorm:"column:source;type:text;not null;default:''"`
 	Enabled                 int    `gorm:"column:enabled;not null;default:0"`
-	UpdatedAtMs             int64  `gorm:"column:updated_at_ms;not null"`
+	// PluginJSON 存 hub 声明里的 plugin 块（工具服务地址、工具别名、必须确认的工具）。
+	PluginJSON string `gorm:"column:plugin_json;type:text;not null;default:''"`
+	// ConnectionJSON 存 hub 声明里的 connection 块以及 provides / provider / family。
+	ConnectionJSON string `gorm:"column:connection_json;type:text;not null;default:''"`
+	UpdatedAtMs    int64  `gorm:"column:updated_at_ms;not null"`
 }
 
 func (AppCatalogRecord) TableName() string { return "app_catalog" }

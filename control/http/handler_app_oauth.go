@@ -57,10 +57,11 @@ func (cp *Server) handleAppsCatalogConnect(c *gin.Context) {
 		return
 	}
 	var p struct {
-		Slug        string  `json:"slug"`
-		Token       string  `json:"token"`
-		EndpointURL *string `json:"endpoint_url"`
-		BotID       string  `json:"bot_id"`
+		Slug           string  `json:"slug"`
+		Token          string  `json:"token"`
+		EndpointURL    *string `json:"endpoint_url"`
+		ToolServiceURL *string `json:"tool_service_url"`
+		BotID          string  `json:"bot_id"`
 	}
 	if err := bindJSON(c, &p); err != nil {
 		abortHTTPError(c, badRequestErr("请指定要连接的应用标识（slug）"))
@@ -81,7 +82,11 @@ func (cp *Server) handleAppsCatalogConnect(c *gin.Context) {
 			return
 		}
 	}
-	conn, err := apps.ConnectCatalogApp(ctx, caller, p.Slug, p.Token, endpointOverride)
+	toolServiceURL := ""
+	if p.ToolServiceURL != nil {
+		toolServiceURL = strings.TrimSpace(*p.ToolServiceURL)
+	}
+	conn, err := apps.ConnectCatalogApp(ctx, caller, p.Slug, p.Token, endpointOverride, toolServiceURL)
 	if err != nil {
 		abortDomainError(c, err)
 		return
@@ -133,13 +138,15 @@ func (cp *Server) handleAppsDeviceStart(c *gin.Context) {
 		return
 	}
 	var p struct {
+		// Slug 指定用哪个应用做设备码登录；不传时取目录里唯一声明了设备码登录的应用。
+		Slug     string `json:"slug"`
 		ClientID string `json:"client_id"`
 	}
 	if err := bindJSON(c, &p); err != nil {
 		abortHTTPError(c, badRequestErr(err.Error()))
 		return
 	}
-	st, err := apps.StartGitHubDeviceFlow(ctx, caller, p.ClientID)
+	st, err := apps.StartDeviceFlow(ctx, caller, p.Slug, p.ClientID)
 	if err != nil {
 		abortDomainError(c, err)
 		return

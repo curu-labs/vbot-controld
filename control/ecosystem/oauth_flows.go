@@ -171,41 +171,64 @@ func (s *AppStore) CompleteOAuthCallback(ctx context.Context, state, code string
 		}
 		return AppConnection{}, returnOrigin, fmt.Errorf("OAuth token endpoint did not return access_token (HTTP %d)", resp.StatusCode)
 	}
-	conn, err := s.saveCatalogConnection(ctx, caller, app, accessTok, "")
+	conn, err := s.saveCatalogConnection(ctx, caller, app, accessTok, "", "")
 	return conn, returnOrigin, err
 }
 
-// --- GitHub OAuth Device Code Flow (`0002-mcp` `device.go` parity) ---
+// --- OAuth 设备码登录（RFC 8628），由 hub 声明的 connection.device_flow 驱动，不写死任何平台 ---
 
 func deviceUserKey(caller auth.Principal, slug string) string {
 	return caller.UserID + "|" + strings.ToLower(slug)
 }
 
-func (s *AppStore) StartGitHubDeviceFlow(ctx context.Context, caller auth.Principal, userClientID string) (DeviceFlowStatus, error) {
-	cat, err := s.GetCatalogApp(ctx, "github")
+// deviceFlowApp 找要做设备码登录的目录条目：指定了 slug 就用它；没指定时，目录里恰好只有一个启用的应用
+// 声明了设备码登录就用那个（兼容只传 client_id 的老客户端）。
+func (s *AppStore) deviceFlowApp(ctx context.Context, slug string) (CatalogApp, error) {
+	if slug = strings.TrimSpace(slug); slug != "" {
+		cat, err := s.GetCatalogApp(ctx, slug)
+		if err != nil {
+			return CatalogApp{}, err
+		}
+		if !cat.SupportsDeviceFlow {
+			return CatalogApp{}, ValidationError{Msg: fmt.Sprintf("应用「%s」不支持设备码登录", cat.Title)}
+		}
+		return cat, nil
+	}
+	cat, err := s.ListCatalog(ctx, false)
+	if err != nil {
+		return CatalogApp{}, err
+	}
+	var found []CatalogApp
+	for _, a := range cat {
+		if a.SupportsDeviceFlow {
+			found = append(found, a)
+		}
+	}
+	if len(found) != 1 {
+		return CatalogApp{}, ValidationError{Msg: "请指定要用设备码登录的应用"}
+	}
+	return found[0], nil
+}
+
+func (s *AppStore) StartDeviceFlow(ctx context.Context, caller auth.Principal, slug, userClientID string) (DeviceFlowStatus, error) {
+	cat, err := s.deviceFlowApp(ctx, slug)
 	if err != nil {
 		return DeviceFlowStatus{}, err
 	}
+	flow := cat.Connection.DeviceFlow
 	clientID := strings.TrimSpace(userClientID)
 	if clientID == "" {
 		clientID = strings.TrimSpace(cat.OAuthClientID)
 	}
 	if clientID == "" {
-		return DeviceFlowStatus{}, errors.New("请先配置 GitHub OAuth App Client ID 后再发起设备码登录（或直接粘贴 Personal Access Token）")
+		return DeviceFlowStatus{}, fmt.Errorf("请先配置「%s」的 OAuth App Client ID 后再发起设备码登录（或直接粘贴访问令牌）", cat.Title)
 	}
 
-	s.oauth.mu.Lock()
-	ghBase := s.oauth.githubOAuthBaseURL
-	s.oauth.mu.Unlock()
-	if ghBase == "" {
-		ghBase = "https://github.com"
+	form := url.Values{"client_id": {clientID}}
+	if flow.Scope != "" {
+		form.Set("scope", flow.Scope)
 	}
-
-	form := url.Values{
-		"client_id": {clientID},
-		"scope":     {"repo read:org"},
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ghBase+"/login/device/code", strings.NewReader(form.Encode()))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, flow.DeviceCodeURL, strings.NewReader(form.Encode()))
 	if err != nil {
 		return DeviceFlowStatus{}, err
 	}
@@ -233,7 +256,7 @@ func (s *AppStore) StartGitHubDeviceFlow(ctx context.Context, caller auth.Princi
 		if dc.Error != "" {
 			return DeviceFlowStatus{}, errors.New(dc.Error)
 		}
-		return DeviceFlowStatus{}, fmt.Errorf("GitHub device code request failed (HTTP %d)", resp.StatusCode)
+		return DeviceFlowStatus{}, fmt.Errorf("%s device code request failed (HTTP %d)", cat.Title, resp.StatusCode)
 	}
 	if dc.ExpiresIn <= 0 {
 		dc.ExpiresIn = 600
@@ -241,13 +264,14 @@ func (s *AppStore) StartGitHubDeviceFlow(ctx context.Context, caller auth.Princi
 	if dc.Interval <= 0 {
 		dc.Interval = 5
 	}
+	appSlug := strings.ToLower(cat.Slug)
 	exp := time.Now().Add(time.Duration(dc.ExpiresIn) * time.Second)
 	var runBytes [16]byte
 	_, _ = rand.Read(runBytes[:])
 	runID := hex.EncodeToString(runBytes[:])
 	status := DeviceFlowStatus{
 		State:           "pending",
-		AppSlug:         "github",
+		AppSlug:         appSlug,
 		UserCode:        dc.UserCode,
 		VerificationURI: dc.VerificationURI,
 		ExpiresAtMs:     exp.UnixMilli(),
@@ -255,7 +279,7 @@ func (s *AppStore) StartGitHubDeviceFlow(ctx context.Context, caller auth.Princi
 	nowMs := time.Now().UnixMilli()
 	rec := controldb.OAuthDeviceFlowRecord{
 		UserID:          caller.UserID,
-		AppSlug:         "github",
+		AppSlug:         appSlug,
 		RunID:           runID,
 		State:           "pending",
 		UserCode:        status.UserCode,
@@ -284,7 +308,7 @@ func (s *AppStore) StartGitHubDeviceFlow(ctx context.Context, caller auth.Princi
 	}
 
 	pollCtx, cancel := context.WithDeadline(context.Background(), exp)
-	key := deviceUserKey(caller, "github")
+	key := deviceUserKey(caller, appSlug)
 	s.oauth.mu.Lock()
 	if s.oauth.deviceCancels == nil {
 		s.oauth.deviceCancels = make(map[string]localFlowCancel)
@@ -295,7 +319,7 @@ func (s *AppStore) StartGitHubDeviceFlow(ctx context.Context, caller auth.Princi
 	s.oauth.deviceCancels[key] = localFlowCancel{runID: runID, cancel: cancel}
 	s.oauth.mu.Unlock()
 
-	go s.pollGitHubDeviceToken(pollCtx, caller, ghBase, clientID, dc.DeviceCode, time.Duration(dc.Interval)*time.Second, runID, cancel)
+	go s.pollDeviceToken(pollCtx, caller, appSlug, flow.TokenURL, clientID, dc.DeviceCode, time.Duration(dc.Interval)*time.Second, runID, cancel)
 	return status, nil
 }
 
@@ -321,10 +345,11 @@ func (s *AppStore) updateDeviceFlowStatus(ctx context.Context, caller auth.Princ
 		}).Error
 }
 
-func (s *AppStore) pollGitHubDeviceToken(ctx context.Context, caller auth.Principal, ghBase, clientID, deviceCode string, interval time.Duration, runID string, cancel context.CancelFunc) {
+// pollDeviceToken 按 RFC 8628 轮询换令牌，拿到后按目录条目建连接。
+func (s *AppStore) pollDeviceToken(ctx context.Context, caller auth.Principal, slug, tokenURL, clientID, deviceCode string, interval time.Duration, runID string, cancel context.CancelFunc) {
 	defer func() {
 		cancel()
-		key := deviceUserKey(caller, "github")
+		key := deviceUserKey(caller, slug)
 		s.oauth.mu.Lock()
 		if cur, ok := s.oauth.deviceCancels[key]; ok && cur.runID == runID {
 			delete(s.oauth.deviceCancels, key)
@@ -334,8 +359,8 @@ func (s *AppStore) pollGitHubDeviceToken(ctx context.Context, caller auth.Princi
 	if interval < 50*time.Millisecond {
 		interval = 50 * time.Millisecond
 	}
-	// Allow fast polling when testing against loopback mock servers
-	if strings.HasPrefix(ghBase, "http://127.0.0.1") || strings.HasPrefix(ghBase, "http://localhost") {
+	// 测试用的本机模拟服务轮询快一些
+	if strings.HasPrefix(tokenURL, "http://127.0.0.1") || strings.HasPrefix(tokenURL, "http://localhost") {
 		interval = 40 * time.Millisecond
 	}
 	ticker := time.NewTicker(interval)
@@ -344,10 +369,10 @@ func (s *AppStore) pollGitHubDeviceToken(ctx context.Context, caller auth.Princi
 	for {
 		select {
 		case <-ctx.Done():
-			s.updateDeviceFlowStatus(context.Background(), caller, "github", runID, "error", "", "设备码已过期或已取消")
+			s.updateDeviceFlowStatus(context.Background(), caller, slug, runID, "error", "", "设备码已过期或已取消")
 			return
 		case <-ticker.C:
-			if !s.deviceFlowPendingForRun(ctx, caller, "github", runID) {
+			if !s.deviceFlowPendingForRun(ctx, caller, slug, runID) {
 				return
 			}
 			form := url.Values{
@@ -355,7 +380,7 @@ func (s *AppStore) pollGitHubDeviceToken(ctx context.Context, caller auth.Princi
 				"device_code": {deviceCode},
 				"grant_type":  {"urn:ietf:params:oauth:grant-type:device_code"},
 			}
-			req, err := http.NewRequestWithContext(ctx, http.MethodPost, ghBase+"/login/oauth/access_token", strings.NewReader(form.Encode()))
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
 			if err != nil {
 				continue
 			}
@@ -375,21 +400,19 @@ func (s *AppStore) pollGitHubDeviceToken(ctx context.Context, caller auth.Princi
 			switch {
 			case tr.AccessToken != "":
 				bg := context.Background()
-				if !s.deviceFlowPendingForRun(bg, caller, "github", runID) {
+				if !s.deviceFlowPendingForRun(bg, caller, slug, runID) {
 					return
 				}
-				catGH, gerr := s.GetCatalogApp(bg, "github")
+				cat, gerr := s.GetCatalogApp(bg, slug)
 				var conn AppConnection
-				var cerr error
-				if gerr != nil {
-					cerr = gerr
-				} else {
-					conn, cerr = s.saveCatalogConnection(bg, caller, catGH, tr.AccessToken, "")
+				cerr := gerr
+				if gerr == nil {
+					conn, cerr = s.saveCatalogConnection(bg, caller, cat, tr.AccessToken, "", "")
 				}
 				if cerr != nil {
-					s.updateDeviceFlowStatus(bg, caller, "github", runID, "error", "", cerr.Error())
+					s.updateDeviceFlowStatus(bg, caller, slug, runID, "error", "", cerr.Error())
 				} else {
-					s.updateDeviceFlowStatus(bg, caller, "github", runID, "done", conn.ConnectionID, "")
+					s.updateDeviceFlowStatus(bg, caller, slug, runID, "done", conn.ConnectionID, "")
 				}
 				return
 			case tr.Error == "authorization_pending":
@@ -397,18 +420,27 @@ func (s *AppStore) pollGitHubDeviceToken(ctx context.Context, caller auth.Princi
 			case tr.Error == "slow_down":
 				ticker.Reset(interval + 5*time.Second)
 			case tr.Error != "":
-				s.updateDeviceFlowStatus(context.Background(), caller, "github", runID, "error", "", tr.Error)
+				s.updateDeviceFlowStatus(context.Background(), caller, slug, runID, "error", "", tr.Error)
 				return
 			}
 		}
 	}
 }
 
-func (s *AppStore) GetDeviceFlowStatus(caller auth.Principal, slug string) DeviceFlowStatus {
+// deviceFlowSlug 规范化查询 / 取消时传入的 slug；为空时取唯一声明了设备码登录的应用。
+func (s *AppStore) deviceFlowSlug(slug string) string {
 	slug = strings.ToLower(strings.TrimSpace(slug))
-	if slug == "" {
-		slug = "github"
+	if slug != "" {
+		return slug
 	}
+	if cat, err := s.deviceFlowApp(context.Background(), ""); err == nil {
+		return strings.ToLower(cat.Slug)
+	}
+	return ""
+}
+
+func (s *AppStore) GetDeviceFlowStatus(caller auth.Principal, slug string) DeviceFlowStatus {
+	slug = s.deviceFlowSlug(slug)
 	var rec controldb.OAuthDeviceFlowRecord
 	err := s.gdb.WithContext(context.Background()).
 		Where("user_id = ? AND app_slug = ?", caller.UserID, slug).
@@ -433,10 +465,7 @@ func (s *AppStore) GetDeviceFlowStatus(caller auth.Principal, slug string) Devic
 }
 
 func (s *AppStore) CancelDeviceFlow(caller auth.Principal, slug string) {
-	slug = strings.ToLower(strings.TrimSpace(slug))
-	if slug == "" {
-		slug = "github"
-	}
+	slug = s.deviceFlowSlug(slug)
 	_ = s.gdb.WithContext(context.Background()).
 		Where("user_id = ? AND app_slug = ?", caller.UserID, slug).
 		Delete(&controldb.OAuthDeviceFlowRecord{}).Error

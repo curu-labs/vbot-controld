@@ -53,8 +53,10 @@ type Bot struct {
 	IsPrimary       bool     `json:"is_primary"`
 	LastFinishedSeq uint64   `json:"last_finished_seq"`
 	LastQuietSeq    uint64   `json:"last_quiet_seq"`
-	CreatedAtMs     int64    `json:"created_at_ms"`
-	UpdatedAtMs     int64    `json:"updated_at_ms"`
+	// Plugins 是创建时从 hub 模板带来的插件声明；用户以后连上对应应用时据此自动授权。
+	Plugins     []BotPlugin `json:"plugins,omitempty"`
+	CreatedAtMs int64       `json:"created_at_ms"`
+	UpdatedAtMs int64       `json:"updated_at_ms"`
 
 	// Runtime-projected summary fields populated when listing Bots for the Roster UI
 	TurnStatus   string `json:"turn_status,omitempty"`
@@ -77,6 +79,8 @@ type CreateBotInput struct {
 	RequireRules   []string `json:"require_rules"`
 	AllowRules     []string `json:"allow_rules"`
 	IsPrimary      bool     `json:"is_primary"`
+	// Plugins 是用户在创建页对模板插件的勾选；nil 表示全部接受。只能在模板声明的范围内取舍。
+	Plugins *[]BotPlugin `json:"plugins,omitempty"`
 }
 
 type UpdateBotInput struct {
@@ -162,8 +166,10 @@ func ValidateBotName(name string) error {
 }
 
 func (s *SQLStore) CreateBot(ctx context.Context, caller auth.Principal, sessionID string, in CreateBotInput) (Bot, error) {
+	var plugins []BotPlugin
 	if in.TemplateID != "" {
 		if tpl, ok := s.ResolveTemplate(ctx, in.TemplateID); ok {
+			plugins = selectPlugins(tpl.Plugins, in.Plugins)
 			if strings.TrimSpace(in.Name) == "" {
 				in.Name = tpl.Name
 			}
@@ -217,6 +223,11 @@ func (s *SQLStore) CreateBot(ctx context.Context, caller auth.Principal, session
 	toolsJSON, _ := json.Marshal(nonNilStrings(in.ToolsAllowlist))
 	reqJSON, _ := json.Marshal(nonNilStrings(in.RequireRules))
 	allowJSON, _ := json.Marshal(nonNilStrings(in.AllowRules))
+	pluginsJSON := ""
+	if len(plugins) > 0 {
+		b, _ := json.Marshal(plugins)
+		pluginsJSON = string(b)
+	}
 
 	primInt := 0
 	if in.IsPrimary {
@@ -236,6 +247,7 @@ func (s *SQLStore) CreateBot(ctx context.Context, caller auth.Principal, session
 		ToolsJSON:        string(toolsJSON),
 		RequireRulesJSON: string(reqJSON),
 		AllowRulesJSON:   string(allowJSON),
+		PluginsJSON:      pluginsJSON,
 		IsPrimary:        primInt,
 		LastFinishedSeq:  0,
 		LastQuietSeq:     0,
@@ -725,6 +737,9 @@ func fromDBBot(rec controldb.BotRecord) Bot {
 	_ = json.Unmarshal([]byte(rec.ToolsJSON), &b.ToolsAllowlist)
 	_ = json.Unmarshal([]byte(rec.RequireRulesJSON), &b.RequireRules)
 	_ = json.Unmarshal([]byte(rec.AllowRulesJSON), &b.AllowRules)
+	if rec.PluginsJSON != "" {
+		_ = json.Unmarshal([]byte(rec.PluginsJSON), &b.Plugins)
+	}
 	b.ToolsAllowlist = nonNilStrings(b.ToolsAllowlist)
 	b.RequireRules = nonNilStrings(b.RequireRules)
 	b.AllowRules = nonNilStrings(b.AllowRules)

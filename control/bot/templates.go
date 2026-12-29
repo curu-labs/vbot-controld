@@ -31,6 +31,8 @@ type BotTemplate struct {
 	DefaultPrimary    bool     `json:"default_primary"`
 	GettingStarted    string   `json:"getting_started,omitempty"`
 	SuggestedSchedule string   `json:"suggested_schedule,omitempty"`
+	// Plugins 只有 hub 官方模板才有：创建 Bot 时按它自动授权已连接的插件。
+	Plugins []BotPlugin `json:"plugins,omitempty"`
 }
 
 func isHubOrSeedSource(src string) bool {
@@ -50,6 +52,10 @@ func MarketTemplateToBotTemplate(item MarketTemplate) BotTemplate {
 			break
 		}
 	}
+	var plugins []BotPlugin
+	if isHubOrSeedSource(item.Source) {
+		plugins = parseTemplatePlugins(item.Package.Plugins)
+	}
 	return BotTemplate{
 		TemplateID:        id,
 		Name:              item.Name,
@@ -63,6 +69,7 @@ func MarketTemplateToBotTemplate(item MarketTemplate) BotTemplate {
 		DefaultPrimary:    item.Package.DefaultPrimary || id == "chief-assistant",
 		GettingStarted:    strings.TrimSpace(item.Package.GettingStarted),
 		SuggestedSchedule: sched,
+		Plugins:           plugins,
 	}
 }
 

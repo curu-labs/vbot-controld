@@ -24,9 +24,8 @@ import (
 )
 
 const (
+	// 内置连接类型只有这两种；其余类型（github、gitea……）都来自 hub 目录声明。
 	ConnKindMCPHTTP = "mcp_http"
-	ConnKindGitHub  = "github"
-	ConnKindGitea   = "gitea"
 	ConnKindCoder   = "coder"
 
 	PermModeDefault = ""
@@ -91,14 +90,14 @@ type ProbeResult struct {
 }
 
 // AppConnection represents a user's encrypted credential & endpoint binding
-// (`mcp_http`, `github`, or `gitea`) stored strictly inside the Control Plane.
+// (`mcp_http`, `coder`, or a hub-declared kind such as `github`) stored strictly inside the Control Plane.
 type AppConnection struct {
 	ConnectionID string            `json:"connection_id"`
 	UserID       string            `json:"user_id"`
 	Name         string            `json:"name"`
 	Slug         string            `json:"slug"`
-	Kind         string            `json:"kind"` // mcp_http | github | gitea
-	EndpointURL  string            `json:"endpoint_url"`
+	Kind         string            `json:"kind"`         // mcp_http | coder | hub 声明的类型
+	EndpointURL  string            `json:"endpoint_url"` // 平台真实地址（插件连接也存真实地址，工具服务地址单独存）
 	AuthHeader   string            `json:"auth_header"`
 	AuthPrefix   string            `json:"auth_prefix"`
 	Headers      map[string]string `json:"headers,omitempty"`
@@ -107,7 +106,9 @@ type AppConnection struct {
 	Status       string            `json:"status"` // ok | expired | error
 	CreatedAtMs  int64             `json:"created_at_ms"`
 	UpdatedAtMs  int64             `json:"updated_at_ms"`
-	secretCipher string
+	// ToolServiceURL 是用户自己改过的插件 MCP 服务地址，为空表示用 hub 声明的默认地址。
+	ToolServiceURL string `json:"tool_service_url,omitempty"`
+	secretCipher   string
 }
 
 type SaveConnectionInput struct {
@@ -120,13 +121,15 @@ type SaveConnectionInput struct {
 	AuthPrefix   *string           `json:"auth_prefix,omitempty"`
 	Secret       *string           `json:"secret,omitempty"` // nil = preserve existing secret on update
 	Headers      map[string]string `json:"headers,omitempty"`
+	// ToolServiceURL：nil 表示保持原值；空字符串表示改回 hub 声明的默认地址。只对插件连接有效。
+	ToolServiceURL *string `json:"tool_service_url,omitempty"`
 }
 
 type BotConnectionGrant struct {
 	BotID        string            `json:"bot_id"`
 	ConnectionID string            `json:"connection_id"`
 	Enabled      bool              `json:"enabled"`
-	ToolPerms    map[string]string `json:"tool_perms,omitempty"` // toolName -> allow | ask | deny
+	ToolPerms    map[string]string `json:"tool_perms,omitempty"` // toolName（或通配 "*"）-> allow | ask | deny | default
 	UpdatedAtMs  int64             `json:"updated_at_ms"`
 }
 
@@ -136,7 +139,11 @@ type RemoteMcpTool struct {
 	Description  string          `json:"description"`
 	InputSchema  json.RawMessage `json:"inputSchema,omitempty"`
 	ReadOnlyHint bool            `json:"read_only"`
-	Effective    string          `json:"effective_mode"` // allow | ask | deny
+	// Destructive 是工具服务明确标注的 destructiveHint: true。
+	Destructive bool   `json:"destructive,omitempty"`
+	Effective   string `json:"effective_mode"` // allow | ask | deny
+	// AlwaysConfirm：插件声明必须确认或工具标为危险操作，每次调用都要用户确认，不能自动放行或记住。
+	AlwaysConfirm bool `json:"always_confirm,omitempty"`
 }
 
 // ResolvedMcpRoute maps an exposed LLM tool (`mcp__<slug>__<tool>`) back to the user's encrypted connection.
@@ -149,6 +156,12 @@ type ResolvedMcpRoute struct {
 	Description  string // the remote tool's own description, shown on the approval card
 	Write        bool
 	Mode         string // allow | ask
+	// AlwaysConfirm：每次调用都必须由用户确认，"自动"模式和常驻授权都绕不过去。
+	AlwaysConfirm bool
+	// Plugin 表示这是 hub 声明的插件工具服务（不是用户自己填的 MCP 直连）。
+	Plugin bool
+	// Choices 只有别名工具才有：同一别名下所有已授权的连接，按连接创建顺序排列，第一个是默认。
+	Choices []ResolvedMcpRoute
 }
 
 // AppStore manages multi-user encrypted connections, per-Bot grants, and Streamable HTTP MCP sessions.
@@ -158,6 +171,8 @@ type AppStore struct {
 	allowPrivate    bool
 	trustedCoderURL string
 	httpClient      *http.Client
+	// trustedToolClient 只用于访问 hub / 管理员声明的插件工具服务（见 resolveMcpTarget）。
+	trustedToolClient *http.Client
 
 	mu              sync.Mutex
 	nextMcpReqID    atomic.Int64
@@ -187,6 +202,7 @@ type streamableMcpSession struct {
 	mu           sync.Mutex
 	connectionID string
 	url          string
+	client       *http.Client // nil 时用 AppStore.httpClient（带 SSRF 防护）
 	sessionID    string
 	ready        bool
 }
@@ -196,7 +212,7 @@ type streamableMcpSession struct {
 func (s *AppStore) WithTx(tx *gorm.DB) *AppStore {
 	return &AppStore{
 		gdb: tx, vault: s.vault, allowPrivate: s.allowPrivate, trustedCoderURL: s.trustedCoderURL,
-		httpClient: s.httpClient, cursorEndpoints: s.cursorEndpoints,
+		httpClient: s.httpClient, trustedToolClient: s.trustedToolClient, cursorEndpoints: s.cursorEndpoints,
 	}
 }
 
@@ -208,10 +224,11 @@ func NewAppStore(gdb *gorm.DB, v *vault.Vault, allowPrivate bool) (*AppStore, er
 		v = vault.New("")
 	}
 	return &AppStore{
-		gdb:          gdb,
-		vault:        v,
-		allowPrivate: allowPrivate,
-		httpClient:   ssrf.NewSafeHTTPClient(45*time.Second, allowPrivate),
+		gdb:               gdb,
+		vault:             v,
+		allowPrivate:      allowPrivate,
+		httpClient:        ssrf.NewSafeHTTPClient(45*time.Second, allowPrivate),
+		trustedToolClient: newTrustedToolClient(),
 	}, nil
 }
 
@@ -255,66 +272,122 @@ func fromDBAppConnection(rec controldb.AppConnectionRecord) AppConnection {
 		CreatedAtMs:  rec.CreatedAtMs,
 		UpdatedAtMs:  rec.UpdatedAtMs,
 		secretCipher: rec.SecretCipher,
+
+		ToolServiceURL: rec.ToolServiceURL,
 	}
 	_ = json.Unmarshal([]byte(rec.HeadersJSON), &c.Headers)
 	return c
 }
 
-func (s *AppStore) SaveConnection(ctx context.Context, caller auth.Principal, in SaveConnectionInput) (AppConnection, error) {
-	kind := strings.ToLower(strings.TrimSpace(in.Kind))
-	switch kind {
-	case ConnKindMCPHTTP, ConnKindGitHub, ConnKindGitea, ConnKindCoder:
-	default:
-		return AppConnection{}, fmt.Errorf("unsupported connection kind %q (expected mcp_http, github, gitea, or coder)", in.Kind)
-	}
+// normalizedConnection 是校验并补齐默认值之后的连接字段。
+// 默认值规则：内置的 mcp_http / coder 写在代码里，其余类型一律照 hub 目录声明办。
+type normalizedConnection struct {
+	kind       string
+	name       string
+	endpoint   string
+	authHeader string
+	authPrefix string
+	decl       CatalogApp // hub 声明，declared 为 true 时有效
+	declared   bool
+}
 
-	name := strings.TrimSpace(in.Name)
-	if name == "" {
-		switch kind {
-		case ConnKindGitHub:
-			name = "GitHub"
-		case ConnKindGitea:
-			name = "Gitea"
-		case ConnKindCoder:
-			name = "K8s Coder"
-		default:
-			return AppConnection{}, errors.New("connection name is required")
+func (s *AppStore) normalizeConnectionInput(ctx context.Context, in SaveConnectionInput) (normalizedConnection, error) {
+	n := normalizedConnection{kind: strings.ToLower(strings.TrimSpace(in.Kind))}
+	if !isBuiltinKind(n.kind) {
+		n.decl, n.declared = s.declarationForKind(ctx, in.Slug, n.kind)
+		if !n.declared {
+			return n, ValidationError{Msg: fmt.Sprintf("不支持的连接类型 %q（应用目录里没有声明这种类型）", in.Kind)}
 		}
 	}
 
-	endpoint := strings.TrimSpace(in.EndpointURL)
-	if endpoint == "" && kind == ConnKindGitHub {
-		endpoint = "https://api.github.com"
+	n.name = strings.TrimSpace(in.Name)
+	if n.name == "" {
+		switch {
+		case n.declared:
+			n.name = n.decl.Title
+		case n.kind == ConnKindCoder:
+			n.name = "K8s Coder"
+		}
 	}
-	if endpoint == "" && kind == ConnKindCoder && s.trustedCoderURL != "" {
-		endpoint = s.trustedCoderURL
+
+	n.endpoint = strings.TrimSpace(in.EndpointURL)
+	if n.endpoint == "" {
+		switch {
+		case n.declared:
+			n.endpoint = strings.TrimSpace(n.decl.EndpointURL)
+		case n.kind == ConnKindCoder:
+			n.endpoint = s.trustedCoderURL
+		}
 	}
-	allowPriv := s.allowPrivate || (kind == ConnKindCoder && s.trustedCoderURL != "" && strings.EqualFold(strings.TrimRight(endpoint, "/"), s.trustedCoderURL))
-	validURL, err := ssrf.ValidateExternalEndpoint(endpoint, allowPriv)
+
+	n.authHeader = strings.TrimSpace(in.AuthHeader)
+	if n.authHeader == "" {
+		switch {
+		case n.kind == ConnKindCoder:
+			n.authHeader = "Coder-Session-Token"
+		case n.declared && strings.TrimSpace(n.decl.TokenHeader) != "":
+			n.authHeader = strings.TrimSpace(n.decl.TokenHeader)
+		default:
+			n.authHeader = "Authorization"
+		}
+	}
+	if IsReservedHeader(n.authHeader) {
+		return n, ValidationError{Msg: fmt.Sprintf("请求头 %q 为系统保留头，不可覆盖", n.authHeader)}
+	}
+
+	switch {
+	case in.AuthPrefix != nil:
+		n.authPrefix = *in.AuthPrefix
+	case n.declared:
+		n.authPrefix = n.decl.TokenPrefix
+	case n.kind == ConnKindCoder:
+		n.authPrefix = ""
+	default:
+		n.authPrefix = "Bearer "
+	}
+	return n, nil
+}
+
+// allowPrivateFor 判断这个地址能否是内网地址：全局开关打开，或者就是平台配置的可信 Coder 地址。
+func (s *AppStore) allowPrivateFor(kind, endpoint string) bool {
+	return s.allowPrivate || (kind == ConnKindCoder && s.trustedCoderURL != "" && strings.EqualFold(strings.TrimRight(endpoint, "/"), s.trustedCoderURL))
+}
+
+// resolveToolServiceURL 算出要存的插件工具服务地址：与 hub 默认值相同时存空，以后跟着 hub 声明走。
+func (s *AppStore) resolveToolServiceURL(n normalizedConnection, current string, in *string) (string, error) {
+	if in == nil {
+		return current, nil
+	}
+	v := strings.TrimRight(strings.TrimSpace(*in), "/")
+	if v == "" {
+		return "", nil
+	}
+	if !n.declared || n.decl.Plugin == nil {
+		return "", ValidationError{Msg: "只有插件连接可以设置 MCP 服务地址"}
+	}
+	if v == strings.TrimRight(n.decl.Plugin.ToolServiceURL, "/") {
+		return "", nil
+	}
+	valid, err := ssrf.ValidateExternalEndpoint(v, s.allowPrivate)
+	if err != nil {
+		return "", ValidationError{Msg: "MCP 服务地址不合法：" + err.Error()}
+	}
+	return strings.TrimRight(valid, "/"), nil
+}
+
+func (s *AppStore) SaveConnection(ctx context.Context, caller auth.Principal, in SaveConnectionInput) (AppConnection, error) {
+	n, err := s.normalizeConnectionInput(ctx, in)
+	if err != nil {
+		return AppConnection{}, err
+	}
+	if n.name == "" {
+		return AppConnection{}, errors.New("connection name is required")
+	}
+	validURL, err := ssrf.ValidateExternalEndpoint(n.endpoint, s.allowPrivateFor(n.kind, n.endpoint))
 	if err != nil {
 		return AppConnection{}, err
 	}
 	validURL = strings.TrimRight(validURL, "/")
-
-	authHeader := strings.TrimSpace(in.AuthHeader)
-	if authHeader == "" {
-		if kind == ConnKindCoder {
-			authHeader = "Coder-Session-Token"
-		} else {
-			authHeader = "Authorization"
-		}
-	}
-	if IsReservedHeader(authHeader) {
-		return AppConnection{}, fmt.Errorf("header %q is reserved and cannot be overridden", authHeader)
-	}
-	authPrefix := "Bearer "
-	if in.AuthPrefix != nil {
-		authPrefix = *in.AuthPrefix
-	} else if kind == ConnKindGitea {
-		authPrefix = "token "
-	} else if kind == ConnKindCoder {
-		authPrefix = ""
-	}
 
 	cleanHeaders := make(map[string]string)
 	for k, v := range in.Headers {
@@ -340,12 +413,17 @@ func (s *AppStore) SaveConnection(ctx context.Context, caller auth.Principal, in
 	createdAt := nowMs
 	secretCipher := ""
 	secretMask := ""
+	toolURL := ""
 	if existing != nil {
 		createdAt = existing.CreatedAtMs
 		secretCipher = existing.secretCipher
 		secretMask = existing.SecretMask
+		toolURL = existing.ToolServiceURL
 	} else {
 		connID = "conn_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
+	}
+	if toolURL, err = s.resolveToolServiceURL(n, toolURL, in.ToolServiceURL); err != nil {
+		return AppConnection{}, err
 	}
 
 	if in.Secret != nil {
@@ -363,23 +441,24 @@ func (s *AppStore) SaveConnection(ctx context.Context, caller auth.Principal, in
 		}
 	}
 
-	slug := normalizeSlug(in.Slug, name)
+	slug := normalizeSlug(in.Slug, n.name)
 	conn := AppConnection{
-		ConnectionID: connID,
-		UserID:       caller.UserID,
-		Name:         name,
-		Slug:         slug,
-		Kind:         kind,
-		EndpointURL:  validURL,
-		AuthHeader:   authHeader,
-		AuthPrefix:   authPrefix,
-		Headers:      cleanHeaders,
-		HasSecret:    secretCipher != "",
-		SecretMask:   secretMask,
-		Status:       "ok",
-		CreatedAtMs:  createdAt,
-		UpdatedAtMs:  nowMs,
-		secretCipher: secretCipher,
+		ConnectionID:   connID,
+		UserID:         caller.UserID,
+		Name:           n.name,
+		Slug:           slug,
+		Kind:           n.kind,
+		EndpointURL:    validURL,
+		ToolServiceURL: toolURL,
+		AuthHeader:     n.authHeader,
+		AuthPrefix:     n.authPrefix,
+		Headers:        cleanHeaders,
+		HasSecret:      secretCipher != "",
+		SecretMask:     secretMask,
+		Status:         "ok",
+		CreatedAtMs:    createdAt,
+		UpdatedAtMs:    nowMs,
+		secretCipher:   secretCipher,
 	}
 
 	if existing != nil {
@@ -387,34 +466,36 @@ func (s *AppStore) SaveConnection(ctx context.Context, caller auth.Principal, in
 			Model(&controldb.AppConnectionRecord{}).
 			Where("connection_id = ? AND user_id = ?", conn.ConnectionID, caller.UserID).
 			Updates(map[string]any{
-				"name":          conn.Name,
-				"slug":          conn.Slug,
-				"kind":          conn.Kind,
-				"endpoint_url":  conn.EndpointURL,
-				"auth_header":   conn.AuthHeader,
-				"auth_prefix":   conn.AuthPrefix,
-				"headers_json":  string(headersBytes),
-				"secret_cipher": conn.secretCipher,
-				"secret_mask":   conn.SecretMask,
-				"status":        "ok",
-				"updated_at_ms": conn.UpdatedAtMs,
+				"name":             conn.Name,
+				"slug":             conn.Slug,
+				"kind":             conn.Kind,
+				"endpoint_url":     conn.EndpointURL,
+				"tool_service_url": conn.ToolServiceURL,
+				"auth_header":      conn.AuthHeader,
+				"auth_prefix":      conn.AuthPrefix,
+				"headers_json":     string(headersBytes),
+				"secret_cipher":    conn.secretCipher,
+				"secret_mask":      conn.SecretMask,
+				"status":           "ok",
+				"updated_at_ms":    conn.UpdatedAtMs,
 			}).Error
 	} else {
 		rec := controldb.AppConnectionRecord{
-			ConnectionID: conn.ConnectionID,
-			UserID:       conn.UserID,
-			Name:         conn.Name,
-			Slug:         conn.Slug,
-			Kind:         conn.Kind,
-			EndpointURL:  conn.EndpointURL,
-			AuthHeader:   conn.AuthHeader,
-			AuthPrefix:   conn.AuthPrefix,
-			HeadersJSON:  string(headersBytes),
-			SecretCipher: conn.secretCipher,
-			SecretMask:   conn.SecretMask,
-			Status:       conn.Status,
-			CreatedAtMs:  conn.CreatedAtMs,
-			UpdatedAtMs:  conn.UpdatedAtMs,
+			ConnectionID:   conn.ConnectionID,
+			UserID:         conn.UserID,
+			Name:           conn.Name,
+			Slug:           conn.Slug,
+			Kind:           conn.Kind,
+			EndpointURL:    conn.EndpointURL,
+			ToolServiceURL: conn.ToolServiceURL,
+			AuthHeader:     conn.AuthHeader,
+			AuthPrefix:     conn.AuthPrefix,
+			HeadersJSON:    string(headersBytes),
+			SecretCipher:   conn.secretCipher,
+			SecretMask:     conn.SecretMask,
+			Status:         conn.Status,
+			CreatedAtMs:    conn.CreatedAtMs,
+			UpdatedAtMs:    conn.UpdatedAtMs,
 		}
 		err = s.gdb.WithContext(ctx).Select("*").Create(&rec).Error
 	}
@@ -425,54 +506,30 @@ func (s *AppStore) SaveConnection(ctx context.Context, caller auth.Principal, in
 	return conn, nil
 }
 
-// ProbeConnection validates connection fields and executes a live handshake against the remote MCP / Forge / Coder endpoint.
+// ProbeConnection validates connection fields and executes a live handshake against the remote endpoint:
+// `mcp_http` lists MCP tools, `coder` checks the current user, hub-declared kinds GET the declared probe path.
 func (s *AppStore) ProbeConnection(ctx context.Context, in SaveConnectionInput, existingSecret string) (ProbeResult, error) {
-	kind := strings.ToLower(strings.TrimSpace(in.Kind))
-	switch kind {
-	case ConnKindMCPHTTP, ConnKindGitHub, ConnKindGitea, ConnKindCoder:
-	default:
-		return ProbeResult{}, ValidationError{Msg: fmt.Sprintf("不支持的连接类型 %q", in.Kind)}
+	n, err := s.normalizeConnectionInput(ctx, in)
+	if err != nil {
+		return ProbeResult{}, err
 	}
-
-	endpoint := strings.TrimSpace(in.EndpointURL)
-	if endpoint == "" {
+	if n.endpoint == "" {
 		return ProbeResult{}, ValidationError{Msg: "请填写连接服务地址"}
 	}
-	if isPlaceholderEndpoint(endpoint) {
+	if isPlaceholderEndpoint(n.endpoint) {
 		return ProbeResult{}, ValidationError{Msg: "请填写实际可用的服务地址（当前为示例占位地址）"}
 	}
-	allowPriv := s.allowPrivate || (kind == ConnKindCoder && s.trustedCoderURL != "" && strings.EqualFold(strings.TrimRight(endpoint, "/"), s.trustedCoderURL))
-	validURL, err := ssrf.ValidateExternalEndpoint(endpoint, allowPriv)
+	validURL, err := ssrf.ValidateExternalEndpoint(n.endpoint, s.allowPrivateFor(n.kind, n.endpoint))
 	if err != nil {
 		return ProbeResult{}, ValidationError{Msg: "服务地址不合法：" + err.Error()}
 	}
 	validURL = strings.TrimRight(validURL, "/")
 
-	authHeader := strings.TrimSpace(in.AuthHeader)
-	if authHeader == "" {
-		if kind == ConnKindCoder {
-			authHeader = "Coder-Session-Token"
-		} else {
-			authHeader = "Authorization"
-		}
-	}
-	if IsReservedHeader(authHeader) {
-		return ProbeResult{}, ValidationError{Msg: fmt.Sprintf("请求头 %q 为系统保留头，不可覆盖", authHeader)}
-	}
-	authPrefix := "Bearer "
-	if in.AuthPrefix != nil {
-		authPrefix = *in.AuthPrefix
-	} else if kind == ConnKindGitea {
-		authPrefix = "token "
-	} else if kind == ConnKindCoder {
-		authPrefix = ""
-	}
-
 	secret := strings.TrimSpace(existingSecret)
 	if in.Secret != nil && strings.TrimSpace(*in.Secret) != "" {
 		secret = strings.TrimSpace(*in.Secret)
 	}
-	if (kind == ConnKindGitHub || kind == ConnKindGitea || kind == ConnKindCoder) && secret == "" {
+	if (n.kind == ConnKindCoder || (n.declared && n.decl.AuthType != "none")) && secret == "" {
 		return ProbeResult{}, ValidationError{Msg: "请填写访问令牌 / API Key"}
 	}
 
@@ -495,17 +552,17 @@ func (s *AppStore) ProbeConnection(ctx context.Context, in SaveConnectionInput, 
 	defer cancel()
 
 	tempConn := AppConnection{
-		Name:        strings.TrimSpace(in.Name),
-		Slug:        normalizeSlug(in.Slug, in.Name),
-		Kind:        kind,
+		Name:        n.name,
+		Slug:        normalizeSlug(in.Slug, n.name),
+		Kind:        n.kind,
 		EndpointURL: validURL,
-		AuthHeader:  authHeader,
-		AuthPrefix:  authPrefix,
+		AuthHeader:  n.authHeader,
+		AuthPrefix:  n.authPrefix,
 		Headers:     cleanHeaders,
 	}
 	headers := buildConnectionHeaders(tempConn, secret)
 
-	if kind == ConnKindMCPHTTP {
+	if n.kind == ConnKindMCPHTTP {
 		sess := &streamableMcpSession{url: validURL}
 		tools, terr := s.fetchAllTools(probeCtx, sess, headers, tempConn.Slug)
 		if terr != nil {
@@ -532,17 +589,18 @@ func (s *AppStore) ProbeConnection(ctx context.Context, in SaveConnectionInput, 
 	}
 
 	var probeURL string
-	switch kind {
-	case ConnKindGitHub:
-		probeURL = validURL + "/user"
-	case ConnKindGitea:
-		base := validURL
-		if !strings.HasSuffix(base, "/api/v1") {
-			base += "/api/v1"
-		}
-		probeURL = base + "/user"
-	case ConnKindCoder:
+	if n.kind == ConnKindCoder {
 		probeURL = validURL + "/api/v2/users/me"
+	} else {
+		spec := n.decl.Connection
+		if spec == nil || spec.ProbePath == "" {
+			return ProbeResult{OK: true, Message: "该应用没有声明连通性检查，已跳过在线校验"}, nil
+		}
+		base := validURL
+		if spec.APIPath != "" && !strings.HasSuffix(base, spec.APIPath) {
+			base += spec.APIPath
+		}
+		probeURL = base + spec.ProbePath
 	}
 
 	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, probeURL, nil)
@@ -693,7 +751,7 @@ func (s *AppStore) SaveBotGrant(ctx context.Context, caller auth.Principal, gran
 	cleanPerms := make(map[string]string)
 	for k, v := range grant.ToolPerms {
 		switch v {
-		case PermModeAllow, PermModeAsk, PermModeDeny:
+		case PermModeAllow, PermModeAsk, PermModeDeny, PermModeSelected:
 			cleanPerms[k] = v
 		}
 	}
@@ -725,13 +783,21 @@ func (s *AppStore) SaveBotGrant(ctx context.Context, caller auth.Principal, gran
 		if !grant.Enabled {
 			return s.clearConnectionScopes(tx, caller, grant.ConnectionID, grant.BotID)
 		}
-		for tool, mode := range cleanPerms {
-			if mode == PermModeDeny {
-				if err := tx.Where("user_id = ? AND bot_id = ? AND action_kind = 'mcp_call' AND scope = ?",
-					caller.UserID, grant.BotID, grant.ConnectionID+":"+tool).
-					Delete(&controldb.BotAuthorizationRecord{}).Error; err != nil {
-					return err
-				}
+		// 被关掉的工具（单独设成 deny，或没单独设置而通配 "*" 是 deny）一并清掉常驻授权。
+		prefix := grant.ConnectionID + ":"
+		var scopes []controldb.BotAuthorizationRecord
+		if err := tx.Where("user_id = ? AND bot_id = ? AND action_kind = 'mcp_call' AND substr(scope, 1, length(?)) = ?",
+			caller.UserID, grant.BotID, prefix, prefix).Find(&scopes).Error; err != nil {
+			return err
+		}
+		for _, sc := range scopes {
+			if ToolPermFor(cleanPerms, strings.TrimPrefix(sc.Scope, prefix)) != PermModeDeny {
+				continue
+			}
+			if err := tx.Where("user_id = ? AND bot_id = ? AND action_kind = 'mcp_call' AND scope = ?",
+				caller.UserID, grant.BotID, sc.Scope).
+				Delete(&controldb.BotAuthorizationRecord{}).Error; err != nil {
+				return err
 			}
 		}
 		return nil
@@ -759,9 +825,9 @@ func (s *AppStore) ListBotGrants(ctx context.Context, caller auth.Principal, bot
 	return out, nil
 }
 
-// LookupGrantedForgeConnection returns non-secret connection metadata for an enabled `github` or `gitea`
-// connection granted to `botID` WITHOUT decrypting the stored credential from the Vault.
-func (s *AppStore) LookupGrantedForgeConnection(ctx context.Context, caller auth.Principal, botID, preferConnID string) (AppConnection, error) {
+// LookupGrantedCodeHostConnection returns non-secret metadata for an enabled connection granted to `botID`
+// whose hub declaration `provides` contains `code_host` (vcoder 派单用), WITHOUT decrypting the credential.
+func (s *AppStore) LookupGrantedCodeHostConnection(ctx context.Context, caller auth.Principal, botID string) (AppConnection, error) {
 	grants, err := s.ListBotGrants(ctx, caller, botID)
 	if err != nil {
 		return AppConnection{}, err
@@ -777,37 +843,20 @@ func (s *AppStore) LookupGrantedForgeConnection(ctx context.Context, caller auth
 		return AppConnection{}, err
 	}
 	for _, c := range conns {
-		if c.Kind != ConnKindGitHub && c.Kind != ConnKindGitea {
+		if !grantedSet[c.ConnectionID] {
 			continue
 		}
-		if preferConnID != "" && c.ConnectionID != preferConnID {
-			continue
-		}
-		if grantedSet[c.ConnectionID] {
+		if decl, ok := s.connectionDeclaration(ctx, c); ok && decl.ProvidesCapability(ProvidesCodeHost) {
 			return c, nil
 		}
 	}
-	return AppConnection{}, errors.New("no authorized GitHub/Gitea connection granted to this Bot (configure & grant in Connections tab)")
+	return AppConnection{}, errors.New("no code host connection granted to this Bot (connect and grant a code review plugin such as GitHub or Gitea)")
 }
 
-// WithGrantedForgeSecret scopes decrypted GitHub/Gitea credentials strictly to the outbound `fn` callback.
-func (s *AppStore) WithGrantedForgeSecret(
-	ctx context.Context,
-	caller auth.Principal,
-	botID, preferConnID string,
-	fn func(conn AppConnection, token string) error,
-) error {
-	conn, secret, err := s.FindGrantedForgeConnection(ctx, caller, botID, preferConnID)
-	if err != nil {
-		return err
-	}
-	return fn(conn, secret)
-}
-
-// FindGrantedForgeConnection finds an enabled `github` or `gitea` connection granted to `botID`
-// and decrypts its credential for outbound execution.
-func (s *AppStore) FindGrantedForgeConnection(ctx context.Context, caller auth.Principal, botID, preferConnID string) (AppConnection, string, error) {
-	c, err := s.LookupGrantedForgeConnection(ctx, caller, botID, preferConnID)
+// FindGrantedCodeHostConnection finds the code host connection granted to `botID` and decrypts its credential
+// strictly inside the Control Plane for the outbound vcoder dispatch.
+func (s *AppStore) FindGrantedCodeHostConnection(ctx context.Context, caller auth.Principal, botID string) (AppConnection, string, error) {
+	c, err := s.LookupGrantedCodeHostConnection(ctx, caller, botID)
 	if err != nil {
 		return AppConnection{}, "", err
 	}

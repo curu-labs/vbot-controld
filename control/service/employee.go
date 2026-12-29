@@ -141,12 +141,10 @@ func (cp *ControlPlane) memoryTool(spec llm.ToolSpec, prof office.BotRuntimeProf
 
 var readOnlyCloudTools = map[string]bool{
 	office.ToolScheduleList: true,
-	office.ToolRepoList:     true, office.ToolPRList: true, office.ToolPRFetch: true,
-	office.ToolSkillList: true, office.ToolSkillLoad: true, office.ToolCoderWorkspacesList: true, office.ToolVCoderTaskStatus: true,
+	office.ToolSkillList:    true, office.ToolSkillLoad: true, office.ToolCoderWorkspacesList: true, office.ToolVCoderTaskStatus: true,
 }
 
 var alwaysConfirmTools = map[string]bool{
-	office.ToolPRComment:            true,
 	office.ToolRequestTakeover:      true,
 	office.ToolScheduleCreate:       true,
 	office.ToolScheduleUpdate:       true,
@@ -155,6 +153,16 @@ var alwaysConfirmTools = map[string]bool{
 	office.ToolAppGrant:             true,
 	office.ToolRequestFeishuConnect: true,
 	office.ToolRequestFeishuPair:    true,
+}
+
+// previewFlag 读预览里的布尔标记（插件工具在预览里声明"必须确认""只读"等）。
+func previewFlag(preview any, key string) bool {
+	m, ok := preview.(map[string]any)
+	if !ok {
+		return false
+	}
+	v, _ := m[key].(bool)
+	return v
 }
 
 func (cp *ControlPlane) cloudTool(spec llm.ToolSpec, prof office.BotRuntimeProfile) agent.Tool {
@@ -172,12 +180,12 @@ func (cp *ControlPlane) cloudTool(spec llm.ToolSpec, prof office.BotRuntimeProfi
 			case verdict == policy.VerdictDeny:
 				return agent.Preflight{}, &agent.DeniedError{Reason: reason}
 			case verdict == policy.VerdictAsk:
-				pf := agent.Preflight{Effect: protocol.EffectExternal, Reason: reason, Preview: preview, AlwaysConfirm: alwaysConfirmTools[c.Name]}
+				pf := agent.Preflight{Effect: protocol.EffectExternal, Reason: reason, Preview: preview, AlwaysConfirm: alwaysConfirmTools[c.Name] || previewFlag(preview, "always_confirm")}
 				if c.Name == office.ToolRequestTakeover {
 					pf.Kind = agent.ActionTakeover
 				}
 				return pf, nil
-			case readOnlyCloudTools[c.Name]:
+			case readOnlyCloudTools[c.Name] || previewFlag(preview, "read_only"):
 				return agent.Preflight{Effect: protocol.EffectNone, Preview: preview}, nil
 			}
 			return agent.Preflight{Effect: protocol.EffectSandbox, Preview: preview}, nil

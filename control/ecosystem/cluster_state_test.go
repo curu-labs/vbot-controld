@@ -133,7 +133,7 @@ func TestMultiReplica_OAuthStateCallbackAcrossPods(t *testing.T) {
 	}
 }
 
-func TestMultiReplica_GitHubDeviceFlowAcrossPods(t *testing.T) {
+func TestMultiReplica_DeviceFlowAcrossPods(t *testing.T) {
 	var allowToken atomic.Bool
 	mux := http.NewServeMux()
 	mux.HandleFunc("/login/device/code", func(w http.ResponseWriter, r *http.Request) {
@@ -154,25 +154,27 @@ func TestMultiReplica_GitHubDeviceFlowAcrossPods(t *testing.T) {
 	})
 
 	podA, podB := openSharedAppStores(t, mux)
-	podA.SetGitHubOAuthBaseURL("http://127.0.0.1")
-	podB.SetGitHubOAuthBaseURL("http://127.0.0.1")
 
 	ctx := context.Background()
+	// 设备码登录完全由目录声明驱动：两个地址都来自 connection.device_flow。
 	_, err := podA.SaveCatalogAppAdmin(ctx, SaveCatalogAppInput{
 		Slug:        "github",
 		Title:       "GitHub",
-		Kind:        ConnKindGitHub,
+		Kind:        "github",
 		AuthType:    "token",
 		EndpointURL: "https://api.github.com",
+		Plugin:      json.RawMessage(`{"version":1,"tool_service_url":"http://forge-mcp/mcp"}`),
+		Connection: json.RawMessage(`{"device_flow":{"device_code_url":"http://127.0.0.1/login/device/code",` +
+			`"token_url":"http://127.0.0.1/login/oauth/access_token","scope":"repo read:org"}}`),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	alice := auth.Principal{UserID: "alice"}
-	st, err := podA.StartGitHubDeviceFlow(ctx, alice, "gh_client_1")
+	st, err := podA.StartDeviceFlow(ctx, alice, "", "gh_client_1")
 	if err != nil || st.State != "pending" || st.UserCode != "ABCD-1234" {
-		t.Fatalf("StartGitHubDeviceFlow: st=%+v err=%v", st, err)
+		t.Fatalf("StartDeviceFlow: st=%+v err=%v", st, err)
 	}
 
 	// Pod B sees pending status immediately via SQL.
@@ -188,7 +190,7 @@ func TestMultiReplica_GitHubDeviceFlowAcrossPods(t *testing.T) {
 
 	// Start a second flow on Pod A and approve it -> Pod B sees "done" + ConnectionID.
 	allowToken.Store(true)
-	if _, err := podA.StartGitHubDeviceFlow(ctx, alice, "gh_client_1"); err != nil {
+	if _, err := podA.StartDeviceFlow(ctx, alice, "", "gh_client_1"); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(2 * time.Second)

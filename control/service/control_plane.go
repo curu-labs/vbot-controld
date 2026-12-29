@@ -18,7 +18,6 @@ import (
 	"github.com/curu-labs/vbot-controld/control/agent/websearch"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/connectors/channel"
-	"github.com/curu-labs/vbot-controld/control/connectors/gitforge"
 	"github.com/curu-labs/vbot-controld/control/devices"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	localauth "github.com/curu-labs/vbot-controld/control/identity/local"
@@ -51,27 +50,28 @@ type ControlPlane struct {
 	TokenLimits quota.Limits
 	Authn       *auth.Authenticator
 	// VerifyBearer replaces Authn's token check; only tests set it.
-	VerifyBearer          func(token string) (auth.Principal, error)
-	WebSearch             *websearch.Search
-	Catalog               *llm.ModelCatalog
-	DefaultModel          string
-	CompactModel          string
-	MemoryModel           string
-	OIDC                  *sso.OIDCProvider
-	SSO                   sso.SSOProvider
-	Sandboxes             *providersvc.Manager
-	Bots                  *bot.SQLStore
-	Apps                  *ecosystem.AppStore
-	Models                *models.Store
-	LocalAuth             *localauth.Store
-	Forge                 *gitforge.Client
-	Feishu                *channel.FeishuBridge
-	Takeovers             *devices.Coordinator
-	vcoderWebhookURL      string
-	vcoderWebhookSecret   string
-	VCoderCloud           *vcoder.Client
-	VCoderCloudURL        string
-	VCoderServiceToken    string
+	VerifyBearer        func(token string) (auth.Principal, error)
+	WebSearch           *websearch.Search
+	Catalog             *llm.ModelCatalog
+	DefaultModel        string
+	CompactModel        string
+	MemoryModel         string
+	OIDC                *sso.OIDCProvider
+	SSO                 sso.SSOProvider
+	Sandboxes           *providersvc.Manager
+	Bots                *bot.SQLStore
+	Apps                *ecosystem.AppStore
+	Models              *models.Store
+	LocalAuth           *localauth.Store
+	Feishu              *channel.FeishuBridge
+	Takeovers           *devices.Coordinator
+	vcoderWebhookURL    string
+	vcoderWebhookSecret string
+	VCoderCloud         *vcoder.Client
+	VCoderCloudURL      string
+	VCoderServiceToken  string
+	// ForgeMCPServiceToken 是调 forge-mcp 服务令牌（forge-mcp 的 FORGE_MCP_INTERNAL_TOKEN）；派单时随任务交给 vcoder-cloud。
+	ForgeMCPServiceToken  string
 	TrustedCoderURL       string
 	HubTransport          http.RoundTripper // vbot-hub 下载用；nil 时克隆 http.DefaultTransport，测试注入假 GitHub
 	hubCheck              hubCheckState
@@ -142,7 +142,6 @@ func (cp *ControlPlane) initSubsystems() {
 	if cp.vault == nil {
 		cp.vault = vault.New("")
 	}
-	cp.Forge = gitforge.NewClient(cp.AllowPrivateEndpoints)
 	cp.VCoderCloud = vcoder.NewClient(vcoder.ClientConfig{
 		BaseURL:         cp.VCoderCloudURL,
 		ServiceToken:    cp.VCoderServiceToken,
@@ -174,6 +173,7 @@ func (cp *ControlPlane) initSubsystems() {
 	if apps, err := ecosystem.NewAppStore(gdb, cp.vault, cp.AllowPrivateEndpoints); err == nil {
 		apps.SetTrustedCoderURL(cp.TrustedCoderURL)
 		apps.SetOnAppConnected(func(ctx context.Context, caller auth.Principal, slug, _ string) {
+			cp.grantPluginsForConnectedApp(ctx, caller, slug)
 			cp.AutoResolvePendingToolGate(ctx, caller, office.ToolAppConnect, slug)
 		})
 		cp.Apps = apps

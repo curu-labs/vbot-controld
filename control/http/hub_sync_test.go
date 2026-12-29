@@ -71,8 +71,12 @@ func resolveTestHubDir(t *testing.T) string {
 		_ = os.WriteFile(filepath.Join(root, "skills", sk+".md"), []byte(md), 0o644)
 	}
 	mcpApps := []string{
-		`{"app_id":"builtin-github","slug":"github","title":"GitHub","description":"GitHub","kind":"github","auth_type":"token","endpoint_url":"https://api.github.com"}`,
-		`{"app_id":"builtin-gitea","slug":"gitea","title":"Gitea","description":"Gitea","kind":"gitea","auth_type":"token","endpoint_url":"https://gitea.cn/api/v1","token_prefix":""}`,
+		`{"app_id":"builtin-github","slug":"github","title":"GitHub · 代码评审","description":"GitHub","kind":"github","auth_type":"token","endpoint_url":"https://api.github.com","provider":"vbot","family":"github","provides":["code_host"],` +
+			`"connection":{"probe_path":"/user","device_flow":{"device_code_url":"https://github.com/login/device/code","token_url":"https://github.com/login/oauth/access_token","scope":"repo read:org"}},` +
+			`"plugin":{"version":1,"tool_service_url":"http://forge-mcp/mcp","tool_aliases":` + testForgeAliases + `,"always_confirm":["pr_comment","pr_resolve_thread"]}}`,
+		`{"app_id":"builtin-gitea","slug":"gitea","title":"Gitea · 代码评审","description":"Gitea","kind":"gitea","auth_type":"token","endpoint_url":"https://gitea.cn","token_prefix":"token ","provider":"vbot","family":"gitea","provides":["code_host"],` +
+			`"connection":{"api_path":"/api/v1","probe_path":"/user"},` +
+			`"plugin":{"version":1,"tool_service_url":"http://forge-mcp/mcp","tool_aliases":` + testForgeAliases + `,"always_confirm":["pr_comment","pr_resolve_thread"]}}`,
 		`{"app_id":"builtin-coder","slug":"coder","title":"K8s Coder","description":"Coder","kind":"coder","auth_type":"token","endpoint_url":"https://coder.example.com","token_header":"Coder-Session-Token","token_prefix":""}`,
 		`{"app_id":"builtin-plane","slug":"plane","title":"Plane","description":"Plane","kind":"mcp_http","auth_type":"token","endpoint_url":"https://mcp.plane.so/http/mcp"}`,
 		`{"app_id":"builtin-jira","slug":"jira","title":"Jira","description":"Jira","kind":"mcp_http","auth_type":"token","endpoint_url":"http://jira-mcp/mcp","token_prefix":"Token "}`,

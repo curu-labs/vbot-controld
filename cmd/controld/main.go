@@ -93,6 +93,7 @@ func main() {
 	allowPrivateMCP := flag.Bool("allow-private-mcp", false, "Allow private/internal IPs for self-hosted Gitea/MCP in trusted networks")
 	vcoderCloudURL := flag.String("vcoder-cloud-url", "", "VCoder Cloud SWE control-plane URL (e.g. http://vcoder-cloudd.vbot-system.svc.cluster.local:8788)")
 	vcoderServiceToken := flag.String("vcoder-service-token", "", "Shared service token between controld and vcoder-cloudd")
+	forgeMCPServiceToken := flag.String("forge-mcp-token", "", "Service token for forge-mcp (sent with vcoder tasks so vcoder-cloud can publish PRs)")
 	trustedCoderURL := flag.String("coder-url", "", "Trusted cluster K8s Coder base URL (e.g. http://coder.coder.svc.cluster.local)")
 	flag.Parse()
 
@@ -205,6 +206,7 @@ func main() {
 	applyEnvString("vault-key", vaultMasterKey, "VBOT_VAULT_KEY")
 	applyEnvString("vcoder-cloud-url", vcoderCloudURL, "VBOT_VCODER_CLOUD_URL")
 	applyEnvString("vcoder-service-token", vcoderServiceToken, "VBOT_VCODER_SERVICE_TOKEN")
+	applyEnvString("forge-mcp-token", forgeMCPServiceToken, "VBOT_FORGE_MCP_TOKEN")
 	applyEnvString("coder-url", trustedCoderURL, "VBOT_CODER_URL")
 	applyEnvBool("allow-private-mcp", allowPrivateMCP, "VBOT_ALLOW_PRIVATE_MCP")
 
@@ -444,6 +446,7 @@ func main() {
 	cp.OIDCProviderName = strings.TrimSpace(*oidcProviderName)
 	cp.VCoderCloudURL = strings.TrimSpace(*vcoderCloudURL)
 	cp.VCoderServiceToken = strings.TrimSpace(*vcoderServiceToken)
+	cp.ForgeMCPServiceToken = strings.TrimSpace(*forgeMCPServiceToken)
 	cp.TrustedCoderURL = strings.TrimSpace(*trustedCoderURL)
 	cp.SetVault(vault.New(strings.TrimSpace(*vaultMasterKey)))
 	if err := cp.LoadPlatformSettings(appCtx); err != nil {

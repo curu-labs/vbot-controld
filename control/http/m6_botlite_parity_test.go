@@ -22,6 +22,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/agent/office"
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/bot"
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
@@ -336,7 +337,12 @@ func TestM6_AppCatalogOAuthDeviceAndInChatAutoResume(t *testing.T) {
 	}
 
 	// Test GitHub Device Code flow
-	h.cp.Apps.SetGitHubOAuthBaseURL(oauthSrv.URL)
+	// 设备码登录的地址来自目录声明，这里把 github 条目的 device_flow 指向测试服务。
+	if err := h.cp.GDB.Model(&controldb.AppCatalogRecord{}).Where("slug = ?", "github").
+		Update("connection_json", `{"connection":{"probe_path":"/user","device_flow":{"device_code_url":"`+oauthSrv.URL+
+			`/login/device/code","token_url":"`+oauthSrv.URL+`/login/oauth/access_token","scope":"repo read:org"}},"provides":["code_host"]}`).Error; err != nil {
+		t.Fatal(err)
+	}
 	if devStart := doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/apps/device/start", map[string]any{
 		"client_id": "Iv1.mockgithub",
 	}); !devStart.OK() {
@@ -580,8 +586,8 @@ func TestM6_FeishuQRScanAndAwayMode(t *testing.T) {
 // 5. PR Review Follow-Up: `pr_fetch` Prior Unresolved Threads + approval-gated `pr_resolve_thread`
 func TestM6_PRReviewFollowUpThreads(t *testing.T) {
 	h := newM6Harness(t,
-		toolCallStep(m6ToolCall("call_pr_fetch_1", office.ToolPRFetch, `{"repo":"acme/vbot","pr_number":42}`)),
-		toolCallStep(m6ToolCall("call_pr_resolve_1", office.ToolPRResolveThread, `{"repo":"acme/vbot","pr_number":42,"thread_id":"9001","note":"Fixed in abc1234"}`)),
+		toolCallStep(m6ToolCall("call_pr_fetch_1", "pr_fetch", `{"repo":"acme/vbot","pr_number":42}`)),
+		toolCallStep(m6ToolCall("call_pr_resolve_1", "pr_resolve_thread", `{"repo":"acme/vbot","pr_number":42,"thread_id":"9001","note":"Fixed in abc1234"}`)),
 		sendStep("已提交标记线程 9001 的审批"),
 		sleepStep(),
 		// after the approval result arrives in the inbox
@@ -637,6 +643,7 @@ func TestM6_PRReviewFollowUpThreads(t *testing.T) {
 	}))
 	defer giteaSrv.Close()
 
+	startTestForgeMCP(t, h.cp)
 	var revBot bot.Bot
 	doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/bots", map[string]any{"name": "PR Reviewer", "role": "code-reviewer"}).Decode(t, &revBot)
 
@@ -644,7 +651,7 @@ func TestM6_PRReviewFollowUpThreads(t *testing.T) {
 	doAPI(t, h.handler, h.aliceTok, http.MethodPut, "/api/v1/ecosystem/connections", map[string]any{
 		"name":         "Local Gitea",
 		"slug":         "gitea",
-		"kind":         ecosystem.ConnKindGitea,
+		"kind":         "gitea",
 		"endpoint_url": giteaSrv.URL,
 		"secret":       "gitea_pat_secret",
 	}).Decode(t, &conn)
@@ -660,7 +667,7 @@ func TestM6_PRReviewFollowUpThreads(t *testing.T) {
 	})
 
 	// `pr_resolve_thread` is an outbound write: it becomes a pending action.
-	act := m6WaitPendingAction(t, h, revBot.SessionID, office.ToolPRResolveThread)
+	act := m6WaitPendingAction(t, h, revBot.SessionID, "pr_resolve_thread")
 	m6WaitSent(t, h, revBot.SessionID, "已提交标记线程 9001 的审批")
 	waitSessionIdle(t, h.cp, revBot.SessionID)
 	if resolvedComment.Load() {

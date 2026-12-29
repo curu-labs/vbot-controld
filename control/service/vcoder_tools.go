@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"strings"
 	"time"
@@ -186,6 +187,7 @@ func (cp *ControlPlane) BuildDispatchRequestWithVaultSecrets(
 	in.WebhookURL, in.WebhookSecret = cp.vcoderWebhookURL, cp.vcoderWebhookSecret
 	in.LLMProvider, in.LLMBaseURL, in.LLMAPIKey = "", "", ""
 	in.ForgeKind, in.ForgeURL, in.ForgeToken = "", "", ""
+	in.ForgeMCPURL, in.ForgeMCPToken = "", ""
 	in.CoderURL = coderURL
 	in.CoderToken = coderTok
 
@@ -200,14 +202,27 @@ func (cp *ControlPlane) BuildDispatchRequestWithVaultSecrets(
 		}
 	}
 	if apps := cp.Apps; apps != nil {
-		_ = apps.WithGrantedForgeSecret(ctx, caller, botID, "", func(fConn ecosystem.AppConnection, fSec string) error {
-			if fSec != "" {
-				in.ForgeKind = fConn.Kind
-				in.ForgeURL = fConn.EndpointURL
-				in.ForgeToken = fSec
+		// 代码托管连接按 hub 声明的用途（provides: code_host）找；类型、真实地址、令牌原样交给 vcoder-cloud。
+		fConn, fSec, ferr := apps.FindGrantedCodeHostConnection(ctx, caller, botID)
+		switch {
+		case ferr != nil:
+			slog.WarnContext(ctx, "vcoder dispatch without code host connection; the task cannot open a PR",
+				"bot_id", botID, "error", ferr)
+		case fSec == "":
+			slog.WarnContext(ctx, "vcoder dispatch: code host connection has no token; the task cannot open a PR",
+				"bot_id", botID, "connection_id", fConn.ConnectionID)
+		default:
+			in.ForgeKind = fConn.Kind
+			in.ForgeURL = fConn.EndpointURL
+			in.ForgeToken = fSec
+			// 提 PR 要调的 forge-mcp 地址来自插件声明的通用 tool_service_url（vcoder-cloud 不带任何 forge-mcp 配置）。
+			in.ForgeMCPURL = apps.PluginToolServiceURL(ctx, fConn)
+			in.ForgeMCPToken = cp.ForgeMCPServiceToken
+			if in.ForgeMCPURL == "" {
+				slog.WarnContext(ctx, "vcoder dispatch: code host plugin has no tool service URL; the task cannot open a PR",
+					"bot_id", botID, "connection_id", fConn.ConnectionID)
 			}
-			return nil
-		})
+		}
 	}
 	return in, nil
 }

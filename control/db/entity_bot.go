@@ -18,8 +18,10 @@ type BotRecord struct {
 	IsPrimary        int    `gorm:"column:is_primary;not null;default:0;index:idx_bots_owner,priority:2,sort:desc"`
 	LastFinishedSeq  int64  `gorm:"column:last_finished_seq;not null;default:0"`
 	LastQuietSeq     int64  `gorm:"column:last_quiet_seq;not null;default:0"`
-	CreatedAtMs      int64  `gorm:"column:created_at_ms;not null;index:idx_bots_owner,priority:3,sort:asc"`
-	UpdatedAtMs      int64  `gorm:"column:updated_at_ms;not null"`
+	// PluginsJSON 存 hub 模板声明的插件（装哪个应用、开放哪些工具），用户以后连上应用时据此自动授权。
+	PluginsJSON string `gorm:"column:plugins_json;type:text;not null;default:''"`
+	CreatedAtMs int64  `gorm:"column:created_at_ms;not null;index:idx_bots_owner,priority:3,sort:asc"`
+	UpdatedAtMs int64  `gorm:"column:updated_at_ms;not null"`
 }
 
 func (BotRecord) TableName() string { return "bots" }

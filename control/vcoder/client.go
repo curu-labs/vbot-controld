@@ -63,6 +63,10 @@ type DispatchTaskRequest struct {
 	ForgeURL       string `json:"forge_url,omitempty"`
 	ForgeToken     string `json:"forge_token,omitempty"`
 	ForgeRepo      string `json:"forge_repo,omitempty"`
+	// ForgeMCPURL / ForgeMCPToken 是提 PR 要调的 forge-mcp 地址和服务令牌：地址来自 hub 插件声明的
+	// tool_service_url，令牌来自 controld 自身的配置。vcoder-cloud 自己不配置 forge-mcp。
+	ForgeMCPURL   string `json:"forge_mcp_url,omitempty"`
+	ForgeMCPToken string `json:"forge_mcp_token,omitempty"`
 }
 
 type CloudTask struct {

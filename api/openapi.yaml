@@ -2719,6 +2719,9 @@ paths:
                   type: string
                 endpoint_url:
                   type: string
+                tool_service_url:
+                  type: string
+                  description: 插件连接自定义的 MCP 工具服务地址；留空用目录声明的默认地址
                 bot_id:
                   type: string
       responses:
@@ -2780,6 +2783,9 @@ paths:
             schema:
               type: object
               properties:
+                slug:
+                  type: string
+                  description: 声明了 connection.device_flow 的目录应用；不填时取唯一声明了设备码登录的应用
                 client_id:
                   type: string
       responses:
@@ -5094,6 +5100,22 @@ components:
           type: boolean
         has_unread:
           type: boolean
+        plugins:
+          type: array
+          items:
+            $ref: "#/components/schemas/BotPlugin"
+
+    BotPlugin:
+      type: object
+      description: Bot 模板声明要用的插件（hub 目录里的应用 slug + 开放的工具名）
+      required: [app, tools]
+      properties:
+        app:
+          type: string
+        tools:
+          type: array
+          items:
+            type: string
 
     CreateBotInput:
       type: object
@@ -5126,6 +5148,11 @@ components:
             type: string
         is_primary:
           type: boolean
+        plugins:
+          type: array
+          description: 用户在创建页勾选的插件；不传表示全部接受模板声明，只能从模板声明里挑选
+          items:
+            $ref: "#/components/schemas/BotPlugin"
 
     UpdateBotInput:
       type: object
@@ -5197,6 +5224,10 @@ components:
           type: string
         suggested_schedule:
           type: string
+        plugins:
+          type: array
+          items:
+            $ref: "#/components/schemas/BotPlugin"
 
     BotAuthorizationItem:
       type: object
@@ -5228,9 +5259,10 @@ components:
           type: boolean
         tool_perms:
           type: object
+          description: 工具名（或别名）→ 权限；键 "*" 是通配，没单独设置的工具按它处理
           additionalProperties:
             type: string
-            enum: [allow, ask, deny]
+            enum: [allow, ask, deny, default]
 
     SaveBotGrantInput:
       type: object
@@ -5242,9 +5274,10 @@ components:
           type: boolean
         tool_perms:
           type: object
+          description: 工具名（或别名）→ 权限；键 "*" 是通配，没单独设置的工具按它处理
           additionalProperties:
             type: string
-            enum: [allow, ask, deny]
+            enum: [allow, ask, deny, default]
 
     BotDailyUsage:
       type: object
@@ -5924,9 +5957,12 @@ components:
           type: string
         kind:
           type: string
-          enum: [mcp_http, github, gitea, coder]
+          description: mcp_http / coder，或 hub 目录声明的插件类型
         endpoint_url:
           type: string
+        tool_service_url:
+          type: string
+          description: 插件连接自定义的 MCP 工具服务地址；为空表示用目录声明的默认地址
         auth_header:
           type: string
         auth_prefix:
@@ -5959,9 +5995,12 @@ components:
           type: string
         kind:
           type: string
-          enum: [mcp_http, github, gitea, coder]
+          description: mcp_http / coder，或 hub 目录声明的插件类型
         endpoint_url:
           type: string
+        tool_service_url:
+          type: string
+          description: 插件连接自定义的 MCP 工具服务地址；传空字符串表示恢复默认
         auth_header:
           type: string
         auth_prefix:
@@ -6000,6 +6039,11 @@ components:
           $ref: "#/components/schemas/JSONObject"
         read_only:
           type: boolean
+        destructive:
+          type: boolean
+        always_confirm:
+          type: boolean
+          description: 每次调用都必须由用户确认，不能"记住"
         effective_mode:
           type: string
 
@@ -6019,7 +6063,7 @@ components:
           type: string
         kind:
           type: string
-          enum: [github, gitea, mcp_http]
+          description: mcp_http / coder，或插件类型（非内置类型必须声明 plugin）
         auth_type:
           type: string
           enum: [token, oauth, none]
@@ -6062,6 +6106,59 @@ components:
           format: int64
         connected:
           $ref: "#/components/schemas/AppConnection"
+        plugin:
+          $ref: "#/components/schemas/PluginSpec"
+        connection:
+          $ref: "#/components/schemas/ConnectionSpec"
+        provides:
+          type: array
+          items:
+            type: string
+        provider:
+          type: string
+        family:
+          type: string
+
+    PluginSpec:
+      type: object
+      description: 插件声明：MCP 工具服务地址、工具别名、必须确认的工具
+      required: [version, tool_service_url]
+      additionalProperties: false
+      properties:
+        version:
+          type: integer
+          enum: [1]
+        tool_service_url:
+          type: string
+        tool_aliases:
+          type: object
+          additionalProperties:
+            type: string
+        always_confirm:
+          type: array
+          items:
+            type: string
+
+    ConnectionSpec:
+      type: object
+      description: 建连接时的平台约定：接口路径、连通性检查路径、设备码登录
+      additionalProperties: false
+      properties:
+        api_path:
+          type: string
+        probe_path:
+          type: string
+        device_flow:
+          type: object
+          required: [device_code_url, token_url]
+          additionalProperties: false
+          properties:
+            device_code_url:
+              type: string
+            token_url:
+              type: string
+            scope:
+              type: string
 
     SaveCatalogAppInput:
       type: object
@@ -6079,7 +6176,7 @@ components:
           type: string
         kind:
           type: string
-          enum: [github, gitea, mcp_http]
+          description: mcp_http / coder，或插件类型（非内置类型必须声明 plugin）
         auth_type:
           type: string
           enum: [token, oauth, none]
@@ -6109,6 +6206,18 @@ components:
           type: string
         enabled:
           type: boolean
+        plugin:
+          $ref: "#/components/schemas/PluginSpec"
+        connection:
+          $ref: "#/components/schemas/ConnectionSpec"
+        provides:
+          type: array
+          items:
+            type: string
+        provider:
+          type: string
+        family:
+          type: string
 
     DeviceFlowStatus:
       type: object

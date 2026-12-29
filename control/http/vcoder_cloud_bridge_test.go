@@ -21,6 +21,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/bot"
+	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
@@ -57,6 +58,8 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *
 	cp.TrustedCoderURL = "http://coder.coder.svc.cluster.local"
 	cp.VCoderCloudURL = "http://vcoder-cloudd.vcoder-system.svc.cluster.local:8788"
 	cp.VCoderServiceToken = "shared-svc-token"
+	cp.ForgeMCPServiceToken = "forge-svc-token"
+	cp.AllowPrivateEndpoints = true
 	cp.SetVault(vault.New("vault-master-32-byte-seed"))
 
 	const key = "0123456789abcdef0123456789abcdef"
@@ -108,8 +111,12 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *
 	vcMux.HandleFunc("/v1/tasks", func(w http.ResponseWriter, r *http.Request) {
 		var req vcoder.DispatchTaskRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
-		if req.WebhookURL != hook || req.WebhookSecret != key || req.LLMAPIKey != "" || req.ForgeToken != "" {
+		if req.WebhookURL != hook || req.WebhookSecret != key || req.LLMAPIKey != "" {
 			t.Error("untrusted callback or credentials")
+		}
+		// 代码托管凭据来自已授权的连接；提 PR 用的 forge-mcp 地址来自插件声明，服务令牌来自 controld 配置。
+		if req.ForgeKind != "github" || req.ForgeToken != "ghp_test_token" || req.ForgeMCPURL != "http://forge-mcp/mcp" || req.ForgeMCPToken != "forge-svc-token" {
+			t.Errorf("forge-mcp dispatch fields = kind:%q token-set:%v mcp-url:%q mcp-token:%q", req.ForgeKind, req.ForgeToken != "", req.ForgeMCPURL, req.ForgeMCPToken)
 		}
 		if req.CoderToken != "coder_session_alice_secret" || req.RepoPath != "workspace/order-svc" {
 			http.Error(w, "unexpected dispatch payload", http.StatusBadRequest)
@@ -194,6 +201,36 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *
 		Enabled:      true,
 	}); err != nil {
 		t.Fatalf("SaveBotGrant coder: %v", err)
+	}
+
+	// 再授一个代码托管连接（github）：派单时要把平台信息与 forge-mcp 地址/服务令牌一起交给 vcoder-cloud。
+	ghUserSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"login":"alice","id":1}`))
+	}))
+	defer ghUserSrv.Close()
+	if err := cp.GDB.Create(&controldb.AppCatalogRecord{
+		AppID: "builtin-github", Slug: "github", Title: "GitHub", Kind: "github", AuthType: "token",
+		EndpointURL: "https://api.github.com", TokenHeader: "Authorization", TokenPrefix: "Bearer ",
+		Enabled: 1, Source: "admin",
+		PluginJSON:     `{"version":1,"tool_service_url":"http://forge-mcp/mcp","tool_aliases":{"repo_list":"repo_list"}}`,
+		ConnectionJSON: `{"connection":{"probe_path":"/user"},"provides":["code_host"]}`,
+	}).Error; err != nil {
+		t.Fatalf("seed github catalog: %v", err)
+	}
+	ghTok := "ghp_test_token"
+	ghConn, err := apps.SaveConnection(ctx, alice, ecosystem.SaveConnectionInput{
+		Name: "GitHub", Slug: "github", Kind: "github", EndpointURL: ghUserSrv.URL, Secret: &ghTok,
+	})
+	if err != nil {
+		t.Fatalf("SaveConnection github: %v", err)
+	}
+	if err := apps.SaveBotGrant(ctx, alice, ecosystem.BotConnectionGrant{
+		BotID:        chief.BotID,
+		ConnectionID: ghConn.ConnectionID,
+		Enabled:      true,
+	}); err != nil {
+		t.Fatalf("SaveBotGrant github: %v", err)
 	}
 
 	// 2. GET /api/v1/coder/workspaces lists Alice's persistent Coder workspace

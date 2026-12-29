@@ -114,6 +114,7 @@ func TestM5_ColleagueDeliverables_UsageAccounting_BotSpec_AndActionExpiry(t *tes
 	cp.AllowPrivateEndpoints = true
 	cp.SetVault(vault.New("m5-test-vault-key"))
 	useTestHub(t, cp, resolveTestHubDir(t))
+	startTestForgeMCP(t, cp)
 
 	handler := cp.Handler()
 

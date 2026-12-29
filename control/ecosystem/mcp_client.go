@@ -20,6 +20,8 @@ import (
 	"gorm.io/gorm/clause"
 )
 
+// EffectiveMcpToolMode 算出工具的生效模式：明确设置了 allow / ask / deny 就照办，
+// 否则（没设置或 "default"）只读工具自动放行、写工具要确认。
 func EffectiveMcpToolMode(explicit string, readOnlyHint bool) string {
 	switch explicit {
 	case PermModeAllow, PermModeAsk, PermModeDeny:
@@ -31,34 +33,31 @@ func EffectiveMcpToolMode(explicit string, readOnlyHint bool) string {
 	return PermModeAsk
 }
 
-// DiscoverTools queries (or returns SQL-cached) `tools/list` from a `mcp_http` connection.
+// DiscoverTools queries (or returns SQL-cached) `tools/list` from an MCP connection: a `mcp_http` direct connection
+// or a hub-declared plugin connection. Other connections (e.g. coder) have no MCP tools.
 func (s *AppStore) DiscoverTools(ctx context.Context, caller auth.Principal, connID string, forceRefresh bool) ([]RemoteMcpTool, error) {
 	conn, secret, err := s.DecryptConnectionSecret(ctx, caller, connID)
 	if err != nil {
 		return nil, err
 	}
-	if conn.Kind != ConnKindMCPHTTP {
+	target, ok := s.resolveMcpTarget(ctx, conn, secret)
+	if !ok {
 		return []RemoteMcpTool{}, nil
 	}
 	if !forceRefresh {
-		if _, _, cachedTools, cachedAtMs, ok := s.loadMcpSession(ctx, conn.ConnectionID, conn.EndpointURL); ok && cachedAtMs > 0 && time.Since(time.UnixMilli(cachedAtMs)) < mcpToolCacheTTL {
-			return cachedTools, nil
+		if _, _, cachedTools, cachedAtMs, ok := s.loadMcpSession(ctx, conn.ConnectionID, target.sess.url); ok && cachedAtMs > 0 && time.Since(time.UnixMilli(cachedAtMs)) < mcpToolCacheTTL {
+			return annotatePluginTools(cachedTools, target.plugin), nil
 		}
 	}
 
-	sess := s.getOrCreateSession(conn)
-	headers := buildConnectionHeaders(conn, secret)
-	tools, err := s.fetchAllTools(ctx, sess, headers, conn.Slug)
+	tools, err := s.fetchAllTools(ctx, target.sess, target.headers, conn.Slug)
 	if err != nil {
 		if errors.Is(err, errMcpUnauthorized) {
 			slog.WarnContext(ctx, "mcp connection unauthorized during tool discovery, marking expired",
 				"connection_id", connID,
 				"server_slug", conn.Slug,
 			)
-			_ = s.gdb.WithContext(ctx).
-				Model(&controldb.AppConnectionRecord{}).
-				Where("connection_id = ?", connID).
-				Update("status", "expired").Error
+			s.markConnectionExpired(ctx, connID)
 		} else {
 			slog.WarnContext(ctx, "mcp tool discovery failed",
 				"connection_id", connID,
@@ -68,12 +67,22 @@ func (s *AppStore) DiscoverTools(ctx context.Context, caller auth.Principal, con
 		}
 		return nil, err
 	}
-	s.saveMcpToolsCache(ctx, conn.ConnectionID, conn.EndpointURL, sess.currentSessionID(), tools)
-	return tools, nil
+	s.saveMcpToolsCache(ctx, conn.ConnectionID, target.sess.url, target.sess.currentSessionID(), tools)
+	return annotatePluginTools(tools, target.plugin), nil
 }
 
-// ResolveBotMcpTools returns LLM `ToolSpec`s and `ResolvedMcpRoute`s for all `mcp_http` connections
-// granted to `botID`. Tools with `deny` mode are omitted; write tools default to `ask`.
+func (s *AppStore) markConnectionExpired(ctx context.Context, connID string) {
+	_ = s.gdb.WithContext(ctx).
+		Model(&controldb.AppConnectionRecord{}).
+		Where("connection_id = ?", connID).
+		Update("status", "expired").Error
+}
+
+// ResolveBotMcpTools returns LLM `ToolSpec`s and `ResolvedMcpRoute`s for all MCP connections granted to `botID`.
+//   - Tools whose effective mode is `deny` are omitted; write tools default to `ask`.
+//   - Plugin tools with a declared alias are exposed under the alias; the same alias from several connections
+//     is merged into one tool with an optional `connection_id` argument (first connection by creation order is the default).
+//   - Other tools are exposed as `mcp__<slug>__<tool>`.
 func (s *AppStore) ResolveBotMcpTools(ctx context.Context, caller auth.Principal, botID string) ([]llm.ToolSpec, map[string]ResolvedMcpRoute) {
 	routes := make(map[string]ResolvedMcpRoute)
 	if s == nil || botID == "" {
@@ -83,53 +92,100 @@ func (s *AppStore) ResolveBotMcpTools(ctx context.Context, caller auth.Principal
 	if err != nil || len(grants) == 0 {
 		return nil, routes
 	}
-	var specs []llm.ToolSpec
-	usedNames := make(map[string]bool)
+	grantByConn := make(map[string]BotConnectionGrant, len(grants))
 	for _, g := range grants {
-		if !g.Enabled {
-			continue
+		if g.Enabled {
+			grantByConn[g.ConnectionID] = g
 		}
-		conn, err := s.GetConnection(ctx, caller, g.ConnectionID)
-		if err != nil || conn.Kind != ConnKindMCPHTTP {
+	}
+	conns, err := s.ListConnections(ctx, caller)
+	if err != nil {
+		return nil, routes
+	}
+
+	type aliasGroup struct {
+		schema  json.RawMessage
+		desc    string
+		choices []ResolvedMcpRoute
+	}
+	var specs []llm.ToolSpec
+	var aliasOrder []string
+	aliases := make(map[string]*aliasGroup)
+	usedNames := make(map[string]bool)
+	for _, conn := range conns {
+		g, granted := grantByConn[conn.ConnectionID]
+		if !granted || conn.Kind == ConnKindCoder {
 			continue
 		}
 		tools, err := s.DiscoverTools(ctx, caller, conn.ConnectionID, false)
 		if err != nil {
 			continue
 		}
+		plugin := conn.Kind != ConnKindMCPHTTP
 		for _, t := range tools {
-			mode := EffectiveMcpToolMode(g.ToolPerms[t.Name], t.ReadOnlyHint)
+			mode := EffectiveMcpToolMode(ToolPermFor(g.ToolPerms, t.Name), t.ReadOnlyHint)
 			if mode == PermModeDeny {
 				continue
 			}
-			exposed := deduplicateToolName(ExposedMcpToolName(conn.Slug, t.Name), usedNames)
-			usedNames[exposed] = true
 			schema := t.InputSchema
 			if len(schema) == 0 || string(schema) == "null" {
 				schema = json.RawMessage(`{"type":"object","properties":{}}`)
 			}
+			rt := ResolvedMcpRoute{
+				ConnectionID:  conn.ConnectionID,
+				ServerSlug:    conn.Slug,
+				ServerName:    conn.Name,
+				RemoteTool:    t.Name,
+				Description:   t.Description,
+				Write:         !t.ReadOnlyHint,
+				Mode:          mode,
+				AlwaysConfirm: t.AlwaysConfirm,
+				Plugin:        plugin,
+			}
+			// 有别名的插件工具：先按别名归组，全部连接看完再生成工具说明。
+			if plugin && t.ExposedName != "" && !strings.HasPrefix(t.ExposedName, "mcp__") {
+				rt.ExposedName = t.ExposedName
+				grp, ok := aliases[t.ExposedName]
+				if !ok {
+					grp = &aliasGroup{schema: schema, desc: t.Description}
+					aliases[t.ExposedName] = grp
+					aliasOrder = append(aliasOrder, t.ExposedName)
+				}
+				grp.choices = append(grp.choices, rt)
+				continue
+			}
+			exposed := deduplicateToolName(ExposedMcpToolName(conn.Slug, t.Name), usedNames)
+			usedNames[exposed] = true
+			rt.ExposedName = exposed
 			specs = append(specs, llm.ToolSpec{
 				Name:        exposed,
 				Description: fmt.Sprintf("[MCP:%s] %s", conn.Name, t.Description),
 				InputSchema: schema,
 			})
-			routes[exposed] = ResolvedMcpRoute{
-				ExposedName:  exposed,
-				ConnectionID: conn.ConnectionID,
-				ServerSlug:   conn.Slug,
-				ServerName:   conn.Name,
-				RemoteTool:   t.Name,
-				Description:  t.Description,
-				Write:        !t.ReadOnlyHint,
-				Mode:         mode,
-			}
+			routes[exposed] = rt
 		}
+	}
+	for _, name := range aliasOrder {
+		grp := aliases[name]
+		if usedNames[name] {
+			continue
+		}
+		usedNames[name] = true
+		route := grp.choices[0]
+		route.Choices = grp.choices
+		specs = append(specs, llm.ToolSpec{
+			Name:        name,
+			Description: grp.desc,
+			InputSchema: withConnectionIDParam(grp.schema, grp.choices),
+		})
+		routes[name] = route
 	}
 	return specs, routes
 }
 
-// CallGrantedMcpTool invokes a remote Streamable HTTP MCP tool using the user's encrypted credential
-// strictly from the Control Plane, re-verifying grant status at execution time.
+// CallGrantedMcpTool invokes a remote MCP tool (direct `mcp_http` or plugin tool service) using the user's
+// encrypted credential strictly from the Control Plane, re-verifying grant status at execution time.
+// `route` must be a single target (use ResolvedMcpRoute.Pick for aliased tools first).
 func (s *AppStore) CallGrantedMcpTool(ctx context.Context, caller auth.Principal, botID string, route ResolvedMcpRoute, rawArgs json.RawMessage) (string, bool, error) {
 	grants, err := s.ListBotGrants(ctx, caller, botID)
 	if err != nil {
@@ -145,7 +201,7 @@ func (s *AppStore) CallGrantedMcpTool(ctx context.Context, caller auth.Principal
 	if matched == nil {
 		return fmt.Sprintf("MCP connection %q is no longer granted to this Bot.", route.ServerName), true, nil
 	}
-	if EffectiveMcpToolMode(matched.ToolPerms[route.RemoteTool], !route.Write) == PermModeDeny {
+	if EffectiveMcpToolMode(ToolPermFor(matched.ToolPerms, route.RemoteTool), !route.Write) == PermModeDeny {
 		return fmt.Sprintf("Tool %q on %q has been disabled by user policy.", route.RemoteTool, route.ServerName), true, nil
 	}
 
@@ -153,8 +209,11 @@ func (s *AppStore) CallGrantedMcpTool(ctx context.Context, caller auth.Principal
 	if err != nil {
 		return "", true, err
 	}
-	sess := s.getOrCreateSession(conn)
-	headers := buildConnectionHeaders(conn, secret)
+	target, ok := s.resolveMcpTarget(ctx, conn, secret)
+	if !ok {
+		return fmt.Sprintf("Connection %q no longer provides MCP tools.", conn.Name), true, nil
+	}
+	sess, headers := target.sess, target.headers
 
 	argsPayload := json.RawMessage(`{}`)
 	if len(bytes.TrimSpace(rawArgs)) > 0 {
@@ -176,10 +235,7 @@ func (s *AppStore) CallGrantedMcpTool(ctx context.Context, caller auth.Principal
 				"server_slug", route.ServerSlug,
 				"remote_tool", route.RemoteTool,
 			)
-			_ = s.gdb.WithContext(ctx).
-				Model(&controldb.AppConnectionRecord{}).
-				Where("connection_id = ?", conn.ConnectionID).
-				Update("status", "expired").Error
+			s.markConnectionExpired(ctx, conn.ConnectionID)
 			return fmt.Sprintf("MCP connection %q credential is unauthorized or expired; please update it in Connections settings.", conn.Name), true, nil
 		}
 		slog.WarnContext(ctx, "mcp tool call failed",
@@ -219,10 +275,12 @@ func (s *AppStore) CallGrantedMcpTool(ctx context.Context, caller auth.Principal
 	return strings.Join(out, "\n"), parsed.IsError, nil
 }
 
-func (s *AppStore) getOrCreateSession(conn AppConnection) *streamableMcpSession {
+// getOrCreateSession 为连接建一个会话对象；url 是 MCP 服务地址，client 为 nil 时用带 SSRF 防护的默认客户端。
+func (s *AppStore) getOrCreateSession(conn AppConnection, url string, client *http.Client) *streamableMcpSession {
 	return &streamableMcpSession{
 		connectionID: conn.ConnectionID,
-		url:          conn.EndpointURL,
+		url:          url,
+		client:       client,
 	}
 }
 
@@ -426,7 +484,11 @@ func (s *AppStore) postStreamableRPC(ctx context.Context, sess *streamableMcpSes
 		req.Header.Set("Mcp-Session-Id", activeSid)
 	}
 
-	resp, err := s.httpClient.Do(req)
+	client := sess.client
+	if client == nil {
+		client = s.httpClient
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -552,7 +614,8 @@ func (s *AppStore) fetchAllTools(ctx context.Context, sess *streamableMcpSession
 				Description string          `json:"description"`
 				InputSchema json.RawMessage `json:"inputSchema"`
 				Annotations struct {
-					ReadOnlyHint bool `json:"readOnlyHint"`
+					ReadOnlyHint    bool  `json:"readOnlyHint"`
+					DestructiveHint *bool `json:"destructiveHint"` // 只认明确写了 true 的
 				} `json:"annotations"`
 			} `json:"tools"`
 		}
@@ -566,6 +629,7 @@ func (s *AppStore) fetchAllTools(ctx context.Context, sess *streamableMcpSession
 				Description:  t.Description,
 				InputSchema:  t.InputSchema,
 				ReadOnlyHint: t.Annotations.ReadOnlyHint,
+				Destructive:  t.Annotations.DestructiveHint != nil && *t.Annotations.DestructiveHint,
 				Effective:    EffectiveMcpToolMode("", t.Annotations.ReadOnlyHint),
 			})
 		}

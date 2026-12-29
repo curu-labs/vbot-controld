@@ -136,13 +136,16 @@ func (cp *ControlPlane) ResolveBotAuthScopes(ctx context.Context, caller auth.Pr
 	_, routes := cp.Apps.ResolveBotMcpTools(ctx, caller, botID)
 	allowed := map[Authorization]bool{}
 	scopes := []AvailableScope{}
-	for _, rt := range routes {
-		if rt.Mode != ecosystem.PermModeAsk {
-			continue
+	for _, route := range routes {
+		for _, rt := range route.Targets() {
+			// 必须确认的工具不能有常驻授权。
+			if rt.Mode != ecosystem.PermModeAsk || rt.AlwaysConfirm {
+				continue
+			}
+			a := McpScope(rt)
+			allowed[a] = true
+			scopes = append(scopes, AvailableScope{a, rt.ServerName + " / " + rt.RemoteTool})
 		}
-		a := McpScope(rt)
-		allowed[a] = true
-		scopes = append(scopes, AvailableScope{a, rt.ServerName + " / " + rt.RemoteTool})
 	}
 	sort.Slice(scopes, func(i, j int) bool { return scopes[i].Scope < scopes[j].Scope })
 	return allowed, scopes, nil
@@ -271,6 +274,7 @@ func (cp *ControlPlane) CreateBotWithPrimarySession(ctx context.Context, caller 
 	}
 	_ = sessions.SetBot(ctx, meta.SessionID, created.BotID)
 	created.TurnStatus = meta.Status
+	cp.grantBotPlugins(ctx, caller, created, "")
 	return created, nil
 }
 

@@ -11,7 +11,6 @@ import (
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/agent/office"
 	"github.com/curu-labs/vbot-controld/control/api"
-	"github.com/curu-labs/vbot-controld/control/connectors/gitforge"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	"github.com/curu-labs/vbot-controld/control/policy"
 )
@@ -189,40 +188,6 @@ func (cp *ControlPlane) prepareAppCatalogTool(
 			"bot_id":        prof.BotID,
 		}
 		return true, policy.VerdictAsk, fmt.Sprintf("授权同事「%s」使用外部应用「%s」", prof.Name, matched.Name), preview, nil
-
-	case office.ToolPRResolveThread:
-		apps := cp.Apps
-		if apps == nil {
-			return true, "", "", nil, errors.New("app store unavailable")
-		}
-		var p struct {
-			Repo         string `json:"repo"`
-			PRNumber     int    `json:"pr_number"`
-			ThreadID     string `json:"thread_id"`
-			Note         string `json:"note"`
-			ConnectionID string `json:"connection_id"`
-		}
-		if jerr := json.Unmarshal(rawArgs, &p); jerr != nil {
-			return true, "", "", nil, fmt.Errorf("invalid pr_resolve_thread arguments: %w", jerr)
-		}
-		if _, _, rerr := gitforge.ValidateRepoSlug(p.Repo); rerr != nil {
-			return true, "", "", nil, rerr
-		}
-		if p.PRNumber <= 0 || strings.TrimSpace(p.ThreadID) == "" {
-			return true, "", "", nil, errors.New("repo, pr_number, and thread_id are required")
-		}
-		conn, ferr := apps.LookupGrantedForgeConnection(ctx, caller, prof.BotID, p.ConnectionID)
-		if ferr != nil {
-			return true, "", "", nil, ferr
-		}
-		preview := map[string]any{
-			"kind":            "pr_resolve_thread",
-			"connection_name": conn.Name,
-			"repo":            p.Repo,
-			"pr_number":       p.PRNumber,
-			"thread_id":       p.ThreadID,
-		}
-		return true, policy.VerdictAsk, fmt.Sprintf("将 %s#%d 评审线程 %s 标记为已解决", p.Repo, p.PRNumber, p.ThreadID), preview, nil
 	}
 	return false, "", "", nil, nil
 }
@@ -251,7 +216,7 @@ func (cp *ControlPlane) executeAppCatalogTool(
 			return true, "", true, false, cerr
 		}
 		if cat.AuthType == "none" {
-			if _, err := apps.ConnectCatalogApp(ctx, caller, cat.Slug, "", ""); err != nil {
+			if _, err := apps.ConnectCatalogApp(ctx, caller, cat.Slug, "", "", ""); err != nil {
 				return true, "", true, false, err
 			}
 		}
@@ -315,31 +280,6 @@ func (cp *ControlPlane) executeAppCatalogTool(
 			}
 		}
 		return true, "该应用当前未授权给本 Bot。", false, false, nil
-
-	case office.ToolPRResolveThread:
-		if apps == nil {
-			return true, "", true, false, errors.New("app store unavailable")
-		}
-		var p struct {
-			Repo         string `json:"repo"`
-			PRNumber     int    `json:"pr_number"`
-			ThreadID     string `json:"thread_id"`
-			Note         string `json:"note"`
-			ConnectionID string `json:"connection_id"`
-		}
-		if jerr := json.Unmarshal(rawArgs, &p); jerr != nil {
-			return true, "", true, false, jerr
-		}
-		var msg string
-		err := apps.WithGrantedForgeSecret(ctx, caller, prof.BotID, p.ConnectionID, func(conn ecosystem.AppConnection, secret string) error {
-			var rerr error
-			msg, rerr = cp.Forge.ResolveReviewThread(ctx, conn, secret, p.Repo, p.PRNumber, p.ThreadID, p.Note)
-			return rerr
-		})
-		if err != nil {
-			return true, "", true, false, err
-		}
-		return true, msg, false, false, nil
 	}
 	return false, "", false, false, nil
 }
