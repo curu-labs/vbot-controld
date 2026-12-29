@@ -10,11 +10,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/curu-labs/vbot-controld/auth"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
 )
 
 func TestOIDCShortDBState_EnvelopeUnwrapping_JSONToken_AndFixedEnterpriseOrg(t *testing.T) {
+	var capturedNonce string
 	gdb, rawDB, _, err := controldb.Open(context.Background(), controldb.Config{DSN: ":memory:"})
 	if err != nil {
 		t.Fatal(err)
@@ -40,10 +40,11 @@ func TestOIDCShortDBState_EnvelopeUnwrapping_JSONToken_AndFixedEnterpriseOrg(t *
 			return
 		}
 		idTok := signTestHS256JWT(t, clientSecret, map[string]any{
-			"iss": issuer,
-			"aud": "internal-alias-not-client-id",
-			"sub": "emp-0042",
-			"exp": time.Now().Add(time.Hour).Unix(),
+			"iss":   issuer,
+			"aud":   "internal-alias-not-client-id",
+			"nonce": capturedNonce,
+			"sub":   "emp-0042",
+			"exp":   time.Now().Add(time.Hour).Unix(),
 		})
 		// Wrapped enterprise envelope with camelCase keys!
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -76,7 +77,6 @@ func TestOIDCShortDBState_EnvelopeUnwrapping_JSONToken_AndFixedEnterpriseOrg(t *
 		})
 	})
 
-	authn := auth.NewAuthenticator("test-jwt-secret-32-bytes-minimum!!")
 	hc := &http.Client{Transport: handlerRoundTripper{handler: mux}}
 	prov := NewOIDCProvider(OIDCConfig{
 		ProviderName:      "内部 IAM",
@@ -90,14 +90,16 @@ func TestOIDCShortDBState_EnvelopeUnwrapping_JSONToken_AndFixedEnterpriseOrg(t *
 		TokenAuthMethod:   "post",
 		TokenBodyFormat:   "json",
 		UserClaim:         "data.empNo",
-		DeptClaim:         "data.org.deptName",
 		SkipAudienceCheck: true,
 		HTTPClient:        hc,
-	}, authn)
+	})
 	prov.AttachStore(gdb)
 
 	// 1. State must be short (`st_...`, <= 48 chars) so legacy IAMs never truncate it.
 	loginURL, state, err := prov.BeginAuthFlow(context.Background(), "http://127.0.0.1:18787/auth/desktop-callback/abc123")
+	if pu, perr := url.Parse(loginURL); perr == nil {
+		capturedNonce = pu.Query().Get("nonce")
+	}
 	if err != nil {
 		t.Fatalf("BeginAuthFlow: %v", err)
 	}
@@ -114,7 +116,7 @@ func TestOIDCShortDBState_EnvelopeUnwrapping_JSONToken_AndFixedEnterpriseOrg(t *
 	if err != nil {
 		t.Fatalf("AuthenticateCallback failed: %v", err)
 	}
-	if extID.Subject != "E0042" || extID.PreferredUserID != "E0042" || extID.DisplayName != "赵六" || extID.Email != "zhaoliu@corp.internal" || extID.Department != "智能驾驶平台部" {
+	if extID.Subject != "E0042" || extID.DisplayName != "赵六" || extID.Email != "zhaoliu@corp.internal" || extID.Issuer != issuer {
 		t.Fatalf("unexpected ExternalIdentity: %+v", extID)
 	}
 	if retOrigin != "http://127.0.0.1:18787/auth/desktop-callback/abc123" {

@@ -19,8 +19,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/curu-labs/vbot-controld/auth"
 )
 
 type handlerRoundTripper struct {
@@ -59,7 +57,7 @@ func TestOIDCAuthorizationCodePKCEAndJWKSValidation(t *testing.T) {
 	const clientID = "vcoder-web-bot"
 	const kid = "key-2026-01"
 
-	var capturedChallenge string
+	var capturedChallenge, capturedNonce string
 	mux := http.NewServeMux()
 	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]string{
@@ -104,6 +102,7 @@ func TestOIDCAuthorizationCodePKCEAndJWKSValidation(t *testing.T) {
 			"iss":                issuer,
 			"aud":                clientID,
 			"sub":                "emp_00891",
+			"nonce":              capturedNonce,
 			"preferred_username": "alice.wang",
 			"email":              "alice.wang@example.com",
 			"name":               "Alice Wang",
@@ -116,14 +115,13 @@ func TestOIDCAuthorizationCodePKCEAndJWKSValidation(t *testing.T) {
 		})
 	})
 
-	authn := auth.NewAuthenticator("super-secret-enterprise-hmac")
 	oidc := NewOIDCProvider(OIDCConfig{
 		ProviderName: "Enterprise SSO",
 		IssuerURL:    issuer,
 		ClientID:     clientID,
 		RedirectURL:  "https://bot.example.com/auth/callback",
 		HTTPClient:   &http.Client{Transport: handlerRoundTripper{handler: mux}},
-	}, authn)
+	})
 
 	redirectURL, state, err := oidc.BeginAuthFlow(context.Background(), "https://bot.example.com")
 	if err != nil {
@@ -131,30 +129,37 @@ func TestOIDCAuthorizationCodePKCEAndJWKSValidation(t *testing.T) {
 	}
 	parsedRedirect, _ := url.Parse(redirectURL)
 	capturedChallenge = parsedRedirect.Query().Get("code_challenge")
+	capturedNonce = parsedRedirect.Query().Get("nonce")
 	if capturedChallenge == "" || parsedRedirect.Query().Get("code_challenge_method") != "S256" {
 		t.Fatalf("expected PKCE S256 challenge in %s", redirectURL)
 	}
 
-	prin, vcoderJWT, returnOrigin, err := oidc.HandleCallback(context.Background(), state, "auth_code_123")
+	id, returnOrigin, err := oidc.AuthenticateCallback(context.Background(), state, "auth_code_123")
 	if err != nil {
-		t.Fatalf("HandleCallback: %v", err)
+		t.Fatalf("AuthenticateCallback: %v", err)
 	}
-	if prin.UserID != "alice.wang" || prin.Email != "alice.wang@example.com" {
-		t.Fatalf("unexpected mapped principal: %+v", prin)
+	if id.Username != "alice.wang" || id.Email != "alice.wang@example.com" {
+		t.Fatalf("unexpected external identity: %+v", id)
 	}
 	if returnOrigin != "https://bot.example.com" {
 		t.Fatalf("unexpected return origin: %q", returnOrigin)
 	}
 
-	// Verify issued VCoder JWT passes auth.Authenticator.VerifyBearer
-	verified, err := authn.VerifyBearer(vcoderJWT)
-	if err != nil || verified.UserID != "alice.wang" {
-		t.Fatalf("VerifyBearer failed: %v (%+v)", err, verified)
+	// Replay of the same state MUST fail
+	if _, _, err := oidc.AuthenticateCallback(context.Background(), state, "auth_code_123"); err == nil || !strings.Contains(err.Error(), "state") {
+		t.Fatalf("expected state replay rejection, got %v", err)
 	}
 
-	// Replay of the same state MUST fail
-	if _, _, _, err := oidc.HandleCallback(context.Background(), state, "auth_code_123"); err == nil || !strings.Contains(err.Error(), "state") {
-		t.Fatalf("expected state replay rejection, got %v", err)
+	// Nonce mismatch: a forged nonce in the id_token MUST be rejected.
+	redirect3, st3, err := oidc.BeginAuthFlow(context.Background(), "https://bot.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed3, _ := url.Parse(redirect3)
+	capturedChallenge = parsed3.Query().Get("code_challenge")
+	capturedNonce = "forged-nonce"
+	if _, _, err := oidc.AuthenticateCallback(context.Background(), st3, "auth_code_123"); err == nil || !strings.Contains(err.Error(), "nonce") {
+		t.Fatalf("expected nonce mismatch rejection, got %v", err)
 	}
 
 	// Untrusted foreign return origin MUST be rejected to prevent JWT fragment exfiltration
@@ -173,7 +178,7 @@ func TestOIDCAuthorizationCodePKCEAndJWKSValidation(t *testing.T) {
 		"aud": clientID,
 		"sub": "emp_00891",
 	})
-	if _, _, err := oidc.VerifyExternalIDToken(context.Background(), noExpTok); err == nil || !strings.Contains(err.Error(), "exp") {
+	if _, err := oidc.AuthenticateExternalIDToken(context.Background(), noExpTok); err == nil || !strings.Contains(err.Error(), "exp") {
 		t.Fatalf("expected missing exp claim rejection, got %v", err)
 	}
 }
@@ -212,6 +217,7 @@ func signTestHS256JWT(t *testing.T, secret string, claims map[string]any) string
 }
 
 func TestOIDCEnterpriseES256BasicAuthAndUserinfoEnrichment(t *testing.T) {
+	var capturedNonce string
 	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -269,10 +275,11 @@ func TestOIDCEnterpriseES256BasicAuthAndUserinfoEnrichment(t *testing.T) {
 		}
 		// Sparse ID token: only contains opaque `sub` — real profile lives at `/oauth2/userinfo`!
 		idTok := signTestES256JWT(t, ecKey, kid, map[string]any{
-			"iss": issuer,
-			"aud": clientID,
-			"sub": "uuid-9981-opaque",
-			"exp": time.Now().Add(time.Hour).Unix(),
+			"iss":   issuer,
+			"aud":   clientID,
+			"nonce": capturedNonce,
+			"sub":   "uuid-9981-opaque",
+			"exp":   time.Now().Add(time.Hour).Unix(),
 		})
 		_ = json.NewEncoder(w).Encode(map[string]string{
 			"access_token": "at_userinfo_lookup",
@@ -294,7 +301,6 @@ func TestOIDCEnterpriseES256BasicAuthAndUserinfoEnrichment(t *testing.T) {
 		})
 	})
 
-	authn := auth.NewAuthenticator("shared-cluster-jwt-secret")
 	hc := &http.Client{Transport: handlerRoundTripper{handler: mux}}
 	cfg := OIDCConfig{
 		ProviderName: "Corp IAM",
@@ -309,10 +315,13 @@ func TestOIDCEnterpriseES256BasicAuthAndUserinfoEnrichment(t *testing.T) {
 	}
 
 	// Simulate stateless cross-Pod login: Pod A starts auth flow, Pod B handles callback without shared memory.
-	podA := NewOIDCProvider(cfg, authn)
-	podB := NewOIDCProvider(cfg, authn)
+	podA := NewOIDCProvider(cfg)
+	podB := NewOIDCProvider(cfg)
 
 	loginURL, state, err := podA.BeginAuthFlow(context.Background(), "http://127.0.0.1:28991/auth/desktop-callback/n1")
+	if pu, perr := url.Parse(loginURL); perr == nil {
+		capturedNonce = pu.Query().Get("nonce")
+	}
 	if err != nil {
 		t.Fatalf("podA.BeginAuthFlow: %v", err)
 	}
@@ -321,22 +330,20 @@ func TestOIDCEnterpriseES256BasicAuthAndUserinfoEnrichment(t *testing.T) {
 		t.Fatalf("expected custom scope in authorization URL, got %q", parsedLogin.Query().Get("scope"))
 	}
 
-	prin, jwtTok, retOrigin, err := podB.HandleCallback(context.Background(), state, "code_es256")
+	id, retOrigin, err := podB.AuthenticateCallback(context.Background(), state, "code_es256")
 	if err != nil {
-		t.Fatalf("podB.HandleCallback failed: %v", err)
+		t.Fatalf("podB.AuthenticateCallback failed: %v", err)
 	}
-	if prin.UserID != "10482" || prin.Email != "zhangsan@corp.internal" || prin.DisplayName != "张三" {
-		t.Fatalf("unexpected enriched principal: %+v", prin)
+	if id.Subject != "10482" || id.Email != "zhangsan@corp.internal" || id.DisplayName != "张三" {
+		t.Fatalf("unexpected enriched identity: %+v", id)
 	}
 	if retOrigin != "http://127.0.0.1:28991/auth/desktop-callback/n1" {
 		t.Fatalf("unexpected return origin: %q", retOrigin)
 	}
-	if verified, err := authn.VerifyBearer(jwtTok); err != nil || verified.UserID != "10482" {
-		t.Fatalf("VerifyBearer failed: %v (%+v)", err, verified)
-	}
 }
 
 func TestOIDCHS256PostFallbackAndDiscoveryLessOAuth2Mode(t *testing.T) {
+	var capturedNonce string
 	const (
 		issuer       = "https://legacy-sso.internal"
 		clientID     = "legacy-bot"
@@ -377,6 +384,7 @@ func TestOIDCHS256PostFallbackAndDiscoveryLessOAuth2Mode(t *testing.T) {
 		idTok := signTestHS256JWT(t, clientSecret, map[string]any{
 			"iss":   "https://external-sso-alias.internal",
 			"aud":   clientID,
+			"nonce": capturedNonce,
 			"sub":   "lisi",
 			"email": "lisi@corp.internal",
 			"name":  "李四",
@@ -399,7 +407,6 @@ func TestOIDCHS256PostFallbackAndDiscoveryLessOAuth2Mode(t *testing.T) {
 		})
 	})
 
-	authn := auth.NewAuthenticator("vbot-jwt-secret")
 	oidc := NewOIDCProvider(OIDCConfig{
 		IssuerURL:        issuer,
 		ClientID:         clientID,
@@ -411,7 +418,7 @@ func TestOIDCHS256PostFallbackAndDiscoveryLessOAuth2Mode(t *testing.T) {
 		DisablePKCE:      true,
 		SkipIssuerCheck:  true,
 		HTTPClient:       &http.Client{Transport: handlerRoundTripper{handler: mux}},
-	}, authn)
+	})
 
 	// 1. HS256 ID token + auto fallback from `client_secret_basic` -> `client_secret_post` + DisablePKCE + SkipIssuerCheck
 	authURL1, state1, err := oidc.BeginAuthFlow(context.Background(), "/")
@@ -421,12 +428,14 @@ func TestOIDCHS256PostFallbackAndDiscoveryLessOAuth2Mode(t *testing.T) {
 	if strings.Contains(authURL1, "code_challenge=") {
 		t.Fatalf("expected PKCE disabled in %s", authURL1)
 	}
-	prin1, _, _, err := oidc.HandleCallback(context.Background(), state1, "hs256_code")
+	parsedAuth1, _ := url.Parse(authURL1)
+	capturedNonce = parsedAuth1.Query().Get("nonce")
+	id1, _, err := oidc.AuthenticateCallback(context.Background(), state1, "hs256_code")
 	if err != nil {
-		t.Fatalf("HandleCallback HS256: %v", err)
+		t.Fatalf("AuthenticateCallback HS256: %v", err)
 	}
-	if prin1.UserID != "lisi@corp.internal" || basicAttempts != 1 || postAttempts != 1 {
-		t.Fatalf("unexpected HS256 result: prin=%+v basic=%d post=%d", prin1, basicAttempts, postAttempts)
+	if id1.Username != "lisi@corp.internal" || basicAttempts != 1 || postAttempts != 1 {
+		t.Fatalf("unexpected HS256 result: id=%+v basic=%d post=%d", id1, basicAttempts, postAttempts)
 	}
 
 	// 2. Subsequent login remembers `client_secret_post` directly and handles OAuth2-only (`access_token` + `/userinfo`)
@@ -434,11 +443,11 @@ func TestOIDCHS256PostFallbackAndDiscoveryLessOAuth2Mode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BeginAuthFlow 2: %v", err)
 	}
-	prin2, _, _, err := oidc.HandleCallback(context.Background(), state2, "oauth2_only_code")
+	id2, _, err := oidc.AuthenticateCallback(context.Background(), state2, "oauth2_only_code")
 	if err != nil {
-		t.Fatalf("HandleCallback OAuth2 userinfo fallback: %v", err)
+		t.Fatalf("AuthenticateCallback OAuth2 userinfo fallback: %v", err)
 	}
-	if basicAttempts != 1 || postAttempts != 2 || prin2.UserID != "wangwu@corp.internal" || prin2.DisplayName != "王五" {
-		t.Fatalf("unexpected OAuth2 fallback result: prin=%+v basic=%d post=%d", prin2, basicAttempts, postAttempts)
+	if basicAttempts != 1 || postAttempts != 2 || id2.Subject != "wangwu@corp.internal" || id2.DisplayName != "王五" {
+		t.Fatalf("unexpected OAuth2 fallback result: id=%+v basic=%d post=%d", id2, basicAttempts, postAttempts)
 	}
 }

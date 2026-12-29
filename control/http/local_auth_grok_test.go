@@ -46,15 +46,14 @@ func TestLocalAuthAndAdminUsers_VBOT9(t *testing.T) {
 	cp := newTestCP(t, nil, nil, nil, authn)
 	cp.SetVault(vault.New("test-vault-secret-for-vbot9"))
 
-	// 1. Bootstrap initial admin via `ADMIN_USERNAME` + `ADMIN_PASSWORD`.
-	created, err := cp.BootstrapAdminFromEnv(ctx, "root.admin", "adminPass123")
-	if err != nil || !created {
-		t.Fatalf("BootstrapAdminFromEnv failed: created=%v err=%v", created, err)
+	// 1. A local administrator already exists, so the built-in initial admin must not be created.
+	rootAdmin, err := cp.LocalAuth.CreateLocalAccount(ctx, "root.admin", "adminPass123", true)
+	if err != nil {
+		t.Fatalf("CreateLocalAccount root.admin: %v", err)
 	}
-	// Idempotent re-bootstrap should return created=false without error.
-	createdAgain, err := cp.BootstrapAdminFromEnv(ctx, "root.admin", "adminPass123")
+	createdAgain, err := cp.EnsureInitialAdmin(ctx)
 	if err != nil || createdAgain {
-		t.Fatalf("second BootstrapAdminFromEnv: created=%v err=%v", createdAgain, err)
+		t.Fatalf("EnsureInitialAdmin must skip when an admin exists: created=%v err=%v", createdAgain, err)
 	}
 
 	handler := cp.Handler()
@@ -120,7 +119,7 @@ func TestLocalAuthAndAdminUsers_VBOT9(t *testing.T) {
 		IsAdmin bool   `json:"is_admin"`
 	}
 	_ = json.Unmarshal(adminLoginRec.Body.Bytes(), &adminLogin)
-	if adminLogin.Token == "" || adminLogin.UserID != "root.admin" || !adminLogin.IsAdmin {
+	if adminLogin.Token == "" || adminLogin.UserID != rootAdmin.UserID || !adminLogin.IsAdmin {
 		t.Fatalf("unexpected admin login response: %+v", adminLogin)
 	}
 

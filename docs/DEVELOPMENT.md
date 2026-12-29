@@ -69,7 +69,7 @@
 | [`control/bot`](../control/bot/) | 岗位/记忆/技能/调度/市场与用量汇总 | 禁止反向依赖 `control/service` 或 `control/http` |
 | [`control/devices`](../control/devices/) | 远程桌面接管租约协调与设备 4 档授权（`user_devices` / `device_rules`） | 接管只能由远程桌面 `takeover.release` 交还 |
 | [`control/connectors`](../control/connectors/)：[`channel`](../control/connectors/channel/) / [`gitforge`](../control/connectors/gitforge/) / [`ssrf`](../control/connectors/ssrf/) | 飞书渠道、GitHub/Gitea 只读查询与 PR 评审、外部端点校验与防 DNS 重绑定 HTTP 客户端 | 外部地址一律经 `ssrf` 校验 |
-| [`control/ecosystem`](../control/ecosystem/)、[`control/models`](../control/models/)、[`control/identity/local`](../control/identity/local/) | `AppStore`（Streamable HTTP MCP 连接与授权、OAuth 应用目录与 Cursor/Grok 导入）、`models.Store`（BYOK 模型配置与 `/v1/models` 探测）以及 `localauth.Store`（本地 PBKDF2 账号、会话吊销与权威 `users` 管理员控制） | 禁止将明文凭据拼入工具返回值或日志 |
+| [`control/ecosystem`](../control/ecosystem/)、[`control/models`](../control/models/)、[`control/identity/local`](../control/identity/local/) | `AppStore`（Streamable HTTP MCP 连接与授权、OAuth 应用目录与 Cursor/Grok 导入）、`models.Store`（BYOK 模型配置与 `/v1/models` 探测）以及 `localauth.Store`（本地 Argon2id 账号、会话吊销与权威 `users` 管理员控制） | 禁止将明文凭据拼入工具返回值或日志 |
 | [`control/vault`](../control/vault/) | AES-256-GCM 凭据金库（构造即擦除原始密钥缓冲） | 明文仅在使用点解密，禁止落盘或进入沙箱 |
 | [`control/vcoder`](../control/vcoder/) | K8s Coder `/api/v2` 客户端与 `vcoder-cloud` 远端 SWE 任务派发桥接 | 仅使用用户授权凭据查询/唤醒既有常驻 Workspace，禁止擅自创建或销毁用户环境 |
 | [`control/storage`](../control/storage/)：[`cluster`](../control/storage/cluster/) / [`redis`](../control/storage/redis/) / [`jobs`](../control/storage/jobs/) / [`quota`](../control/storage/quota/) | 跨 Pod 事件总线与 Runner 路由目录（内存实现 + Redis Streams 实现）、GORM 持久化后台作业队列与分钟级 Token 配额账本 | 跨 Pod 协调状态只落 PostgreSQL / Redis |
@@ -170,10 +170,10 @@ mkdir -p data
   -addr 127.0.0.1:8787 \
   -db ./data/controld.sqlite \
   -jwt-secret "local-dev-jwt-secret-at-least-32b" \
-  -vault-key "local-dev-vault-key-at-least-32b!" \
-  -admin-username admin \
-  -admin-password "change-me-local-admin"
+  -vault-key "local-dev-vault-key-at-least-32b!"
 ```
+
+首次启动若库中没有管理员，会自动创建内置账号 `admin` / `vbot123456`，请登录后立即修改密码；之后重启不会覆盖该密码。
 
 ---
 

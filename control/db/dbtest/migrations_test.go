@@ -103,6 +103,9 @@ func TestMigrations(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				if err := gdb.Create(&controldb.UserRecord{UserID: "u", Username: "tester", UsernameLower: "tester", CreatedAtMs: 1, UpdatedAtMs: 1}).Error; err != nil {
+					t.Fatal(err)
+				}
 				if _, err := store.CreateSession(ctx, agent.Session{
 					SessionID: "s",
 					UserID:    "u",

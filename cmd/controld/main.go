@@ -18,6 +18,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/agent/websearch"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
 	controlhttp "github.com/curu-labs/vbot-controld/control/http"
+	localauth "github.com/curu-labs/vbot-controld/control/identity/local"
 	"github.com/curu-labs/vbot-controld/control/identity/sso"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
@@ -62,16 +63,13 @@ func main() {
 	oidcScopes := flag.String("oidc-scopes", "", "Comma- or space-separated OIDC scopes (default: openid,profile,email)")
 	oidcTokenAuth := flag.String("oidc-token-auth-method", "", "Token client auth method: auto | basic | post | none")
 	oidcTokenBodyFormat := flag.String("oidc-token-body-format", "", "Token endpoint request body format: form | json")
-	oidcUserClaim := flag.String("oidc-user-claim", "", "Optional priority claim key for UserID (supports dotted paths e.g. emp_id, data.empNo)")
-	oidcDeptClaim := flag.String("oidc-dept-claim", "", "Optional priority claim key for user department attribute (e.g. dept_id, department)")
+	oidcUserClaim := flag.String("oidc-user-claim", "", "Optional priority claim key for the immutable subject (supports dotted paths e.g. emp_id, data.empNo)")
 	oidcDisablePKCE := flag.Bool("oidc-disable-pkce", false, "Disable PKCE code_challenge for legacy OIDC/OAuth2 providers")
 	oidcSkipIssuerCheck := flag.Bool("oidc-skip-issuer-check", false, "Skip strict iss claim matching for split-horizon internal/external IdP URLs")
 	oidcSkipAudCheck := flag.Bool("oidc-skip-aud-check", false, "Skip strict aud==client_id check for internal IAM ID tokens")
 	oidcCACert := flag.String("oidc-ca-cert", "", "Optional PEM CA certificate path for internal enterprise OIDC TLS")
 	oidcInsecureTLS := flag.Bool("oidc-insecure-skip-verify", false, "Skip TLS certificate verification for internal OIDC endpoints (dev/testing only)")
 	allowedOriginsFlag := flag.String("allowed-origins", "", "Comma-separated allowed return origins for /auth/login redirects")
-	adminUsername := flag.String("admin-username", "", "Bootstrap local admin username (ADMIN_USERNAME)")
-	adminPassword := flag.String("admin-password", "", "Bootstrap local admin password (ADMIN_PASSWORD)")
 
 	// Cloud Sandbox VM Pool flags (controld delegates all sandbox compute to standalone provisionerd)
 	sandboxDriverName := flag.String("sandbox-driver", "", "Cloud sandbox VM driver: provisioner | none")
@@ -188,15 +186,12 @@ func main() {
 	applyEnvString("oidc-token-auth-method", oidcTokenAuth, "VBOT_OIDC_TOKEN_AUTH_METHOD", "OIDC_TOKEN_AUTH_METHOD")
 	applyEnvString("oidc-token-body-format", oidcTokenBodyFormat, "VBOT_OIDC_TOKEN_BODY_FORMAT", "OIDC_TOKEN_BODY_FORMAT")
 	applyEnvString("oidc-user-claim", oidcUserClaim, "VBOT_OIDC_USER_CLAIM", "OIDC_USER_CLAIM")
-	applyEnvString("oidc-dept-claim", oidcDeptClaim, "VBOT_OIDC_DEPT_CLAIM", "OIDC_DEPT_CLAIM")
 	applyEnvBool("oidc-disable-pkce", oidcDisablePKCE, "VBOT_OIDC_DISABLE_PKCE", "OIDC_DISABLE_PKCE")
 	applyEnvBool("oidc-skip-issuer-check", oidcSkipIssuerCheck, "VBOT_OIDC_SKIP_ISSUER_CHECK", "OIDC_SKIP_ISSUER_CHECK")
 	applyEnvBool("oidc-skip-aud-check", oidcSkipAudCheck, "VBOT_OIDC_SKIP_AUD_CHECK", "OIDC_SKIP_AUD_CHECK")
 	applyEnvString("oidc-ca-cert", oidcCACert, "VBOT_OIDC_CA_CERT", "OIDC_CA_CERT")
 	applyEnvBool("oidc-insecure-skip-verify", oidcInsecureTLS, "VBOT_OIDC_INSECURE_SKIP_VERIFY", "OIDC_INSECURE_SKIP_VERIFY")
 	applyEnvString("allowed-origins", allowedOriginsFlag, "VBOT_ALLOWED_ORIGINS")
-	applyEnvString("admin-username", adminUsername, "ADMIN_USERNAME", "VBOT_ADMIN_USERNAME")
-	applyEnvString("admin-password", adminPassword, "ADMIN_PASSWORD", "VBOT_ADMIN_PASSWORD")
 	applyEnvString("sandbox-driver", sandboxDriverName, "VBOT_SANDBOX_DRIVER")
 	applyEnvString("sandbox-runner-image", sandboxRunnerImage, "VBOT_SANDBOX_IMAGE")
 	applyEnvString("provisioner-url", provisionerURL, "VBOT_PROVISIONER_URL")
@@ -355,7 +350,6 @@ func main() {
 			TokenAuthMethod:    *oidcTokenAuth,
 			TokenBodyFormat:    *oidcTokenBodyFormat,
 			UserClaim:          *oidcUserClaim,
-			DeptClaim:          *oidcDeptClaim,
 			Scopes:             parsedScopes,
 			AllowedOrigins:     allowedOrigins,
 			DisablePKCE:        *oidcDisablePKCE,
@@ -364,8 +358,7 @@ func main() {
 			CACertPath:         *oidcCACert,
 			InsecureSkipVerify: *oidcInsecureTLS,
 			StateSecret:        *oidcStateSecret,
-			SessionTTL:         *accessTokenTTL,
-		}, authn)
+		})
 		oidcProv.AttachStore(gdb)
 	}
 
@@ -456,12 +449,11 @@ func main() {
 	if err := cp.LoadPlatformSettings(appCtx); err != nil {
 		slog.Warn("load platform settings failed", "error", err)
 	}
-	if strings.TrimSpace(*adminUsername) != "" && *adminPassword != "" {
-		if created, berr := cp.BootstrapAdminFromEnv(appCtx, *adminUsername, *adminPassword); berr != nil {
-			slog.Warn("bootstrap local admin failed", "username", *adminUsername, "error", berr)
-		} else if created {
-			slog.Info("bootstrapped initial local admin account", "username", *adminUsername)
-		}
+	if created, berr := cp.EnsureInitialAdmin(appCtx); berr != nil {
+		slog.Error("ensure initial admin failed", "error", berr)
+		os.Exit(1)
+	} else if created {
+		slog.Warn("created built-in initial admin account; change its password after first login", "username", localauth.InitialAdminUsername)
 	}
 	if err := cp.ConfigureVCoderWebhook(getenv("VBOT_VCODER_WEBHOOK_URL"), getenv("VBOT_VCODER_WEBHOOK_SECRET")); err != nil {
 		slog.Error("configure vcoder webhook failed", "error", err)
@@ -470,6 +462,7 @@ func main() {
 	// hub 仓库、分支、间隔都在管理后台配置（docs/design/hub-remote-sync.md）。
 	cp.StartHubSync(appCtx)
 	cp.StartScheduler(appCtx, 15*time.Second)
+	cp.StartAuthCleanup(appCtx, time.Hour)
 
 	if *pgDSN == "" && *dbPath == ":memory:" {
 		slog.Warn("using ephemeral in-memory SQLite; pass -db ./data/vbot.sqlite to persist state")

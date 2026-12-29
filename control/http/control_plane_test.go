@@ -180,8 +180,9 @@ func TestControlPlaneLocalLoginAndDynamicSandboxVMProvisioning(t *testing.T) {
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
 	cp.Sandboxes = cpTestSandboxes(t, authn, hub)
-	if _, err := cp.BootstrapAdminFromEnv(context.Background(), "chen.li", "StrongPass#2026"); err != nil {
-		t.Fatalf("BootstrapAdminFromEnv: %v", err)
+	chenAdmin, cerr := cp.LocalAuth.CreateLocalAccount(context.Background(), "chen.li", "StrongPass#2026", true)
+	if cerr != nil {
+		t.Fatalf("CreateLocalAccount chen.li: %v", cerr)
 	}
 	h := cp.Handler()
 
@@ -223,7 +224,7 @@ func TestControlPlaneLocalLoginAndDynamicSandboxVMProvisioning(t *testing.T) {
 	// 3. GET /api/v1/auth/me with the issued SSO JWT.
 	var who map[string]any
 	doAPI(t, h, ssoJWT, http.MethodGet, "/api/v1/auth/me", nil).Decode(t, &who)
-	if who["user_id"] != "chen.li" {
+	if who["user_id"] != chenAdmin.UserID {
 		t.Fatalf("unexpected whoami: %+v", who)
 	}
 
@@ -266,7 +267,7 @@ func TestControlPlaneDeviceTokenRejectionOriginAllowlistAndVMOwnership(t *testin
 		RedirectURL:    "https://bot.example.com/auth/callback",
 		AllowedOrigins: []string{"https://bot.example.com"},
 		StateSecret:    "state-secret-32-bytes-minimum-ok",
-	}, authn)
+	})
 	cp.AllowedOrigins = []string{"https://bot.example.com"}
 	cp.Sandboxes = cpTestSandboxes(t, authn, hub)
 	h := cp.Handler()
@@ -421,7 +422,7 @@ func TestCrossPodOIDCAndLegacyBotLiteCallbackCompatibility(t *testing.T) {
 			RedirectURL:  configuredRedirectURL,
 			HTTPClient:   idpClient,
 			StateSecret:  "cluster-shared-jwt-secret",
-		}, authn)
+		})
 		return cp.Handler()
 	}
 

@@ -37,7 +37,7 @@ func TestStore_LocalAccountAuthDisableAndPasswordChange(t *testing.T) {
 		t.Fatalf("AuthenticateLocalAccount failed: %v", err)
 	}
 
-	alice := auth.Principal{UserID: "alice"}
+	alice := auth.Principal{UserID: acc.UserID}
 	if err := st.ChangeLocalPassword(ctx, alice, "secret123", "newpass456"); err != nil {
 		t.Fatalf("ChangeLocalPassword: %v", err)
 	}
@@ -47,7 +47,7 @@ func TestStore_LocalAccountAuthDisableAndPasswordChange(t *testing.T) {
 
 	// Disabling account blocks local authentication.
 	dis := true
-	if err := st.SetUserAdminControl(ctx, "alice", &dis, nil); err != nil {
+	if err := st.SetUserAdminControl(ctx, acc.UserID, &dis, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.AuthenticateLocalAccount(ctx, "alice", "newpass456"); !errors.Is(err, ErrLocalAuthFailed) {

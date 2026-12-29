@@ -41,8 +41,7 @@ type OIDCConfig struct {
 	JWKSURL            string
 	TokenAuthMethod    string // ""/"auto" | "client_secret_basic"/"basic" | "client_secret_post"/"post" | "none"
 	TokenBodyFormat    string // ""/"form" (RFC 6749 default) | "json" (enterprise JSON token endpoints)
-	UserClaim          string // optional priority claim for UserID (supports dotted paths e.g. "emp_id", "data.empNo")
-	DeptClaim          string // optional priority claim for user Department attribute (e.g. "dept_id", "department")
+	UserClaim          string // optional priority claim for the immutable subject (supports dotted paths e.g. "emp_id", "data.empNo")
 	Scopes             []string
 	AllowedOrigins     []string
 	DisablePKCE        bool
@@ -55,37 +54,28 @@ type OIDCConfig struct {
 	// tickets (`st_...`, 35 chars) are used automatically so enterprise IAMs with
 	// strict state length limits never reject or truncate login requests.
 	StateSecret string
-	SessionTTL  time.Duration
 	HTTPClient  *http.Client
 }
 
-// ExternalIdentity captures the verified identity returned by an external IdP
-// prior to resolving it through the authoritative `users` / `user_identities` store.
+// ExternalIdentity captures the identity verified by an external IdP, before it is
+// bound to a permanent internal `user_id` by the local identity store.
 type ExternalIdentity struct {
-	Provider        string
-	Subject         string
-	PreferredUserID string
-	Username        string
-	Email           string
-	DisplayName     string
-	Department      string
+	Issuer       string // normalized OIDC `iss` (or the configured issuer when no id_token is returned)
+	Subject      string // immutable IdP subject
+	ProviderName string // display name of the IdP
+	Username     string
+	Email        string
+	DisplayName  string
 }
 
-// ExternalIdentityProvider is an optional extension of SSOProvider allowing
-// ControlPlane to bind external IdP subjects to permanent internal user records,
-// reject disabled accounts before minting tokens, and issue revocable sessions.
-type ExternalIdentityProvider interface {
-	AuthenticateCallback(ctx context.Context, state, code string) (id ExternalIdentity, returnOrigin string, err error)
-	AuthenticateExternalIDToken(ctx context.Context, rawIDToken string) (id ExternalIdentity, err error)
-}
-
-// SSOProvider abstracts external browser/token SSO providers mounted on ControlPlane.
+// SSOProvider abstracts external browser SSO providers mounted on ControlPlane.
+// ControlPlane uses it to bind external subjects to internal users (rejecting disabled accounts) before minting sessions.
 type SSOProvider interface {
 	Enabled() bool
 	ProviderName() string
 	BeginAuthFlow(ctx context.Context, returnOrigin string) (redirectURL string, state string, err error)
-	HandleCallback(ctx context.Context, state, code string) (prin auth.Principal, signedJWT string, returnOrigin string, err error)
-	VerifyExternalIDToken(ctx context.Context, rawIDToken string) (prin auth.Principal, signedJWT string, err error)
+	AuthenticateCallback(ctx context.Context, state, code string) (id ExternalIdentity, returnOrigin string, err error)
+	AuthenticateExternalIDToken(ctx context.Context, rawIDToken string) (id ExternalIdentity, err error)
 }
 
 type oidcDiscoveryDoc struct {
@@ -98,7 +88,8 @@ type oidcDiscoveryDoc struct {
 }
 
 type pendingAuthState struct {
-	Nonce        string `json:"n"`
+	OIDCNonce    string `json:"n"`           // OIDC `nonce` sent to the IdP and checked against id_token
+	TicketID     string `json:"t,omitempty"` // stateless ticket ID used for single-use replay rejection
 	CodeVerifier string `json:"v,omitempty"`
 	ReturnOrigin string `json:"o"`
 	RedirectURI  string `json:"r,omitempty"`
@@ -139,7 +130,6 @@ type parsedJWKSet struct {
 //   - Automatic `/userinfo` enrichment when ID tokens only carry `sub` or when OAuth2-style IdPs omit `id_token`
 type OIDCProvider struct {
 	cfg      OIDCConfig
-	authn    *auth.Authenticator
 	hc       *http.Client
 	stateKey [32]byte
 
@@ -154,15 +144,12 @@ type OIDCProvider struct {
 	gdb  *gorm.DB
 }
 
-func NewOIDCProvider(cfg OIDCConfig, authn *auth.Authenticator) *OIDCProvider {
+func NewOIDCProvider(cfg OIDCConfig) *OIDCProvider {
 	if cfg.ProviderName == "" {
 		cfg.ProviderName = "Enterprise SSO"
 	}
 	if len(cfg.Scopes) == 0 {
 		cfg.Scopes = []string{"openid", "profile", "email"}
-	}
-	if cfg.SessionTTL <= 0 {
-		cfg.SessionTTL = 24 * time.Hour
 	}
 	hc := cfg.HTTPClient
 	if hc == nil {
@@ -171,7 +158,6 @@ func NewOIDCProvider(cfg OIDCConfig, authn *auth.Authenticator) *OIDCProvider {
 	stateKey := deriveOIDCStateKey(cfg.StateSecret, cfg.ClientSecret)
 	return &OIDCProvider{
 		cfg:      cfg,
-		authn:    authn,
 		hc:       hc,
 		stateKey: stateKey,
 		consumed: make(map[string]time.Time),
@@ -395,7 +381,7 @@ func (p *OIDCProvider) BeginAuthFlowForRequest(ctx context.Context, returnOrigin
 	}
 
 	ticket := pendingAuthState{
-		Nonce:        nonce,
+		OIDCNonce:    nonce,
 		CodeVerifier: verifier,
 		ReturnOrigin: safeReturnOrigin,
 		RedirectURI:  redirectURI,
@@ -418,6 +404,7 @@ func (p *OIDCProvider) BeginAuthFlowForRequest(ctx context.Context, returnOrigin
 	}
 	q.Set("scope", strings.Join(p.cfg.Scopes, " "))
 	q.Set("state", state)
+	q.Set("nonce", nonce)
 	if !p.cfg.DisablePKCE && challenge != "" {
 		q.Set("code_challenge", challenge)
 		q.Set("code_challenge_method", "S256")
@@ -427,35 +414,47 @@ func (p *OIDCProvider) BeginAuthFlowForRequest(ctx context.Context, returnOrigin
 	return u.String(), state, nil
 }
 
+// issueAuthState stores the ticket in `oidc_auth_states` when a database is attached. The
+// stateless `v1.` ticket is only used when no database is attached; a failed database write is
+// returned as an error rather than falling back, so replay protection always lives in one table.
 func (p *OIDCProvider) issueAuthState(ctx context.Context, st pendingAuthState) (string, error) {
 	p.dbMu.RLock()
 	gdb := p.gdb
 	p.dbMu.RUnlock()
 
-	if gdb != nil {
-		randID, err := randomBase64URL(24)
-		if err != nil {
-			return "", err
-		}
-		stateID := "st_" + randID // 35 chars, strictly [A-Za-z0-9_-]
-		nowMs := time.Now().UnixMilli()
-		_ = gdb.WithContext(ctx).Where("expires_at_ms < ?", nowMs).Delete(&controldb.OIDCAuthStateRecord{}).Error
-		rec := controldb.OIDCAuthStateRecord{
-			StateID:      stateID,
-			CodeVerifier: st.CodeVerifier,
-			ReturnOrigin: st.ReturnOrigin,
-			RedirectURI:  st.RedirectURI,
-			ExpiresAtMs:  st.ExpiresAtMs,
-			ConsumedAtMs: 0,
-		}
-		if err := gdb.WithContext(ctx).Create(&rec).Error; err == nil {
-			return stateID, nil
-		}
+	if gdb == nil {
+		return p.sealStateTicket(st)
 	}
-	return p.sealStateTicket(st)
+	randID, err := randomBase64URL(24)
+	if err != nil {
+		return "", err
+	}
+	stateID := "st_" + randID // 35 chars, strictly [A-Za-z0-9_-]
+	nowMs := time.Now().UnixMilli()
+	rec := controldb.OIDCAuthStateRecord{
+		StateID:      stateID,
+		Nonce:        st.OIDCNonce,
+		CodeVerifier: st.CodeVerifier,
+		ReturnOrigin: st.ReturnOrigin,
+		RedirectURI:  st.RedirectURI,
+		CreatedAtMs:  nowMs,
+		ExpiresAtMs:  st.ExpiresAtMs,
+		ConsumedAtMs: 0,
+	}
+	if err := gdb.WithContext(ctx).Create(&rec).Error; err != nil {
+		return "", fmt.Errorf("oidc auth state write failed: %w", err)
+	}
+	return stateID, nil
 }
 
 func (p *OIDCProvider) sealStateTicket(st pendingAuthState) (string, error) {
+	if st.TicketID == "" {
+		id, err := randomBase64URL(18)
+		if err != nil {
+			return "", err
+		}
+		st.TicketID = id
+	}
 	raw, err := json.Marshal(st)
 	if err != nil {
 		return "", err
@@ -501,7 +500,7 @@ func (p *OIDCProvider) consumeDBState(ctx context.Context, stateID string) (pend
 			return invalidErr
 		}
 		st = pendingAuthState{
-			Nonce:        stateID,
+			OIDCNonce:    rec.Nonce,
 			CodeVerifier: rec.CodeVerifier,
 			ReturnOrigin: rec.ReturnOrigin,
 			RedirectURI:  rec.RedirectURI,
@@ -521,6 +520,13 @@ func (p *OIDCProvider) openAndConsumeStateTicket(ctx context.Context, rawState s
 		return p.consumeDBState(ctx, trimmed)
 	}
 	if !strings.HasPrefix(trimmed, "v1.") {
+		return pendingAuthState{}, fmt.Errorf("%w: invalid or expired OIDC state", auth.ErrUnauthorized)
+	}
+	p.dbMu.RLock()
+	attached := p.gdb != nil
+	p.dbMu.RUnlock()
+	if attached {
+		// With a database attached, only `oidc_auth_states` tickets are accepted.
 		return pendingAuthState{}, fmt.Errorf("%w: invalid or expired OIDC state", auth.ErrUnauthorized)
 	}
 	blob, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(trimmed, "v1."))
@@ -544,7 +550,7 @@ func (p *OIDCProvider) openAndConsumeStateTicket(ctx context.Context, rawState s
 		return pendingAuthState{}, fmt.Errorf("%w: invalid or expired OIDC state", auth.ErrUnauthorized)
 	}
 	var st pendingAuthState
-	if err := json.Unmarshal(plain, &st); err != nil || st.Nonce == "" {
+	if err := json.Unmarshal(plain, &st); err != nil || st.TicketID == "" {
 		return pendingAuthState{}, fmt.Errorf("%w: invalid or expired OIDC state", auth.ErrUnauthorized)
 	}
 	now := time.Now()
@@ -552,31 +558,16 @@ func (p *OIDCProvider) openAndConsumeStateTicket(ctx context.Context, rawState s
 		return pendingAuthState{}, fmt.Errorf("%w: invalid or expired OIDC state", auth.ErrUnauthorized)
 	}
 
-	if err := p.markStateConsumed(ctx, st.Nonce, time.UnixMilli(st.ExpiresAtMs)); err != nil {
+	if err := p.markTicketConsumed(st.TicketID, time.UnixMilli(st.ExpiresAtMs)); err != nil {
 		return pendingAuthState{}, err
 	}
 	return st, nil
 }
 
-func (p *OIDCProvider) markStateConsumed(ctx context.Context, nonce string, expiresAt time.Time) error {
+// markTicketConsumed records a stateless ticket as used in process memory. It is only used
+// when no database is attached; per-pod memory is acceptable for that single-instance mode.
+func (p *OIDCProvider) markTicketConsumed(ticketID string, expiresAt time.Time) error {
 	now := time.Now()
-
-	p.dbMu.RLock()
-	gdb := p.gdb
-	p.dbMu.RUnlock()
-
-	if gdb != nil {
-		_ = gdb.WithContext(ctx).Where("expires_at_ms < ?", now.UnixMilli()).Delete(&controldb.OIDCConsumedStateRecord{}).Error
-		rec := controldb.OIDCConsumedStateRecord{
-			Nonce:       nonce,
-			ExpiresAtMs: expiresAt.UnixMilli(),
-		}
-		if err := gdb.WithContext(ctx).Create(&rec).Error; err != nil {
-			return fmt.Errorf("%w: invalid or expired OIDC state", auth.ErrUnauthorized)
-		}
-		return nil
-	}
-
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for k, exp := range p.consumed {
@@ -584,10 +575,10 @@ func (p *OIDCProvider) markStateConsumed(ctx context.Context, nonce string, expi
 			delete(p.consumed, k)
 		}
 	}
-	if _, used := p.consumed[nonce]; used {
+	if _, used := p.consumed[ticketID]; used {
 		return fmt.Errorf("%w: invalid or expired OIDC state", auth.ErrUnauthorized)
 	}
-	p.consumed[nonce] = expiresAt
+	p.consumed[ticketID] = expiresAt
 	return nil
 }
 
@@ -633,7 +624,7 @@ func (p *OIDCProvider) AuthenticateCallback(ctx context.Context, state, code str
 
 	var claims map[string]any
 	if strings.TrimSpace(tokResp.IDToken) != "" {
-		claims, err = p.verifyIDTokenClaims(ctx, doc, tokResp.IDToken)
+		claims, err = p.verifyIDTokenClaims(ctx, doc, tokResp.IDToken, st.OIDCNonce)
 		if err != nil {
 			slog.WarnContext(ctx, "oidc id_token verification failed", "error", err)
 			return ExternalIdentity{}, "", err
@@ -671,20 +662,6 @@ func (p *OIDCProvider) AuthenticateCallback(ctx context.Context, state, code str
 	}
 	slog.InfoContext(ctx, "oidc callback authenticated", "provider", p.cfg.ProviderName, "subject", id.Subject)
 	return id, st.ReturnOrigin, nil
-}
-
-// HandleCallback exchanges the OAuth authorization code, verifies the OIDC ID token
-// (and/or queries `/userinfo` when needed), and mints a signed VBot session JWT.
-func (p *OIDCProvider) HandleCallback(ctx context.Context, state, code string) (auth.Principal, string, string, error) {
-	id, returnOrigin, err := p.AuthenticateCallback(ctx, state, code)
-	if err != nil {
-		return auth.Principal{}, "", "", err
-	}
-	prin, vcoderJWT, err := p.mintPrincipalFromIdentity(id)
-	if err != nil {
-		return auth.Principal{}, "", "", err
-	}
-	return prin, vcoderJWT, returnOrigin, nil
 }
 
 func (p *OIDCProvider) exchangeCode(ctx context.Context, doc oidcDiscoveryDoc, code, redirectURI, codeVerifier string) (tokenEndpointResponse, error) {
@@ -889,9 +866,6 @@ func parseTokenEndpointBody(bodyBytes []byte, rawBody string) (tokenEndpointResp
 
 func (p *OIDCProvider) needsUserinfoEnrichment(claims map[string]any) bool {
 	if p.cfg.UserClaim != "" && firstStringClaim(claims, p.cfg.UserClaim) == "" {
-		return true
-	}
-	if p.cfg.DeptClaim != "" && firstStringClaim(claims, p.cfg.DeptClaim) == "" {
 		return true
 	}
 	if firstStringClaim(claims, "preferred_username", "email") == "" {
