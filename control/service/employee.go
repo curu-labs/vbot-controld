@@ -172,7 +172,15 @@ func (cp *ControlPlane) cloudTool(spec llm.ToolSpec, prof office.BotRuntimeProfi
 			case verdict == policy.VerdictDeny:
 				return agent.Preflight{}, &agent.DeniedError{Reason: reason}
 			case verdict == policy.VerdictAsk:
-				pf := agent.Preflight{Effect: protocol.EffectExternal, Reason: reason, Preview: preview, AlwaysConfirm: alwaysConfirmTools[c.Name]}
+				always := alwaysConfirmTools[c.Name]
+				if !always && cp.Apps != nil {
+					// Declarative plugins carry their own always_confirm flag;
+					// it must survive ToolPerms=allow just like the static set.
+					if route, rerr := cp.Apps.ResolvePluginToolRoute(ctx, c.Session.Principal(), prof.BotID, c.Name, ""); rerr == nil && route.Decl.AlwaysConfirm {
+						always = true
+					}
+				}
+				pf := agent.Preflight{Effect: protocol.EffectExternal, Reason: reason, Preview: preview, AlwaysConfirm: always}
 				if c.Name == office.ToolRequestTakeover {
 					pf.Kind = agent.ActionTakeover
 				}

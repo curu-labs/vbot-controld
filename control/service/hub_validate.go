@@ -16,6 +16,7 @@ import (
 
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
+	"github.com/curu-labs/vbot-controld/control/plugins"
 )
 
 // 与 vbot-hub scripts/validate.mjs 保持一致的规则。
@@ -30,9 +31,10 @@ var (
 const hubMaxIconBytes = 12 * 1024
 
 type hubRemovedManifest struct {
-	Bots   []string `json:"bots"`
-	Skills []string `json:"skills"`
-	MCP    []string `json:"mcp"`
+	Bots    []string `json:"bots"`
+	Skills  []string `json:"skills"`
+	MCP     []string `json:"mcp"`
+	Plugins []string `json:"plugins"`
 }
 
 // hubCatalog is the subset of catalog.json the gate needs: every file's path and fingerprint plus tombstones.
@@ -110,7 +112,7 @@ func validateHubDir(root string) (hubRemovedManifest, error) {
 		}
 		return b, err
 	}
-	active := map[string]map[string]bool{"bots": {}, "skills": {}, "mcp": {}}
+	active := map[string]map[string]bool{"bots": {}, "skills": {}, "mcp": {}, "plugins": {}}
 	appIDs := map[string]string{} // app_id 在目录表里唯一，重复会让一批写入写到一半失败
 
 	bots, err := listHubFiles(filepath.Join(root, "bots"), ".json")
@@ -187,8 +189,33 @@ func validateHubDir(root string) (hubRemovedManifest, error) {
 		}
 		active["mcp"][slug] = true
 	}
-	if len(bots)+len(skills)+len(mcps) == 0 {
-		return hubRemovedManifest{}, errors.New("bots/、skills/、mcp/ 都是空的，包不完整")
+
+	pluginFiles, err := listHubFiles(filepath.Join(root, "plugins"), ".json")
+	if err != nil {
+		return hubRemovedManifest{}, err
+	}
+	for _, name := range pluginFiles {
+		rel, slug := "plugins/"+name, strings.TrimSuffix(name, ".json")
+		b, err := read(rel)
+		if err != nil {
+			return hubRemovedManifest{}, err
+		}
+		// Plugin packages are validated by the engine's parser; validate.mjs is
+		// the first gate, this is the second.
+		decl, perr := plugins.ParseDecl(b)
+		if perr != nil {
+			return hubRemovedManifest{}, fmt.Errorf("%s: %w", rel, perr)
+		}
+		if decl.Slug != slug {
+			return hubRemovedManifest{}, fmt.Errorf("%s: 文件名需与 slug %q 一致", rel, decl.Slug)
+		}
+		if err := check(rel, sha256Hex(b)); err != nil {
+			return hubRemovedManifest{}, err
+		}
+		active["plugins"][slug] = true
+	}
+	if len(bots)+len(skills)+len(mcps)+len(pluginFiles) == 0 {
+		return hubRemovedManifest{}, errors.New("bots/、skills/、mcp/、plugins/ 都是空的，包不完整")
 	}
 
 	if len(want) > 0 {
@@ -204,7 +231,7 @@ func validateHubDir(root string) (hubRemovedManifest, error) {
 	if cat.Removed != nil {
 		removed = *cat.Removed
 	}
-	for kind, slugs := range map[string][]string{"bots": removed.Bots, "skills": removed.Skills, "mcp": removed.MCP} {
+	for kind, slugs := range map[string][]string{"bots": removed.Bots, "skills": removed.Skills, "mcp": removed.MCP, "plugins": removed.Plugins} {
 		seen := map[string]bool{}
 		for _, slug := range slugs {
 			// 机器人模板下架时会去掉 builtin- 前缀再删（bot.RemoveHubTemplates），查重和"仍在架"也必须按同一个名字比。

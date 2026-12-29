@@ -59,6 +59,7 @@ var schemaModels = []any{
 	&AppConnectionRecord{},
 	&BotAppGrantRecord{},
 	&AppCatalogRecord{},
+	&PluginDeclarationRecord{},
 	&OAuthStateTicketRecord{},
 	&OAuthDeviceFlowRecord{},
 	&MCPSessionRecord{},

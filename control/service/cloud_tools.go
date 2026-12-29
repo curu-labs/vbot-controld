@@ -42,8 +42,21 @@ func (cp *ControlPlane) ResolveBotCloudTools(ctx context.Context, caller auth.Pr
 	if apps != nil {
 		mcpSpecs, _ := apps.ResolveBotMcpTools(ctx, caller, prof.BotID)
 		out = append(out, mcpSpecs...)
+		pluginSpecs, _ := apps.ResolveBotPluginTools(ctx, caller, prof.BotID)
+		out = append(out, pluginSpecs...)
+		pluginNames := map[string]bool{}
+		for _, spec := range pluginSpecs {
+			pluginNames[spec.Name] = true
+		}
 		if _, err := apps.LookupGrantedForgeConnection(ctx, caller, prof.BotID, ""); err == nil {
-			out = append(out, office.BotForgeToolSpecs()...)
+			// During the migration window a tool can be served by both the
+			// declaration engine and the native forge switch; expose the
+			// declared one and skip the duplicate native spec.
+			for _, spec := range office.BotForgeToolSpecs() {
+				if !pluginNames[spec.Name] {
+					out = append(out, spec)
+				}
+			}
 		}
 		if _, err := apps.LookupGrantedCoderConnection(ctx, caller, prof.BotID, ""); err == nil {
 			out = append(out, office.BotVCoderCloudToolSpecs()...)
@@ -67,6 +80,7 @@ func (cp *ControlPlane) PrepareBotCloudTool(
 	rawArgs json.RawMessage,
 ) (handled bool, verdict policy.Verdict, reason string, outboundPreview any, err error) {
 	for _, prep := range []func(context.Context, auth.Principal, office.BotRuntimeProfile, string, json.RawMessage) (bool, policy.Verdict, string, any, error){
+		cp.preparePluginTool,
 		cp.prepareSkillsTool,
 		cp.prepareMarketShareTool,
 		cp.prepareAppCatalogTool,
@@ -240,6 +254,9 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 	}
 	if vcHandled, vcOut, vcIsErr, vcTaint, vcErr := cp.executeVCoderCloudTool(ctx, caller, sessionID, prof, toolName, rawArgs); vcHandled {
 		return vcOut, vcIsErr, vcTaint, vcErr
+	}
+	if pHandled, pOut, pIsErr, pTaint, pErr := cp.executePluginTool(ctx, caller, prof, toolName, rawArgs); pHandled {
+		return pOut, pIsErr, pTaint, pErr
 	}
 	if sHandled, sOut, sIsErr, sTaint, sErr := cp.executeScheduleTool(ctx, caller, sessionID, prof, toolName, rawArgs); sHandled {
 		return sOut, sIsErr, sTaint, sErr

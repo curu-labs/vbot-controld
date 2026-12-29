@@ -182,6 +182,21 @@ func renderQuery(q map[string]string, vars VarSource) (string, error) {
 	return strings.Join(pairs, "&"), nil
 }
 
+// RenderPreviewFields renders the declared preview field templates with the
+// tool arguments. It is exported for the service layer's approval-card builder.
+func RenderPreviewFields(fields map[string]string, args map[string]any) (map[string]any, error) {
+	out := make(map[string]any, len(fields))
+	vars := mapVars(args)
+	for k, tpl := range fields {
+		v, err := renderTemplate(tpl, vars)
+		if err != nil {
+			return nil, err
+		}
+		out[k] = v
+	}
+	return out, nil
+}
+
 // renderPath renders the path template and percent-escapes each substituted
 // path segment so a malicious repo name cannot inject "/" or "?" into the URL.
 func renderPath(pathTpl string, vars VarSource) (string, error) {

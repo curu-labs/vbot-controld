@@ -263,9 +263,9 @@ func fromDBAppConnection(rec controldb.AppConnectionRecord) AppConnection {
 func (s *AppStore) SaveConnection(ctx context.Context, caller auth.Principal, in SaveConnectionInput) (AppConnection, error) {
 	kind := strings.ToLower(strings.TrimSpace(in.Kind))
 	switch kind {
-	case ConnKindMCPHTTP, ConnKindGitHub, ConnKindGitea, ConnKindCoder:
+	case ConnKindMCPHTTP, ConnKindGitHub, ConnKindGitea, ConnKindCoder, ConnKindPlugin:
 	default:
-		return AppConnection{}, fmt.Errorf("unsupported connection kind %q (expected mcp_http, github, gitea, or coder)", in.Kind)
+		return AppConnection{}, fmt.Errorf("unsupported connection kind %q (expected mcp_http, github, gitea, coder, or plugin)", in.Kind)
 	}
 
 	name := strings.TrimSpace(in.Name)
@@ -472,7 +472,7 @@ func (s *AppStore) ProbeConnection(ctx context.Context, in SaveConnectionInput, 
 	if in.Secret != nil && strings.TrimSpace(*in.Secret) != "" {
 		secret = strings.TrimSpace(*in.Secret)
 	}
-	if (kind == ConnKindGitHub || kind == ConnKindGitea || kind == ConnKindCoder) && secret == "" {
+	if (kind == ConnKindGitHub || kind == ConnKindGitea || kind == ConnKindCoder || kind == ConnKindPlugin) && secret == "" {
 		return ProbeResult{}, ValidationError{Msg: "请填写访问令牌 / API Key"}
 	}
 

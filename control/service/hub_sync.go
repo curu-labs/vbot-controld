@@ -46,9 +46,11 @@ type HubSyncStatus struct {
 	TemplatesUpdated int    `json:"templates_updated"`
 	SkillsUpdated    int    `json:"skills_updated"`
 	AppsUpdated      int    `json:"apps_updated"`
+	PluginsUpdated   int    `json:"plugins_updated,omitempty"`
 	TemplatesRemoved int    `json:"templates_removed,omitempty"`
 	SkillsRemoved    int    `json:"skills_removed,omitempty"`
 	AppsRemoved      int    `json:"apps_removed,omitempty"`
+	PluginsRemoved   int    `json:"plugins_removed,omitempty"`
 	Digest           string `json:"digest,omitempty"`
 	LastError        string `json:"last_error,omitempty"`
 	// 线上当前版本：最近一次成功的同步，失败时从上次结果里带过来。
@@ -312,6 +314,8 @@ func (cp *ControlPlane) applyHubDir(ctx context.Context, s hubSettings, root str
 			steps = append(steps,
 				step{"mcp", &counts.AppsUpdated, func() (int, error) { return apps.SyncCatalogFromDir(ctx, filepath.Join(root, "mcp")) }},
 				step{"mcp-remove", &counts.AppsRemoved, func() (int, error) { return apps.RemoveHubCatalogApps(ctx, removed.MCP) }},
+				step{"plugins", &counts.PluginsUpdated, func() (int, error) { return apps.SyncPluginsFromDir(ctx, filepath.Join(root, "plugins")) }},
+				step{"plugins-remove", &counts.PluginsRemoved, func() (int, error) { return apps.RemoveHubPlugins(ctx, removed.Plugins) }},
 			)
 		}
 		for _, step := range steps {
