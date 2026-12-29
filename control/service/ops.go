@@ -359,13 +359,13 @@ func (cp *ControlPlane) DesktopRecords(ctx context.Context, caller auth.Principa
 	return records, nil
 }
 
-// BootstrapAdminFromEnv ensures ADMIN_USERNAME + ADMIN_PASSWORD creates or updates the initial local admin.
-func (cp *ControlPlane) BootstrapAdminFromEnv(ctx context.Context, username, password string) (bool, error) {
+// EnsureInitialAdmin creates the built-in administrator when none exists. Called once at startup.
+func (cp *ControlPlane) EnsureInitialAdmin(ctx context.Context) (bool, error) {
 	local := cp.LocalAuth
 	if local == nil {
 		return false, nil
 	}
-	return local.BootstrapLocalAdmin(ctx, username, password)
+	return local.EnsureInitialAdmin(ctx)
 }
 
 func (cp *ControlPlane) IsAdminPrincipal(ctx context.Context, caller auth.Principal) bool {

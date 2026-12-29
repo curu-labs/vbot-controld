@@ -4222,6 +4222,8 @@ components:
           format: int64
         user_id:
           type: string
+        username:
+          type: string
         is_admin:
           type: boolean
 
@@ -4244,8 +4246,6 @@ components:
         email:
           type: string
         name:
-          type: string
-        dept:
           type: string
         sid:
           type: string
@@ -4282,6 +4282,8 @@ components:
       properties:
         user_id:
           type: string
+        username:
+          type: string
         email:
           type: string
         name:
@@ -4294,8 +4296,6 @@ components:
           type: boolean
         sandbox_pool_ready:
           type: boolean
-        department:
-          type: string
         auth_source:
           type: string
 
@@ -6556,8 +6556,11 @@ components:
 
     LocalAccount:
       type: object
-      required: [username, is_admin, disabled, created_at_ms, updated_at_ms]
+      required: [user_id, username, is_admin, disabled, created_at_ms, updated_at_ms]
       properties:
+        user_id:
+          type: string
+          description: 不可变内部标识（UUIDv7），用于所有 user_id 路径参数与鉴权主体
         username:
           type: string
         is_admin:
@@ -6579,12 +6582,14 @@ components:
           type: string
         display_name:
           type: string
-        email:
+        username:
           type: string
-        department:
+        email:
           type: string
         auth_source:
           type: string
+          enum: [local, sso, hybrid]
+          description: 由凭据表动态计算（user_passwords / user_identities），无本地密码与 SSO 绑定时为空
         bot_count:
           type: integer
         session_count:

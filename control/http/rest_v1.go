@@ -84,10 +84,11 @@ func (cp *Server) restAuthWhoami(c *gin.Context) {
 	hasLocalPass := false
 	email := caller.Email
 	name := caller.DisplayName
-	dept := caller.Department
+	username := caller.Username
 	authSource := ""
 	if local := cp.LocalAuth; local != nil {
 		hasLocalPass = local.HasLocalPassword(ctx, caller)
+		authSource = local.AuthSourceOf(ctx, caller.UserID)
 		if rec, ok, err := local.GetUser(ctx, caller.UserID); err == nil && ok {
 			if rec.Email != "" {
 				email = rec.Email
@@ -95,23 +96,20 @@ func (cp *Server) restAuthWhoami(c *gin.Context) {
 			if rec.DisplayName != "" {
 				name = rec.DisplayName
 			}
-			if rec.Department != "" {
-				dept = rec.Department
+			if rec.Username != "" {
+				username = rec.Username
 			}
-			authSource = rec.AuthSource
 		}
 	}
 	res := map[string]any{
 		"user_id":            caller.UserID,
+		"username":           username,
 		"email":              email,
 		"name":               name,
 		"is_admin":           cp.IsAdminPrincipal(ctx, caller),
 		"has_local_password": hasLocalPass,
 		"auth_enabled":       cp.Authn != nil && cp.Authn.Enabled(),
 		"sandbox_pool_ready": cp.Sandboxes != nil,
-	}
-	if dept != "" {
-		res["department"] = dept
 	}
 	if authSource != "" {
 		res["auth_source"] = authSource

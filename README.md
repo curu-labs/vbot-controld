@@ -38,10 +38,10 @@ mkdir -p data
   -addr 127.0.0.1:8787 \
   -db ./data/vbot.sqlite \
   -jwt-secret "local-dev-jwt-secret-at-least-32b" \
-  -vault-key "local-dev-vault-key-at-least-32b!" \
-  -admin-username admin \
-  -admin-password "change-me-local-admin"
+  -vault-key "local-dev-vault-key-at-least-32b!"
 ```
+
+首次启动若库中没有管理员，会自动创建内置账号 `admin` / `vbot123456`，请登录后立即修改密码；之后重启不会覆盖该密码。
 
 岗位模板、公共技能与 MCP 目录来自 [`vbot-hub`](https://github.com/curu-labs/vbot-hub)：以管理员登录后在管理后台的 Hub 设置里填写仓库（如 `curu-labs/vbot-hub`）并点"立即同步"，controld 会从 GitHub 下载、校验后入库，之后按设置的间隔自动拉取（见 [`docs/design/hub-remote-sync.md`](docs/design/hub-remote-sync.md)）。
 

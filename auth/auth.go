@@ -26,7 +26,6 @@ type Principal struct {
 	Username    string `json:"username,omitempty"`
 	Email       string `json:"email,omitempty"`
 	DisplayName string `json:"name,omitempty"`
-	Department  string `json:"dept,omitempty"`
 	SessionID   string `json:"sid,omitempty"`
 	RunnerID    string `json:"runner_id,omitempty"` // non-empty for device tokens
 	ExpUnix     int64  `json:"exp,omitempty"`

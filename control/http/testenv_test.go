@@ -69,6 +69,21 @@ func userToken(t *testing.T, cp *ControlPlane, userID string) string {
 	return tok
 }
 
+// seedUserRecords inserts `users` rows for fixture user IDs. Admin listing and user management
+// operate on that directory, so fixtures that call them must exist there.
+func seedUserRecords(t *testing.T, cp *ControlPlane, userIDs ...string) {
+	t.Helper()
+	gdb, ok := cp.GORMDatabase()
+	if !ok {
+		t.Fatal("seedUserRecords requires a database")
+	}
+	for _, id := range userIDs {
+		if err := gdb.Create(&controldb.UserRecord{UserID: id, Username: id, UsernameLower: id, CreatedAtMs: 1, UpdatedAtMs: 1}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // newTestCP wires a control plane on a fresh runtime. runners defaults to the
 // hub when nil. An authn without a secret is replaced by the test authenticator,
 // so every test control plane verifies signed tokens.

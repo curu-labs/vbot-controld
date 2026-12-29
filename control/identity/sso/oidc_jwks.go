@@ -13,18 +13,22 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/curu-labs/vbot-controld/auth"
 	"hash"
 	"io"
 	"math/big"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/curu-labs/vbot-controld/auth"
+	localauth "github.com/curu-labs/vbot-controld/control/identity/local"
 )
 
-// AuthenticateExternalIDToken validates an external OIDC ID token and returns
-// its normalized ExternalIdentity without minting a session token yet.
+// AuthenticateExternalIDToken validates an external OIDC ID token and returns its
+// ExternalIdentity. Tokens passed directly (token exchange) carry no nonce from this
+// service, so the nonce is not checked on this path.
 func (p *OIDCProvider) AuthenticateExternalIDToken(ctx context.Context, rawIDToken string) (ExternalIdentity, error) {
 	if !p.Enabled() {
 		return ExternalIdentity{}, errors.New("OIDC SSO is not configured")
@@ -33,24 +37,16 @@ func (p *OIDCProvider) AuthenticateExternalIDToken(ctx context.Context, rawIDTok
 	if err != nil {
 		return ExternalIdentity{}, err
 	}
-	claims, err := p.verifyIDTokenClaims(ctx, doc, rawIDToken)
+	claims, err := p.verifyIDTokenClaims(ctx, doc, rawIDToken, "")
 	if err != nil {
 		return ExternalIdentity{}, err
 	}
 	return p.extractExternalIdentity(claims)
 }
 
-// VerifyExternalIDToken validates an OIDC ID token (RS*/PS*/ES* against JWKS, or HS* with ClientSecret)
-// and issues a signed VBot session JWT.
-func (p *OIDCProvider) VerifyExternalIDToken(ctx context.Context, rawIDToken string) (auth.Principal, string, error) {
-	id, err := p.AuthenticateExternalIDToken(ctx, rawIDToken)
-	if err != nil {
-		return auth.Principal{}, "", err
-	}
-	return p.mintPrincipalFromIdentity(id)
-}
-
-func (p *OIDCProvider) verifyIDTokenClaims(ctx context.Context, doc oidcDiscoveryDoc, rawIDToken string) (map[string]any, error) {
+// verifyIDTokenClaims verifies the signature, issuer, audience and expiry of an ID token.
+// When expectedNonce is non-empty (authorization-code callback), the `nonce` claim must match it.
+func (p *OIDCProvider) verifyIDTokenClaims(ctx context.Context, doc oidcDiscoveryDoc, rawIDToken, expectedNonce string) (map[string]any, error) {
 	segs := strings.Split(strings.TrimSpace(rawIDToken), ".")
 	if len(segs) != 3 {
 		return nil, fmt.Errorf("%w: malformed id_token", auth.ErrUnauthorized)
@@ -105,12 +101,13 @@ func (p *OIDCProvider) verifyIDTokenClaims(ctx context.Context, doc oidcDiscover
 	if !p.cfg.SkipAudienceCheck && !audienceMatches(claims["aud"], p.cfg.ClientID) {
 		return nil, fmt.Errorf("%w: audience mismatch", auth.ErrUnauthorized)
 	}
-	expUnix, hasExp := extractUnixTimestamp(claims["exp"])
-	if !hasExp {
+	if expUnix, hasExp := extractUnixTimestamp(claims["exp"]); !hasExp {
 		return nil, fmt.Errorf("%w: id_token missing exp claim", auth.ErrUnauthorized)
-	}
-	if time.Now().Unix() > expUnix+30 {
+	} else if time.Now().Unix() > expUnix+30 {
 		return nil, fmt.Errorf("%w: id_token expired", auth.ErrUnauthorized)
+	}
+	if expectedNonce != "" && firstStringClaim(claims, "nonce") != expectedNonce {
+		return nil, fmt.Errorf("%w: id_token nonce mismatch", auth.ErrUnauthorized)
 	}
 	return claims, nil
 }
@@ -209,74 +206,44 @@ func classifyJWSAlgorithm(alg string) (crypto.Hash, string, int, error) {
 	}
 }
 
-func (p *OIDCProvider) providerKey() string {
-	if iss := strings.TrimRight(strings.TrimSpace(p.cfg.IssuerURL), "/"); iss != "" {
-		return "oidc:" + strings.ToLower(iss)
+// configuredIssuer is the issuer used when an IdP returns no id_token (plain OAuth2):
+// IssuerURL when set, otherwise the origin (scheme://host) of AuthEndpoint.
+func (p *OIDCProvider) configuredIssuer() string {
+	if iss := localauth.NormalizeIssuer(p.cfg.IssuerURL); iss != "" {
+		return iss
 	}
-	if auth := strings.TrimRight(strings.TrimSpace(p.cfg.AuthEndpoint), "/"); auth != "" {
-		return "oidc:" + strings.ToLower(auth)
+	if u, err := url.Parse(strings.TrimSpace(p.cfg.AuthEndpoint)); err == nil && u.Scheme != "" && u.Host != "" {
+		return u.Scheme + "://" + u.Host
 	}
-	return "oidc"
+	return ""
 }
 
 func (p *OIDCProvider) extractExternalIdentity(claims map[string]any) (ExternalIdentity, error) {
-	deptKeys := []string{"department", "dept_name", "dept", "dept_id"}
-	if customDept := strings.TrimSpace(p.cfg.DeptClaim); customDept != "" {
-		deptKeys = append([]string{customDept}, deptKeys...)
-	}
-
-	userKeys := []string{"preferred_username", "email", "sub", "username", "login", "id", "uid", "userId", "user_id"}
-	if customUser := strings.TrimSpace(p.cfg.UserClaim); customUser != "" {
-		userKeys = append([]string{customUser}, userKeys...)
-	}
-	preferredUserID := firstStringClaim(claims, userKeys...)
-	if preferredUserID == "" {
-		return ExternalIdentity{}, fmt.Errorf("%w: OIDC claims contain no user identifier", auth.ErrUnauthorized)
-	}
-
-	// Immutable subject prioritizes explicit UserClaim (e.g. emp_id) or standard
-	// OIDC `sub` so changing email/display_name never splits user identity.
 	subKeys := []string{"sub", "uid", "id", "userId", "user_id", "preferred_username", "email"}
 	if customUser := strings.TrimSpace(p.cfg.UserClaim); customUser != "" {
 		subKeys = append([]string{customUser}, subKeys...)
 	}
 	subject := firstStringClaim(claims, subKeys...)
 	if subject == "" {
-		subject = preferredUserID
+		return ExternalIdentity{}, fmt.Errorf("%w: OIDC claims contain no subject", auth.ErrUnauthorized)
+	}
+
+	issuer := localauth.NormalizeIssuer(firstStringClaim(claims, "iss"))
+	if issuer == "" {
+		issuer = p.configuredIssuer()
+	}
+	if issuer == "" {
+		return ExternalIdentity{}, fmt.Errorf("%w: no issuer for OIDC identity", auth.ErrUnauthorized)
 	}
 
 	return ExternalIdentity{
-		Provider:        p.providerKey(),
-		Subject:         subject,
-		PreferredUserID: preferredUserID,
-		Username:        firstStringClaim(claims, "preferred_username", "username", "login", "emp_id", "email", "sub"),
-		Email:           firstStringClaim(claims, "email", "mail"),
-		DisplayName:     firstStringClaim(claims, "name", "display_name", "displayName", "nickname", "preferred_username"),
-		Department:      firstStringClaim(claims, deptKeys...),
+		Issuer:       issuer,
+		Subject:      subject,
+		ProviderName: p.cfg.ProviderName,
+		Username:     firstStringClaim(claims, "preferred_username", "username", "login", "emp_id", "email", "sub"),
+		Email:        firstStringClaim(claims, "email", "mail"),
+		DisplayName:  firstStringClaim(claims, "name", "display_name", "displayName", "nickname", "preferred_username"),
 	}, nil
-}
-
-func (p *OIDCProvider) mintPrincipalFromIdentity(id ExternalIdentity) (auth.Principal, string, error) {
-	prin := auth.Principal{
-		UserID:      id.PreferredUserID,
-		Username:    id.Username,
-		Email:       id.Email,
-		DisplayName: id.DisplayName,
-		Department:  id.Department,
-		ExpUnix:     time.Now().Add(p.cfg.SessionTTL).Unix(),
-	}
-
-	var signed string
-	var err error
-	if p.authn != nil && p.authn.Enabled() {
-		signed, err = p.authn.SignToken(prin)
-		if err != nil {
-			return auth.Principal{}, "", err
-		}
-	} else {
-		signed = prin.UserID
-	}
-	return prin, signed, nil
 }
 
 func (p *OIDCProvider) lookupRSAPublicKey(ctx context.Context, jwksURI, kid string) (*rsa.PublicKey, error) {

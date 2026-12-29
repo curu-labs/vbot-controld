@@ -272,6 +272,9 @@ func (cp *Server) handleAdminUsersUpdate(c *gin.Context) {
 			abortDomainError(c, err)
 			return
 		}
+		if cp.Runners != nil {
+			cp.Runners.DisconnectUserRunners(p.UserID)
+		}
 	}
 	if p.Disabled != nil || p.IsAdmin != nil {
 		if err := local.SetUserAdminControl(ctx, p.UserID, p.Disabled, p.IsAdmin); err != nil {
@@ -318,7 +321,7 @@ func (cp *Server) handleAdminUsersRevokeSessions(c *gin.Context) {
 		abortHTTPError(c, badRequestErr("user_id is required"))
 		return
 	}
-	n, err := local.RevokeUserSessions(ctx, uid)
+	n, err := local.RevokeUserSessions(ctx, uid, localauth.RevokeReasonAdminRevoke)
 	if err != nil {
 		abortDomainError(c, err)
 		return

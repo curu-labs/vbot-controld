@@ -36,14 +36,19 @@ func (cp *Server) serveLocalLoginHTTP(c *gin.Context) {
 		response.AbortErrorJSON(c, http.StatusUnauthorized, localauth.ErrLocalAuthFailed.Error())
 		return
 	}
-	_ = local.TouchLocalLogin(r.Context(), acc.Username, acc.IsAdmin)
+	_ = local.TouchLogin(r.Context(), acc.UserID)
+	displayName := acc.DisplayName
+	if displayName == "" {
+		displayName = acc.Username
+	}
 	prin := auth.Principal{
-		UserID:      acc.Username,
+		UserID:      acc.UserID,
 		Username:    acc.Username,
-		DisplayName: acc.Username,
+		Email:       acc.Email,
+		DisplayName: displayName,
 	}
 	isAdmin := acc.IsAdmin || cp.IsAdminPrincipal(r.Context(), prin)
-	token, refreshTok, expiresAt, serr := cp.MintSessionTokens(r.Context(), prin, "local", r.UserAgent())
+	token, refreshTok, expiresAt, serr := cp.MintSessionTokens(r.Context(), prin, "local", r.UserAgent(), c.ClientIP())
 	if serr != nil {
 		response.AbortErrorJSON(c, http.StatusInternalServerError, "签发登录凭证失败")
 		return
@@ -84,7 +89,7 @@ func (cp *Server) serveAdminUsersHTTP(c *gin.Context) {
 		}
 		return
 	}
-	cp.RecordAdminAudit(r.Context(), caller.UserID, "user.create", "user", created.Username, map[string]any{
+	cp.RecordAdminAudit(r.Context(), caller.UserID, "user.create", "user", created.UserID, map[string]any{
 		"username": created.Username,
 		"is_admin": req.IsAdmin,
 	})
@@ -124,6 +129,9 @@ func (cp *Server) handleAuthPasswordChange(c *gin.Context) {
 	if err := local.ChangeLocalPassword(ctx, caller, p.Old, p.New); err != nil {
 		abortDomainError(c, err)
 		return
+	}
+	if cp.Runners != nil {
+		cp.Runners.DisconnectUserRunners(caller.UserID)
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
