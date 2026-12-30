@@ -329,7 +329,7 @@ func (s *AppStore) resolveMCPOAuthClient(ctx context.Context, endpointURL, redir
 	normEndpoint := strings.TrimRight(strings.TrimSpace(endpointURL), "/")
 	normRedirect := strings.TrimSpace(redirectURI)
 
-	var cached controldb.MCPOAuthClientRecord
+	var cached controldb.OAuthDynamicClientRecord
 	qerr := s.gdb.WithContext(ctx).
 		Where("endpoint_url = ? AND redirect_uri = ?", normEndpoint, normRedirect).
 		First(&cached).Error
@@ -424,7 +424,7 @@ func (s *AppStore) resolveMCPOAuthClient(ctx context.Context, endpointURL, redir
 		authMethod = disc.TokenEndpointAuthMethod
 	}
 
-	rec := controldb.MCPOAuthClientRecord{
+	rec := controldb.OAuthDynamicClientRecord{
 		EndpointURL:             normEndpoint,
 		RedirectURI:             normRedirect,
 		ResourceURL:             disc.ResourceURL,

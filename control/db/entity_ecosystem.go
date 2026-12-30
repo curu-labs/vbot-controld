@@ -88,9 +88,9 @@ type OAuthStateTicketRecord struct {
 
 func (OAuthStateTicketRecord) TableName() string { return "oauth_state_tickets" }
 
-// MCPOAuthClientRecord caches RFC 7591 Dynamic Client Registration (DCR) credentials
+// OAuthDynamicClientRecord caches RFC 7591 Dynamic Client Registration (DCR) credentials
 // per (endpoint_url, redirect_uri) in SQL so all control-plane replicas share them.
-type MCPOAuthClientRecord struct {
+type OAuthDynamicClientRecord struct {
 	EndpointURL             string `gorm:"column:endpoint_url;type:text;not null;primaryKey;priority:1"`
 	RedirectURI             string `gorm:"column:redirect_uri;type:text;not null;primaryKey;priority:2"`
 	ResourceURL             string `gorm:"column:resource_url;type:text;not null;default:''"`
@@ -104,7 +104,7 @@ type MCPOAuthClientRecord struct {
 	UpdatedAtMs             int64  `gorm:"column:updated_at_ms;not null;default:0"`
 }
 
-func (MCPOAuthClientRecord) TableName() string { return "mcp_oauth_clients" }
+func (OAuthDynamicClientRecord) TableName() string { return "oauth_dynamic_clients" }
 
 // OAuthDeviceFlowRecord is the declarative GORM schema for `oauth_device_flows`.
 type OAuthDeviceFlowRecord struct {

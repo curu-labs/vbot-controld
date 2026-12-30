@@ -60,7 +60,7 @@ var schemaModels = []any{
 	&BotAppGrantRecord{},
 	&AppCatalogRecord{},
 	&OAuthStateTicketRecord{},
-	&MCPOAuthClientRecord{},
+	&OAuthDynamicClientRecord{},
 	&OAuthDeviceFlowRecord{},
 	&MCPSessionRecord{},
 	&CursorSessionRecord{},
