@@ -16,7 +16,7 @@ import (
 
 	"github.com/curu-labs/vbot-controld/auth"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
-	"github.com/curu-labs/vbot-controld/control/ecosystem"
+	"github.com/curu-labs/vbot-controld/control/ecosystem/grokimport"
 	"github.com/curu-labs/vbot-controld/control/vault"
 )
 
@@ -219,7 +219,7 @@ func TestCursorAuthAndGrokImport_VBOT8(t *testing.T) {
 	cp := newTestCP(t, nil, nil, nil, authn)
 	testVault := vault.New("test-vault-secret-for-vbot8")
 	cp.SetVault(testVault)
-	apps := cp.Apps
+	grok := cp.Grok
 
 	const shareID = "AbCdEfGhIjKlMnOpQrSt1"
 	const slug = "senior-go-reviewer"
@@ -236,7 +236,7 @@ func TestCursorAuthAndGrokImport_VBOT8(t *testing.T) {
 		shareID, slug,
 	)
 
-	apps.SetCursorEndpoints(ecosystem.CursorEndpoints{
+	grok.SetEndpoints(grokimport.Endpoints{
 		APIBase:           "https://cursor.mock.local",
 		LoginPage:         "https://cursor.mock.local/loginDeepControl",
 		ClientID:          "mock-cursor-cli-client",

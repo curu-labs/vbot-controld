@@ -499,17 +499,6 @@ func (b *FeishuBridge) SyncCardResolved(ctx context.Context, approvalID, resolve
 	}
 }
 
-func (b *FeishuBridge) CardStatus(ctx context.Context, approvalID string) string {
-	var rec controldb.FeishuApprovalCardRecord
-	if err := b.gdb.WithContext(ctx).
-		Select("status").
-		Where("approval_id = ?", approvalID).
-		First(&rec).Error; err != nil {
-		return ""
-	}
-	return rec.Status
-}
-
 func (b *FeishuBridge) GetCardRecord(ctx context.Context, gateID string) (FeishuCardRecord, bool) {
 	if b == nil || strings.TrimSpace(gateID) == "" {
 		return FeishuCardRecord{}, false

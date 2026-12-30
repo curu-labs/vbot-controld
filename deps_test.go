@@ -50,6 +50,10 @@ func TestDependencyDirection(t *testing.T) {
 		dir := filepath.ToSlash(filepath.Dir(path))
 		for _, imp := range f.Imports {
 			p, _ := strconv.Unquote(imp.Path.Value)
+			isTest := strings.HasSuffix(path, "_test.go")
+			if !isTest && under(dir, "control/http") && (p == "gorm.io/gorm" || p == module+"control/db") {
+				t.Errorf("%s imports %s: HTTP transport handlers must not access GORM or control/db directly; route through control/service", path, p)
+			}
 			rel, ok := strings.CutPrefix(p, module)
 			if !ok {
 				continue

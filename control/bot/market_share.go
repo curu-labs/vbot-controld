@@ -160,11 +160,6 @@ func (s *SQLStore) GetExportDraft(ctx context.Context, caller auth.Principal, dr
 	}, nil
 }
 
-func (s *SQLStore) PublishBotShare(ctx context.Context, caller auth.Principal, botID, draftID string) (string, BotSpecPackage, error) {
-	code, pkg, _, _, err := s.PublishBotShareWithChats(ctx, caller, botID, draftID, nil)
-	return code, pkg, err
-}
-
 func (s *SQLStore) PublishBotShareWithChats(ctx context.Context, caller auth.Principal, botID, draftID string, chats []BotSharedChatSession) (string, BotSpecPackage, int, int, error) {
 	var payloadRaw string
 	var resolvedBotID string

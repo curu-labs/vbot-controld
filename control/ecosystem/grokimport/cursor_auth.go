@@ -1,4 +1,4 @@
-package ecosystem
+package grokimport
 
 import (
 	"bytes"
@@ -14,20 +14,24 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/curu-labs/vbot-controld/auth"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
+	"github.com/curu-labs/vbot-controld/control/vault"
 	"github.com/curu-labs/vbot-controld/telemetry"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
-// Cursor PKCE Login & Grok Bot Link Importer (`VBOT-8` parity with `bot-lite/control/internal/cursor` + `api/{cursor,grok}.go`):
-// Includes all 3 mandatory VBot architectural upgrades over `bot-lite`:
-// 1. Cursor access_token / refresh_token / PKCE verifier are AES-256-GCM Vault-encrypted at rest (`access_cipher`, `refresh_cipher`, `verifier_cipher`).
-// 2. Pending sign-in state lives in SQL (`cursor_pending_logins`), surviving pod restarts and multi-replica load balancing.
-// 3. Strictly isolated by `user_id` so users never see or share each other's Cursor sessions.
+// Package grokimport isolates Cursor PKCE sign-in and Grok Bot share-link
+// importing from core MCP/catalog ecosystem management.
+//
+// Architectural properties:
+// 1. Cursor access_token / refresh_token / PKCE verifier are AES-256-GCM Vault-encrypted at rest.
+// 2. Pending sign-in state lives in SQL (`cursor_pending_logins`), surviving restarts and replicas.
+// 3. Strictly isolated by `user_id` so users never share Cursor sessions.
 
 const (
 	DefaultCursorAPIBase     = "https://api2.cursor.sh"
@@ -35,31 +39,31 @@ const (
 	DefaultCursorCLIClientID = "KbZUR41cY7W6zRSdpSUJ7I7mLYBKOCmB"
 	DefaultXAIBase           = "https://x.ai"
 	cursorImportDetailsPath  = "/aiserver.v1.GrokBotService/GetGrokBotTemplateImportDetails"
-	CursorSignInWindow       = 10 * time.Minute
-	cursorMaxResponseBytes   = 4 << 20
+	SignInWindow             = 10 * time.Minute
+	maxResponseBytes         = 4 << 20
 )
 
 var (
 	ErrCursorNotConnected = errors.New("请先在「个人设置 → 账号与连接」中连接你的 Cursor 账号后再导入 Grok 岗位链接")
 	ErrCursorUnauthorized = errors.New("Cursor 登录已过期或失效，请重新连接 Cursor 账号")
 	ErrCursorPlanRequired = errors.New("该 Cursor 账号没有 Grok Bot 权限（需要 Ultra 或 Premium 团队席位）")
-	ErrGrokNotShared      = errors.New("该 Grok 岗位没有公开分享配置")
-	ErrGrokBadLink        = errors.New("无法识别的 Grok 岗位链接（支持 x.ai/bot/、grokbot:// 及市场岗位地址）")
-	ErrGrokCardMissing    = errors.New("没有在 x.ai 上找到这个岗位")
-	ErrGrokBadAnswer      = errors.New("Cursor / x.ai 返回内容无法识别，可能是外部接口已变化")
+	ErrNotShared          = errors.New("该 Grok 岗位没有公开分享配置")
+	ErrBadLink            = errors.New("无法识别的 Grok 岗位链接（支持 x.ai/bot/、grokbot:// 及市场岗位地址）")
+	ErrCardMissing        = errors.New("没有在 x.ai 上找到这个岗位")
+	ErrBadAnswer          = errors.New("Cursor / x.ai 返回内容无法识别，可能是外部接口已变化")
 
-	grokShareIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{21}$`)
-	grokSlugRe    = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,79}$`)
-	grokHexColor  = regexp.MustCompile(`(?i)^#[0-9a-f]{3,8}$`)
-	grokAddHrefRe = regexp.MustCompile(`"addHref"\s*:\s*"/bot/([A-Za-z0-9_-]{21})"`)
-	grokBotPathRe = regexp.MustCompile(`/bot/([A-Za-z0-9_-]{21})`)
-	grokCtrlRe    = regexp.MustCompile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-	cursorPlanRe  = regexp.MustCompile(`(?i)requires an ultra|premium .*seat|ERROR_UNAUTHORIZED`)
-	cursorUnauth  = regexp.MustCompile(`ERROR_NOT_LOGGED_IN`)
-	grokSlugSanRe = regexp.MustCompile(`[^a-z0-9]+`)
+	shareIDRe    = regexp.MustCompile(`^[A-Za-z0-9_-]{21}$`)
+	slugRe       = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,79}$`)
+	hexColorRe   = regexp.MustCompile(`(?i)^#[0-9a-f]{3,8}$`)
+	addHrefRe    = regexp.MustCompile(`"addHref"\s*:\s*"/bot/([A-Za-z0-9_-]{21})"`)
+	botPathRe    = regexp.MustCompile(`/bot/([A-Za-z0-9_-]{21})`)
+	ctrlCharRe   = regexp.MustCompile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+	cursorPlanRe = regexp.MustCompile(`(?i)requires an ultra|premium .*seat|ERROR_UNAUTHORIZED`)
+	cursorUnauth = regexp.MustCompile(`ERROR_NOT_LOGGED_IN`)
+	slugSanRe    = regexp.MustCompile(`[^a-z0-9]+`)
 )
 
-type CursorEndpoints struct {
+type Endpoints struct {
 	APIBase           string
 	LoginPage         string
 	ClientID          string
@@ -75,7 +79,7 @@ type CursorStatus struct {
 	Error    string `json:"error,omitempty"`
 }
 
-type GrokCard struct {
+type Card struct {
 	ShareID     string `json:"share_id"`
 	Name        string `json:"name"`
 	Creator     string `json:"creator,omitempty"`
@@ -85,33 +89,53 @@ type GrokCard struct {
 	Slug        string `json:"slug,omitempty"`
 }
 
-type GrokExportSkill struct {
+type ExportSkill struct {
 	Name        string `json:"name"`
 	Description string `json:"description"`
 	Body        string `json:"body"`
 }
 
-type GrokExportPkg struct {
+type ExportPkg struct {
 	Format         string            `json:"format"`
 	Name           string            `json:"name"`
 	Description    string            `json:"description"`
 	Instructions   string            `json:"instructions"`
 	GettingStarted string            `json:"getting_started,omitempty"`
-	Skills         []GrokExportSkill `json:"skills"`
+	Skills         []ExportSkill     `json:"skills"`
 	Routines       []json.RawMessage `json:"routines"`
 	Plugins        []json.RawMessage `json:"plugins"`
 	Memories       []string          `json:"memories"`
 }
 
-func (s *AppStore) SetCursorEndpoints(ep CursorEndpoints) {
+// Store owns per-user Cursor PKCE sign-in sessions and Grok template imports.
+type Store struct {
+	gdb   *gorm.DB
+	vault *vault.Vault
+
+	mu        sync.Mutex
+	endpoints Endpoints
+}
+
+// NewStore creates a Store backed by a migrated *gorm.DB and credential vault.
+func NewStore(gdb *gorm.DB, v *vault.Vault) (*Store, error) {
+	if gdb == nil {
+		return nil, errors.New("grokimport store requires non-nil *gorm.DB")
+	}
+	if v == nil {
+		v = vault.New("")
+	}
+	return &Store{gdb: gdb, vault: v}, nil
+}
+
+func (s *Store) SetEndpoints(ep Endpoints) {
 	s.mu.Lock()
-	s.cursorEndpoints = ep
+	s.endpoints = ep
 	s.mu.Unlock()
 }
 
-func (s *AppStore) resolveCursorEndpoints() CursorEndpoints {
+func (s *Store) resolveEndpoints() Endpoints {
 	s.mu.Lock()
-	ep := s.cursorEndpoints
+	ep := s.endpoints
 	s.mu.Unlock()
 	if strings.TrimSpace(ep.APIBase) == "" {
 		ep.APIBase = DefaultCursorAPIBase
@@ -142,20 +166,20 @@ func (s *AppStore) resolveCursorEndpoints() CursorEndpoints {
 	return ep
 }
 
-// ParseGrokLink recognizes `https://x.ai/bot/<id>`, `grokbot://...?id=<id>`,
+// ParseLink recognizes `https://x.ai/bot/<id>`, `grokbot://...?id=<id>`,
 // `https://x.ai/bot/marketplace/bots/<slug>`, and bare 21-char share IDs.
-func ParseGrokLink(raw string) (shareID, slug string, err error) {
+func ParseLink(raw string) (shareID, slug string, err error) {
 	trimmed := strings.TrimSpace(raw)
-	if grokShareIDRe.MatchString(trimmed) {
+	if shareIDRe.MatchString(trimmed) {
 		return trimmed, "", nil
 	}
 	u, perr := url.Parse(trimmed)
 	if perr != nil {
-		return "", "", ErrGrokBadLink
+		return "", "", ErrBadLink
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "grokbot":
-		if id := u.Query().Get("id"); grokShareIDRe.MatchString(id) {
+		if id := u.Query().Get("id"); shareIDRe.MatchString(id) {
 			return id, "", nil
 		}
 	case "https", "http":
@@ -167,18 +191,18 @@ func ParseGrokLink(raw string) (shareID, slug string, err error) {
 			break
 		}
 		parts := strings.Split(strings.Trim(u.Path, "/"), "/")
-		if len(parts) == 4 && parts[0] == "bot" && parts[1] == "marketplace" && parts[2] == "bots" && grokSlugRe.MatchString(parts[3]) {
+		if len(parts) == 4 && parts[0] == "bot" && parts[1] == "marketplace" && parts[2] == "bots" && slugRe.MatchString(parts[3]) {
 			return "", parts[3], nil
 		}
-		if len(parts) == 2 && parts[0] == "bot" && grokShareIDRe.MatchString(parts[1]) {
+		if len(parts) == 2 && parts[0] == "bot" && shareIDRe.MatchString(parts[1]) {
 			return parts[1], "", nil
 		}
 	}
-	return "", "", ErrGrokBadLink
+	return "", "", ErrBadLink
 }
 
-func (s *AppStore) StartCursorSignIn(ctx context.Context, caller auth.Principal) (string, error) {
-	ep := s.resolveCursorEndpoints()
+func (s *Store) StartSignIn(ctx context.Context, caller auth.Principal) (string, error) {
+	ep := s.resolveEndpoints()
 	var rawVerifier [32]byte
 	if _, err := rand.Read(rawVerifier[:]); err != nil {
 		return "", err
@@ -206,9 +230,8 @@ func (s *AppStore) StartCursorSignIn(ctx context.Context, caller auth.Principal)
 		return "", err
 	}
 	nowMs := time.Now().UnixMilli()
-	// Opportunistically reap expired pending rows (> 10m)
 	_ = s.gdb.WithContext(ctx).
-		Where("started_at_ms < ? AND last_error = ''", time.Now().Add(-CursorSignInWindow).UnixMilli()).
+		Where("started_at_ms < ? AND last_error = ''", time.Now().Add(-SignInWindow).UnixMilli()).
 		Delete(&controldb.CursorPendingLoginRecord{}).Error
 	rec := controldb.CursorPendingLoginRecord{
 		UserID:         caller.UserID,
@@ -235,7 +258,7 @@ func (s *AppStore) StartCursorSignIn(ctx context.Context, caller auth.Principal)
 	return loginURL, nil
 }
 
-func (s *AppStore) GetCursorStatus(ctx context.Context, caller auth.Principal) (CursorStatus, error) {
+func (s *Store) GetStatus(ctx context.Context, caller auth.Principal) (CursorStatus, error) {
 	var pending controldb.CursorPendingLoginRecord
 	perr := s.gdb.WithContext(ctx).
 		Where("user_id = ?", caller.UserID).
@@ -244,33 +267,20 @@ func (s *AppStore) GetCursorStatus(ctx context.Context, caller auth.Principal) (
 
 	waiting := false
 	if perr == nil && pending.LoginUUID != "" && pending.VerifierCipher != "" && lastErr == "" {
-		if time.Since(time.UnixMilli(pending.StartedAtMs)) > CursorSignInWindow {
+		if time.Since(time.UnixMilli(pending.StartedAtMs)) > SignInWindow {
 			lastErr = "Cursor 登录超时，请重新发起连接"
-			_ = s.gdb.WithContext(ctx).
-				Model(&controldb.CursorPendingLoginRecord{}).
-				Where("user_id = ?", caller.UserID).
-				Updates(map[string]any{
-					"login_uuid":      "",
-					"verifier_cipher": "",
-					"last_error":      lastErr,
-				}).Error
+			s.markPendingError(ctx, caller.UserID, lastErr)
 		} else if verifier, derr := s.vault.Decrypt(pending.VerifierCipher); derr == nil && verifier != "" {
-			access, refresh, stillWaiting, pollErr := s.pollCursorAuth(ctx, pending.LoginUUID, verifier)
-			if stillWaiting {
+			access, refresh, stillWaiting, pollErr := s.pollAuth(ctx, pending.LoginUUID, verifier)
+			switch {
+			case stillWaiting:
 				waiting = true
-			} else if pollErr != nil {
+			case pollErr != nil:
 				lastErr = pollErr.Error()
-				_ = s.gdb.WithContext(ctx).
-					Model(&controldb.CursorPendingLoginRecord{}).
-					Where("user_id = ?", caller.UserID).
-					Updates(map[string]any{
-						"login_uuid":      "",
-						"verifier_cipher": "",
-						"last_error":      lastErr,
-					}).Error
-			} else if serr := s.saveEncryptedCursorSession(ctx, caller, access, refresh); serr != nil {
+				s.markPendingError(ctx, caller.UserID, lastErr)
+			case s.saveEncryptedSession(ctx, caller, access, refresh) != nil:
 				lastErr = "保存加密登录态失败"
-			} else {
+			default:
 				_ = s.gdb.WithContext(ctx).
 					Where("user_id = ?", caller.UserID).
 					Delete(&controldb.CursorPendingLoginRecord{}).Error
@@ -278,7 +288,7 @@ func (s *AppStore) GetCursorStatus(ctx context.Context, caller auth.Principal) (
 		}
 	}
 
-	signedIn := s.hasCursorSession(ctx, caller)
+	signedIn := s.hasSession(ctx, caller)
 	out := CursorStatus{
 		SignedIn: signedIn,
 		Waiting:  waiting,
@@ -292,7 +302,18 @@ func (s *AppStore) GetCursorStatus(ctx context.Context, caller auth.Principal) (
 	return out, nil
 }
 
-func (s *AppStore) SignOutCursor(ctx context.Context, caller auth.Principal) error {
+func (s *Store) markPendingError(ctx context.Context, userID, lastErr string) {
+	_ = s.gdb.WithContext(ctx).
+		Model(&controldb.CursorPendingLoginRecord{}).
+		Where("user_id = ?", userID).
+		Updates(map[string]any{
+			"login_uuid":      "",
+			"verifier_cipher": "",
+			"last_error":      lastErr,
+		}).Error
+}
+
+func (s *Store) SignOut(ctx context.Context, caller auth.Principal) error {
 	_ = s.gdb.WithContext(ctx).
 		Where("user_id = ?", caller.UserID).
 		Delete(&controldb.CursorPendingLoginRecord{}).Error
@@ -301,7 +322,7 @@ func (s *AppStore) SignOutCursor(ctx context.Context, caller auth.Principal) err
 		Delete(&controldb.CursorSessionRecord{}).Error
 }
 
-func (s *AppStore) hasCursorSession(ctx context.Context, caller auth.Principal) bool {
+func (s *Store) hasSession(ctx context.Context, caller auth.Principal) bool {
 	var rec controldb.CursorSessionRecord
 	err := s.gdb.WithContext(ctx).
 		Select("access_cipher").
@@ -310,7 +331,7 @@ func (s *AppStore) hasCursorSession(ctx context.Context, caller auth.Principal) 
 	return err == nil && rec.AccessCipher != ""
 }
 
-func (s *AppStore) saveEncryptedCursorSession(ctx context.Context, caller auth.Principal, access, refresh string) error {
+func (s *Store) saveEncryptedSession(ctx context.Context, caller auth.Principal, access, refresh string) error {
 	accCipher, err := s.vault.Encrypt(strings.TrimSpace(access))
 	if err != nil {
 		return err
@@ -336,7 +357,7 @@ func (s *AppStore) saveEncryptedCursorSession(ctx context.Context, caller auth.P
 		Create(&rec).Error
 }
 
-func (s *AppStore) getDecryptedCursorSession(ctx context.Context, caller auth.Principal) (string, string, error) {
+func (s *Store) getDecryptedSession(ctx context.Context, caller auth.Principal) (string, string, error) {
 	var rec controldb.CursorSessionRecord
 	err := s.gdb.WithContext(ctx).
 		Select("access_cipher, refresh_cipher").
@@ -359,22 +380,22 @@ func (s *AppStore) getDecryptedCursorSession(ctx context.Context, caller auth.Pr
 	return access, refresh, nil
 }
 
-func (s *AppStore) withCursorToken(ctx context.Context, caller auth.Principal, fn func(accessToken string) error) error {
-	access, refresh, err := s.getDecryptedCursorSession(ctx, caller)
+func (s *Store) withToken(ctx context.Context, caller auth.Principal, fn func(accessToken string) error) error {
+	access, refresh, err := s.getDecryptedSession(ctx, caller)
 	if err != nil {
 		return err
 	}
 	renew := func() bool {
-		newAcc, newRef, rerr := s.renewCursorToken(ctx, refresh)
+		newAcc, newRef, rerr := s.renewToken(ctx, refresh)
 		if rerr != nil {
 			return false
 		}
 		access, refresh = newAcc, newRef
-		_ = s.saveEncryptedCursorSession(ctx, caller, newAcc, newRef)
+		_ = s.saveEncryptedSession(ctx, caller, newAcc, newRef)
 		return true
 	}
-	if cursorJWTExpired(access, time.Now()) && !renew() {
-		_ = s.SignOutCursor(ctx, caller)
+	if jwtExpired(access, time.Now()) && !renew() {
+		_ = s.SignOut(ctx, caller)
 		return ErrCursorUnauthorized
 	}
 	err = fn(access)
@@ -383,13 +404,13 @@ func (s *AppStore) withCursorToken(ctx context.Context, caller auth.Principal, f
 			err = fn(access)
 		}
 		if errors.Is(err, ErrCursorUnauthorized) {
-			_ = s.SignOutCursor(ctx, caller)
+			_ = s.SignOut(ctx, caller)
 		}
 	}
 	return err
 }
 
-func cursorJWTExpired(token string, now time.Time) bool {
+func jwtExpired(token string, now time.Time) bool {
 	parts := strings.Split(token, ".")
 	if len(parts) < 2 {
 		return false
@@ -407,7 +428,7 @@ func cursorJWTExpired(token string, now time.Time) bool {
 	return int64(p.Exp) <= now.Unix()
 }
 
-func parseCursorTokenPair(data []byte) (string, string) {
+func parseTokenPair(data []byte) (string, string) {
 	var m map[string]any
 	if json.Unmarshal(data, &m) != nil {
 		return "", ""
@@ -423,8 +444,8 @@ func parseCursorTokenPair(data []byte) (string, string) {
 	return pick("accessToken", "access_token"), pick("refreshToken", "refresh_token")
 }
 
-func (s *AppStore) cursorSend(ctx context.Context, method, fullURL string, body any, bearer string, extra map[string]string) (int, []byte, error) {
-	ep := s.resolveCursorEndpoints()
+func (s *Store) send(ctx context.Context, method, fullURL string, body any, bearer string, extra map[string]string) (int, []byte, error) {
+	ep := s.resolveEndpoints()
 	var payload []byte
 	if body != nil {
 		payload, _ = json.Marshal(body)
@@ -451,20 +472,20 @@ func (s *AppStore) cursorSend(ctx context.Context, method, fullURL string, body 
 		return 0, nil, err
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, cursorMaxResponseBytes+1))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return resp.StatusCode, nil, err
 	}
-	if len(data) > cursorMaxResponseBytes {
+	if len(data) > maxResponseBytes {
 		return resp.StatusCode, nil, errors.New("响应体超过 4MB 上限")
 	}
 	return resp.StatusCode, data, nil
 }
 
-func (s *AppStore) pollCursorAuth(ctx context.Context, loginUUID, verifier string) (string, string, bool, error) {
-	ep := s.resolveCursorEndpoints()
+func (s *Store) pollAuth(ctx context.Context, loginUUID, verifier string) (string, string, bool, error) {
+	ep := s.resolveEndpoints()
 	cliHdr := map[string]string{"x-cursor-client-type": "cli"}
-	code, data, err := s.cursorSend(ctx, http.MethodPost, ep.APIBase+"/auth/poll", map[string]string{
+	code, data, err := s.send(ctx, http.MethodPost, ep.APIBase+"/auth/poll", map[string]string{
 		"uuid":     loginUUID,
 		"verifier": verifier,
 	}, "", cliHdr)
@@ -473,7 +494,7 @@ func (s *AppStore) pollCursorAuth(ctx context.Context, loginUUID, verifier strin
 	}
 	if code == http.StatusNotFound || code == http.StatusMethodNotAllowed {
 		q := url.Values{"uuid": {loginUUID}, "verifier": {verifier}}
-		code, data, err = s.cursorSend(ctx, http.MethodGet, ep.APIBase+"/auth/poll?"+q.Encode(), nil, "", cliHdr)
+		code, data, err = s.send(ctx, http.MethodGet, ep.APIBase+"/auth/poll?"+q.Encode(), nil, "", cliHdr)
 		if err != nil {
 			return "", "", true, err
 		}
@@ -484,19 +505,19 @@ func (s *AppStore) pollCursorAuth(ctx context.Context, loginUUID, verifier strin
 	if code != http.StatusOK {
 		return "", "", false, fmt.Errorf("Cursor 拒绝了本次登录（HTTP %d）", code)
 	}
-	acc, ref := parseCursorTokenPair(data)
+	acc, ref := parseTokenPair(data)
 	if acc == "" {
-		return "", "", false, ErrGrokBadAnswer
+		return "", "", false, ErrBadAnswer
 	}
 	return acc, ref, false, nil
 }
 
-func (s *AppStore) renewCursorToken(ctx context.Context, refresh string) (string, string, error) {
+func (s *Store) renewToken(ctx context.Context, refresh string) (string, string, error) {
 	if strings.TrimSpace(refresh) == "" {
 		return "", "", ErrCursorUnauthorized
 	}
-	ep := s.resolveCursorEndpoints()
-	code, data, err := s.cursorSend(ctx, http.MethodPost, ep.APIBase+"/oauth/token", map[string]string{
+	ep := s.resolveEndpoints()
+	code, data, err := s.send(ctx, http.MethodPost, ep.APIBase+"/oauth/token", map[string]string{
 		"grant_type":    "refresh_token",
 		"client_id":     ep.ClientID,
 		"refresh_token": refresh,
@@ -504,7 +525,7 @@ func (s *AppStore) renewCursorToken(ctx context.Context, refresh string) (string
 	if err != nil || code != http.StatusOK {
 		return "", "", ErrCursorUnauthorized
 	}
-	acc, ref := parseCursorTokenPair(data)
+	acc, ref := parseTokenPair(data)
 	if acc == "" {
 		return "", "", ErrCursorUnauthorized
 	}

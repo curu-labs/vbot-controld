@@ -1,49 +1,50 @@
-package ecosystem
+package grokimport
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/curu-labs/vbot-controld/auth"
 	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/curu-labs/vbot-controld/auth"
 )
 
-// FetchGrokBotFromLink resolves any of the 3 supported Grok Bot link formats into a card + `vcoderbot.grok/1` package JSON.
-func (s *AppStore) FetchGrokBotFromLink(ctx context.Context, caller auth.Principal, rawLink string) (GrokCard, GrokExportPkg, []byte, error) {
-	if !s.hasCursorSession(ctx, caller) {
-		return GrokCard{}, GrokExportPkg{}, nil, ErrCursorNotConnected
+// FetchBotFromLink resolves any of the 3 supported Grok Bot link formats into a card + `vcoderbot.grok/1` package JSON.
+func (s *Store) FetchBotFromLink(ctx context.Context, caller auth.Principal, rawLink string) (Card, ExportPkg, []byte, error) {
+	if !s.hasSession(ctx, caller) {
+		return Card{}, ExportPkg{}, nil, ErrCursorNotConnected
 	}
-	shareID, slug, err := ParseGrokLink(rawLink)
+	shareID, slug, err := ParseLink(rawLink)
 	if err != nil {
-		return GrokCard{}, GrokExportPkg{}, nil, err
+		return Card{}, ExportPkg{}, nil, err
 	}
-	ep := s.resolveCursorEndpoints()
-	var card GrokCard
+	ep := s.resolveEndpoints()
+	var card Card
 	if shareID != "" {
-		card, err = s.fetchGrokCardByID(ctx, ep, shareID)
+		card, err = s.fetchCardByID(ctx, ep, shareID)
 	} else {
-		card, err = s.fetchGrokCardBySlug(ctx, ep, slug)
+		card, err = s.fetchCardBySlug(ctx, ep, slug)
 	}
 	if err != nil {
-		return card, GrokExportPkg{}, nil, err
+		return card, ExportPkg{}, nil, err
 	}
 
 	var recipe map[string]any
-	err = s.withCursorToken(ctx, caller, func(access string) error {
+	err = s.withToken(ctx, caller, func(access string) error {
 		var ferr error
-		recipe, ferr = s.fetchCursorRecipe(ctx, ep, access, card.ShareID)
+		recipe, ferr = s.fetchRecipe(ctx, ep, access, card.ShareID)
 		return ferr
 	})
 	if err != nil {
-		return card, GrokExportPkg{}, nil, err
+		return card, ExportPkg{}, nil, err
 	}
-	pkg, err := ExportGrokRecipe(recipe, card)
+	pkg, err := ExportRecipe(recipe, card)
 	if err != nil {
-		return card, GrokExportPkg{}, nil, err
+		return card, ExportPkg{}, nil, err
 	}
 	rawJSON, err := json.Marshal(pkg)
 	return card, pkg, rawJSON, err
@@ -63,12 +64,12 @@ func xaiHostAllowed(u *url.URL, xaiBase string) bool {
 	return h == "x.ai" || h == "www.x.ai"
 }
 
-func (s *AppStore) fetchXAIPage(ctx context.Context, ep CursorEndpoints, pageURL string) (string, error) {
+func (s *Store) fetchXAIPage(ctx context.Context, ep Endpoints, pageURL string) (string, error) {
 	u, err := url.Parse(pageURL)
 	if err != nil || !xaiHostAllowed(u, ep.XAIBase) {
-		return "", ErrGrokBadLink
+		return "", ErrBadLink
 	}
-	code, data, err := s.cursorSend(ctx, http.MethodGet, pageURL, nil, "", map[string]string{
+	code, data, err := s.send(ctx, http.MethodGet, pageURL, nil, "", map[string]string{
 		"Accept":     "text/html",
 		"User-Agent": "vbot-grok-import/1.0",
 	})
@@ -76,7 +77,7 @@ func (s *AppStore) fetchXAIPage(ctx context.Context, ep CursorEndpoints, pageURL
 		return "", err
 	}
 	if code == http.StatusNotFound {
-		return "", ErrGrokCardMissing
+		return "", ErrCardMissing
 	}
 	if code != http.StatusOK {
 		return "", fmt.Errorf("x.ai 返回 HTTP %d", code)
@@ -84,25 +85,25 @@ func (s *AppStore) fetchXAIPage(ctx context.Context, ep CursorEndpoints, pageURL
 	return string(data), nil
 }
 
-func (s *AppStore) fetchGrokCardByID(ctx context.Context, ep CursorEndpoints, shareID string) (GrokCard, error) {
+func (s *Store) fetchCardByID(ctx context.Context, ep Endpoints, shareID string) (Card, error) {
 	html, err := s.fetchXAIPage(ctx, ep, ep.XAIBase+"/bot/"+shareID)
 	if err != nil {
-		return GrokCard{}, err
+		return Card{}, err
 	}
-	for _, c := range GrokCardsFromHTML(html, ep.XAIBase) {
+	for _, c := range CardsFromHTML(html, ep.XAIBase) {
 		if c.ShareID == shareID {
 			return c, nil
 		}
 	}
-	return GrokCard{}, ErrGrokCardMissing
+	return Card{}, ErrCardMissing
 }
 
-func (s *AppStore) fetchGrokCardBySlug(ctx context.Context, ep CursorEndpoints, slug string) (GrokCard, error) {
+func (s *Store) fetchCardBySlug(ctx context.Context, ep Endpoints, slug string) (Card, error) {
 	html, err := s.fetchXAIPage(ctx, ep, ep.XAIBase+"/bot/marketplace/bots/"+slug)
 	if err != nil {
-		return GrokCard{}, err
+		return Card{}, err
 	}
-	cards := GrokCardsFromHTML(html, ep.XAIBase)
+	cards := CardsFromHTML(html, ep.XAIBase)
 	for _, c := range cards {
 		if c.Slug == slug {
 			return c, nil
@@ -111,7 +112,7 @@ func (s *AppStore) fetchGrokCardBySlug(ctx context.Context, ep CursorEndpoints, 
 	if len(cards) == 1 {
 		return cards[0], nil
 	}
-	return GrokCard{}, ErrGrokCardMissing
+	return Card{}, ErrCardMissing
 }
 
 func safeSignedBlobURL(v any, allowInsecure bool) string {
@@ -136,8 +137,8 @@ func safeSignedBlobURL(v any, allowInsecure bool) string {
 	return u.String()
 }
 
-func (s *AppStore) fetchCursorRecipe(ctx context.Context, ep CursorEndpoints, access, shareID string) (map[string]any, error) {
-	code, data, err := s.cursorSend(
+func (s *Store) fetchRecipe(ctx context.Context, ep Endpoints, access, shareID string) (map[string]any, error) {
+	code, data, err := s.send(
 		ctx,
 		http.MethodPost,
 		ep.APIBase+cursorImportDetailsPath,
@@ -158,11 +159,11 @@ func (s *AppStore) fetchCursorRecipe(ctx context.Context, ep CursorEndpoints, ac
 	case code == http.StatusUnauthorized || dcode == "unauthenticated" || cursorUnauth.MatchString(text):
 		return nil, ErrCursorUnauthorized
 	case code == http.StatusNotFound:
-		return nil, ErrGrokNotShared
+		return nil, ErrNotShared
 	case code != http.StatusOK:
 		return nil, fmt.Errorf("Cursor 暂时无法提供该模板（HTTP %d）", code)
 	case details == nil:
-		return nil, ErrGrokBadAnswer
+		return nil, ErrBadAnswer
 	}
 	if r, ok := details["recipe"].(map[string]any); ok {
 		return r, nil
@@ -175,10 +176,10 @@ func (s *AppStore) fetchCursorRecipe(ctx context.Context, ep CursorEndpoints, ac
 		}
 	}
 	if blobURL == "" {
-		return nil, ErrGrokBadAnswer
+		return nil, ErrBadAnswer
 	}
-	// Signed blob URL is fetched WITHOUT sending the user's Cursor token!
-	bCode, bData, err := s.cursorSend(ctx, http.MethodGet, blobURL, nil, "", nil)
+	// Signed blob URL is fetched WITHOUT sending the user's Cursor token.
+	bCode, bData, err := s.send(ctx, http.MethodGet, blobURL, nil, "", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -187,12 +188,12 @@ func (s *AppStore) fetchCursorRecipe(ctx context.Context, ep CursorEndpoints, ac
 	}
 	var recipe map[string]any
 	if json.Unmarshal(bData, &recipe) != nil {
-		return nil, ErrGrokBadAnswer
+		return nil, ErrBadAnswer
 	}
 	return recipe, nil
 }
 
-// --- Next.js Flight HTML Card Extraction & Recipe Conversion (`bot-lite` `grok.go` exact parity) ---
+// --- Next.js Flight HTML Card Extraction & Recipe Conversion ---
 
 const nextFlightMarker = `self.__next_f.push([1,`
 
@@ -293,7 +294,7 @@ func walkJSONObjects(text string, yield func(map[string]any)) {
 	}
 }
 
-func grokCleanStr(v any, limit int) string {
+func cleanStr(v any, limit int) string {
 	var s string
 	switch t := v.(type) {
 	case string:
@@ -303,31 +304,31 @@ func grokCleanStr(v any, limit int) string {
 	default:
 		return ""
 	}
-	s = strings.TrimSpace(grokCtrlRe.ReplaceAllString(s, ""))
+	s = strings.TrimSpace(ctrlCharRe.ReplaceAllString(s, ""))
 	if utf8.RuneCountInString(s) > limit {
 		s = string([]rune(s)[:limit])
 	}
 	return s
 }
 
-func grokOneLine(v any, limit int) string {
-	s := strings.Join(strings.Fields(grokCleanStr(v, 100000)), " ")
+func oneLine(v any, limit int) string {
+	s := strings.Join(strings.Fields(cleanStr(v, 100000)), " ")
 	if utf8.RuneCountInString(s) > limit {
 		s = string([]rune(s)[:limit])
 	}
 	return s
 }
 
-func grokFirstStr(vals ...any) string {
+func firstStr(vals ...any) string {
 	for _, v := range vals {
-		if s := grokCleanStr(v, 100000); s != "" {
+		if s := cleanStr(v, 100000); s != "" {
 			return s
 		}
 	}
 	return ""
 }
 
-func grokGetField(m map[string]any, keys ...string) any {
+func getField(m map[string]any, keys ...string) any {
 	for _, k := range keys {
 		if v, ok := m[k]; ok && v != nil && v != "" {
 			return v
@@ -336,14 +337,14 @@ func grokGetField(m map[string]any, keys ...string) any {
 	return nil
 }
 
-func grokCardFromEntry(e map[string]any, xaiBase string) *GrokCard {
-	href := grokCleanStr(grokGetField(e, "addHref", "add_href", "href", "installUrl", "url"), 300)
+func cardFromEntry(e map[string]any, xaiBase string) *Card {
+	href := cleanStr(getField(e, "addHref", "add_href", "href", "installUrl", "url"), 300)
 	id := ""
-	if m := grokBotPathRe.FindStringSubmatch(href); m != nil {
+	if m := botPathRe.FindStringSubmatch(href); m != nil {
 		id = m[1]
 	} else {
 		for _, f := range []string{"shareId", "templateId", "botTemplateId", "publicShareId", "id"} {
-			if c := grokCleanStr(e[f], 40); grokShareIDRe.MatchString(c) {
+			if c := cleanStr(e[f], 40); shareIDRe.MatchString(c) {
 				id = c
 				break
 			}
@@ -352,28 +353,28 @@ func grokCardFromEntry(e map[string]any, xaiBase string) *GrokCard {
 	if id == "" {
 		return nil
 	}
-	name := grokOneLine(grokGetField(e, "botName", "name"), 100)
+	name := oneLine(getField(e, "botName", "name"), 100)
 	if name == "" {
 		return nil
 	}
-	c := &GrokCard{
+	c := &Card{
 		ShareID:     id,
 		Name:        name,
-		Creator:     grokOneLine(grokGetField(e, "sharerName", "creator", "author"), 100),
-		Description: grokCleanStr(grokGetField(e, "description", "summary", "tagline"), 2000),
+		Creator:     oneLine(getField(e, "sharerName", "creator", "author"), 100),
+		Description: cleanStr(getField(e, "description", "summary", "tagline"), 2000),
 		URL:         strings.TrimRight(xaiBase, "/") + "/bot/" + id,
 	}
-	if col := grokCleanStr(grokGetField(e, "color", "avatarColor"), 40); grokHexColor.MatchString(col) {
+	if col := cleanStr(getField(e, "color", "avatarColor"), 40); hexColorRe.MatchString(col) {
 		c.Color = col
 	}
-	if slug := grokCleanStr(grokGetField(e, "slug", "marketplaceSlug", "id"), 80); grokSlugRe.MatchString(slug) && slug != id {
+	if slug := cleanStr(getField(e, "slug", "marketplaceSlug", "id"), 80); slugRe.MatchString(slug) && slug != id {
 		c.Slug = slug
 	}
 	return c
 }
 
-func grokCardsFromTree(e map[string]any, xaiBase string, found map[string]*GrokCard, order *[]string) {
-	if c := grokCardFromEntry(e, xaiBase); c != nil {
+func cardsFromTree(e map[string]any, xaiBase string, found map[string]*Card, order *[]string) {
+	if c := cardFromEntry(e, xaiBase); c != nil {
 		if _, ok := found[c.ShareID]; !ok {
 			found[c.ShareID] = c
 			*order = append(*order, c.ShareID)
@@ -382,18 +383,18 @@ func grokCardsFromTree(e map[string]any, xaiBase string, found map[string]*GrokC
 	for _, v := range e {
 		switch t := v.(type) {
 		case map[string]any:
-			grokCardsFromTree(t, xaiBase, found, order)
+			cardsFromTree(t, xaiBase, found, order)
 		case []any:
 			for _, it := range t {
 				if m, ok := it.(map[string]any); ok {
-					grokCardsFromTree(m, xaiBase, found, order)
+					cardsFromTree(m, xaiBase, found, order)
 				}
 			}
 		}
 	}
 }
 
-func GrokCardsFromHTML(html, xaiBase string) []GrokCard {
+func CardsFromHTML(html, xaiBase string) []Card {
 	if xaiBase == "" {
 		xaiBase = DefaultXAIBase
 	}
@@ -401,10 +402,10 @@ func GrokCardsFromHTML(html, xaiBase string) []GrokCard {
 	if text == "" {
 		text = strings.ReplaceAll(html, `\"`, `"`)
 	}
-	found := map[string]*GrokCard{}
+	found := map[string]*Card{}
 	var order []string
-	walkJSONObjects(text, func(m map[string]any) { grokCardsFromTree(m, xaiBase, found, &order) })
-	for _, m := range grokAddHrefRe.FindAllStringSubmatchIndex(text, -1) {
+	walkJSONObjects(text, func(m map[string]any) { cardsFromTree(m, xaiBase, found, &order) })
+	for _, m := range addHrefRe.FindAllStringSubmatchIndex(text, -1) {
 		id := text[m[2]:m[3]]
 		if _, ok := found[id]; ok {
 			continue
@@ -414,27 +415,27 @@ func GrokCardsFromHTML(html, xaiBase string) []GrokCard {
 			entry = map[string]any{}
 		}
 		entry["shareId"] = id
-		if c := grokCardFromEntry(entry, xaiBase); c != nil {
+		if c := cardFromEntry(entry, xaiBase); c != nil {
 			found[c.ShareID] = c
 			order = append(order, c.ShareID)
 		}
 	}
-	out := make([]GrokCard, 0, len(order))
+	out := make([]Card, 0, len(order))
 	for _, id := range order {
 		out = append(out, *found[id])
 	}
 	return out
 }
 
-func slugifyGrokSkillName(raw string) string {
-	s := strings.Trim(grokSlugSanRe.ReplaceAllString(strings.ToLower(strings.TrimSpace(raw)), "-"), "-")
+func slugifySkillName(raw string) string {
+	s := strings.Trim(slugSanRe.ReplaceAllString(strings.ToLower(strings.TrimSpace(raw)), "-"), "-")
 	if len(s) > 64 {
 		s = strings.Trim(s[:64], "-")
 	}
 	return s
 }
 
-func ExportGrokRecipe(recipe map[string]any, card GrokCard) (GrokExportPkg, error) {
+func ExportRecipe(recipe map[string]any, card Card) (ExportPkg, error) {
 	asMap := func(v any) map[string]any {
 		if m, ok := v.(map[string]any); ok && m != nil {
 			return m
@@ -455,9 +456,50 @@ func ExportGrokRecipe(recipe map[string]any, card GrokCard) (GrokExportPkg, erro
 	}
 
 	persona := asMap(firstNonNil(recipe["persona"], recipe["profile"]))
+	jobParts, factParts := extractRecipeMemories(recipe, asMap, asList)
+	skills, gettingStartedSlug := extractRecipeSkills(recipe, asMap, asList)
 
-	var jobParts, factParts []string
-	rawMem := grokGetField(recipe, "memories", "memory")
+	instructions := firstStr(recipe["instructions"], persona["instructions"], persona["systemPrompt"])
+	if instructions == "" && len(jobParts) > 0 {
+		instructions = strings.Join(jobParts, "\n\n")
+	}
+	if instructions == "" {
+		instructions, _ = persona["description"].(string)
+		instructions = strings.TrimSpace(instructions)
+	}
+	name := firstStr(persona["name"], recipe["botName"], recipe["name"], card.Name)
+	if name == "" {
+		name = "Grok Bot"
+	}
+	rawList := func(v any) []json.RawMessage {
+		out := []json.RawMessage{}
+		for _, it := range asList(v) {
+			if b, err := json.Marshal(it); err == nil {
+				out = append(out, b)
+			}
+		}
+		return out
+	}
+	pkg := ExportPkg{
+		Format:         "vcoderbot.grok/1",
+		Name:           name,
+		Description:    firstStr(card.Description, persona["description"], recipe["description"]),
+		Instructions:   instructions,
+		GettingStarted: gettingStartedSlug,
+		Skills:         skills,
+		Routines:       rawList(recipe["routines"]),
+		Plugins:        rawList(firstNonNil(recipe["plugins"], recipe["integrations"])),
+		Memories:       factParts,
+	}
+	if pkg.Instructions == "" && len(pkg.Skills) == 0 {
+		return pkg, ErrBadAnswer
+	}
+	return pkg, nil
+}
+
+func extractRecipeMemories(recipe map[string]any, asMap func(any) map[string]any, asList func(any) []any) (jobParts, factParts []string) {
+	factParts = []string{}
+	rawMem := getField(recipe, "memories", "memory")
 	var entries []any
 	if s, ok := rawMem.(string); ok {
 		entries = []any{s}
@@ -466,29 +508,32 @@ func ExportGrokRecipe(recipe map[string]any, card GrokCard) (GrokExportPkg, erro
 	}
 	for _, e := range entries {
 		if s, ok := e.(string); ok {
-			if grokCleanStr(s, 100000) != "" {
+			if cleanStr(s, 100000) != "" {
 				factParts = append(factParts, strings.TrimSpace(s))
 			}
 			continue
 		}
 		m := asMap(e)
-		txt := grokFirstStr(m["content"], m["text"], m["profile"], m["md"])
+		txt := firstStr(m["content"], m["text"], m["profile"], m["md"])
 		if txt == "" {
 			continue
 		}
-		if grokCleanStr(m["kind"], 40) == "profile" {
+		if cleanStr(m["kind"], 40) == "profile" {
 			jobParts = append(jobParts, txt)
 		} else {
 			factParts = append(factParts, txt)
 		}
 	}
+	return jobParts, factParts
+}
 
-	skills := []GrokExportSkill{}
+func extractRecipeSkills(recipe map[string]any, asMap func(any) map[string]any, asList func(any) []any) ([]ExportSkill, string) {
+	skills := []ExportSkill{}
 	gettingStartedSlug := ""
 	switch st := recipe["gettingStarted"].(type) {
 	case string:
 		if strings.TrimSpace(st) != "" {
-			skills = append(skills, GrokExportSkill{
+			skills = append(skills, ExportSkill{
 				Name:        "getting-started",
 				Description: "Getting started with this bot.",
 				Body:        st,
@@ -496,31 +541,31 @@ func ExportGrokRecipe(recipe map[string]any, card GrokCard) (GrokExportPkg, erro
 			gettingStartedSlug = "getting-started"
 		}
 	case map[string]any:
-		if body := grokFirstStr(st["content"], st["body"], st["text"]); body != "" {
-			n := slugifyGrokSkillName(grokFirstStr(st["name"]))
+		if body := firstStr(st["content"], st["body"], st["text"]); body != "" {
+			n := slugifySkillName(firstStr(st["name"]))
 			if n == "" {
 				n = "getting-started"
 			}
-			d := grokFirstStr(st["description"])
+			d := firstStr(st["description"])
 			if d == "" {
 				d = "Getting started with this bot."
 			}
-			skills = append(skills, GrokExportSkill{Name: n, Description: d, Body: body})
+			skills = append(skills, ExportSkill{Name: n, Description: d, Body: body})
 			if n == "getting-started" {
 				gettingStartedSlug = n
 			}
 		}
 	}
 	for _, item := range asList(recipe["skills"]) {
-		var sk GrokExportSkill
+		var sk ExportSkill
 		if s, ok := item.(string); ok {
-			sk = GrokExportSkill{Name: slugifyGrokSkillName(s)}
+			sk = ExportSkill{Name: slugifySkillName(s)}
 		} else {
 			m := asMap(item)
-			sk = GrokExportSkill{
-				Name:        slugifyGrokSkillName(grokFirstStr(m["name"], m["title"], m["slug"])),
-				Description: grokFirstStr(m["description"], m["summary"]),
-				Body:        grokFirstStr(m["body"], m["instructions"], m["content"], m["text"]),
+			sk = ExportSkill{
+				Name:        slugifySkillName(firstStr(m["name"], m["title"], m["slug"])),
+				Description: firstStr(m["description"], m["summary"]),
+				Body:        firstStr(m["body"], m["instructions"], m["content"], m["text"]),
 			}
 		}
 		if sk.Name == "" {
@@ -534,44 +579,5 @@ func ExportGrokRecipe(recipe map[string]any, card GrokCard) (GrokExportPkg, erro
 		}
 		skills = append(skills, sk)
 	}
-
-	instructions := grokFirstStr(recipe["instructions"], persona["instructions"], persona["systemPrompt"])
-	if instructions == "" && len(jobParts) > 0 {
-		instructions = strings.Join(jobParts, "\n\n")
-	}
-	if instructions == "" {
-		instructions, _ = persona["description"].(string)
-		instructions = strings.TrimSpace(instructions)
-	}
-	name := grokFirstStr(persona["name"], recipe["botName"], recipe["name"], card.Name)
-	if name == "" {
-		name = "Grok Bot"
-	}
-	rawList := func(v any) []json.RawMessage {
-		out := []json.RawMessage{}
-		for _, it := range asList(v) {
-			if b, err := json.Marshal(it); err == nil {
-				out = append(out, b)
-			}
-		}
-		return out
-	}
-	if factParts == nil {
-		factParts = []string{}
-	}
-	pkg := GrokExportPkg{
-		Format:         "vcoderbot.grok/1",
-		Name:           name,
-		Description:    grokFirstStr(card.Description, persona["description"], recipe["description"]),
-		Instructions:   instructions,
-		GettingStarted: gettingStartedSlug,
-		Skills:         skills,
-		Routines:       rawList(recipe["routines"]),
-		Plugins:        rawList(firstNonNil(recipe["plugins"], recipe["integrations"])),
-		Memories:       factParts,
-	}
-	if pkg.Instructions == "" && len(pkg.Skills) == 0 {
-		return pkg, ErrGrokBadAnswer
-	}
-	return pkg, nil
+	return skills, gettingStartedSlug
 }

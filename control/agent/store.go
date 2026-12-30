@@ -259,6 +259,23 @@ func (s *Store) Release(ctx context.Context, sessionID, owner string) error {
 		}).Error
 }
 
+// ReleaseByOwner clears every loop lease held by owner so peer pods can resume
+// interrupted sessions immediately without waiting for lease expiry.
+func (s *Store) ReleaseByOwner(ctx context.Context, owner string) (int64, error) {
+	if strings.TrimSpace(owner) == "" {
+		return 0, nil
+	}
+	res := s.gdb.WithContext(ctx).
+		Model(&controldb.AgentSessionRecord{}).
+		Where("loop_owner = ?", owner).
+		Updates(map[string]any{
+			"loop_owner":       "",
+			"lease_until_ms":   0,
+			"cancel_requested": 0,
+		})
+	return res.RowsAffected, res.Error
+}
+
 // ── Resume and failure backoff ──────────────────────────────────────────────
 //
 // resume_at_ms > 0 means the stream holds input the employee has not finished

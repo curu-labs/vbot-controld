@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"github.com/curu-labs/vbot-controld/auth"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/google/uuid"
+	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
@@ -28,9 +30,45 @@ type SaveScheduleInput struct {
 type RoutineDeliverFunc func(ctx context.Context, sessionID, runnerID, name, prompt string) error
 
 const (
+	MaxSchedulesPerBot         = 5
 	scheduleClaimLeaseMs       = 60_000
 	maxScheduleDeliveryRetries = 5
 )
+
+func fromDBSchedule(r controldb.BotScheduleRecord) Schedule {
+	return Schedule{
+		ScheduleID:      r.ScheduleID,
+		BotID:           r.BotID,
+		UserID:          r.UserID,
+		Name:            r.Name,
+		CronExpr:        r.CronExpr,
+		IntervalMinutes: r.IntervalMinutes,
+		OnceAtMs:        r.OnceAtMs,
+		Prompt:          r.Prompt,
+		Enabled:         r.Enabled != 0,
+		NextRunMs:       r.NextRunMs,
+		LastRunMs:       r.LastRunMs,
+		LastStatus:      r.LastStatus,
+		CreatedAtMs:     r.CreatedAtMs,
+	}
+}
+
+func (s *SQLStore) GetSchedule(ctx context.Context, caller auth.Principal, botID, scheduleID string) (Schedule, error) {
+	if _, err := s.GetBot(ctx, caller, botID); err != nil {
+		return Schedule{}, err
+	}
+	var rec controldb.BotScheduleRecord
+	err := s.gdb.WithContext(ctx).
+		Where("bot_id = ? AND schedule_id = ?", botID, scheduleID).
+		First(&rec).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return Schedule{}, ErrScheduleNotFound
+	}
+	if err != nil {
+		return Schedule{}, err
+	}
+	return fromDBSchedule(rec), nil
+}
 
 // ValidateCronMinGap ensures a 5-field cron expression never fires twice within `MinScheduleGapMs` (3 minutes),
 // catching intra-hour bursts like `0,1 9 * * *` even when evaluated after 09:01.

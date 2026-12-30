@@ -156,6 +156,11 @@ func (s *session) publish(c *conn) {
 		return
 	}
 	h := s.h
+	if h.dir != nil {
+		if err := h.dir.PutRoute(context.Background(), c.route(h), routeTTL); err != nil {
+			slog.Warn("runner route publish failed", "runner_id", c.reg.RunnerID, "lease_id", c.lease, "error", err)
+		}
+	}
 	h.mu.Lock()
 	if prev := h.runners[c.reg.RunnerID]; prev != nil && prev.peer != s.peer {
 		prev.peer.Close() // the runner reconnected; the old socket goes
@@ -168,11 +173,6 @@ func (s *session) publish(c *conn) {
 	onCloud := h.cloudOnline
 	h.mu.Unlock()
 	s.bound = c
-	if h.dir != nil {
-		if err := h.dir.PutRoute(context.Background(), c.route(h), routeTTL); err != nil {
-			slog.Warn("runner route publish failed", "runner_id", c.reg.RunnerID, "lease_id", c.lease, "error", err)
-		}
-	}
 	slog.Info("runner online",
 		"runner_id", c.reg.RunnerID,
 		"user_id", c.reg.OwnerUserID,

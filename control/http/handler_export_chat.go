@@ -2,7 +2,6 @@ package controlhttp
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -17,11 +16,6 @@ import (
 	"github.com/curu-labs/vbot-controld/control/http/middleware"
 	"github.com/curu-labs/vbot-controld/control/http/response"
 	"github.com/gin-gonic/gin"
-)
-
-const (
-	exportToolMaxRunes = 4000
-	exportArgsMaxRunes = 2000
 )
 
 var (
@@ -168,30 +162,6 @@ func (cp *Server) handleBotChatsList(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"sessions": sessions})
-}
-
-func prettyExportJSON(s string) string {
-	var v any
-	if json.Unmarshal([]byte(s), &v) != nil {
-		return escapeExportFence(s)
-	}
-	out, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return escapeExportFence(s)
-	}
-	return escapeExportFence(string(out))
-}
-
-func escapeExportFence(s string) string {
-	return strings.ReplaceAll(s, "```", "ˋˋˋ")
-}
-
-func clipExportRunes(s string, maxRunes int) string {
-	r := []rune(s)
-	if len(r) > maxRunes {
-		return string(r[:maxRunes]) + fmt.Sprintf("\n…（已截断，原长 %d 字）", len(r))
-	}
-	return s
 }
 
 func safeExportFileName(s string) string {

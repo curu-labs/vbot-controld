@@ -34,12 +34,9 @@ func (cp *ControlPlane) ResolveRunnerExecutor() RunnerToolExecutor {
 	return nil
 }
 
-// --- M3 + M4 `office.BotHooks` Cloud Tools & MCP Methods ---
-
 func (cp *ControlPlane) ResolveBotCloudTools(ctx context.Context, caller auth.Principal, runnerID string, prof office.BotRuntimeProfile) []llm.ToolSpec {
-	apps := cp.Apps
 	var out []llm.ToolSpec
-	if apps != nil {
+	if apps := cp.Apps; apps != nil {
 		mcpSpecs, _ := apps.ResolveBotMcpTools(ctx, caller, prof.BotID)
 		out = append(out, mcpSpecs...)
 		if _, err := apps.LookupGrantedForgeConnection(ctx, caller, prof.BotID, ""); err == nil {
@@ -80,11 +77,27 @@ func (cp *ControlPlane) PrepareBotCloudTool(
 	if handled, verdict, reason, outboundPreview, err = cp.prepareScheduleTool(ctx, caller, sessionID, prof, toolName, rawArgs); handled {
 		return handled, verdict, reason, outboundPreview, err
 	}
+	if handled, verdict, reason, outboundPreview, err = cp.prepareOfficeCloudTool(ctx, prof, toolName, rawArgs); handled {
+		return handled, verdict, reason, outboundPreview, err
+	}
+	if cp.Apps == nil {
+		return false, "", "", nil, nil
+	}
+	if handled, verdict, reason, outboundPreview, err = cp.prepareForgeTool(ctx, caller, prof, toolName, rawArgs); handled {
+		return handled, verdict, reason, outboundPreview, err
+	}
+	return cp.prepareMcpTool(ctx, caller, prof, toolName)
+}
 
+func (cp *ControlPlane) prepareOfficeCloudTool(
+	ctx context.Context,
+	prof office.BotRuntimeProfile,
+	toolName string,
+	rawArgs json.RawMessage,
+) (bool, policy.Verdict, string, any, error) {
 	switch toolName {
 	case office.ToolNotifyFeishu, office.ToolDeliverFile:
 		return true, policy.VerdictAllow, "", nil, nil
-
 	case office.ToolRequestTakeover:
 		var p struct {
 			Reason string `json:"reason"`
@@ -100,31 +113,34 @@ func (cp *ControlPlane) PrepareBotCloudTool(
 			"kind":        "takeover",
 			"bot_id":      prof.BotID,
 			"description": p.Reason,
-			"target_url":  p.URL, // C2 ActionPreview; takeover_requested.url comes from it
+			"target_url":  p.URL,
 		}
 		return true, policy.VerdictAsk, p.Reason, preview, nil
 	}
-
 	if office.IsBrowserTool(toolName) {
 		if tk := cp.Takeovers; tk != nil && tk.IsTakenOver(ctx, prof.BotID, time.Now()) {
 			return true, "", "", nil, errors.New("用户正在亲自操作电脑屏幕（桌面接管中），请勿执行 browser_* 操作；你可以先处理非屏幕工作或稍后再试")
 		}
 		return true, policy.VerdictAllow, "", nil, nil
 	}
+	return false, "", "", nil, nil
+}
 
-	apps := cp.Apps
-	if apps == nil {
-		return false, "", "", nil, nil
-	}
-
+func (cp *ControlPlane) prepareForgeTool(
+	ctx context.Context,
+	caller auth.Principal,
+	prof office.BotRuntimeProfile,
+	toolName string,
+	rawArgs json.RawMessage,
+) (bool, policy.Verdict, string, any, error) {
 	switch toolName {
 	case office.ToolRepoList:
 		var p struct {
 			ConnectionID string `json:"connection_id"`
 		}
 		_ = json.Unmarshal(rawArgs, &p)
-		if _, ferr := apps.LookupGrantedForgeConnection(ctx, caller, prof.BotID, p.ConnectionID); ferr != nil {
-			return true, "", "", nil, ferr
+		if _, err := cp.Apps.LookupGrantedForgeConnection(ctx, caller, prof.BotID, p.ConnectionID); err != nil {
+			return true, "", "", nil, err
 		}
 		return true, policy.VerdictAllow, "", nil, nil
 
@@ -133,14 +149,14 @@ func (cp *ControlPlane) PrepareBotCloudTool(
 			ConnectionID string `json:"connection_id"`
 			gitforge.ListPullRequestsInput
 		}
-		if jerr := json.Unmarshal(rawArgs, &p); jerr != nil {
-			return true, "", "", nil, fmt.Errorf("invalid pr_list arguments: %w", jerr)
+		if err := json.Unmarshal(rawArgs, &p); err != nil {
+			return true, "", "", nil, fmt.Errorf("invalid pr_list arguments: %w", err)
 		}
-		if _, _, rerr := gitforge.ValidateRepoSlug(p.Repo); rerr != nil {
-			return true, "", "", nil, rerr
+		if _, _, err := gitforge.ValidateRepoSlug(p.Repo); err != nil {
+			return true, "", "", nil, err
 		}
-		if _, ferr := apps.LookupGrantedForgeConnection(ctx, caller, prof.BotID, p.ConnectionID); ferr != nil {
-			return true, "", "", nil, ferr
+		if _, err := cp.Apps.LookupGrantedForgeConnection(ctx, caller, prof.BotID, p.ConnectionID); err != nil {
+			return true, "", "", nil, err
 		}
 		return true, policy.VerdictAllow, "", nil, nil
 
@@ -150,17 +166,17 @@ func (cp *ControlPlane) PrepareBotCloudTool(
 			PRNumber     int    `json:"pr_number"`
 			ConnectionID string `json:"connection_id"`
 		}
-		if jerr := json.Unmarshal(rawArgs, &p); jerr != nil {
-			return true, "", "", nil, fmt.Errorf("invalid pr_fetch arguments: %w", jerr)
+		if err := json.Unmarshal(rawArgs, &p); err != nil {
+			return true, "", "", nil, fmt.Errorf("invalid pr_fetch arguments: %w", err)
 		}
-		if _, _, rerr := gitforge.ValidateRepoSlug(p.Repo); rerr != nil {
-			return true, "", "", nil, rerr
+		if _, _, err := gitforge.ValidateRepoSlug(p.Repo); err != nil {
+			return true, "", "", nil, err
 		}
 		if p.PRNumber <= 0 {
 			return true, "", "", nil, errors.New("pr_number must be > 0")
 		}
-		if _, ferr := apps.LookupGrantedForgeConnection(ctx, caller, prof.BotID, p.ConnectionID); ferr != nil {
-			return true, "", "", nil, ferr
+		if _, err := cp.Apps.LookupGrantedForgeConnection(ctx, caller, prof.BotID, p.ConnectionID); err != nil {
+			return true, "", "", nil, err
 		}
 		return true, policy.VerdictAllow, "", nil, nil
 
@@ -169,18 +185,18 @@ func (cp *ControlPlane) PrepareBotCloudTool(
 			ConnectionID string `json:"connection_id"`
 			gitforge.CreateReviewInput
 		}
-		if jerr := json.Unmarshal(rawArgs, &p); jerr != nil {
-			return true, "", "", nil, fmt.Errorf("invalid pr_comment arguments: %w", jerr)
+		if err := json.Unmarshal(rawArgs, &p); err != nil {
+			return true, "", "", nil, fmt.Errorf("invalid pr_comment arguments: %w", err)
 		}
-		if _, _, rerr := gitforge.ValidateRepoSlug(p.Repo); rerr != nil {
-			return true, "", "", nil, rerr
+		if _, _, err := gitforge.ValidateRepoSlug(p.Repo); err != nil {
+			return true, "", "", nil, err
 		}
 		if p.PRNumber <= 0 || strings.TrimSpace(p.Body) == "" {
 			return true, "", "", nil, errors.New("repo, pr_number, and body are required for pr_comment")
 		}
-		conn, ferr := apps.LookupGrantedForgeConnection(ctx, caller, prof.BotID, p.ConnectionID)
-		if ferr != nil {
-			return true, "", "", nil, ferr
+		conn, err := cp.Apps.LookupGrantedForgeConnection(ctx, caller, prof.BotID, p.ConnectionID)
+		if err != nil {
+			return true, "", "", nil, err
 		}
 		event := strings.ToUpper(strings.TrimSpace(p.Event))
 		if event == "" {
@@ -197,27 +213,36 @@ func (cp *ControlPlane) PrepareBotCloudTool(
 		}
 		return true, policy.VerdictAsk, fmt.Sprintf("向 %s#%d 发布代码评审结论（%s）", p.Repo, p.PRNumber, event), preview, nil
 	}
-
-	if strings.HasPrefix(toolName, "mcp__") {
-		_, routes := apps.ResolveBotMcpTools(ctx, caller, prof.BotID)
-		if rt, ok := routes[toolName]; ok {
-			preview := map[string]any{
-				"kind":          "mcp_call",
-				"connection_id": rt.ConnectionID,
-				"bot_id":        prof.BotID,
-				"server_name":   rt.ServerName,
-				"tool_name":     rt.RemoteTool,
-				"description":   rt.Description,
-				"write":         rt.Write,
-			}
-			if rt.Mode == ecosystem.PermModeAllow || cp.botAuthorized(ctx, caller, prof.BotID, McpScope(rt)) {
-				return true, policy.VerdictAllow, "", preview, nil
-			}
-			return true, policy.VerdictAsk, fmt.Sprintf("调用外部应用 [%s] 写操作工具 %s", rt.ServerName, rt.RemoteTool), preview, nil
-		}
-	}
-
 	return false, "", "", nil, nil
+}
+
+func (cp *ControlPlane) prepareMcpTool(
+	ctx context.Context,
+	caller auth.Principal,
+	prof office.BotRuntimeProfile,
+	toolName string,
+) (bool, policy.Verdict, string, any, error) {
+	if !strings.HasPrefix(toolName, "mcp__") {
+		return false, "", "", nil, nil
+	}
+	_, routes := cp.Apps.ResolveBotMcpTools(ctx, caller, prof.BotID)
+	rt, ok := routes[toolName]
+	if !ok {
+		return false, "", "", nil, nil
+	}
+	preview := map[string]any{
+		"kind":          "mcp_call",
+		"connection_id": rt.ConnectionID,
+		"bot_id":        prof.BotID,
+		"server_name":   rt.ServerName,
+		"tool_name":     rt.RemoteTool,
+		"description":   rt.Description,
+		"write":         rt.Write,
+	}
+	if rt.Mode == ecosystem.PermModeAllow || cp.botAuthorized(ctx, caller, prof.BotID, McpScope(rt)) {
+		return true, policy.VerdictAllow, "", preview, nil
+	}
+	return true, policy.VerdictAsk, fmt.Sprintf("调用外部应用 [%s] 写操作工具 %s", rt.ServerName, rt.RemoteTool), preview, nil
 }
 
 func (cp *ControlPlane) ExecuteBotCloudTool(
@@ -238,86 +263,133 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 			return out, isErr, taint, derr
 		}
 	}
-	if vcHandled, vcOut, vcIsErr, vcTaint, vcErr := cp.executeVCoderCloudTool(ctx, caller, sessionID, prof, toolName, rawArgs); vcHandled {
-		return vcOut, vcIsErr, vcTaint, vcErr
+	if handled, out, isErr, taint, err := cp.executeVCoderCloudTool(ctx, caller, sessionID, prof, toolName, rawArgs); handled {
+		return out, isErr, taint, err
 	}
-	if sHandled, sOut, sIsErr, sTaint, sErr := cp.executeScheduleTool(ctx, caller, sessionID, prof, toolName, rawArgs); sHandled {
-		return sOut, sIsErr, sTaint, sErr
+	if handled, out, isErr, taint, err := cp.executeScheduleTool(ctx, caller, sessionID, prof, toolName, rawArgs); handled {
+		return out, isErr, taint, err
 	}
-
-	switch toolName {
-	case office.ToolDeliverFile:
-		bots := cp.Bots
-		if bots == nil {
-			return "", true, false, errors.New("bot store unavailable")
-		}
-		var p struct {
-			Path string `json:"path"`
-			Note string `json:"note"`
-		}
-		if err := json.Unmarshal(rawArgs, &p); err != nil {
-			return "", true, false, fmt.Errorf("invalid deliver_file arguments: %w", err)
-		}
-		wsRoot := "/workspace"
-		if runnerID != "" && cp.Runners != nil {
-			if snap, serr := cp.Runners.WorkspaceSnapshot(ctx, runnerID, protocol.WorkspaceSnapshotParams{MaxFiles: 1}); serr == nil && strings.TrimSpace(snap.WorkspaceRoot) != "" {
-				wsRoot = snap.WorkspaceRoot
-			}
-		}
-		normPath := bot.NormalizeDeliverPath(wsRoot, p.Path)
-		if normPath == "" {
-			return "", true, false, fmt.Errorf("只能交付工作区 (%s) 下的文件，路径不合法: %s", wsRoot, p.Path)
-		}
-		deliv, derr := bots.UpsertDeliverable(ctx, caller, bot.UpsertDeliverableInput{
-			BotID:     prof.BotID,
-			SessionID: sessionID,
-			Kind:      "file",
-			TargetRef: normPath,
-			Note:      p.Note,
-		})
-		if derr != nil {
-			return "", true, false, derr
-		}
-		cp.EmitEvent(ctx, sessionID, turnID, api.EventDeliverableAdded, api.DeliverableAdded{
-			DeliverableID: deliv.DeliverableID, Kind: "file", Name: deliv.Name, TargetRef: deliv.TargetRef, Note: deliv.Note,
-		})
-		return fmt.Sprintf("已登记交付物 %s（ID: %s），用户可在抽屉「交付物」面板查看，无需在正文中重复粘贴全文。", deliv.TargetRef, deliv.DeliverableID), false, false, nil
-
-	case office.ToolNotifyFeishu:
-		var p struct {
-			Message string `json:"message"`
-		}
-		if err := json.Unmarshal(rawArgs, &p); err != nil || strings.TrimSpace(p.Message) == "" {
-			return "", true, false, errors.New("notify_feishu requires non-empty message")
-		}
-		fb := cp.Feishu
-		if fb == nil {
-			return "", true, false, errors.New("feishu bridge unavailable")
-		}
-		if err := fb.SendPrivateText(ctx, caller, prof.Name, p.Message); err != nil {
-			return "", true, false, err
-		}
-		return "已将通知发送至用户的飞书私聊。", false, false, nil
+	if handled, out, isErr, taint, err := cp.executeOfficeCloudTool(ctx, caller, sessionID, turnID, runnerID, prof, toolName, rawArgs); handled {
+		return out, isErr, taint, err
 	}
-
-	if office.IsBrowserTool(toolName) {
-		if tk := cp.Takeovers; tk != nil && tk.IsTakenOver(ctx, prof.BotID, time.Now()) {
-			return "用户正在亲自操作电脑屏幕，请等待用户交还桌面后再试。", true, false, nil
-		}
-		out, berr := cp.executeBrowserToolOnRunner(ctx, sessionID, prof.BotID, runnerID, toolName, rawArgs)
-		if berr != nil {
-			return "", true, false, berr
-		}
-		// External web pages are untrusted input -> mark turn tainted!
-		return out, false, true, nil
-	}
-
-	apps := cp.Apps
-	forge := cp.Forge
-	if apps == nil || forge == nil {
+	if cp.Apps == nil || cp.Forge == nil {
 		return "", true, false, errors.New("ecosystem store unavailable")
 	}
+	if handled, out, isErr, taint, err := cp.executeForgeTool(ctx, caller, prof, toolName, rawArgs); handled {
+		return out, isErr, taint, err
+	}
+	if strings.HasPrefix(toolName, "mcp__") {
+		_, routes := cp.Apps.ResolveBotMcpTools(ctx, caller, prof.BotID)
+		rt, ok := routes[toolName]
+		if !ok {
+			return "", true, false, fmt.Errorf("MCP tool %q is not granted to this Bot", toolName)
+		}
+		out, isErr, err := cp.Apps.CallGrantedMcpTool(ctx, caller, prof.BotID, rt, rawArgs)
+		return out, isErr, true, err
+	}
+	return "", true, false, fmt.Errorf("unknown cloud tool %q", toolName)
+}
 
+func (cp *ControlPlane) executeOfficeCloudTool(
+	ctx context.Context,
+	caller auth.Principal,
+	sessionID, turnID, runnerID string,
+	prof office.BotRuntimeProfile,
+	toolName string,
+	rawArgs json.RawMessage,
+) (bool, string, bool, bool, error) {
+	switch toolName {
+	case office.ToolDeliverFile:
+		out, err := cp.executeDeliverFile(ctx, caller, sessionID, turnID, runnerID, prof, rawArgs)
+		return true, out, err != nil, false, err
+	case office.ToolNotifyFeishu:
+		out, err := cp.executeNotifyFeishu(ctx, caller, prof, rawArgs)
+		return true, out, err != nil, false, err
+	}
+	if office.IsBrowserTool(toolName) {
+		if tk := cp.Takeovers; tk != nil && tk.IsTakenOver(ctx, prof.BotID, time.Now()) {
+			return true, "用户正在亲自操作电脑屏幕，请等待用户交还桌面后再试。", true, false, nil
+		}
+		out, err := cp.executeBrowserToolOnRunner(ctx, sessionID, prof.BotID, runnerID, toolName, rawArgs)
+		if err != nil {
+			return true, "", true, false, err
+		}
+		return true, out, false, true, nil
+	}
+	return false, "", false, false, nil
+}
+
+func (cp *ControlPlane) executeDeliverFile(
+	ctx context.Context,
+	caller auth.Principal,
+	sessionID, turnID, runnerID string,
+	prof office.BotRuntimeProfile,
+	rawArgs json.RawMessage,
+) (string, error) {
+	if cp.Bots == nil {
+		return "", errors.New("bot store unavailable")
+	}
+	var p struct {
+		Path string `json:"path"`
+		Note string `json:"note"`
+	}
+	if err := json.Unmarshal(rawArgs, &p); err != nil {
+		return "", fmt.Errorf("invalid deliver_file arguments: %w", err)
+	}
+	wsRoot := "/workspace"
+	if runnerID != "" && cp.Runners != nil {
+		if snap, serr := cp.Runners.WorkspaceSnapshot(ctx, runnerID, protocol.WorkspaceSnapshotParams{MaxFiles: 1}); serr == nil && strings.TrimSpace(snap.WorkspaceRoot) != "" {
+			wsRoot = snap.WorkspaceRoot
+		}
+	}
+	normPath := bot.NormalizeDeliverPath(wsRoot, p.Path)
+	if normPath == "" {
+		return "", fmt.Errorf("只能交付工作区 (%s) 下的文件，路径不合法: %s", wsRoot, p.Path)
+	}
+	deliv, err := cp.Bots.UpsertDeliverable(ctx, caller, bot.UpsertDeliverableInput{
+		BotID:     prof.BotID,
+		SessionID: sessionID,
+		Kind:      "file",
+		TargetRef: normPath,
+		Note:      p.Note,
+	})
+	if err != nil {
+		return "", err
+	}
+	cp.EmitEvent(ctx, sessionID, turnID, api.EventDeliverableAdded, api.DeliverableAdded{
+		DeliverableID: deliv.DeliverableID, Kind: "file", Name: deliv.Name, TargetRef: deliv.TargetRef, Note: deliv.Note,
+	})
+	return fmt.Sprintf("已登记交付物 %s（ID: %s），用户可在抽屉「交付物」面板查看，无需在正文中重复粘贴全文。", deliv.TargetRef, deliv.DeliverableID), nil
+}
+
+func (cp *ControlPlane) executeNotifyFeishu(
+	ctx context.Context,
+	caller auth.Principal,
+	prof office.BotRuntimeProfile,
+	rawArgs json.RawMessage,
+) (string, error) {
+	var p struct {
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(rawArgs, &p); err != nil || strings.TrimSpace(p.Message) == "" {
+		return "", errors.New("notify_feishu requires non-empty message")
+	}
+	if cp.Feishu == nil {
+		return "", errors.New("feishu bridge unavailable")
+	}
+	if err := cp.Feishu.SendPrivateText(ctx, caller, prof.Name, p.Message); err != nil {
+		return "", err
+	}
+	return "已将通知发送至用户的飞书私聊。", nil
+}
+
+func (cp *ControlPlane) executeForgeTool(
+	ctx context.Context,
+	caller auth.Principal,
+	prof office.BotRuntimeProfile,
+	toolName string,
+	rawArgs json.RawMessage,
+) (bool, string, bool, bool, error) {
 	switch toolName {
 	case office.ToolRepoList:
 		var p struct {
@@ -326,18 +398,15 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 		}
 		_ = json.Unmarshal(rawArgs, &p)
 		var out string
-		err := apps.WithGrantedForgeSecret(ctx, caller, prof.BotID, p.ConnectionID, func(conn ecosystem.AppConnection, secret string) error {
-			repos, lerr := forge.ListRepos(ctx, conn, secret, p.Limit)
+		err := cp.Apps.WithGrantedForgeSecret(ctx, caller, prof.BotID, p.ConnectionID, func(conn ecosystem.AppConnection, secret string) error {
+			repos, lerr := cp.Forge.ListRepos(ctx, conn, secret, p.Limit)
 			if lerr != nil {
 				return lerr
 			}
 			out = gitforge.FormatRepoList(conn.Name, repos)
 			return nil
 		})
-		if err != nil {
-			return "", true, false, err
-		}
-		return out, false, false, nil
+		return true, out, err != nil, false, err
 
 	case office.ToolPRList:
 		var p struct {
@@ -345,18 +414,15 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 			gitforge.ListPullRequestsInput
 		}
 		if err := json.Unmarshal(rawArgs, &p); err != nil {
-			return "", true, false, err
+			return true, "", true, false, err
 		}
 		var formatted string
-		err := apps.WithGrantedForgeSecret(ctx, caller, prof.BotID, p.ConnectionID, func(conn ecosystem.AppConnection, secret string) error {
+		err := cp.Apps.WithGrantedForgeSecret(ctx, caller, prof.BotID, p.ConnectionID, func(conn ecosystem.AppConnection, secret string) error {
 			var lerr error
-			_, formatted, lerr = forge.ListPullRequests(ctx, conn, secret, p.ListPullRequestsInput)
+			_, formatted, lerr = cp.Forge.ListPullRequests(ctx, conn, secret, p.ListPullRequestsInput)
 			return lerr
 		})
-		if err != nil {
-			return "", true, false, err
-		}
-		return formatted, false, false, nil
+		return true, formatted, err != nil, false, err
 
 	case office.ToolPRFetch:
 		var p struct {
@@ -365,20 +431,20 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 			ConnectionID string `json:"connection_id"`
 		}
 		if err := json.Unmarshal(rawArgs, &p); err != nil {
-			return "", true, false, err
+			return true, "", true, false, err
 		}
 		var view gitforge.PullRequestView
-		err := apps.WithGrantedForgeSecret(ctx, caller, prof.BotID, p.ConnectionID, func(conn ecosystem.AppConnection, secret string) error {
+		err := cp.Apps.WithGrantedForgeSecret(ctx, caller, prof.BotID, p.ConnectionID, func(conn ecosystem.AppConnection, secret string) error {
 			var ferr error
-			view, ferr = forge.FetchPullRequest(ctx, conn, secret, p.Repo, p.PRNumber)
+			view, ferr = cp.Forge.FetchPullRequest(ctx, conn, secret, p.Repo, p.PRNumber)
 			return ferr
 		})
 		if err != nil {
-			return "", true, false, err
+			return true, "", true, false, err
 		}
 		formatted, _ := json.MarshalIndent(view, "", "  ")
-		// PR bodies and diffs come from external repository contributors -> mark turn tainted!
-		return string(formatted), false, true, nil
+		// PR bodies and diffs come from external repository contributors -> mark turn tainted.
+		return true, string(formatted), false, true, nil
 
 	case office.ToolPRComment:
 		var p struct {
@@ -386,29 +452,18 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 			gitforge.CreateReviewInput
 		}
 		if err := json.Unmarshal(rawArgs, &p); err != nil {
-			return "", true, false, err
+			return true, "", true, false, err
 		}
 		var reviewURL string
-		err := apps.WithGrantedForgeSecret(ctx, caller, prof.BotID, p.ConnectionID, func(conn ecosystem.AppConnection, secret string) error {
+		err := cp.Apps.WithGrantedForgeSecret(ctx, caller, prof.BotID, p.ConnectionID, func(conn ecosystem.AppConnection, secret string) error {
 			var serr error
-			reviewURL, serr = forge.SubmitReview(ctx, conn, secret, p.CreateReviewInput)
+			reviewURL, serr = cp.Forge.SubmitReview(ctx, conn, secret, p.CreateReviewInput)
 			return serr
 		})
 		if err != nil {
-			return "", true, false, err
+			return true, "", true, false, err
 		}
-		return fmt.Sprintf("Published PR review to %s#%d: %s", p.Repo, p.PRNumber, reviewURL), false, false, nil
+		return true, fmt.Sprintf("Published PR review to %s#%d: %s", p.Repo, p.PRNumber, reviewURL), false, false, nil
 	}
-
-	if strings.HasPrefix(toolName, "mcp__") {
-		_, routes := apps.ResolveBotMcpTools(ctx, caller, prof.BotID)
-		rt, ok := routes[toolName]
-		if !ok {
-			return "", true, false, fmt.Errorf("MCP tool %q is not granted to this Bot", toolName)
-		}
-		out, isErr, err := apps.CallGrantedMcpTool(ctx, caller, prof.BotID, rt, rawArgs)
-		return out, isErr, true, err
-	}
-
-	return "", true, false, fmt.Errorf("unknown cloud tool %q", toolName)
+	return false, "", false, false, nil
 }
