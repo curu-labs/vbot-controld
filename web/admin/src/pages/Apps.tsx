@@ -231,6 +231,9 @@ function AppEditor({
                 <Field label="令牌生成直达链接" htmlFor="app-token-create-url" hint="可选；员工端显示一键跳转按钮" className="sm:col-span-2">
                   <Input id="app-token-create-url" className="font-mono" placeholder="https://github.com/settings/tokens/new?scopes=repo" value={draft.token_create_url} onChange={(e) => set({ token_create_url: e.target.value })} />
                 </Field>
+                <Field label="OAuth Client ID（可选）" htmlFor="app-token-oauth-id" hint="GitHub 设备码登录用；保存即生效，无需重启服务" className="sm:col-span-2">
+                  <Input id="app-token-oauth-id" className="font-mono" placeholder="Ov23li..." value={draft.oauth_client_id} onChange={(e) => set({ oauth_client_id: e.target.value })} />
+                </Field>
               </div>
             </div>
           )}
@@ -241,6 +244,14 @@ function AppEditor({
               <p className="text-xs leading-relaxed text-muted">
                 服务端将自动通过 RFC 9728 / RFC 8414 发现远端授权端点，并使用 PKCE 与 RFC 7591 动态客户端注册（DCR），员工可零配置一键授权。
               </p>
+              <div className="mt-3 grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <Field label="预注册 Client ID（可选）" htmlFor="app-mcp-oauth-id" hint="留空走动态注册；非 DCR 服务或 GitHub 设备码可填">
+                  <Input id="app-mcp-oauth-id" className="font-mono" placeholder="留空自动动态注册" value={draft.oauth_client_id} onChange={(e) => set({ oauth_client_id: e.target.value })} />
+                </Field>
+                <Field label="预注册 Client Secret（可选）" htmlFor="app-mcp-oauth-secret" hint={draft.has_client_secret ? '已配置，留空则不修改' : '公开 PKCE 客户端可留空'}>
+                  <Input id="app-mcp-oauth-secret" type="password" autoComplete="new-password" value={draft.oauth_client_secret} onChange={(e) => set({ oauth_client_secret: e.target.value })} />
+                </Field>
+              </div>
               <div className="mt-3">
                 <div className="text-[13px] font-medium text-foreground">回调地址</div>
                 <div className="mt-1.5 flex items-center justify-between gap-3 rounded-md bg-surface-2 px-3 py-2">

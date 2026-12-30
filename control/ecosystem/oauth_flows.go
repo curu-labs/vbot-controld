@@ -411,11 +411,13 @@ func (s *AppStore) StartGitHubDeviceFlowForApp(ctx context.Context, caller auth.
 	if clientID == "" {
 		clientID = strings.TrimSpace(cat.OAuthClientID)
 	}
-	if clientID == "" {
-		clientID = s.githubDeviceClientID()
+	if clientID == "" && !strings.EqualFold(cat.Slug, "github") {
+		// Reuse the admin-configured GitHub OAuth App Client ID from `github` catalog entry
+		// so configuring GitHub once in /admin immediately enables Device Flow for `github-mcp` too.
+		clientID = s.lookupSharedGitHubClientID(ctx)
 	}
 	if clientID == "" {
-		return DeviceFlowStatus{}, ValidationError{Msg: "请先配置 GitHub OAuth App Client ID 后再发起设备码登录（或直接粘贴 Personal Access Token）"}
+		return DeviceFlowStatus{}, ValidationError{Msg: "请先在管理后台配置 GitHub OAuth App Client ID 后再发起设备码登录（或直接粘贴 Personal Access Token）"}
 	}
 
 	s.oauth.mu.Lock()

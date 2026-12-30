@@ -75,7 +75,6 @@ type ControlPlane struct {
 	VCoderCloudURL        string
 	VCoderServiceToken    string
 	TrustedCoderURL       string
-	GitHubDeviceClientID  string
 	HubTransport          http.RoundTripper // vbot-hub 下载用；nil 时克隆 http.DefaultTransport，测试注入假 GitHub
 	hubCheck              hubCheckState
 	FeishuHTTPClient      *http.Client
@@ -181,9 +180,6 @@ func (cp *ControlPlane) initSubsystems() {
 	}
 	if apps, err := ecosystem.NewAppStore(gdb, cp.vault, cp.AllowPrivateEndpoints); err == nil {
 		apps.SetTrustedCoderURL(cp.TrustedCoderURL)
-		if cp.GitHubDeviceClientID != "" {
-			apps.SetGitHubDeviceClientID(cp.GitHubDeviceClientID)
-		}
 		apps.SetOnAppConnected(func(ctx context.Context, caller auth.Principal, slug, _ string) {
 			cp.AutoResolvePendingToolGate(ctx, caller, office.ToolAppConnect, slug)
 		})

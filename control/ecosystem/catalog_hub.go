@@ -227,7 +227,7 @@ func (s *AppStore) upsertHubCatalogApp(ctx context.Context, in SaveCatalogAppInp
 			OAuthTokenPath:          strings.TrimSpace(in.OAuthTokenPath),
 			OAuthTokenBody:          tokBody,
 			OAuthScopes:             strings.TrimSpace(in.OAuthScopes),
-			OAuthClientID:           "",
+			OAuthClientID:           strings.TrimSpace(in.OAuthClientID),
 			OAuthClientSecretCipher: "",
 			Source:                  src,
 			Enabled:                 enabledInt,
@@ -261,6 +261,7 @@ func (s *AppStore) upsertHubCatalogApp(ctx context.Context, in SaveCatalogAppInp
 		old.OAuthTokenPath == strings.TrimSpace(in.OAuthTokenPath) &&
 		old.OAuthTokenBody == tokBody &&
 		old.OAuthScopes == strings.TrimSpace(in.OAuthScopes) &&
+		old.OAuthClientID == strings.TrimSpace(in.OAuthClientID) &&
 		old.Source == src {
 		return false, nil
 	}
@@ -286,6 +287,7 @@ func (s *AppStore) upsertHubCatalogApp(ctx context.Context, in SaveCatalogAppInp
 			"oauth_token_path":     strings.TrimSpace(in.OAuthTokenPath),
 			"oauth_token_body":     tokBody,
 			"oauth_scopes":         strings.TrimSpace(in.OAuthScopes),
+			"oauth_client_id":      strings.TrimSpace(in.OAuthClientID),
 			"source":               src,
 			"updated_at_ms":        nowMs,
 		}).Error

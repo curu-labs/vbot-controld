@@ -93,12 +93,11 @@ type localFlowCancel struct {
 }
 
 type oauthRuntimeState struct {
-	mu                   sync.Mutex
-	deviceCancels        map[string]localFlowCancel
-	refreshLocks         map[string]*sync.Mutex
-	githubOAuthBaseURL   string // overrideable in tests (defaults to "https://github.com")
-	githubDeviceClientID string // optional deployment-wide default public GitHub OAuth App Client ID
-	onAppConnected       func(ctx context.Context, caller auth.Principal, slug, connectionID string)
+	mu                 sync.Mutex
+	deviceCancels      map[string]localFlowCancel
+	refreshLocks       map[string]*sync.Mutex
+	githubOAuthBaseURL string // overrideable in tests (defaults to "https://github.com")
+	onAppConnected     func(ctx context.Context, caller auth.Principal, slug, connectionID string)
 }
 
 func supportsGitHubDeviceFlow(slug, kind string) bool {
@@ -226,16 +225,32 @@ func fromDBAppCatalog(r controldb.AppCatalogRecord) CatalogApp {
 	return a
 }
 
-func (s *AppStore) decorateCatalogApp(a CatalogApp) CatalogApp {
+func (s *AppStore) decorateCatalogApp(a CatalogApp, sharedGitHubClientID string) CatalogApp {
 	a.EndpointReady = isCatalogEndpointReady(a.EndpointURL, a.Source)
 	a.SupportsDeviceFlow = supportsGitHubDeviceFlow(a.Slug, a.Kind)
 	a.NeedsUserClient = a.AuthType == "oauth" && a.OAuthClientID == ""
-	hasDeviceClient := a.SupportsDeviceFlow && (a.OAuthClientID != "" || s.githubDeviceClientID() != "")
+	deviceClientID := strings.TrimSpace(a.OAuthClientID)
+	if deviceClientID == "" && a.SupportsDeviceFlow {
+		deviceClientID = strings.TrimSpace(sharedGitHubClientID)
+	}
+	hasDeviceClient := a.SupportsDeviceFlow && deviceClientID != ""
 	a.AuthReady = a.EndpointReady && (a.AuthType == "none" ||
 		a.AuthType == "mcp_oauth" ||
 		(a.AuthType == "oauth" && !a.NeedsUserClient) ||
 		hasDeviceClient)
 	return a
+}
+
+func (s *AppStore) lookupSharedGitHubClientID(ctx context.Context) string {
+	var rec controldb.AppCatalogRecord
+	err := s.gdb.WithContext(ctx).
+		Select("oauth_client_id").
+		Where("LOWER(slug) = ?", "github").
+		First(&rec).Error
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(rec.OAuthClientID)
 }
 
 func (s *AppStore) SetOnAppConnected(fn func(ctx context.Context, caller auth.Principal, slug, connectionID string)) {
@@ -248,18 +263,6 @@ func (s *AppStore) SetGitHubOAuthBaseURL(raw string) {
 	s.oauth.mu.Lock()
 	s.oauth.githubOAuthBaseURL = strings.TrimRight(strings.TrimSpace(raw), "/")
 	s.oauth.mu.Unlock()
-}
-
-func (s *AppStore) SetGitHubDeviceClientID(raw string) {
-	s.oauth.mu.Lock()
-	s.oauth.githubDeviceClientID = strings.TrimSpace(raw)
-	s.oauth.mu.Unlock()
-}
-
-func (s *AppStore) githubDeviceClientID() string {
-	s.oauth.mu.Lock()
-	defer s.oauth.mu.Unlock()
-	return s.oauth.githubDeviceClientID
 }
 
 func (s *AppStore) notifyAppConnected(ctx context.Context, caller auth.Principal, slug, connID string) {
@@ -281,9 +284,16 @@ func (s *AppStore) ListCatalog(ctx context.Context, includeDisabled bool) ([]Cat
 		return nil, err
 	}
 
+	sharedGitHubClientID := ""
+	for i := range rows {
+		if strings.EqualFold(rows[i].Slug, "github") && strings.TrimSpace(rows[i].OAuthClientID) != "" {
+			sharedGitHubClientID = strings.TrimSpace(rows[i].OAuthClientID)
+			break
+		}
+	}
 	out := make([]CatalogApp, len(rows))
 	for i := range rows {
-		out[i] = s.decorateCatalogApp(fromDBAppCatalog(rows[i]))
+		out[i] = s.decorateCatalogApp(fromDBAppCatalog(rows[i]), sharedGitHubClientID)
 	}
 	if includeDisabled && len(out) > 0 {
 		type slugCount struct {
@@ -320,7 +330,12 @@ func (s *AppStore) GetCatalogApp(ctx context.Context, idOrSlug string) (CatalogA
 	if err != nil {
 		return CatalogApp{}, err
 	}
-	return s.decorateCatalogApp(fromDBAppCatalog(rec)), nil
+	a := fromDBAppCatalog(rec)
+	sharedGitHubClientID := ""
+	if a.OAuthClientID == "" && supportsGitHubDeviceFlow(a.Slug, a.Kind) && !strings.EqualFold(a.Slug, "github") {
+		sharedGitHubClientID = s.lookupSharedGitHubClientID(ctx)
+	}
+	return s.decorateCatalogApp(a, sharedGitHubClientID), nil
 }
 
 func (s *AppStore) ListCatalogForUser(ctx context.Context, caller auth.Principal) ([]CatalogApp, error) {
