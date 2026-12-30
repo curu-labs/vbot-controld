@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/curu-labs/vbot-controld/control/api"
@@ -100,6 +101,10 @@ type Runtime struct {
 	runners RunnerClient
 	cfg     Config
 
+	draining     atomic.Bool
+	shuttingDown atomic.Bool
+	wg           sync.WaitGroup
+
 	mu      sync.Mutex
 	running map[string]context.CancelFunc // session → cancel of the local loop
 }
@@ -163,7 +168,47 @@ func (r *Runtime) CloudOnline(userID, runnerID string) {
 
 // Wake starts the session's loop on this process unless one runs somewhere.
 func (r *Runtime) Wake(sessionID string) {
+	if r.draining.Load() {
+		return
+	}
 	go r.tryRun(sessionID)
+}
+
+// Shutdown stops starting new local loops, waits up to ctx for in-flight runs
+// to finish cleanly, then yields any remaining runs without clearing their
+// resume marker and releases all session leases owned by this process so peer
+// pods can pick them up immediately.
+func (r *Runtime) Shutdown(ctx context.Context) error {
+	r.draining.Store(true)
+
+	done := make(chan struct{})
+	go func() {
+		// Synchronize with any tryRun that passed draining.Load() before Store(true).
+		r.mu.Lock()
+		r.mu.Unlock()
+		r.wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-ctx.Done():
+		r.shuttingDown.Store(true)
+		r.mu.Lock()
+		for _, cancel := range r.running {
+			cancel()
+		}
+		r.mu.Unlock()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+		}
+	}
+
+	relCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := r.store.ReleaseByOwner(relCtx, r.cfg.Owner)
+	return err
 }
 
 // MaxTurnsPerUser returns the current per-user concurrent turn limit.
@@ -189,12 +234,17 @@ func (r *Runtime) SetMaxTurnsPerUser(n int) {
 func (r *Runtime) tryRun(sessionID string) {
 	for {
 		r.mu.Lock()
+		if r.draining.Load() {
+			r.mu.Unlock()
+			return
+		}
 		if _, busy := r.running[sessionID]; busy {
 			r.mu.Unlock()
 			return
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		r.running[sessionID] = cancel
+		r.wg.Add(1)
 		maxTurns := r.cfg.MaxTurnsPerUser
 		r.mu.Unlock()
 
@@ -210,8 +260,9 @@ func (r *Runtime) tryRun(sessionID string) {
 		r.mu.Lock()
 		delete(r.running, sessionID)
 		r.mu.Unlock()
+		r.wg.Done()
 		// A message may have arrived after the last step and before release.
-		if !ok || !r.store.Runnable(context.Background(), sessionID, nowMs()) {
+		if !ok || r.draining.Load() || !r.store.Runnable(context.Background(), sessionID, nowMs()) {
 			return
 		}
 	}

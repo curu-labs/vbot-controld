@@ -1,8 +1,10 @@
 package controlhttp
 
 import (
+	"context"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/http/middleware"
@@ -37,6 +39,15 @@ func (cp *Server) Engine() *gin.Engine {
 	reqAdminJSON := middleware.RequireAdminJSON(cp.AuthenticateRequest, cp.verifyHTTPAdmin)
 
 	engine.GET("/healthz", func(c *gin.Context) {
+		c.Data(http.StatusOK, "application/json", []byte(`{"status":"ok"}`))
+	})
+	engine.GET("/readyz", func(c *gin.Context) {
+		pctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
+		defer cancel()
+		if ready, reason := cp.ReadyStatus(pctx); !ready {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": reason})
+			return
+		}
 		c.Data(http.StatusOK, "application/json", []byte(`{"status":"ok"}`))
 	})
 
@@ -110,7 +121,7 @@ func isSafeCustomCallbackPath(customCb string) bool {
 		return false
 	}
 	reserved := map[string]bool{
-		"/": true, "/healthz": true, "/ws/runner": true, "/ws/desktop-tunnel": true,
+		"/": true, "/healthz": true, "/readyz": true, "/ws/runner": true, "/ws/desktop-tunnel": true,
 		"/internal/runner-rpc": true, "/internal/desktop-proxy": true,
 		"/auth/config": true, "/auth/login": true, "/auth/oidc/login": true,
 		"/auth/local/login": true, "/auth/refresh": true,

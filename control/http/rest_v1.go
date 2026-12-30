@@ -387,11 +387,15 @@ func (cp *Server) serveSessionEventsSSE(c *gin.Context) {
 
 	pingTicker := time.NewTicker(ssePingInterval)
 	defer pingTicker.Stop()
+	drainCh := cp.StreamShutdownCh()
 
 	for {
 		select {
 		case <-ctx.Done():
 			disconnectReason = "client_closed"
+			return
+		case <-drainCh:
+			disconnectReason = "server_draining"
 			return
 		case <-pingTicker.C:
 			if _, err := io.WriteString(c.Writer, ": ping\n\n"); err != nil {

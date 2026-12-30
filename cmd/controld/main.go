@@ -94,6 +94,7 @@ func main() {
 	vcoderCloudURL := flag.String("vcoder-cloud-url", "", "VCoder Cloud SWE control-plane URL (e.g. http://vcoder-cloudd.vbot-system.svc.cluster.local:8788)")
 	vcoderServiceToken := flag.String("vcoder-service-token", "", "Shared service token between controld and vcoder-cloudd")
 	trustedCoderURL := flag.String("coder-url", "", "Trusted cluster K8s Coder base URL (e.g. http://coder.coder.svc.cluster.local)")
+	shutdownDrainDelay := flag.Duration("shutdown-drain-delay", 0, "Optional delay after marking /readyz unready before closing HTTP listeners (env VBOT_SHUTDOWN_DRAIN_DELAY)")
 	flag.Parse()
 
 	explicit := make(map[string]bool)
@@ -207,6 +208,7 @@ func main() {
 	applyEnvString("vcoder-service-token", vcoderServiceToken, "VBOT_VCODER_SERVICE_TOKEN")
 	applyEnvString("coder-url", trustedCoderURL, "VBOT_CODER_URL")
 	applyEnvBool("allow-private-mcp", allowPrivateMCP, "VBOT_ALLOW_PRIVATE_MCP")
+	applyEnvDuration("shutdown-drain-delay", shutdownDrainDelay, "VBOT_SHUTDOWN_DRAIN_DELAY")
 
 	appCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
@@ -488,13 +490,27 @@ func main() {
 	}
 	go func() {
 		<-appCtx.Done()
-		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		slog.Info("controld received shutdown signal; marking not ready")
+		cp.SetDraining(true)
+		if *shutdownDrainDelay > 0 {
+			slog.Info("waiting for shutdown drain delay", "delay", shutdownDrainDelay.String())
+			time.Sleep(*shutdownDrainDelay)
+		}
+		cp.CloseStreams()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		_ = srv.Shutdown(shutCtx)
+		if err := srv.Shutdown(shutCtx); err != nil {
+			slog.Warn("http server graceful shutdown incomplete", "error", err)
+		}
 	}()
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		slog.Error("controld server exited", "error", err)
 		os.Exit(1)
+	}
+	rtShutCtx, rtShutCancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer rtShutCancel()
+	if err := rt.Shutdown(rtShutCtx); err != nil {
+		slog.Warn("agent runtime shutdown incomplete", "error", err)
 	}
 	flushCtx, flushCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer flushCancel()

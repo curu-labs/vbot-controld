@@ -107,6 +107,10 @@ func (r *Runtime) run(ctx context.Context, cancel context.CancelFunc, sessionID 
 	steps := 0
 	for step := 0; ; step++ {
 		if ctx.Err() != nil {
+			if r.shuttingDown.Load() {
+				slog.InfoContext(ctx, "agent run yielding for pod shutdown", "steps", steps, "duration_ms", time.Since(startTime).Milliseconds())
+				return
+			}
 			slog.InfoContext(ctx, "agent run cancelled", "steps", steps, "duration_ms", time.Since(startTime).Milliseconds())
 			r.endRun(ctx, st, api.EventTurnCancelled, api.TurnCancelled{TurnID: st.runID, Reason: "cancelled"})
 			return
@@ -147,6 +151,10 @@ func (r *Runtime) run(ctx context.Context, cancel context.CancelFunc, sessionID 
 		calledTools, err = r.step(ctx, st, step)
 		if err != nil {
 			if ctx.Err() != nil {
+				if r.shuttingDown.Load() {
+					slog.InfoContext(ctx, "agent run yielding for pod shutdown", "steps", steps, "duration_ms", time.Since(startTime).Milliseconds())
+					return
+				}
 				slog.InfoContext(ctx, "agent run cancelled", "steps", steps, "duration_ms", time.Since(startTime).Milliseconds())
 				r.endRun(ctx, st, api.EventTurnCancelled, api.TurnCancelled{TurnID: st.runID, Reason: "cancelled"})
 				return
@@ -199,6 +207,10 @@ func (r *Runtime) keepLease(ctx context.Context, cancel context.CancelFunc, sess
 // failRun ends a failed run. The input stays in the stream and the session
 // resumes after a backoff, until MaxFailures in a row make it give up.
 func (r *Runtime) failRun(ctx context.Context, st *runState, err error) {
+	if r.shuttingDown.Load() && (ctx.Err() != nil || errors.Is(err, context.Canceled)) {
+		slog.InfoContext(ctx, "agent run yielding for pod shutdown", "error", err)
+		return
+	}
 	if span := trace.SpanFromContext(ctx); span.IsRecording() {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
@@ -421,6 +433,9 @@ func (r *Runtime) step(ctx context.Context, st *runState, stepIndex int) (bool, 
 	for _, c := range calls {
 		var out Result
 		if ctx.Err() != nil {
+			if r.shuttingDown.Load() {
+				return true, ctx.Err()
+			}
 			out = Result{Output: "已取消。", IsError: true}
 		} else {
 			spanName := "tool.execute"
