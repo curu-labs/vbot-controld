@@ -150,7 +150,7 @@ func (cp *ControlPlane) prepareAppCatalogTool(
 			"endpoint_ready":       cat.EndpointReady,
 			"auth_ready":           cat.AuthReady,
 			"supports_device_flow": cat.SupportsDeviceFlow,
-			"needs_user_client":    cat.AuthType == "oauth" && (cat.NeedsUserClient || cat.OAuthClientID == ""),
+			"needs_user_client":    cat.NeedsUserClient,
 		}
 		return true, policy.VerdictAsk, fmt.Sprintf("连接外部应用「%s」（在下方连接卡片中填入凭据或登录后将自动继续）", cat.Title), preview, nil
 

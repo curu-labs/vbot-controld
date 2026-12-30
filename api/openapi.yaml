@@ -6036,7 +6036,7 @@ components:
           enum: [github, gitea, coder, mcp_http]
         auth_type:
           type: string
-          enum: [token, oauth, mcp_oauth, none]
+          enum: [token, oauth, none]
         endpoint_url:
           type: string
         token_header:
@@ -6106,7 +6106,7 @@ components:
           enum: [github, gitea, coder, mcp_http]
         auth_type:
           type: string
-          enum: [token, oauth, mcp_oauth, none]
+          enum: [token, oauth, none]
         endpoint_url:
           type: string
         token_header:

@@ -102,7 +102,7 @@ func TestMCPOAuth21_DiscoveryDCRPKCEAndMultiReplicaReuse(t *testing.T) {
 		Slug:        "jira",
 		Title:       "Jira",
 		Kind:        ConnKindMCPHTTP,
-		AuthType:    "mcp_oauth",
+		AuthType:    "oauth",
 		EndpointURL: "https://mcp.saas.example/v1/mcp",
 	})
 	if err != nil {

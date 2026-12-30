@@ -283,7 +283,7 @@ export interface CatalogApp {
   icon: string
   description: string
   kind: string
-  auth_type: 'none' | 'token' | 'oauth' | 'mcp_oauth'
+  auth_type: 'none' | 'token' | 'oauth'
   endpoint_url: string
   token_header: string
   token_prefix: string

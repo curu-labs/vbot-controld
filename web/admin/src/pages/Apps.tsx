@@ -25,8 +25,7 @@ const APP_KINDS = [
 const AUTH_TYPES = [
   { value: 'none', label: '无鉴权' },
   { value: 'token', label: '令牌' },
-  { value: 'oauth', label: 'OAuth 2.0' },
-  { value: 'mcp_oauth', label: 'MCP OAuth 2.1' },
+  { value: 'oauth', label: 'OAuth' },
 ]
 
 /** 编辑器草稿：headers 存为 JSON 文本，保存时再解析。 */
@@ -38,6 +37,7 @@ interface AppDraft {
   description: string
   kind: string
   auth_type: CatalogApp['auth_type']
+  oauth_mode: 'auto' | 'manual'
   endpoint_url: string
   headers_text: string
   token_header: string
@@ -64,6 +64,7 @@ function draftFrom(app?: CatalogApp): AppDraft {
       description: '',
       kind: 'mcp_http',
       auth_type: 'token',
+      oauth_mode: 'auto',
       endpoint_url: '',
       headers_text: '{}',
       token_header: 'Authorization',
@@ -87,10 +88,11 @@ function draftFrom(app?: CatalogApp): AppDraft {
     title: app.title,
     description: app.description,
     kind: app.kind === 'github' || app.kind === 'gitea' || app.kind === 'coder' ? app.kind : 'mcp_http',
-    auth_type:
-      app.auth_type === 'none' || app.auth_type === 'oauth' || app.auth_type === 'mcp_oauth'
-        ? app.auth_type
-        : 'token',
+    auth_type: app.auth_type === 'none' || app.auth_type === 'oauth' ? app.auth_type : 'token',
+    oauth_mode:
+      (app.kind === 'mcp_http' || !app.kind) && !app.oauth_authorize_url && !app.oauth_token_url
+        ? 'auto'
+        : 'manual',
     endpoint_url: app.endpoint_url,
     headers_text: JSON.stringify(app.headers ?? {}, null, 2),
     token_header: app.token_header || 'Authorization',
@@ -141,6 +143,7 @@ function AppEditor({
       }
     }
     setHeadersError(null)
+    const isAutoOAuth = draft.auth_type === 'oauth' && draft.kind === 'mcp_http' && draft.oauth_mode === 'auto'
     onSubmit({
       ...(draft.app_id ? { app_id: draft.app_id } : {}),
       slug: draft.slug.trim(),
@@ -154,8 +157,8 @@ function AppEditor({
       token_prefix: draft.token_prefix,
       token_hint: draft.token_hint.trim(),
       token_create_url: draft.token_create_url.trim(),
-      oauth_authorize_url: draft.oauth_authorize_url.trim(),
-      oauth_token_url: draft.oauth_token_url.trim(),
+      oauth_authorize_url: isAutoOAuth ? '' : draft.oauth_authorize_url.trim(),
+      oauth_token_url: isAutoOAuth ? '' : draft.oauth_token_url.trim(),
       oauth_token_body: draft.oauth_token_body,
       oauth_scopes: draft.oauth_scopes.trim(),
       oauth_client_id: draft.oauth_client_id.trim(),
@@ -238,72 +241,91 @@ function AppEditor({
             </div>
           )}
 
-          {draft.auth_type === 'mcp_oauth' && (
-            <div className="rounded-lg border border-border p-4">
-              <div className="mb-2 text-sm font-medium text-foreground">MCP OAuth 2.1 自动发现</div>
-              <p className="text-xs leading-relaxed text-muted">
-                服务端将自动通过 RFC 9728 / RFC 8414 发现远端授权端点，并使用 PKCE 与 RFC 7591 动态客户端注册（DCR），员工可零配置一键授权。
-              </p>
-              <div className="mt-3 grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <Field label="预注册 Client ID（可选）" htmlFor="app-mcp-oauth-id" hint="留空走动态注册；非 DCR 服务或 GitHub 设备码可填">
-                  <Input id="app-mcp-oauth-id" className="font-mono" placeholder="留空自动动态注册" value={draft.oauth_client_id} onChange={(e) => set({ oauth_client_id: e.target.value })} />
-                </Field>
-                <Field label="预注册 Client Secret（可选）" htmlFor="app-mcp-oauth-secret" hint={draft.has_client_secret ? '已配置，留空则不修改' : '公开 PKCE 客户端可留空'}>
-                  <Input id="app-mcp-oauth-secret" type="password" autoComplete="new-password" value={draft.oauth_client_secret} onChange={(e) => set({ oauth_client_secret: e.target.value })} />
-                </Field>
-              </div>
-              <div className="mt-3">
-                <div className="text-[13px] font-medium text-foreground">回调地址</div>
-                <div className="mt-1.5 flex items-center justify-between gap-3 rounded-md bg-surface-2 px-3 py-2">
-                  <code className="truncate font-mono text-xs text-foreground-2">{callbackUrl}</code>
-                  <Button type="button" variant="ghost" size="sm" onClick={() => void navigator.clipboard?.writeText(callbackUrl)}>
-                    复制
-                  </Button>
-                </div>
-              </div>
-            </div>
-          )}
-
           {draft.auth_type === 'oauth' && (
             <div className="rounded-lg border border-border p-4">
-              <div className="mb-3 text-sm font-medium text-foreground">OAuth 2.0 配置</div>
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <Field label="授权地址" htmlFor="app-oauth-auth" hint="Gitea / GitLab / Jira 留空可按服务地址自动推导">
-                  <Input id="app-oauth-auth" className="font-mono" value={draft.oauth_authorize_url} onChange={(e) => set({ oauth_authorize_url: e.target.value })} />
-                </Field>
-                <Field label="令牌地址" htmlFor="app-oauth-token" hint="Gitea / GitLab / Jira 留空可按服务地址自动推导">
-                  <Input id="app-oauth-token" className="font-mono" value={draft.oauth_token_url} onChange={(e) => set({ oauth_token_url: e.target.value })} />
-                </Field>
-                <Field label="Client ID" htmlFor="app-oauth-id">
-                  <Input id="app-oauth-id" className="font-mono" value={draft.oauth_client_id} onChange={(e) => set({ oauth_client_id: e.target.value })} />
-                </Field>
-                <Field label="Client Secret" htmlFor="app-oauth-secret" hint={draft.has_client_secret ? '已配置，留空则不修改' : undefined}>
-                  <Input id="app-oauth-secret" type="password" autoComplete="new-password" value={draft.oauth_client_secret} onChange={(e) => set({ oauth_client_secret: e.target.value })} />
-                </Field>
-                <Field label="Scopes" htmlFor="app-oauth-scopes" hint="空格分隔">
-                  <Input id="app-oauth-scopes" className="font-mono" value={draft.oauth_scopes} onChange={(e) => set({ oauth_scopes: e.target.value })} />
-                </Field>
-                <Field label="令牌交换格式" htmlFor="app-oauth-body">
-                  <Select value={draft.oauth_token_body} onValueChange={(v) => set({ oauth_token_body: v })}>
-                    <SelectTrigger id="app-oauth-body">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="form">表单 (form)</SelectItem>
-                      <SelectItem value="json">JSON</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </Field>
-                <div className="sm:col-span-2">
-                  <div className="text-[13px] font-medium text-foreground">回调地址</div>
-                  <div className="mt-1.5 flex items-center justify-between gap-3 rounded-md bg-surface-2 px-3 py-2">
-                    <code className="truncate font-mono text-xs text-foreground-2">{callbackUrl}</code>
-                    <Button type="button" variant="ghost" size="sm" onClick={() => void navigator.clipboard?.writeText(callbackUrl)}>
-                      复制
-                    </Button>
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                <div className="text-sm font-medium text-foreground">OAuth 配置</div>
+                {draft.kind === 'mcp_http' && (
+                  <div className="flex items-center gap-1 rounded-md border border-border p-0.5 text-xs">
+                    <button
+                      type="button"
+                      className={cn('rounded px-2.5 py-1 transition-colors', draft.oauth_mode === 'auto' ? 'bg-primary text-white' : 'text-muted hover:text-foreground')}
+                      onClick={() => set({ oauth_mode: 'auto' })}
+                    >
+                      自动发现（MCP）
+                    </button>
+                    <button
+                      type="button"
+                      className={cn('rounded px-2.5 py-1 transition-colors', draft.oauth_mode === 'manual' ? 'bg-primary text-white' : 'text-muted hover:text-foreground')}
+                      onClick={() => set({ oauth_mode: 'manual' })}
+                    >
+                      手动端点
+                    </button>
+                  </div>
+                )}
+              </div>
+              {draft.kind === 'mcp_http' && draft.oauth_mode === 'auto' ? (
+                <div className="space-y-3">
+                  <p className="text-xs leading-relaxed text-muted">
+                    不填静态授权地址时，服务端将按 MCP Authorization 规范（RFC 9728 / RFC 8414 / PKCE / RFC 7591 DCR）自动发现并动态注册客户端，员工零配置一键授权。
+                  </p>
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                    <Field label="预注册 Client ID（可选）" htmlFor="app-oauth-auto-id" hint="留空走动态注册；非 DCR 服务或 GitHub 设备码可填">
+                      <Input id="app-oauth-auto-id" className="font-mono" placeholder="留空自动动态注册" value={draft.oauth_client_id} onChange={(e) => set({ oauth_client_id: e.target.value })} />
+                    </Field>
+                    <Field label="预注册 Client Secret（可选）" htmlFor="app-oauth-auto-secret" hint={draft.has_client_secret ? '已配置，留空则不修改' : '公开 PKCE 客户端可留空'}>
+                      <Input id="app-oauth-auto-secret" type="password" autoComplete="new-password" value={draft.oauth_client_secret} onChange={(e) => set({ oauth_client_secret: e.target.value })} />
+                    </Field>
+                  </div>
+                  <div>
+                    <div className="text-[13px] font-medium text-foreground">回调地址</div>
+                    <div className="mt-1.5 flex items-center justify-between gap-3 rounded-md bg-surface-2 px-3 py-2">
+                      <code className="truncate font-mono text-xs text-foreground-2">{callbackUrl}</code>
+                      <Button type="button" variant="ghost" size="sm" onClick={() => void navigator.clipboard?.writeText(callbackUrl)}>
+                        复制
+                      </Button>
+                    </div>
                   </div>
                 </div>
-              </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  <Field label="授权地址" htmlFor="app-oauth-auth" hint={draft.kind === 'mcp_http' ? '留空全部端点则切换为自动发现' : 'Gitea 等自建服务留空可按服务地址自动推导'}>
+                    <Input id="app-oauth-auth" className="font-mono" value={draft.oauth_authorize_url} onChange={(e) => set({ oauth_authorize_url: e.target.value })} />
+                  </Field>
+                  <Field label="令牌地址" htmlFor="app-oauth-token" hint={draft.kind === 'mcp_http' ? '留空全部端点则切换为自动发现' : 'Gitea 等自建服务留空可按服务地址自动推导'}>
+                    <Input id="app-oauth-token" className="font-mono" value={draft.oauth_token_url} onChange={(e) => set({ oauth_token_url: e.target.value })} />
+                  </Field>
+                  <Field label="Client ID" htmlFor="app-oauth-id">
+                    <Input id="app-oauth-id" className="font-mono" value={draft.oauth_client_id} onChange={(e) => set({ oauth_client_id: e.target.value })} />
+                  </Field>
+                  <Field label="Client Secret" htmlFor="app-oauth-secret" hint={draft.has_client_secret ? '已配置，留空则不修改' : undefined}>
+                    <Input id="app-oauth-secret" type="password" autoComplete="new-password" value={draft.oauth_client_secret} onChange={(e) => set({ oauth_client_secret: e.target.value })} />
+                  </Field>
+                  <Field label="Scopes" htmlFor="app-oauth-scopes" hint="空格分隔">
+                    <Input id="app-oauth-scopes" className="font-mono" value={draft.oauth_scopes} onChange={(e) => set({ oauth_scopes: e.target.value })} />
+                  </Field>
+                  <Field label="令牌交换格式" htmlFor="app-oauth-body">
+                    <Select value={draft.oauth_token_body} onValueChange={(v) => set({ oauth_token_body: v })}>
+                      <SelectTrigger id="app-oauth-body">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="form">表单 (form)</SelectItem>
+                        <SelectItem value="json">JSON</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </Field>
+                  <div className="sm:col-span-2">
+                    <div className="text-[13px] font-medium text-foreground">回调地址</div>
+                    <div className="mt-1.5 flex items-center justify-between gap-3 rounded-md bg-surface-2 px-3 py-2">
+                      <code className="truncate font-mono text-xs text-foreground-2">{callbackUrl}</code>
+                      <Button type="button" variant="ghost" size="sm" onClick={() => void navigator.clipboard?.writeText(callbackUrl)}>
+                        复制
+                      </Button>
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 

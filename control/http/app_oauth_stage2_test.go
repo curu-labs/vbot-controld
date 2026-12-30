@@ -69,16 +69,17 @@ func TestStage2_DefaultRedirectURIMcpOAuthCallbackAndGitHubMCPDevice(t *testing.
 	}))
 	defer mockSrv.Close()
 
-	// 1. Register an mcp_oauth app with HTML-sensitive characters in title to verify escaping.
+	// 1. Register an auto-discovery OAuth MCP app (auth_type="oauth" with empty static URLs)
+	// with HTML-sensitive characters in title to verify escaping.
 	if res := doAPI(t, h.handler, h.adminTok, http.MethodPut, "/api/v1/admin/mcp-catalog", map[string]any{
 		"slug":         "atlassian-mcp",
 		"title":        "Atlassian <MCP>",
 		"kind":         ecosystem.ConnKindMCPHTTP,
-		"auth_type":    "mcp_oauth",
+		"auth_type":    "oauth",
 		"endpoint_url": mockSrv.URL + "/v1/mcp",
 		"enabled":      true,
 	}); !res.OK() {
-		t.Fatalf("save mcp_oauth catalog app failed: %d %s", res.Status, string(res.Body))
+		t.Fatalf("save auto-discovery oauth catalog app failed: %d %s", res.Status, string(res.Body))
 	}
 
 	var testBot bot.Bot
@@ -168,7 +169,7 @@ func TestStage2_DefaultRedirectURIMcpOAuthCallbackAndGitHubMCPDevice(t *testing.
 		"slug":         "github-mcp",
 		"title":        "GitHub (MCP)",
 		"kind":         ecosystem.ConnKindMCPHTTP,
-		"auth_type":    "mcp_oauth",
+		"auth_type":    "oauth",
 		"endpoint_url": mockSrv.URL + "/v1/mcp",
 		"enabled":      true,
 	}); !res.OK() {

@@ -94,7 +94,7 @@ func TestVBOT84_ProactiveAndReactiveOAuthTokenRefreshSingleFlight(t *testing.T) 
 		Slug:        "linear",
 		Title:       "Linear",
 		Kind:        ConnKindMCPHTTP,
-		AuthType:    "mcp_oauth",
+		AuthType:    "oauth",
 		EndpointURL: "https://mcp.linear.example/mcp",
 	})
 	if err != nil {

@@ -24,7 +24,7 @@ type CatalogApp struct {
 	Icon               string            `json:"icon,omitempty"` // 内嵌 SVG（data:image/svg+xml;base64,…）；为空时客户端回退显示首字母
 	Description        string            `json:"description"`
 	Kind               string            `json:"kind"`      // github | gitea | coder | mcp_http
-	AuthType           string            `json:"auth_type"` // token | oauth | mcp_oauth | none
+	AuthType           string            `json:"auth_type"` // token | oauth | none
 	EndpointURL        string            `json:"endpoint_url"`
 	TokenHeader        string            `json:"token_header"`
 	TokenPrefix        string            `json:"token_prefix"`
@@ -103,6 +103,16 @@ type oauthRuntimeState struct {
 func supportsGitHubDeviceFlow(slug, kind string) bool {
 	clean := strings.ToLower(strings.TrimSpace(slug))
 	return clean == "github" || clean == "github-mcp" || strings.EqualFold(strings.TrimSpace(kind), ConnKindGitHub)
+}
+
+// isMCPOAuthDiscovery reports whether a catalog entry uses MCP Authorization Spec
+// auto-discovery (RFC 9728 + RFC 8414 + PKCE + RFC 7591 DCR): `auth_type == "oauth"`
+// on an `mcp_http` app without static authorize/token URLs configured.
+func isMCPOAuthDiscovery(a CatalogApp) bool {
+	return a.AuthType == "oauth" &&
+		a.Kind == ConnKindMCPHTTP &&
+		strings.TrimSpace(a.OAuthAuthorizeURL) == "" &&
+		strings.TrimSpace(a.OAuthTokenURL) == ""
 }
 
 func defaultOAuthPathsForApp(slug, kind string) (authPath, tokenPath string) {
@@ -218,7 +228,7 @@ func fromDBAppCatalog(r controldb.AppCatalogRecord) CatalogApp {
 		oauthClientSecretCipher: r.OAuthClientSecretCipher,
 	}
 	a.HasClientSecret = a.oauthClientSecretCipher != ""
-	a.NeedsUserClient = a.AuthType == "oauth" && a.OAuthClientID == ""
+	a.NeedsUserClient = a.AuthType == "oauth" && !isMCPOAuthDiscovery(a) && a.OAuthClientID == ""
 	a.SupportsDeviceFlow = supportsGitHubDeviceFlow(a.Slug, a.Kind)
 	a.EndpointReady = isCatalogEndpointReady(a.EndpointURL, a.Source)
 	_ = json.Unmarshal([]byte(r.HeadersJSON), &a.Headers)
@@ -228,14 +238,13 @@ func fromDBAppCatalog(r controldb.AppCatalogRecord) CatalogApp {
 func (s *AppStore) decorateCatalogApp(a CatalogApp, sharedGitHubClientID string) CatalogApp {
 	a.EndpointReady = isCatalogEndpointReady(a.EndpointURL, a.Source)
 	a.SupportsDeviceFlow = supportsGitHubDeviceFlow(a.Slug, a.Kind)
-	a.NeedsUserClient = a.AuthType == "oauth" && a.OAuthClientID == ""
+	a.NeedsUserClient = a.AuthType == "oauth" && !isMCPOAuthDiscovery(a) && a.OAuthClientID == ""
 	deviceClientID := strings.TrimSpace(a.OAuthClientID)
 	if deviceClientID == "" && a.SupportsDeviceFlow {
 		deviceClientID = strings.TrimSpace(sharedGitHubClientID)
 	}
 	hasDeviceClient := a.SupportsDeviceFlow && deviceClientID != ""
 	a.AuthReady = a.EndpointReady && (a.AuthType == "none" ||
-		a.AuthType == "mcp_oauth" ||
 		(a.AuthType == "oauth" && !a.NeedsUserClient) ||
 		hasDeviceClient)
 	return a
@@ -387,12 +396,9 @@ func (s *AppStore) SaveCatalogAppAdmin(ctx context.Context, in SaveCatalogAppInp
 		authType = "token"
 	}
 	switch authType {
-	case "none", "token", "oauth", "mcp_oauth":
+	case "none", "token", "oauth":
 	default:
-		return CatalogApp{}, ValidationError{Msg: "认证方式只能是 none / token / oauth / mcp_oauth"}
-	}
-	if authType == "mcp_oauth" && kind != ConnKindMCPHTTP {
-		return CatalogApp{}, ValidationError{Msg: "MCP OAuth 2.1（自动发现）仅适用于 mcp_http 类型应用"}
+		return CatalogApp{}, ValidationError{Msg: "认证方式只能是 none / token / oauth"}
 	}
 	tokenCreateURL := strings.TrimSpace(in.TokenCreateURL)
 	if tokenCreateURL != "" {
@@ -422,7 +428,10 @@ func (s *AppStore) SaveCatalogAppAdmin(ctx context.Context, in SaveCatalogAppInp
 	oauthAuthURL := strings.TrimSpace(in.OAuthAuthorizeURL)
 	oauthTokenURL := strings.TrimSpace(in.OAuthTokenURL)
 	if authType == "oauth" {
-		if oauthAuthURL == "" || oauthTokenURL == "" {
+		// For `mcp_http` with both static OAuth URLs empty, leave them empty to enable
+		// standard MCP OAuth 2.1 auto-discovery (RFC 9728 / RFC 8414 / PKCE / DCR).
+		// For non-MCP kinds (e.g. self-hosted Gitea), auto-derive static URLs from path templates.
+		if kind != ConnKindMCPHTTP && (oauthAuthURL == "" || oauthTokenURL == "") {
 			derivedAuth, derivedTok := resolveCatalogOAuthEndpoints(CatalogApp{
 				Slug:               slug,
 				Kind:               kind,
@@ -439,14 +448,18 @@ func (s *AppStore) SaveCatalogAppAdmin(ctx context.Context, in SaveCatalogAppInp
 				oauthTokenURL = derivedTok
 			}
 		}
-		if oauthAuthURL == "" || oauthTokenURL == "" {
-			return CatalogApp{}, ValidationError{Msg: "OAuth 授权型应用必须填写授权地址与 Token 地址"}
-		}
-		if _, err := ssrf.ValidateExternalEndpoint(oauthAuthURL, true); err != nil {
-			return CatalogApp{}, ValidationError{Msg: "OAuth 授权地址不合法：" + err.Error()}
-		}
-		if _, err := ssrf.ValidateExternalEndpoint(oauthTokenURL, true); err != nil {
-			return CatalogApp{}, ValidationError{Msg: "OAuth Token 地址不合法：" + err.Error()}
+		if kind == ConnKindMCPHTTP && oauthAuthURL == "" && oauthTokenURL == "" {
+			// MCP OAuth 2.1 auto-discovery mode — no static authorize/token URLs required.
+		} else {
+			if oauthAuthURL == "" || oauthTokenURL == "" {
+				return CatalogApp{}, ValidationError{Msg: "OAuth 授权地址与 Token 地址需同时填写（MCP 服务可全部留空以启用自动发现）"}
+			}
+			if _, err := ssrf.ValidateExternalEndpoint(oauthAuthURL, true); err != nil {
+				return CatalogApp{}, ValidationError{Msg: "OAuth 授权地址不合法：" + err.Error()}
+			}
+			if _, err := ssrf.ValidateExternalEndpoint(oauthTokenURL, true); err != nil {
+				return CatalogApp{}, ValidationError{Msg: "OAuth Token 地址不合法：" + err.Error()}
+			}
 		}
 	}
 	// 编辑器没传图标时沿用原图标，避免管理员只改描述就把图标冲掉。
@@ -606,7 +619,7 @@ func (s *AppStore) ConnectCatalogApp(ctx context.Context, caller auth.Principal,
 		if sec == "" {
 			return AppConnection{}, ValidationError{Msg: fmt.Sprintf("连接「%s」请先填写访问令牌 / API Key", cat.Title)}
 		}
-	case "oauth", "mcp_oauth":
+	case "oauth":
 		if sec == "" {
 			return AppConnection{}, ValidationError{Msg: fmt.Sprintf("应用「%s」需要通过 OAuth 网页授权连接，或填写有效的访问令牌", cat.Title)}
 		}

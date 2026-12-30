@@ -87,7 +87,7 @@ func (s *AppStore) BeginOAuthFlowWithOptions(ctx context.Context, caller auth.Pr
 		tokenBody = "form"
 	}
 
-	useMCPOAuth := cat.AuthType == "mcp_oauth"
+	useMCPOAuth := isMCPOAuthDiscovery(cat)
 	if !useMCPOAuth && cat.AuthType == "oauth" {
 		authURL, tokenURL = resolveCatalogOAuthEndpoints(cat, opts.EndpointURL)
 		if (authURL == "" || tokenURL == "") && cat.Kind == ConnKindMCPHTTP && effectiveEndpoint != "" {
