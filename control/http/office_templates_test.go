@@ -42,7 +42,12 @@ func TestOfficeTemplatesAndSilentPatrol(t *testing.T) {
 		t.Fatal("empty template catalog")
 	}
 	known := map[string]bool{agent.ToolSend: true, agent.ToolHistory: true, agent.ToolTasks: true, agent.ToolNotesUpdate: true, agent.ToolRemindMe: true, agent.ToolAskUserQuestion: true}
-	for _, specs := range [][]llm.ToolSpec{office.ComputerToolSpecs(), office.BotIntrinsicToolSpecs(), office.BotFeishuOnboardingToolSpecs(), office.BotForgeToolSpecs(), office.BotBrowserToolSpecs(), office.BotVCoderCloudToolSpecs()} {
+	// Code-review tool names are served by declarative plugins now; the names
+	// are still listed here because bot templates reference them in allowlists.
+	for _, name := range []string{office.ToolRepoList, office.ToolPRList, office.ToolPRFetch, office.ToolPRComment, office.ToolPRResolveThread} {
+		known[name] = true
+	}
+	for _, specs := range [][]llm.ToolSpec{office.ComputerToolSpecs(), office.BotIntrinsicToolSpecs(), office.BotFeishuOnboardingToolSpecs(), office.BotBrowserToolSpecs(), office.BotVCoderCloudToolSpecs()} {
 		for _, s := range specs {
 			known[s.Name] = true
 		}

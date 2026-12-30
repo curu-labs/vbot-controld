@@ -263,18 +263,14 @@ func fromDBAppConnection(rec controldb.AppConnectionRecord) AppConnection {
 func (s *AppStore) SaveConnection(ctx context.Context, caller auth.Principal, in SaveConnectionInput) (AppConnection, error) {
 	kind := strings.ToLower(strings.TrimSpace(in.Kind))
 	switch kind {
-	case ConnKindMCPHTTP, ConnKindGitHub, ConnKindGitea, ConnKindCoder, ConnKindPlugin:
+	case ConnKindMCPHTTP, ConnKindCoder, ConnKindPlugin:
 	default:
-		return AppConnection{}, fmt.Errorf("unsupported connection kind %q (expected mcp_http, github, gitea, coder, or plugin)", in.Kind)
+		return AppConnection{}, fmt.Errorf("unsupported connection kind %q (expected mcp_http, coder, or plugin)", in.Kind)
 	}
 
 	name := strings.TrimSpace(in.Name)
 	if name == "" {
 		switch kind {
-		case ConnKindGitHub:
-			name = "GitHub"
-		case ConnKindGitea:
-			name = "Gitea"
 		case ConnKindCoder:
 			name = "K8s Coder"
 		default:
@@ -283,9 +279,6 @@ func (s *AppStore) SaveConnection(ctx context.Context, caller auth.Principal, in
 	}
 
 	endpoint := strings.TrimSpace(in.EndpointURL)
-	if endpoint == "" && kind == ConnKindGitHub {
-		endpoint = "https://api.github.com"
-	}
 	if endpoint == "" && kind == ConnKindCoder && s.trustedCoderURL != "" {
 		endpoint = s.trustedCoderURL
 	}
@@ -310,8 +303,6 @@ func (s *AppStore) SaveConnection(ctx context.Context, caller auth.Principal, in
 	authPrefix := "Bearer "
 	if in.AuthPrefix != nil {
 		authPrefix = *in.AuthPrefix
-	} else if kind == ConnKindGitea {
-		authPrefix = "token "
 	} else if kind == ConnKindCoder {
 		authPrefix = ""
 	}
@@ -429,7 +420,7 @@ func (s *AppStore) SaveConnection(ctx context.Context, caller auth.Principal, in
 func (s *AppStore) ProbeConnection(ctx context.Context, in SaveConnectionInput, existingSecret string) (ProbeResult, error) {
 	kind := strings.ToLower(strings.TrimSpace(in.Kind))
 	switch kind {
-	case ConnKindMCPHTTP, ConnKindGitHub, ConnKindGitea, ConnKindCoder:
+	case ConnKindMCPHTTP, ConnKindCoder, ConnKindPlugin:
 	default:
 		return ProbeResult{}, ValidationError{Msg: fmt.Sprintf("不支持的连接类型 %q", in.Kind)}
 	}
@@ -462,8 +453,6 @@ func (s *AppStore) ProbeConnection(ctx context.Context, in SaveConnectionInput, 
 	authPrefix := "Bearer "
 	if in.AuthPrefix != nil {
 		authPrefix = *in.AuthPrefix
-	} else if kind == ConnKindGitea {
-		authPrefix = "token "
 	} else if kind == ConnKindCoder {
 		authPrefix = ""
 	}
@@ -472,7 +461,7 @@ func (s *AppStore) ProbeConnection(ctx context.Context, in SaveConnectionInput, 
 	if in.Secret != nil && strings.TrimSpace(*in.Secret) != "" {
 		secret = strings.TrimSpace(*in.Secret)
 	}
-	if (kind == ConnKindGitHub || kind == ConnKindGitea || kind == ConnKindCoder || kind == ConnKindPlugin) && secret == "" {
+	if (kind == ConnKindCoder || kind == ConnKindPlugin) && secret == "" {
 		return ProbeResult{}, ValidationError{Msg: "请填写访问令牌 / API Key"}
 	}
 
@@ -533,16 +522,21 @@ func (s *AppStore) ProbeConnection(ctx context.Context, in SaveConnectionInput, 
 
 	var probeURL string
 	switch kind {
-	case ConnKindGitHub:
-		probeURL = validURL + "/user"
-	case ConnKindGitea:
-		base := validURL
-		if !strings.HasSuffix(base, "/api/v1") {
-			base += "/api/v1"
+	case ConnKindPlugin:
+		// Plugin probes are declared by the plugin package (probe slot); a
+		// package without one skips connectivity testing, like auth_type=none.
+		decl, derr := s.loadPluginDecl(ctx, tempConn.Slug)
+		if derr != nil {
+			return ProbeResult{}, ValidationError{Msg: "找不到该插件的声明，请确认 hub 已同步"}
 		}
-		probeURL = base + "/user"
+		if decl.Probe == nil {
+			return ProbeResult{OK: true, Message: "连接已保存（该插件未声明连通性探测）"}, nil
+		}
+		probeURL = validURL + decl.Probe.Path
 	case ConnKindCoder:
 		probeURL = validURL + "/api/v2/users/me"
+	default:
+		return ProbeResult{}, ValidationError{Msg: fmt.Sprintf("不支持的连接类型 %q", in.Kind)}
 	}
 
 	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, probeURL, nil)
@@ -759,8 +753,13 @@ func (s *AppStore) ListBotGrants(ctx context.Context, caller auth.Principal, bot
 	return out, nil
 }
 
-// LookupGrantedForgeConnection returns non-secret connection metadata for an enabled `github` or `gitea`
-// connection granted to `botID` WITHOUT decrypting the stored credential from the Vault.
+// LookupGrantedForgeConnection returns non-secret connection metadata for an
+// enabled, dispatch-capable plugin connection granted to `botID`, WITHOUT
+// decrypting the stored credential from the Vault.
+//
+// "Dispatch-capable" is declared by the plugin package (dispatch.capable=true)
+// and read at runtime from plugin_declarations by connection slug; there is no
+// kind-based allowlist left to maintain when a new platform is onboarded.
 func (s *AppStore) LookupGrantedForgeConnection(ctx context.Context, caller auth.Principal, botID, preferConnID string) (AppConnection, error) {
 	grants, err := s.ListBotGrants(ctx, caller, botID)
 	if err != nil {
@@ -777,17 +776,32 @@ func (s *AppStore) LookupGrantedForgeConnection(ctx context.Context, caller auth
 		return AppConnection{}, err
 	}
 	for _, c := range conns {
-		if c.Kind != ConnKindGitHub && c.Kind != ConnKindGitea {
+		if c.Kind != ConnKindPlugin {
 			continue
 		}
 		if preferConnID != "" && c.ConnectionID != preferConnID {
 			continue
 		}
-		if grantedSet[c.ConnectionID] {
-			return c, nil
+		if !grantedSet[c.ConnectionID] {
+			continue
 		}
+		capable, derr := s.pluginDispatchCapable(ctx, c.Slug)
+		if derr != nil || !capable {
+			continue
+		}
+		return c, nil
 	}
-	return AppConnection{}, errors.New("no authorized GitHub/Gitea connection granted to this Bot (configure & grant in Connections tab)")
+	return AppConnection{}, errors.New("no dispatch-capable plugin connection granted to this Bot (configure & grant in Connections tab)")
+}
+
+// pluginDispatchCapable reports whether the plugin bound to slug may be used
+// by the vcoder dispatch pipeline.
+func (s *AppStore) pluginDispatchCapable(ctx context.Context, slug string) (bool, error) {
+	decl, err := s.loadPluginDecl(ctx, slug)
+	if err != nil {
+		return false, err
+	}
+	return decl.Dispatch != nil && decl.Dispatch.Capable, nil
 }
 
 // WithGrantedForgeSecret scopes decrypted GitHub/Gitea credentials strictly to the outbound `fn` callback.

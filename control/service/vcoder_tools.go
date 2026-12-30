@@ -200,14 +200,21 @@ func (cp *ControlPlane) BuildDispatchRequestWithVaultSecrets(
 		}
 	}
 	if apps := cp.Apps; apps != nil {
-		_ = apps.WithGrantedForgeSecret(ctx, caller, botID, "", func(fConn ecosystem.AppConnection, fSec string) error {
-			if fSec != "" {
-				in.ForgeKind = fConn.Kind
-				in.ForgeURL = fConn.EndpointURL
-				in.ForgeToken = fSec
+		// A dispatch without forge credentials used to fail silently: the task
+		// ran but could never open a PR. Surface the missing connection instead
+		// of swallowing it, so the Bot learns the task is incomplete.
+		if err := apps.WithGrantedForgeSecret(ctx, caller, botID, "", func(fConn ecosystem.AppConnection, fSec string) error {
+			forgeKind, kerr := apps.PluginForgeKind(ctx, fConn.Slug)
+			if kerr != nil {
+				return kerr
 			}
+			in.ForgeKind = forgeKind
+			in.ForgeURL = fConn.EndpointURL
+			in.ForgeToken = fSec
 			return nil
-		})
+		}); err != nil {
+			return in, fmt.Errorf("编程任务缺少代码托管连接，无法在完成后提交 PR：%w", err)
+		}
 	}
 	return in, nil
 }

@@ -126,10 +126,25 @@ var partialIndexStatements = []string{
 	`CREATE INDEX IF NOT EXISTS idx_agent_sessions_active ON agent_sessions (user_id, lease_until_ms) WHERE loop_owner <> ''`,
 }
 
+// pluginKindMigrationStatements fold the legacy github/gitea connection kinds
+// into the single `plugin` kind. It is idempotent: once no legacy rows remain
+// the UPDATE affects zero rows. slug is untouched, so grants, declarations
+// lookup and the dispatch forge_kind mapping all keep working; only the kind
+// label changes. There is no production data yet, so no reverse migration is
+// shipped — a rollback restores from the pre-release snapshot.
+var pluginKindMigrationStatements = []string{
+	`UPDATE app_connections SET kind = 'plugin' WHERE kind IN ('github', 'gitea')`,
+}
+
 func postMigrateHooks(tx *gorm.DB) error {
 	for _, ddl := range partialIndexStatements {
 		if err := tx.Exec(ddl).Error; err != nil {
 			return fmt.Errorf("ensure partial index (%s): %w", ddl, err)
+		}
+	}
+	for _, stmt := range pluginKindMigrationStatements {
+		if err := tx.Exec(stmt).Error; err != nil {
+			return fmt.Errorf("fold legacy connection kinds (%s): %w", stmt, err)
 		}
 	}
 	return nil

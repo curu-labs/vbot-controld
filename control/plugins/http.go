@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	maxResponseBytes = 8 << 20 // 8 MiB, same cap as connectors/gitforge
+	maxResponseBytes = 8 << 20 // 8 MiB response cap
 	requestTimeout   = 45 * time.Second
 )
 

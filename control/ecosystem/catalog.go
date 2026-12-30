@@ -537,7 +537,7 @@ func (s *AppStore) SaveCatalogAppAdmin(ctx context.Context, in SaveCatalogAppInp
 		kind = ConnKindMCPHTTP
 	}
 	switch kind {
-	case ConnKindMCPHTTP, ConnKindGitHub, ConnKindGitea, ConnKindCoder:
+	case ConnKindMCPHTTP, ConnKindCoder, ConnKindPlugin:
 	default:
 		return CatalogApp{}, ValidationError{Msg: fmt.Sprintf("不支持的应用类型 %q", kind)}
 	}

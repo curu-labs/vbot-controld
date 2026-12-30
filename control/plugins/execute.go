@@ -8,10 +8,10 @@ import (
 
 // ExecResult is the structured outcome of one tool invocation.
 type ExecResult struct {
-	Output   any    // mapped structured output (or raw response when no response_map)
-	IsError  bool   // plugin-level failure surfaced to the model as a tool error
-	Taint    bool   // whether the result must mark the turn as untrusted input
-	Success  string // human-readable success text, when declared
+	Output  any    // mapped structured output (or raw response when no response_map)
+	IsError bool   // plugin-level failure surfaced to the model as a tool error
+	Taint   bool   // whether the result must mark the turn as untrusted input
+	Success string // human-readable success text, when declared
 }
 
 // Derivations computes declared derivation variables from the arguments.
@@ -304,11 +304,48 @@ func mapResponse(tool *ToolDecl, resp any, items []any, pageItems bool, vars Var
 	}
 	if rm.Type == "object" {
 		if len(out) == 0 {
-			return map[string]any{}, nil
+			out = []any{map[string]any{}}
 		}
-		return out[0], nil
+		row := out[0].(map[string]any)
+		for outName, varName := range rm.Extras {
+			v, ok := lookupPath(vars, varName)
+			if !ok {
+				return nil, validationErrf("response_map extras %q: variable %q not found", outName, varName)
+			}
+			row[outName] = v
+		}
+		return row, nil
 	}
 	return out, nil
+}
+
+// lookupPath resolves a dotted variable path ("files.items") against a
+// VarSource. The engine stores pre-request extracts under "<id>.<name>", so a
+// single map lookup already covers the common case; nested maps are walked
+// for callers that keep structured extracts.
+func lookupPath(src VarSource, name string) (any, bool) {
+	if v, ok := src.Lookup(name); ok {
+		return v, true
+	}
+	parts := strings.Split(name, ".")
+	if len(parts) < 2 {
+		return nil, false
+	}
+	cur, ok := src.Lookup(parts[0])
+	if !ok {
+		return nil, false
+	}
+	for _, part := range parts[1:] {
+		m, isMap := cur.(map[string]any)
+		if !isMap {
+			return nil, false
+		}
+		cur, ok = m[part]
+		if !ok {
+			return nil, false
+		}
+	}
+	return cur, true
 }
 
 func applyFilters(rules []FilterRule, items []any, vars VarSource) ([]any, error) {

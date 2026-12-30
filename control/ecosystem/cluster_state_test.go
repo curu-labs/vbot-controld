@@ -161,7 +161,7 @@ func TestMultiReplica_GitHubDeviceFlowAcrossPods(t *testing.T) {
 	_, err := podA.SaveCatalogAppAdmin(ctx, SaveCatalogAppInput{
 		Slug:        "github",
 		Title:       "GitHub",
-		Kind:        ConnKindGitHub,
+		Kind:        ConnKindPlugin,
 		AuthType:    "token",
 		EndpointURL: "https://api.github.com",
 	})

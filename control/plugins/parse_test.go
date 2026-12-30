@@ -84,19 +84,29 @@ func TestParseDecl_Errors(t *testing.T) {
     {"name": "pr_list", "request": {"method": "GET", "path": "/x"}}
   ]`, 1)
 		}, "duplicate tool"},
-		{"unknown path var", func(s string) string { return strings.Replace(s, `/repos/{owner}/{name}/pulls`, `/repos/{ownerX}/pulls`, 1) }, "unknown template variable"},
-		{"secret in path", func(s string) string { return strings.Replace(s, `/repos/{owner}/{name}/pulls`, `/repos/${secret:a.b}/pulls`, 1) }, "secret refs are not allowed in the request path"},
-		{"secret in query", func(s string) string { return strings.Replace(s, `"limit": "{{limit|30}}"`, `"limit": "${secret:a.b}"`, 1) }, "secret refs are not allowed in query"},
+		{"unknown path var", func(s string) string {
+			return strings.Replace(s, `/repos/{owner}/{name}/pulls`, `/repos/{ownerX}/pulls`, 1)
+		}, "unknown template variable"},
+		{"secret in path", func(s string) string {
+			return strings.Replace(s, `/repos/{owner}/{name}/pulls`, `/repos/${secret:a.b}/pulls`, 1)
+		}, "secret refs are not allowed in the request path"},
+		{"secret in query", func(s string) string {
+			return strings.Replace(s, `"limit": "{{limit|30}}"`, `"limit": "${secret:a.b}"`, 1)
+		}, "secret refs are not allowed in query"},
 		{"bad method", func(s string) string { return strings.Replace(s, `"method": "GET"`, `"method": "FETCH"`, 1) }, "method"},
 		{"bad derivation op", func(s string) string { return strings.Replace(s, `"op": "split_prefix"`, `"op": "eval"`, 1) }, "unsupported op"},
-		{"derivation missing sep", func(s string) string { return strings.Replace(s, `"op": "split_prefix", "sep": "/"`, `"op": "split_prefix"`, 1) }, "requires sep"},
+		{"derivation missing sep", func(s string) string {
+			return strings.Replace(s, `"op": "split_prefix", "sep": "/"`, `"op": "split_prefix"`, 1)
+		}, "requires sep"},
 		{"bad stop policy", func(s string) string {
 			return strings.Replace(s, `"response_map"`, `"pagination": {"page_param": "page", "page_size": 30, "stop_when": ["whenever"]}, "response_map"`, 1)
 		}, "unknown stop_when policy"},
 		{"bad filter op", func(s string) string {
 			return strings.Replace(s, `"response_map"`, `"filter": [{"field": "$.x", "op": "regex"}], "response_map"`, 1)
 		}, "unknown filter op"},
-		{"bad coerce type", func(s string) string { return strings.Replace(s, `"coerce": {"number": "int"}`, `"coerce": {"number": "float128"}`, 1) }, "unknown coerce type"},
+		{"bad coerce type", func(s string) string {
+			return strings.Replace(s, `"coerce": {"number": "int"}`, `"coerce": {"number": "float128"}`, 1)
+		}, "unknown coerce type"},
 		{"too many pre_requests", func(s string) string {
 			pres := ""
 			for i := 0; i < 6; i++ {
@@ -104,7 +114,9 @@ func TestParseDecl_Errors(t *testing.T) {
 			}
 			return strings.Replace(s, `"request": {`, `"pre_requests": [`+strings.TrimSuffix(pres, ",")+`], "request": {`, 1)
 		}, "too many pre_requests"},
-		{"always_confirm without write", func(s string) string { return strings.Replace(s, `"name": "pr_list"`, `"name": "pr_list", "always_confirm": true`, 1) }, "always_confirm requires write"},
+		{"always_confirm without write", func(s string) string {
+			return strings.Replace(s, `"name": "pr_list"`, `"name": "pr_list", "always_confirm": true`, 1)
+		}, "always_confirm requires write"},
 		{"bad effect type", func(s string) string {
 			return strings.Replace(s, `"response_map"`, `"write": true, "effects": {"on_success": [{"type": "send_email"}]}, "response_map"`, 1)
 		}, "unknown effect type"},

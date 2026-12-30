@@ -78,13 +78,13 @@ func (s *AppStore) ResolveBotPluginTools(ctx context.Context, caller auth.Princi
 // PluginToolRoute points an exposed tool name back at its declaration and the
 // connection that supplies credentials.
 type PluginToolRoute struct {
-	ExposedName   string
-	ConnectionID  string
-	PluginSlug    string
+	ExposedName    string
+	ConnectionID   string
+	PluginSlug     string
 	ConnectionSlug string
-	ToolName      string
-	Decl          *plugins.ToolDecl
-	Plugin        *plugins.PluginDecl
+	ToolName       string
+	Decl           *plugins.ToolDecl
+	Plugin         *plugins.PluginDecl
 }
 
 // ResolvePluginToolRoute finds the route for a tool the model wants to call.
@@ -228,6 +228,19 @@ func (s *AppStore) ListPluginDeclarations(ctx context.Context) ([]controldb.Plug
 // the ecosystem package (service-layer secret resolution).
 func (s *AppStore) LoadPluginDecl(ctx context.Context, slug string) (*plugins.PluginDecl, error) {
 	return s.loadPluginDecl(ctx, slug)
+}
+
+// PluginForgeKind returns the literal vcoder-cloud expects for this plugin
+// (dispatch.forge_kind). It errors when the plugin has no dispatch block.
+func (s *AppStore) PluginForgeKind(ctx context.Context, slug string) (string, error) {
+	decl, err := s.loadPluginDecl(ctx, slug)
+	if err != nil {
+		return "", err
+	}
+	if decl.Dispatch == nil || strings.TrimSpace(decl.Dispatch.ForgeKind) == "" {
+		return "", fmt.Errorf("plugin %q is not dispatch-capable", slug)
+	}
+	return decl.Dispatch.ForgeKind, nil
 }
 
 // PluginHTTPClient returns the SSRF-guarded HTTP client used for plugin calls.

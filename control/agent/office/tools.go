@@ -274,36 +274,6 @@ func BotFeishuOnboardingToolSpecs() []llm.ToolSpec {
 	}
 }
 
-func BotForgeToolSpecs() []llm.ToolSpec {
-	return []llm.ToolSpec{
-		{
-			Name:        ToolRepoList,
-			Description: "只读列出已授权 GitHub / Gitea 连接下可访问的最近更新代码仓库列表。",
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"connection_id":{"type":"string","description":"可选指定代码托管连接 ID"},"limit":{"type":"integer","description":"返回数量上限（默认 30，最大 50）"}}}`),
-		},
-		{
-			Name:        ToolPRList,
-			Description: "只读列出指定 GitHub / Gitea 仓库的 Pull Request 列表，支持按状态、作者或标题关键词筛选。",
-			InputSchema: json.RawMessage(`{"type":"object","required":["repo"],"properties":{"repo":{"type":"string","description":"目标仓库 owner/repo"},"state":{"type":"string","enum":["open","closed","all"],"description":"默认 open"},"author":{"type":"string","description":"可选按作者筛选"},"query":{"type":"string","description":"可选按标题关键词筛选"},"limit":{"type":"integer","description":"返回条数上限（默认 20，最大 50）"},"connection_id":{"type":"string","description":"可选指定连接 ID"}}}`),
-		},
-		{
-			Name:        ToolPRFetch,
-			Description: "只读拉取 GitHub / Gitea 仓库指定 Pull Request 的标题、描述、分支信息与文件级 Patch Diff（凭据留在控制面，不进入沙箱）。",
-			InputSchema: json.RawMessage(`{"type":"object","required":["repo","pr_number"],"properties":{"repo":{"type":"string","description":"目标仓库 owner/repo"},"pr_number":{"type":"integer","description":"PR 编号（正整数）"},"connection_id":{"type":"string","description":"可选指定连接 ID"}}}`),
-		},
-		{
-			Name:        ToolPRComment,
-			Description: "向 GitHub / Gitea Pull Request 提交结构化审查结论与行级评审意见（触发待办收件箱审批，用户微调批准后发出）。",
-			InputSchema: json.RawMessage(`{"type":"object","required":["repo","pr_number","body"],"properties":{"repo":{"type":"string","description":"目标仓库 owner/repo"},"pr_number":{"type":"integer","description":"PR 编号"},"event":{"type":"string","enum":["COMMENT","REQUEST_CHANGES","APPROVE"],"description":"评审结论类型，默认 COMMENT"},"body":{"type":"string","description":"结构化总评 Markdown"},"comments":{"type":"array","items":{"type":"object","required":["path","line","body"],"properties":{"path":{"type":"string"},"line":{"type":"integer"},"body":{"type":"string"}}}}}}`),
-		},
-		{
-			Name:        ToolPRResolveThread,
-			Description: "在二次评审 PR 并确认上一轮指出的问题已修复后，将对应的历史行内评审线程标记为已解决（Gitea resolve_thread / GitHub 确认回复）。",
-			InputSchema: json.RawMessage(`{"type":"object","required":["repo","pr_number","thread_id"],"properties":{"repo":{"type":"string","description":"目标仓库 owner/repo"},"pr_number":{"type":"integer","description":"PR 编号"},"thread_id":{"type":"string","description":"pr_fetch 返回的 prior_threads[].thread_id"},"note":{"type":"string","description":"可选解决确认说明"},"connection_id":{"type":"string","description":"可选指定连接 ID"}}}`),
-		},
-	}
-}
-
 func BotBrowserToolSpecs() []llm.ToolSpec {
 	return []llm.ToolSpec{
 		{
@@ -402,6 +372,10 @@ func IsBrowserTool(toolName string) bool {
 	}
 }
 
+// IsForgeCloudTool reports whether toolName is one of the code-review tool
+// names. Since the declarative-plugin migration these tools are served by the
+// plugin engine; the names stay the same so bot prompts, skills and
+// tools_allowlist keep working.
 func IsForgeCloudTool(toolName string) bool {
 	switch toolName {
 	case ToolRepoList, ToolPRList, ToolPRFetch, ToolPRComment, ToolPRResolveThread:

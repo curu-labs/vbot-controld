@@ -31,8 +31,8 @@ var (
 		"page_shorter_than_page_size": true, "limit_reached": true, "empty_page": true,
 	}
 	coerceTypes = map[string]bool{"int": true, "bool": true, "string": true}
-	httpMethods  = map[string]bool{"GET": true, "POST": true, "PUT": true, "PATCH": true, "DELETE": true}
-	effectTypes  = map[string]bool{"deliverable": true, "track_task": true}
+	httpMethods = map[string]bool{"GET": true, "POST": true, "PUT": true, "PATCH": true, "DELETE": true}
+	effectTypes = map[string]bool{"deliverable": true, "track_task": true}
 )
 
 // ParseDecl decodes and fully validates a declaration document.
@@ -167,6 +167,14 @@ func validateTool(d *PluginDecl, t *ToolDecl) error {
 				return validationErrf("tool %q: unknown coerce type %q for %q", t.Name, c, out)
 			}
 		}
+		if len(t.ResponseMap.Extras) > 0 && t.ResponseMap.Type != "object" {
+			return validationErrf("tool %q: response_map.extras requires type=object", t.Name)
+		}
+		for out := range t.ResponseMap.Extras {
+			if _, clash := t.ResponseMap.Fields[out]; clash {
+				return validationErrf("tool %q: response_map.extras key %q clashes with a mapped field", t.Name, out)
+			}
+		}
 	}
 	if t.BodyList != nil {
 		if t.BodyList.From == "" {
@@ -282,6 +290,9 @@ func checkTemplateVars(tpl string, vars map[string]bool) error {
 			return validationErrf("unterminated { in %q", tpl)
 		}
 		name := tpl[i+1 : i+end]
+		if pipe := strings.IndexByte(name, '|'); pipe >= 0 {
+			name = name[:pipe]
+		}
 		if !vars[name] {
 			return validationErrf("unknown template variable %q", name)
 		}

@@ -12,7 +12,6 @@ import (
 	"github.com/curu-labs/vbot-controld/control/agent/office"
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/bot"
-	"github.com/curu-labs/vbot-controld/control/connectors/gitforge"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/policy"
@@ -44,20 +43,6 @@ func (cp *ControlPlane) ResolveBotCloudTools(ctx context.Context, caller auth.Pr
 		out = append(out, mcpSpecs...)
 		pluginSpecs, _ := apps.ResolveBotPluginTools(ctx, caller, prof.BotID)
 		out = append(out, pluginSpecs...)
-		pluginNames := map[string]bool{}
-		for _, spec := range pluginSpecs {
-			pluginNames[spec.Name] = true
-		}
-		if _, err := apps.LookupGrantedForgeConnection(ctx, caller, prof.BotID, ""); err == nil {
-			// During the migration window a tool can be served by both the
-			// declaration engine and the native forge switch; expose the
-			// declared one and skip the duplicate native spec.
-			for _, spec := range office.BotForgeToolSpecs() {
-				if !pluginNames[spec.Name] {
-					out = append(out, spec)
-				}
-			}
-		}
 		if _, err := apps.LookupGrantedCoderConnection(ctx, caller, prof.BotID, ""); err == nil {
 			out = append(out, office.BotVCoderCloudToolSpecs()...)
 		}
@@ -129,87 +114,6 @@ func (cp *ControlPlane) PrepareBotCloudTool(
 	apps := cp.Apps
 	if apps == nil {
 		return false, "", "", nil, nil
-	}
-
-	switch toolName {
-	case office.ToolRepoList:
-		var p struct {
-			ConnectionID string `json:"connection_id"`
-		}
-		_ = json.Unmarshal(rawArgs, &p)
-		if _, ferr := apps.LookupGrantedForgeConnection(ctx, caller, prof.BotID, p.ConnectionID); ferr != nil {
-			return true, "", "", nil, ferr
-		}
-		return true, policy.VerdictAllow, "", nil, nil
-
-	case office.ToolPRList:
-		var p struct {
-			ConnectionID string `json:"connection_id"`
-			gitforge.ListPullRequestsInput
-		}
-		if jerr := json.Unmarshal(rawArgs, &p); jerr != nil {
-			return true, "", "", nil, fmt.Errorf("invalid pr_list arguments: %w", jerr)
-		}
-		if _, _, rerr := gitforge.ValidateRepoSlug(p.Repo); rerr != nil {
-			return true, "", "", nil, rerr
-		}
-		if _, ferr := apps.LookupGrantedForgeConnection(ctx, caller, prof.BotID, p.ConnectionID); ferr != nil {
-			return true, "", "", nil, ferr
-		}
-		return true, policy.VerdictAllow, "", nil, nil
-
-	case office.ToolPRFetch:
-		var p struct {
-			Repo         string `json:"repo"`
-			PRNumber     int    `json:"pr_number"`
-			ConnectionID string `json:"connection_id"`
-		}
-		if jerr := json.Unmarshal(rawArgs, &p); jerr != nil {
-			return true, "", "", nil, fmt.Errorf("invalid pr_fetch arguments: %w", jerr)
-		}
-		if _, _, rerr := gitforge.ValidateRepoSlug(p.Repo); rerr != nil {
-			return true, "", "", nil, rerr
-		}
-		if p.PRNumber <= 0 {
-			return true, "", "", nil, errors.New("pr_number must be > 0")
-		}
-		if _, ferr := apps.LookupGrantedForgeConnection(ctx, caller, prof.BotID, p.ConnectionID); ferr != nil {
-			return true, "", "", nil, ferr
-		}
-		return true, policy.VerdictAllow, "", nil, nil
-
-	case office.ToolPRComment:
-		var p struct {
-			ConnectionID string `json:"connection_id"`
-			gitforge.CreateReviewInput
-		}
-		if jerr := json.Unmarshal(rawArgs, &p); jerr != nil {
-			return true, "", "", nil, fmt.Errorf("invalid pr_comment arguments: %w", jerr)
-		}
-		if _, _, rerr := gitforge.ValidateRepoSlug(p.Repo); rerr != nil {
-			return true, "", "", nil, rerr
-		}
-		if p.PRNumber <= 0 || strings.TrimSpace(p.Body) == "" {
-			return true, "", "", nil, errors.New("repo, pr_number, and body are required for pr_comment")
-		}
-		conn, ferr := apps.LookupGrantedForgeConnection(ctx, caller, prof.BotID, p.ConnectionID)
-		if ferr != nil {
-			return true, "", "", nil, ferr
-		}
-		event := strings.ToUpper(strings.TrimSpace(p.Event))
-		if event == "" {
-			event = "COMMENT"
-		}
-		preview := map[string]any{
-			"kind":            "pr_comment",
-			"connection_name": conn.Name,
-			"forge_kind":      conn.Kind,
-			"repo":            p.Repo,
-			"pr_number":       p.PRNumber,
-			"event":           event,
-			"inline_count":    len(p.Comments),
-		}
-		return true, policy.VerdictAsk, fmt.Sprintf("向 %s#%d 发布代码评审结论（%s）", p.Repo, p.PRNumber, event), preview, nil
 	}
 
 	if strings.HasPrefix(toolName, "mcp__") {
@@ -330,91 +234,8 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 	}
 
 	apps := cp.Apps
-	forge := cp.Forge
-	if apps == nil || forge == nil {
+	if apps == nil {
 		return "", true, false, errors.New("ecosystem store unavailable")
-	}
-
-	switch toolName {
-	case office.ToolRepoList:
-		var p struct {
-			ConnectionID string `json:"connection_id"`
-			Limit        int    `json:"limit"`
-		}
-		_ = json.Unmarshal(rawArgs, &p)
-		var out string
-		err := apps.WithGrantedForgeSecret(ctx, caller, prof.BotID, p.ConnectionID, func(conn ecosystem.AppConnection, secret string) error {
-			repos, lerr := forge.ListRepos(ctx, conn, secret, p.Limit)
-			if lerr != nil {
-				return lerr
-			}
-			out = gitforge.FormatRepoList(conn.Name, repos)
-			return nil
-		})
-		if err != nil {
-			return "", true, false, err
-		}
-		return out, false, false, nil
-
-	case office.ToolPRList:
-		var p struct {
-			ConnectionID string `json:"connection_id"`
-			gitforge.ListPullRequestsInput
-		}
-		if err := json.Unmarshal(rawArgs, &p); err != nil {
-			return "", true, false, err
-		}
-		var formatted string
-		err := apps.WithGrantedForgeSecret(ctx, caller, prof.BotID, p.ConnectionID, func(conn ecosystem.AppConnection, secret string) error {
-			var lerr error
-			_, formatted, lerr = forge.ListPullRequests(ctx, conn, secret, p.ListPullRequestsInput)
-			return lerr
-		})
-		if err != nil {
-			return "", true, false, err
-		}
-		return formatted, false, false, nil
-
-	case office.ToolPRFetch:
-		var p struct {
-			Repo         string `json:"repo"`
-			PRNumber     int    `json:"pr_number"`
-			ConnectionID string `json:"connection_id"`
-		}
-		if err := json.Unmarshal(rawArgs, &p); err != nil {
-			return "", true, false, err
-		}
-		var view gitforge.PullRequestView
-		err := apps.WithGrantedForgeSecret(ctx, caller, prof.BotID, p.ConnectionID, func(conn ecosystem.AppConnection, secret string) error {
-			var ferr error
-			view, ferr = forge.FetchPullRequest(ctx, conn, secret, p.Repo, p.PRNumber)
-			return ferr
-		})
-		if err != nil {
-			return "", true, false, err
-		}
-		formatted, _ := json.MarshalIndent(view, "", "  ")
-		// PR bodies and diffs come from external repository contributors -> mark turn tainted!
-		return string(formatted), false, true, nil
-
-	case office.ToolPRComment:
-		var p struct {
-			ConnectionID string `json:"connection_id"`
-			gitforge.CreateReviewInput
-		}
-		if err := json.Unmarshal(rawArgs, &p); err != nil {
-			return "", true, false, err
-		}
-		var reviewURL string
-		err := apps.WithGrantedForgeSecret(ctx, caller, prof.BotID, p.ConnectionID, func(conn ecosystem.AppConnection, secret string) error {
-			var serr error
-			reviewURL, serr = forge.SubmitReview(ctx, conn, secret, p.CreateReviewInput)
-			return serr
-		})
-		if err != nil {
-			return "", true, false, err
-		}
-		return fmt.Sprintf("Published PR review to %s#%d: %s", p.Repo, p.PRNumber, reviewURL), false, false, nil
 	}
 
 	if strings.HasPrefix(toolName, "mcp__") {

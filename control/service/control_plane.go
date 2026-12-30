@@ -18,7 +18,6 @@ import (
 	"github.com/curu-labs/vbot-controld/control/agent/websearch"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/connectors/channel"
-	"github.com/curu-labs/vbot-controld/control/connectors/gitforge"
 	"github.com/curu-labs/vbot-controld/control/devices"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	localauth "github.com/curu-labs/vbot-controld/control/identity/local"
@@ -64,7 +63,6 @@ type ControlPlane struct {
 	Apps                  *ecosystem.AppStore
 	Models                *models.Store
 	LocalAuth             *localauth.Store
-	Forge                 *gitforge.Client
 	Feishu                *channel.FeishuBridge
 	Takeovers             *devices.Coordinator
 	vcoderWebhookURL      string
@@ -142,7 +140,6 @@ func (cp *ControlPlane) initSubsystems() {
 	if cp.vault == nil {
 		cp.vault = vault.New("")
 	}
-	cp.Forge = gitforge.NewClient(cp.AllowPrivateEndpoints)
 	cp.VCoderCloud = vcoder.NewClient(vcoder.ClientConfig{
 		BaseURL:         cp.VCoderCloudURL,
 		ServiceToken:    cp.VCoderServiceToken,

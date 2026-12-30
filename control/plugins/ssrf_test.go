@@ -10,8 +10,8 @@ import (
 )
 
 // The engine must refuse loopback/private targets through the SSRF-guarded
-// client, matching the guarantee of connectors/gitforge. Pre-requests and the
-// main request go through the same client, so both are covered.
+// client. Pre-requests and the main request go through the same client, so
+// both are covered.
 func TestExecute_SSRFBlocksLoopback(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Fatal("loopback request must not reach the handler")
@@ -36,8 +36,7 @@ func TestExecute_SSRFBlocksLoopback(t *testing.T) {
 // Endpoint validation rejects obviously-internal literals up front. A
 // cluster-internal *hostname* (e.g. *.svc.cluster.local) is not an IP literal,
 // so it passes this check and is instead caught at dial time by the guarded
-// client's DialContext IP re-verification — the same two-layer arrangement
-// connectors/gitforge relies on.
+// client's DialContext IP re-verification — a two-layer arrangement.
 func TestConnectionInfo_RejectsInternalEndpoint(t *testing.T) {
 	for _, raw := range []string{
 		"http://127.0.0.1:8080",

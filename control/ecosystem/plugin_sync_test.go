@@ -155,9 +155,9 @@ func TestResolveBotPluginTools_FullChain(t *testing.T) {
 		t.Fatal(err)
 	}
 	conn, err := store.SaveConnection(context.Background(), caller, SaveConnectionInput{
-		Name:    "GitHub",
-		Slug:    "github",
-		Kind:    ConnKindPlugin,
+		Name:        "GitHub",
+		Slug:        "github",
+		Kind:        ConnKindPlugin,
 		EndpointURL: "https://api.github.com",
 		AuthHeader:  "Authorization",
 		Secret:      strPtr("gh_token"),

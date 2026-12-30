@@ -23,8 +23,8 @@ func (m mapVars) Lookup(name string) (any, bool) {
 // SecretRef is a parsed ${secret:...} reference. It is produced by the template
 // layer and resolved by the secrets layer (control/plugins/secrets.go, P2).
 type SecretRef struct {
-	Alias  string // connection alias from secret_bindings, or "config"
-	Field  string // endpoint | secret | kind | <config key>
+	Alias    string // connection alias from secret_bindings, or "config"
+	Field    string // endpoint | secret | kind | <config key>
 	IsConfig bool
 }
 
@@ -98,12 +98,18 @@ func renderTemplate(tpl string, vars VarSource) (string, error) {
 			return "", validationErrf("unterminated { in %q", tpl)
 		}
 		name := tpl[i+1 : i+end]
-		v, ok := vars.Lookup(name)
-		if !ok {
-			return "", validationErrf("unknown template variable %q in %q", name, tpl)
+		def, hasDefault := "", false
+		if pipe := strings.IndexByte(name, '|'); pipe >= 0 {
+			name, def, hasDefault = name[:pipe], name[pipe+1:], true
 		}
-		if v == nil {
-			return "", validationErrf("template variable %q is null in %q", name, tpl)
+		v, ok := vars.Lookup(name)
+		if !ok || v == nil {
+			if !hasDefault {
+				return "", validationErrf("unknown or null template variable %q in %q", name, tpl)
+			}
+			sb.WriteString(def)
+			i += end + 1
+			continue
 		}
 		sb.WriteString(stringify(v))
 		i += end + 1

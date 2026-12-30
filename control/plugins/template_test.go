@@ -17,6 +17,8 @@ func TestRenderTemplate(t *testing.T) {
 		{"flag={flag}", "flag=true"},
 		{"{{missing|fallback}}", "fallback"},
 		{"{{name|x}}", "alice"},
+		{"{missing|dflt}", "dflt"}, // single-brace form also honours |default
+		{"{limit|30}", "30"},       // present variable ignores the default
 		{"no vars", "no vars"},
 		{"${secret:forge.token}", "${secret:forge.token}"}, // passed through untouched
 	}
@@ -37,8 +39,8 @@ func TestRenderTemplate_Errors(t *testing.T) {
 		tpl  string
 		want string
 	}{
-		{"{missing}", "unknown template variable"},
-		{"{n}", "is null"},
+		{"{missing}", "unknown or null template variable"},
+		{"{n}", "unknown or null template variable"},
 		{"{a", "unterminated {"},
 		{"{{a", "unterminated {{"},
 		{"${secret:nodot}", "must be <alias>.<field>"},
@@ -59,10 +61,10 @@ func TestRenderTemplate_Errors(t *testing.T) {
 func TestRenderValue_Recursive(t *testing.T) {
 	vars := mapVars{"repo": "team/svc", "line": 42.0}
 	in := map[string]any{
-		"path":  "{repo}/main.go",
+		"path":   "{repo}/main.go",
 		"nested": map[string]any{"n": "{line}"},
-		"list":  []any{"{repo}", 1.0},
-		"num":   7.0,
+		"list":   []any{"{repo}", 1.0},
+		"num":    7.0,
 	}
 	got, err := renderValue(in, vars)
 	if err != nil {

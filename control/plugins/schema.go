@@ -17,18 +17,18 @@ const FormatVersion = "vbot.plugin/1"
 
 // PluginDecl is the top-level structure of plugins/<slug>.json.
 type PluginDecl struct {
-	Format         string             `json:"format"`
-	Slug           string             `json:"slug"`
-	Family         string             `json:"family,omitempty"`
-	Title          string             `json:"title"`
-	Icon           string             `json:"icon,omitempty"`
-	Description    string             `json:"description"`
-	Provider       string             `json:"provider,omitempty"` // "vbot" | "official"
-	Auth           AuthDecl           `json:"auth"`
-	Dispatch       *DispatchDecl      `json:"dispatch,omitempty"`
-	SecretBindings map[string]string  `json:"secret_bindings,omitempty"` // alias -> connection slug
-	Probe          *RequestDecl       `json:"probe,omitempty"`
-	Tools          []ToolDecl         `json:"tools"`
+	Format         string            `json:"format"`
+	Slug           string            `json:"slug"`
+	Family         string            `json:"family,omitempty"`
+	Title          string            `json:"title"`
+	Icon           string            `json:"icon,omitempty"`
+	Description    string            `json:"description"`
+	Provider       string            `json:"provider,omitempty"` // "vbot" | "official"
+	Auth           AuthDecl          `json:"auth"`
+	Dispatch       *DispatchDecl     `json:"dispatch,omitempty"`
+	SecretBindings map[string]string `json:"secret_bindings,omitempty"` // alias -> connection slug
+	Probe          *RequestDecl      `json:"probe,omitempty"`
+	Tools          []ToolDecl        `json:"tools"`
 }
 
 // AuthDecl renders the connection form and drives token injection.
@@ -48,22 +48,22 @@ type DispatchDecl struct {
 
 // ToolDecl is one tool entry inside PluginDecl.Tools.
 type ToolDecl struct {
-	Name          string               `json:"name"`
-	Description   string               `json:"description,omitempty"`
-	Write         bool                 `json:"write,omitempty"`
-	AlwaysConfirm bool                 `json:"always_confirm,omitempty"`
-	Taint         bool                 `json:"taint,omitempty"`
-	InputSchema   json.RawMessage      `json:"input_schema,omitempty"`
+	Name          string                `json:"name"`
+	Description   string                `json:"description,omitempty"`
+	Write         bool                  `json:"write,omitempty"`
+	AlwaysConfirm bool                  `json:"always_confirm,omitempty"`
+	Taint         bool                  `json:"taint,omitempty"`
+	InputSchema   json.RawMessage       `json:"input_schema,omitempty"`
 	Derivations   map[string]Derivation `json:"derivations,omitempty"`
-	PreRequests   []PreRequest         `json:"pre_requests,omitempty"`
-	Request       RequestDecl          `json:"request"`
-	Pagination    *PaginationDecl      `json:"pagination,omitempty"`
-	Filter        []FilterRule         `json:"filter,omitempty"`
-	ResponseMap   *ResponseMapDecl     `json:"response_map,omitempty"`
-	BodyList      *BodyListDecl        `json:"body_list,omitempty"`
-	Preview       *PreviewDecl         `json:"preview,omitempty"`
-	SuccessText   string               `json:"success_text,omitempty"`
-	Effects       *EffectsDecl         `json:"effects,omitempty"`
+	PreRequests   []PreRequest          `json:"pre_requests,omitempty"`
+	Request       RequestDecl           `json:"request"`
+	Pagination    *PaginationDecl       `json:"pagination,omitempty"`
+	Filter        []FilterRule          `json:"filter,omitempty"`
+	ResponseMap   *ResponseMapDecl      `json:"response_map,omitempty"`
+	BodyList      *BodyListDecl         `json:"body_list,omitempty"`
+	Preview       *PreviewDecl          `json:"preview,omitempty"`
+	SuccessText   string                `json:"success_text,omitempty"`
+	Effects       *EffectsDecl          `json:"effects,omitempty"`
 }
 
 // Derivation derives a variable from a user parameter with a fixed op.
@@ -114,15 +114,18 @@ type ResponseMapDecl struct {
 	Fields    map[string]string `json:"fields,omitempty"` // out name -> JSONPath
 	Fallbacks map[string]string `json:"fallbacks,omitempty"`
 	Coerce    map[string]string `json:"coerce,omitempty"` // out name -> int | bool | string
+	// Extras merges named values from the variable table (pre-request extracts,
+	// derivations, arguments) into the mapped output. Only valid for type=object.
+	Extras map[string]string `json:"extras,omitempty"`
 }
 
 // BodyListDecl is the restricted foreach: map a user array parameter into the
 // request body one item at a time. It is the only list-processing primitive.
 type BodyListDecl struct {
-	From         string            `json:"from"` // array-typed parameter name
-	Item         map[string]any    `json:"item"`
-	ItemRequired []string          `json:"item_required,omitempty"`
-	SkipInvalid  bool              `json:"skip_invalid,omitempty"`
+	From         string         `json:"from"` // array-typed parameter name
+	Item         map[string]any `json:"item"`
+	ItemRequired []string       `json:"item_required,omitempty"`
+	SkipInvalid  bool           `json:"skip_invalid,omitempty"`
 }
 
 // PreviewDecl renders the approval card for write tools.
@@ -138,27 +141,27 @@ type EffectsDecl struct {
 
 // EffectDecl is one side effect; Type is a closed enum.
 type EffectDecl struct {
-	Type       string `json:"type"` // deliverable | track_task
-	Kind       string `json:"kind,omitempty"`
-	Name       string `json:"name,omitempty"`
-	TargetRef  string `json:"target_ref,omitempty"`
-	RemoteID   string `json:"remote_id,omitempty"`
-	Title      string `json:"title,omitempty"`
-	Timeout    string `json:"timeout,omitempty"`
-	Poll       string `json:"poll,omitempty"`
-	OnFail     string `json:"on_fail,omitempty"` // best_effort | fail_call
+	Type      string `json:"type"` // deliverable | track_task
+	Kind      string `json:"kind,omitempty"`
+	Name      string `json:"name,omitempty"`
+	TargetRef string `json:"target_ref,omitempty"`
+	RemoteID  string `json:"remote_id,omitempty"`
+	Title     string `json:"title,omitempty"`
+	Timeout   string `json:"timeout,omitempty"`
+	Poll      string `json:"poll,omitempty"`
+	OnFail    string `json:"on_fail,omitempty"` // best_effort | fail_call
 }
 
 // PollDecl is the plugin-level remote state translation table.
 type PollDecl struct {
-	Request RequestDecl     `json:"request"`
+	Request RequestDecl          `json:"request"`
 	States  map[string]PollState `json:"states"`
 }
 
 // PollState expresses one remote status: summary text, terminal flag, gate flag.
 type PollState struct {
-	Summary    string `json:"summary"`
-	Terminal   bool   `json:"terminal,omitempty"`
-	Gate       bool   `json:"gate,omitempty"`
+	Summary     string      `json:"summary"`
+	Terminal    bool        `json:"terminal,omitempty"`
+	Gate        bool        `json:"gate,omitempty"`
 	Deliverable *EffectDecl `json:"deliverable,omitempty"`
 }

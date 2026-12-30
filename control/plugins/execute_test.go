@@ -145,8 +145,8 @@ func TestExecute_PreRequestsExtractIntoVars(t *testing.T) {
 				Request: RequestDecl{Method: "GET", Path: "/user"},
 				Extract: map[string]string{"uid": "$.id"},
 			}},
-			Request:       RequestDecl{Method: "GET", Path: "/repos/search", Query: map[string]string{"uid": "{{me.uid}}"}},
-			ResponseMap:   &ResponseMapDecl{Type: "list", ItemsPath: "$.data", Fields: map[string]string{"full_name": "$.full_name"}},
+			Request:     RequestDecl{Method: "GET", Path: "/repos/search", Query: map[string]string{"uid": "{{me.uid}}"}},
+			ResponseMap: &ResponseMapDecl{Type: "list", ItemsPath: "$.data", Fields: map[string]string{"full_name": "$.full_name"}},
 		}},
 	}
 	tool, _ := decl.LookupTool("repo_list")
@@ -462,9 +462,9 @@ func TestExecute_TaintAndSuccessText(t *testing.T) {
 	decl := &PluginDecl{
 		Format: FormatVersion, Slug: "x", Title: "X",
 		Tools: []ToolDecl{{
-			Name:       "t",
-			Taint:      true,
-			Request:    RequestDecl{Method: "POST", Path: "/x"},
+			Name:        "t",
+			Taint:       true,
+			Request:     RequestDecl{Method: "POST", Path: "/x"},
 			SuccessText: "task {task_id} created",
 		}},
 	}
