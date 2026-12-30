@@ -289,8 +289,11 @@ export interface CatalogApp {
   token_prefix: string
   headers: Record<string, string>
   token_hint: string
+  token_create_url?: string
   oauth_authorize_url: string
   oauth_token_url: string
+  oauth_authorize_path?: string
+  oauth_token_path?: string
   oauth_token_body: string
   oauth_scopes: string
   oauth_client_id: string
@@ -313,8 +316,11 @@ export interface SaveCatalogAppInput {
   token_prefix?: string
   headers?: Record<string, string>
   token_hint?: string
+  token_create_url?: string
   oauth_authorize_url?: string
   oauth_token_url?: string
+  oauth_authorize_path?: string
+  oauth_token_path?: string
   oauth_token_body?: string
   oauth_scopes?: string
   oauth_client_id?: string

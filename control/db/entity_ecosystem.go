@@ -2,20 +2,26 @@ package db
 
 // AppConnectionRecord is the declarative GORM schema for `app_connections`.
 type AppConnectionRecord struct {
-	ConnectionID string `gorm:"column:connection_id;type:text;primaryKey"`
-	UserID       string `gorm:"column:user_id;type:text;not null;index:idx_app_conns_owner"`
-	Name         string `gorm:"column:name;type:text;not null"`
-	Slug         string `gorm:"column:slug;type:text;not null"`
-	Kind         string `gorm:"column:kind;type:text;not null"`
-	EndpointURL  string `gorm:"column:endpoint_url;type:text;not null"`
-	AuthHeader   string `gorm:"column:auth_header;type:text;not null;default:''"`
-	AuthPrefix   string `gorm:"column:auth_prefix;type:text;not null;default:''"`
-	HeadersJSON  string `gorm:"column:headers_json;type:text;not null;default:''"`
-	SecretCipher string `gorm:"column:secret_cipher;type:text;not null;default:''"`
-	SecretMask   string `gorm:"column:secret_mask;type:text;not null;default:''"`
-	Status       string `gorm:"column:status;type:text;not null;default:''"`
-	CreatedAtMs  int64  `gorm:"column:created_at_ms;not null"`
-	UpdatedAtMs  int64  `gorm:"column:updated_at_ms;not null"`
+	ConnectionID            string `gorm:"column:connection_id;type:text;primaryKey"`
+	UserID                  string `gorm:"column:user_id;type:text;not null;index:idx_app_conns_owner"`
+	Name                    string `gorm:"column:name;type:text;not null"`
+	Slug                    string `gorm:"column:slug;type:text;not null"`
+	Kind                    string `gorm:"column:kind;type:text;not null"`
+	EndpointURL             string `gorm:"column:endpoint_url;type:text;not null"`
+	AuthHeader              string `gorm:"column:auth_header;type:text;not null;default:''"`
+	AuthPrefix              string `gorm:"column:auth_prefix;type:text;not null;default:''"`
+	HeadersJSON             string `gorm:"column:headers_json;type:text;not null;default:''"`
+	SecretCipher            string `gorm:"column:secret_cipher;type:text;not null;default:''"`
+	SecretMask              string `gorm:"column:secret_mask;type:text;not null;default:''"`
+	RefreshTokenCipher      string `gorm:"column:refresh_token_cipher;type:text;not null;default:''"`
+	TokenExpiresAtMs        int64  `gorm:"column:token_expires_at_ms;not null;default:0"`
+	OAuthTokenURL           string `gorm:"column:oauth_token_url;type:text;not null;default:''"`
+	OAuthTokenBody          string `gorm:"column:oauth_token_body;type:text;not null;default:''"`
+	OAuthClientID           string `gorm:"column:oauth_client_id;type:text;not null;default:''"`
+	OAuthClientSecretCipher string `gorm:"column:oauth_client_secret_cipher;type:text;not null;default:''"`
+	Status                  string `gorm:"column:status;type:text;not null;default:''"`
+	CreatedAtMs             int64  `gorm:"column:created_at_ms;not null"`
+	UpdatedAtMs             int64  `gorm:"column:updated_at_ms;not null"`
 }
 
 func (AppConnectionRecord) TableName() string { return "app_connections" }
@@ -46,8 +52,11 @@ type AppCatalogRecord struct {
 	TokenPrefix             string `gorm:"column:token_prefix;type:text;not null;default:''"`
 	HeadersJSON             string `gorm:"column:headers_json;type:text;not null;default:''"`
 	TokenHint               string `gorm:"column:token_hint;type:text;not null;default:''"`
+	TokenCreateURL          string `gorm:"column:token_create_url;type:text;not null;default:''"`
 	OAuthAuthorizeURL       string `gorm:"column:oauth_authorize_url;type:text;not null;default:''"`
 	OAuthTokenURL           string `gorm:"column:oauth_token_url;type:text;not null;default:''"`
+	OAuthAuthorizePath      string `gorm:"column:oauth_authorize_path;type:text;not null;default:''"`
+	OAuthTokenPath          string `gorm:"column:oauth_token_path;type:text;not null;default:''"`
 	OAuthTokenBody          string `gorm:"column:oauth_token_body;type:text;not null;default:''"`
 	OAuthScopes             string `gorm:"column:oauth_scopes;type:text;not null;default:''"`
 	OAuthClientID           string `gorm:"column:oauth_client_id;type:text;not null;default:''"`
@@ -66,12 +75,36 @@ type OAuthStateTicketRecord struct {
 	AppSlug            string `gorm:"column:app_slug;type:text;not null"`
 	ClientID           string `gorm:"column:client_id;type:text;not null"`
 	ClientSecretCipher string `gorm:"column:client_secret_cipher;type:text;not null;default:''"`
+	CodeVerifierCipher string `gorm:"column:code_verifier_cipher;type:text;not null;default:''"`
+	TokenURL           string `gorm:"column:token_url;type:text;not null;default:''"`
+	TokenBody          string `gorm:"column:token_body;type:text;not null;default:''"`
+	EndpointURL        string `gorm:"column:endpoint_url;type:text;not null;default:''"`
+	ResourceURL        string `gorm:"column:resource_url;type:text;not null;default:''"`
+	BotID              string `gorm:"column:bot_id;type:text;not null;default:''"`
 	RedirectURI        string `gorm:"column:redirect_uri;type:text;not null;default:''"`
 	ReturnOrigin       string `gorm:"column:return_origin;type:text;not null;default:''"`
 	ExpiresAtMs        int64  `gorm:"column:expires_at_ms;not null;index:idx_oauth_state_tickets_exp"`
 }
 
 func (OAuthStateTicketRecord) TableName() string { return "oauth_state_tickets" }
+
+// OAuthDynamicClientRecord caches RFC 7591 Dynamic Client Registration (DCR) credentials
+// per (endpoint_url, redirect_uri) in SQL so all control-plane replicas share them.
+type OAuthDynamicClientRecord struct {
+	EndpointURL             string `gorm:"column:endpoint_url;type:text;not null;primaryKey;priority:1"`
+	RedirectURI             string `gorm:"column:redirect_uri;type:text;not null;primaryKey;priority:2"`
+	ResourceURL             string `gorm:"column:resource_url;type:text;not null;default:''"`
+	AuthorizationEndpoint   string `gorm:"column:authorization_endpoint;type:text;not null;default:''"`
+	TokenEndpoint           string `gorm:"column:token_endpoint;type:text;not null;default:''"`
+	RegistrationEndpoint    string `gorm:"column:registration_endpoint;type:text;not null;default:''"`
+	ClientID                string `gorm:"column:client_id;type:text;not null;default:''"`
+	ClientSecretCipher      string `gorm:"column:client_secret_cipher;type:text;not null;default:''"`
+	Scopes                  string `gorm:"column:scopes;type:text;not null;default:''"`
+	TokenEndpointAuthMethod string `gorm:"column:token_endpoint_auth_method;type:text;not null;default:''"`
+	UpdatedAtMs             int64  `gorm:"column:updated_at_ms;not null;default:0"`
+}
+
+func (OAuthDynamicClientRecord) TableName() string { return "oauth_dynamic_clients" }
 
 // OAuthDeviceFlowRecord is the declarative GORM schema for `oauth_device_flows`.
 type OAuthDeviceFlowRecord struct {

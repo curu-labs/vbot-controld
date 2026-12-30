@@ -138,15 +138,19 @@ func (cp *ControlPlane) prepareAppCatalogTool(
 			return true, policy.VerdictAllow, "", nil, nil
 		}
 		preview := map[string]any{
-			"kind":              "app_connect",
-			"app_id":            cat.AppID,
-			"slug":              cat.Slug,
-			"title":             cat.Title,
-			"auth_type":         cat.AuthType,
-			"description":       cat.Description,
-			"token_hint":        cat.TokenHint,
-			"endpoint_url":      cat.EndpointURL,
-			"needs_user_client": cat.AuthType == "oauth" && (cat.NeedsUserClient || cat.OAuthClientID == ""),
+			"kind":                 "app_connect",
+			"app_id":               cat.AppID,
+			"slug":                 cat.Slug,
+			"title":                cat.Title,
+			"auth_type":            cat.AuthType,
+			"description":          cat.Description,
+			"token_hint":           cat.TokenHint,
+			"token_create_url":     cat.TokenCreateURL,
+			"endpoint_url":         cat.EndpointURL,
+			"endpoint_ready":       cat.EndpointReady,
+			"auth_ready":           cat.AuthReady,
+			"supports_device_flow": cat.SupportsDeviceFlow,
+			"needs_user_client":    cat.NeedsUserClient,
 		}
 		return true, policy.VerdictAsk, fmt.Sprintf("连接外部应用「%s」（在下方连接卡片中填入凭据或登录后将自动继续）", cat.Title), preview, nil
 

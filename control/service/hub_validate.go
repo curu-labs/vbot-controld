@@ -247,6 +247,11 @@ func validateHubMCP(root, rel, slug string, raw []byte) (icon, appID string, err
 	if u, err := url.Parse(in.EndpointURL); err != nil || u.Scheme == "" || u.Host == "" {
 		return "", "", fmt.Errorf("%s: endpoint_url 不是合法地址", rel)
 	}
+	if in.TokenCreateURL != "" {
+		if u, err := url.Parse(in.TokenCreateURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return "", "", fmt.Errorf("%s: token_create_url 不是合法地址", rel)
+		}
+	}
 	if in.Icon == "" {
 		return "", in.AppID, nil
 	}

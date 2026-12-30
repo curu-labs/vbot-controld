@@ -1,9 +1,9 @@
 openapi: 3.1.0
 info:
   title: VBot Control Plane Client API (C2)
-  version: 3.4.0
+  version: 3.5.0
   description: |
-    VBot 控制面客户端契约（C2 v3.4.0），覆盖 `/api/v1/*` REST API、`/api/v1/sessions/{id}/events` SSE 实时事件流、
+    VBot 控制面客户端契约（C2 v3.5.0），覆盖 `/api/v1/*` REST API、`/api/v1/sessions/{id}/events` SSE 实时事件流、
     `/auth/*` 认证与 OIDC 端点以及 `/healthz` 健康探针。
 
     - 所有 2xx 响应直接返回业务 JSON（无外层 Envelope）。
@@ -2754,6 +2754,10 @@ paths:
                   type: string
                 return_origin:
                   type: string
+                endpoint_url:
+                  type: string
+                bot_id:
+                  type: string
       responses:
         "200":
           description: OAuth 授权地址
@@ -2780,6 +2784,8 @@ paths:
             schema:
               type: object
               properties:
+                slug:
+                  type: string
                 client_id:
                   type: string
       responses:
@@ -4642,6 +4648,14 @@ components:
           type: string
         token_hint:
           type: string
+        token_create_url:
+          type: string
+        endpoint_ready:
+          type: boolean
+        auth_ready:
+          type: boolean
+        supports_device_flow:
+          type: boolean
         needs_user_client:
           type: boolean
         bot_id:
@@ -6019,7 +6033,7 @@ components:
           type: string
         kind:
           type: string
-          enum: [github, gitea, mcp_http]
+          enum: [github, gitea, coder, mcp_http]
         auth_type:
           type: string
           enum: [token, oauth, none]
@@ -6035,9 +6049,15 @@ components:
             type: string
         token_hint:
           type: string
+        token_create_url:
+          type: string
         oauth_authorize_url:
           type: string
         oauth_token_url:
+          type: string
+        oauth_authorize_path:
+          type: string
+        oauth_token_path:
           type: string
         oauth_token_body:
           type: string
@@ -6050,6 +6070,10 @@ components:
         needs_user_client:
           type: boolean
         supports_device_flow:
+          type: boolean
+        endpoint_ready:
+          type: boolean
+        auth_ready:
           type: boolean
         source:
           type: string
@@ -6079,7 +6103,7 @@ components:
           type: string
         kind:
           type: string
-          enum: [github, gitea, mcp_http]
+          enum: [github, gitea, coder, mcp_http]
         auth_type:
           type: string
           enum: [token, oauth, none]
@@ -6095,9 +6119,15 @@ components:
             type: string
         token_hint:
           type: string
+        token_create_url:
+          type: string
         oauth_authorize_url:
           type: string
         oauth_token_url:
+          type: string
+        oauth_authorize_path:
+          type: string
+        oauth_token_path:
           type: string
         oauth_token_body:
           type: string

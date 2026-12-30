@@ -2,13 +2,10 @@ package ecosystem
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
-	"os"
-	"path/filepath"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -26,21 +23,26 @@ type CatalogApp struct {
 	Title              string            `json:"title"`
 	Icon               string            `json:"icon,omitempty"` // 内嵌 SVG（data:image/svg+xml;base64,…）；为空时客户端回退显示首字母
 	Description        string            `json:"description"`
-	Kind               string            `json:"kind"`      // github | gitea | mcp_http
+	Kind               string            `json:"kind"`      // github | gitea | coder | mcp_http
 	AuthType           string            `json:"auth_type"` // token | oauth | none
 	EndpointURL        string            `json:"endpoint_url"`
 	TokenHeader        string            `json:"token_header"`
 	TokenPrefix        string            `json:"token_prefix"`
 	Headers            map[string]string `json:"headers,omitempty"`
 	TokenHint          string            `json:"token_hint"`
+	TokenCreateURL     string            `json:"token_create_url,omitempty"`
 	OAuthAuthorizeURL  string            `json:"oauth_authorize_url,omitempty"`
 	OAuthTokenURL      string            `json:"oauth_token_url,omitempty"`
+	OAuthAuthorizePath string            `json:"oauth_authorize_path,omitempty"`
+	OAuthTokenPath     string            `json:"oauth_token_path,omitempty"`
 	OAuthTokenBody     string            `json:"oauth_token_body,omitempty"` // form | json
 	OAuthScopes        string            `json:"oauth_scopes,omitempty"`
 	OAuthClientID      string            `json:"oauth_client_id,omitempty"`
 	HasClientSecret    bool              `json:"has_client_secret,omitempty"`
 	NeedsUserClient    bool              `json:"needs_user_client,omitempty"`
 	SupportsDeviceFlow bool              `json:"supports_device_flow,omitempty"`
+	EndpointReady      bool              `json:"endpoint_ready,omitempty"`
+	AuthReady          bool              `json:"auth_ready,omitempty"`
 	Source             string            `json:"source,omitempty"`
 	Enabled            bool              `json:"enabled"`
 	ConnectionCount    int               `json:"connection_count,omitempty"`
@@ -51,25 +53,28 @@ type CatalogApp struct {
 }
 
 type SaveCatalogAppInput struct {
-	AppID             string            `json:"app_id,omitempty"`
-	Slug              string            `json:"slug"`
-	Title             string            `json:"title"`
-	Icon              string            `json:"icon,omitempty"` // hub 来源：mcp/icons/ 下的相对路径；管理员来源：data:image/svg+xml;base64,…
-	Description       string            `json:"description"`
-	Kind              string            `json:"kind"`
-	AuthType          string            `json:"auth_type"`
-	EndpointURL       string            `json:"endpoint_url"`
-	TokenHeader       string            `json:"token_header,omitempty"`
-	TokenPrefix       *string           `json:"token_prefix,omitempty"`
-	Headers           map[string]string `json:"headers,omitempty"`
-	TokenHint         string            `json:"token_hint,omitempty"`
-	OAuthAuthorizeURL string            `json:"oauth_authorize_url,omitempty"`
-	OAuthTokenURL     string            `json:"oauth_token_url,omitempty"`
-	OAuthTokenBody    string            `json:"oauth_token_body,omitempty"`
-	OAuthScopes       string            `json:"oauth_scopes,omitempty"`
-	OAuthClientID     string            `json:"oauth_client_id,omitempty"`
-	OAuthClientSecret *string           `json:"oauth_client_secret,omitempty"`
-	Enabled           *bool             `json:"enabled,omitempty"`
+	AppID              string            `json:"app_id,omitempty"`
+	Slug               string            `json:"slug"`
+	Title              string            `json:"title"`
+	Icon               string            `json:"icon,omitempty"` // hub 来源：mcp/icons/ 下的相对路径；管理员来源：data:image/svg+xml;base64,…
+	Description        string            `json:"description"`
+	Kind               string            `json:"kind"`
+	AuthType           string            `json:"auth_type"`
+	EndpointURL        string            `json:"endpoint_url"`
+	TokenHeader        string            `json:"token_header,omitempty"`
+	TokenPrefix        *string           `json:"token_prefix,omitempty"`
+	Headers            map[string]string `json:"headers,omitempty"`
+	TokenHint          string            `json:"token_hint,omitempty"`
+	TokenCreateURL     string            `json:"token_create_url,omitempty"`
+	OAuthAuthorizeURL  string            `json:"oauth_authorize_url,omitempty"`
+	OAuthTokenURL      string            `json:"oauth_token_url,omitempty"`
+	OAuthAuthorizePath string            `json:"oauth_authorize_path,omitempty"`
+	OAuthTokenPath     string            `json:"oauth_token_path,omitempty"`
+	OAuthTokenBody     string            `json:"oauth_token_body,omitempty"`
+	OAuthScopes        string            `json:"oauth_scopes,omitempty"`
+	OAuthClientID      string            `json:"oauth_client_id,omitempty"`
+	OAuthClientSecret  *string           `json:"oauth_client_secret,omitempty"`
+	Enabled            *bool             `json:"enabled,omitempty"`
 }
 
 type DeviceFlowStatus struct {
@@ -90,66 +95,110 @@ type localFlowCancel struct {
 type oauthRuntimeState struct {
 	mu                 sync.Mutex
 	deviceCancels      map[string]localFlowCancel
+	refreshLocks       map[string]*sync.Mutex
 	githubOAuthBaseURL string // overrideable in tests (defaults to "https://github.com")
 	onAppConnected     func(ctx context.Context, caller auth.Principal, slug, connectionID string)
 }
 
-func isHubCatalogSource(src string) bool {
-	return src == "" || src == "hub" || src == "seed" || strings.HasPrefix(src, "hub:") || strings.HasPrefix(src, "seed:")
+func supportsGitHubDeviceFlow(slug, kind string) bool {
+	clean := strings.ToLower(strings.TrimSpace(slug))
+	return clean == "github" || clean == "github-mcp" || strings.EqualFold(strings.TrimSpace(kind), ConnKindGitHub)
 }
 
-const (
-	maxCatalogIconBytes = 16 * 1024
-	svgDataURIPrefix    = "data:image/svg+xml;base64,"
-)
+// isMCPOAuthDiscovery reports whether a catalog entry uses MCP Authorization Spec
+// auto-discovery (RFC 9728 + RFC 8414 + PKCE + RFC 7591 DCR): `auth_type == "oauth"`
+// on an `mcp_http` app without static authorize/token URLs configured.
+func isMCPOAuthDiscovery(a CatalogApp) bool {
+	return a.AuthType == "oauth" &&
+		a.Kind == ConnKindMCPHTTP &&
+		strings.TrimSpace(a.OAuthAuthorizeURL) == "" &&
+		strings.TrimSpace(a.OAuthTokenURL) == ""
+}
 
-// loadHubCatalogIcon 把 hub 里 `icon` 字段的值（hub `mcp/` 目录下的相对路径 `icons/<name>.svg`）
-// 读出来并转成自包含的 data URI，客户端无需再发额外请求即可显示。
-// 路径必须直接落在 `<mcpDir>/icons/` 内，其余一律拒绝（防路径穿越）。
-func loadHubCatalogIcon(mcpDir, rel string) (string, error) {
-	rel = strings.TrimSpace(rel)
+func defaultOAuthPathsForApp(slug, kind string) (authPath, tokenPath string) {
+	clean := strings.ToLower(strings.TrimSpace(slug))
+	switch {
+	case clean == "gitea" || clean == "gitea-mcp" || strings.EqualFold(strings.TrimSpace(kind), ConnKindGitea):
+		return "/login/oauth/authorize", "/login/oauth/access_token"
+	case clean == "gitlab" || clean == "gitlab-mcp":
+		return "/oauth/authorize", "/oauth/token"
+	case clean == "jira" || clean == "jira-dc":
+		return "/rest/oauth2/latest/authorize", "/rest/oauth2/latest/token"
+	default:
+		return "", ""
+	}
+}
+
+func deriveOAuthBaseURL(endpointURL string) string {
+	u, err := url.Parse(strings.TrimSpace(endpointURL))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	u.RawQuery = ""
+	u.Fragment = ""
+	p := strings.TrimRight(u.Path, "/")
+	for _, suf := range []string{"/api/v1", "/api/v4", "/v1/mcp", "/http/mcp", "/mcp"} {
+		if strings.HasSuffix(strings.ToLower(p), suf) {
+			p = p[:len(p)-len(suf)]
+			break
+		}
+	}
+	u.Path = strings.TrimRight(p, "/")
+	return strings.TrimRight(u.String(), "/")
+}
+
+func joinBaseAndPath(baseURL, relPath string) string {
+	rel := strings.TrimSpace(relPath)
 	if rel == "" {
-		return "", nil
+		return ""
 	}
-	if strings.HasPrefix(rel, "data:") {
-		return sanitizeCatalogIconDataURI(rel)
+	if strings.HasPrefix(rel, "http://") || strings.HasPrefix(rel, "https://") {
+		return rel
 	}
-	if strings.ContainsAny(rel, "\\") || !strings.HasSuffix(strings.ToLower(rel), ".svg") {
-		return "", fmt.Errorf("icon %q must be a relative .svg path under icons/", rel)
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" {
+		return ""
 	}
-	iconsDir := filepath.Join(mcpDir, "icons")
-	abs := filepath.Join(mcpDir, filepath.FromSlash(rel))
-	if filepath.Dir(abs) != filepath.Clean(iconsDir) {
-		return "", fmt.Errorf("icon %q must live directly inside mcp/icons/", rel)
+	if !strings.HasPrefix(rel, "/") {
+		rel = "/" + rel
 	}
-	raw, err := os.ReadFile(abs)
-	if err != nil {
-		return "", err
-	}
-	if len(raw) == 0 || len(raw) > maxCatalogIconBytes {
-		return "", fmt.Errorf("icon %q must be 1..%d bytes (got %d)", rel, maxCatalogIconBytes, len(raw))
-	}
-	return svgDataURIPrefix + base64.StdEncoding.EncodeToString(raw), nil
+	return base + rel
 }
 
-// sanitizeCatalogIconDataURI 只接受大小在限制内的内嵌 base64 SVG data URI。
-// 有意拒绝远程链接：不能让客户端被引导去加载任意外部地址。
-func sanitizeCatalogIconDataURI(v string) (string, error) {
-	v = strings.TrimSpace(v)
-	if v == "" {
-		return "", nil
+func resolveCatalogOAuthEndpoints(cat CatalogApp, endpointOverride string) (authURL, tokenURL string) {
+	override := strings.TrimSpace(endpointOverride)
+	if override == "" && strings.TrimSpace(cat.OAuthAuthorizeURL) != "" && strings.TrimSpace(cat.OAuthTokenURL) != "" {
+		return strings.TrimSpace(cat.OAuthAuthorizeURL), strings.TrimSpace(cat.OAuthTokenURL)
 	}
-	if !strings.HasPrefix(v, svgDataURIPrefix) {
-		return "", errors.New("图标只支持 data:image/svg+xml;base64 内嵌 SVG")
+	effectiveEndpoint := override
+	if effectiveEndpoint == "" {
+		effectiveEndpoint = strings.TrimSpace(cat.EndpointURL)
 	}
-	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(v, svgDataURIPrefix))
-	if err != nil {
-		return "", errors.New("图标 base64 无法解码")
+	authPath := strings.TrimSpace(cat.OAuthAuthorizePath)
+	tokenPath := strings.TrimSpace(cat.OAuthTokenPath)
+	if authPath == "" || tokenPath == "" {
+		defAuth, defTok := defaultOAuthPathsForApp(cat.Slug, cat.Kind)
+		if authPath == "" {
+			authPath = defAuth
+		}
+		if tokenPath == "" {
+			tokenPath = defTok
+		}
 	}
-	if len(raw) == 0 || len(raw) > maxCatalogIconBytes {
-		return "", fmt.Errorf("图标大小需在 1..%d 字节之间", maxCatalogIconBytes)
+	base := deriveOAuthBaseURL(effectiveEndpoint)
+	authURL = strings.TrimSpace(cat.OAuthAuthorizeURL)
+	tokenURL = strings.TrimSpace(cat.OAuthTokenURL)
+	if override != "" || authURL == "" {
+		if derived := joinBaseAndPath(base, authPath); derived != "" {
+			authURL = derived
+		}
 	}
-	return v, nil
+	if override != "" || tokenURL == "" {
+		if derived := joinBaseAndPath(base, tokenPath); derived != "" {
+			tokenURL = derived
+		}
+	}
+	return authURL, tokenURL
 }
 
 func fromDBAppCatalog(r controldb.AppCatalogRecord) CatalogApp {
@@ -165,8 +214,11 @@ func fromDBAppCatalog(r controldb.AppCatalogRecord) CatalogApp {
 		TokenHeader:             r.TokenHeader,
 		TokenPrefix:             r.TokenPrefix,
 		TokenHint:               r.TokenHint,
+		TokenCreateURL:          r.TokenCreateURL,
 		OAuthAuthorizeURL:       r.OAuthAuthorizeURL,
 		OAuthTokenURL:           r.OAuthTokenURL,
+		OAuthAuthorizePath:      r.OAuthAuthorizePath,
+		OAuthTokenPath:          r.OAuthTokenPath,
 		OAuthTokenBody:          r.OAuthTokenBody,
 		OAuthScopes:             r.OAuthScopes,
 		OAuthClientID:           r.OAuthClientID,
@@ -176,252 +228,38 @@ func fromDBAppCatalog(r controldb.AppCatalogRecord) CatalogApp {
 		oauthClientSecretCipher: r.OAuthClientSecretCipher,
 	}
 	a.HasClientSecret = a.oauthClientSecretCipher != ""
-	a.NeedsUserClient = a.AuthType == "oauth" && a.OAuthClientID == ""
-	a.SupportsDeviceFlow = a.Slug == "github"
+	a.NeedsUserClient = a.AuthType == "oauth" && !isMCPOAuthDiscovery(a) && a.OAuthClientID == ""
+	a.SupportsDeviceFlow = supportsGitHubDeviceFlow(a.Slug, a.Kind)
+	a.EndpointReady = isCatalogEndpointReady(a.EndpointURL, a.Source)
 	_ = json.Unmarshal([]byte(r.HeadersJSON), &a.Headers)
 	return a
 }
 
-// SyncCatalogFromDir loads declarative `mcp/*.json` definitions (from external `vbot-hub/mcp`)
-// and upserts non-secret metadata into `app_catalog`:
-// - Missing directory is a no-op; malformed files are logged and skipped without blocking startup.
-// - Preserves admin online overrides (`source = 'admin'`), admin `enabled` toggles, and OAuth secrets.
-// - Invalidates live cached MCP `tools/list` sessions whenever a synced server's endpoint or headers change.
-func (s *AppStore) SyncCatalogFromDir(ctx context.Context, dir string) (int, error) {
-	cleanDir := strings.TrimSpace(dir)
-	if cleanDir == "" {
-		return 0, nil
+func (s *AppStore) decorateCatalogApp(a CatalogApp, sharedGitHubClientID string) CatalogApp {
+	a.EndpointReady = isCatalogEndpointReady(a.EndpointURL, a.Source)
+	a.SupportsDeviceFlow = supportsGitHubDeviceFlow(a.Slug, a.Kind)
+	a.NeedsUserClient = a.AuthType == "oauth" && !isMCPOAuthDiscovery(a) && a.OAuthClientID == ""
+	deviceClientID := strings.TrimSpace(a.OAuthClientID)
+	if deviceClientID == "" && a.SupportsDeviceFlow {
+		deviceClientID = strings.TrimSpace(sharedGitHubClientID)
 	}
-	entries, err := os.ReadDir(cleanDir)
+	hasDeviceClient := a.SupportsDeviceFlow && deviceClientID != ""
+	a.AuthReady = a.EndpointReady && (a.AuthType == "none" ||
+		(a.AuthType == "oauth" && !a.NeedsUserClient) ||
+		hasDeviceClient)
+	return a
+}
+
+func (s *AppStore) lookupSharedGitHubClientID(ctx context.Context) string {
+	var rec controldb.AppCatalogRecord
+	err := s.gdb.WithContext(ctx).
+		Select("oauth_client_id").
+		Where("LOWER(slug) = ?", "github").
+		First(&rec).Error
 	if err != nil {
-		if os.IsNotExist(err) {
-			return 0, nil
-		}
-		return 0, err
+		return ""
 	}
-	nowMs := time.Now().UnixMilli()
-	synced := 0
-	for _, ent := range entries {
-		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") || strings.HasPrefix(ent.Name(), ".") {
-			continue
-		}
-		raw, rerr := os.ReadFile(filepath.Join(cleanDir, ent.Name()))
-		if rerr != nil {
-			slog.Warn("hub mcp read error", "file", ent.Name(), "error", rerr)
-			continue
-		}
-		var in SaveCatalogAppInput
-		if jerr := json.Unmarshal(raw, &in); jerr != nil {
-			slog.Warn("skipping invalid hub mcp", "file", ent.Name(), "error", jerr)
-			continue
-		}
-		in.Slug = strings.TrimSpace(in.Slug)
-		in.EndpointURL = strings.TrimSpace(in.EndpointURL)
-		if in.Slug == "" || in.EndpointURL == "" {
-			continue
-		}
-		if strings.TrimSpace(in.AppID) == "" {
-			in.AppID = "hub-" + in.Slug
-		}
-		icon, ierr := loadHubCatalogIcon(cleanDir, in.Icon)
-		if ierr != nil {
-			slog.Warn("hub mcp ignoring icon", "file", ent.Name(), "error", ierr)
-		}
-		in.Icon = icon
-		changed, uerr := s.upsertHubCatalogApp(ctx, in, nowMs)
-		if uerr != nil {
-			return synced, uerr
-		}
-		if changed {
-			synced++
-		}
-	}
-	return synced, nil
-}
-
-// RemoveHubCatalogApps deletes tombstoned `vbot-hub` MCP/app catalog entries whose source is `hub:*` or `seed:*`,
-// preserving admin-customized entries (`source = 'admin'`), and invalidates live MCP sessions for removed slugs.
-func (s *AppStore) RemoveHubCatalogApps(ctx context.Context, slugs []string) (int, error) {
-	removed := 0
-	for _, rawSlug := range slugs {
-		slug := strings.TrimSpace(rawSlug)
-		if slug == "" {
-			continue
-		}
-		var rec controldb.AppCatalogRecord
-		err := s.gdb.WithContext(ctx).
-			Select("source").
-			Where("slug = ?", slug).
-			First(&rec).Error
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			continue
-		}
-		if err != nil {
-			return removed, err
-		}
-		if !isHubCatalogSource(rec.Source) {
-			continue
-		}
-		res := s.gdb.WithContext(ctx).
-			Where("slug = ? AND source = ?", slug, rec.Source).
-			Delete(&controldb.AppCatalogRecord{})
-		if res.Error != nil {
-			return removed, res.Error
-		}
-		if res.RowsAffected > 0 {
-			s.invalidateCatalogConnections(ctx, slug, "", "", "")
-			removed++
-		}
-	}
-	return removed, nil
-}
-
-func (s *AppStore) upsertHubCatalogApp(ctx context.Context, in SaveCatalogAppInput, nowMs int64) (bool, error) {
-	hdrs, _ := json.Marshal(in.Headers)
-	if len(hdrs) == 0 || string(hdrs) == "null" {
-		hdrs = []byte("{}")
-	}
-	hdrStr := string(hdrs)
-	tokHdr := strings.TrimSpace(in.TokenHeader)
-	if tokHdr == "" {
-		tokHdr = "Authorization"
-	}
-	prefix := "Bearer "
-	if in.TokenPrefix != nil {
-		prefix = *in.TokenPrefix
-	}
-	kind := strings.TrimSpace(in.Kind)
-	if kind == "" {
-		kind = ConnKindMCPHTTP
-	}
-	authType := strings.TrimSpace(in.AuthType)
-	if authType == "" {
-		authType = "token"
-	}
-	tokBody := strings.TrimSpace(in.OAuthTokenBody)
-	if tokBody == "" {
-		tokBody = "form"
-	}
-	enabledInt := 1
-	if in.Enabled != nil && !*in.Enabled {
-		enabledInt = 0
-	}
-	src := "hub:" + in.Slug
-
-	var old controldb.AppCatalogRecord
-	qerr := s.gdb.WithContext(ctx).
-		Where("slug = ?", in.Slug).
-		First(&old).Error
-
-	switch {
-	case errors.Is(qerr, gorm.ErrRecordNotFound):
-		rec := controldb.AppCatalogRecord{
-			AppID:                   in.AppID,
-			Slug:                    in.Slug,
-			Title:                   strings.TrimSpace(in.Title),
-			Icon:                    in.Icon,
-			Description:             strings.TrimSpace(in.Description),
-			Kind:                    kind,
-			AuthType:                authType,
-			EndpointURL:             in.EndpointURL,
-			TokenHeader:             tokHdr,
-			TokenPrefix:             prefix,
-			HeadersJSON:             hdrStr,
-			TokenHint:               strings.TrimSpace(in.TokenHint),
-			OAuthAuthorizeURL:       strings.TrimSpace(in.OAuthAuthorizeURL),
-			OAuthTokenURL:           strings.TrimSpace(in.OAuthTokenURL),
-			OAuthTokenBody:          tokBody,
-			OAuthScopes:             strings.TrimSpace(in.OAuthScopes),
-			OAuthClientID:           "",
-			OAuthClientSecretCipher: "",
-			Source:                  src,
-			Enabled:                 enabledInt,
-			UpdatedAtMs:             nowMs,
-		}
-		ierr := s.gdb.WithContext(ctx).Select("*").Create(&rec).Error
-		return ierr == nil, ierr
-
-	case qerr != nil:
-		return false, qerr
-
-	case !isHubCatalogSource(old.Source):
-		// Admin customized (`source = 'admin'`) — do not overwrite intranet URLs, headers, or enabled toggle.
-		return false, nil
-	}
-
-	if old.Title == strings.TrimSpace(in.Title) &&
-		old.Icon == in.Icon &&
-		old.Description == strings.TrimSpace(in.Description) &&
-		old.Kind == kind &&
-		old.AuthType == authType &&
-		old.EndpointURL == in.EndpointURL &&
-		old.TokenHeader == tokHdr &&
-		old.TokenPrefix == prefix &&
-		old.HeadersJSON == hdrStr &&
-		old.TokenHint == strings.TrimSpace(in.TokenHint) &&
-		old.OAuthAuthorizeURL == strings.TrimSpace(in.OAuthAuthorizeURL) &&
-		old.OAuthTokenURL == strings.TrimSpace(in.OAuthTokenURL) &&
-		old.OAuthTokenBody == tokBody &&
-		old.OAuthScopes == strings.TrimSpace(in.OAuthScopes) &&
-		old.Source == src {
-		return false, nil
-	}
-
-	uerr := s.gdb.WithContext(ctx).
-		Model(&controldb.AppCatalogRecord{}).
-		Where("slug = ?", in.Slug).
-		Updates(map[string]any{
-			"title":               strings.TrimSpace(in.Title),
-			"icon":                in.Icon,
-			"description":         strings.TrimSpace(in.Description),
-			"kind":                kind,
-			"auth_type":           authType,
-			"endpoint_url":        in.EndpointURL,
-			"token_header":        tokHdr,
-			"token_prefix":        prefix,
-			"headers_json":        hdrStr,
-			"token_hint":          strings.TrimSpace(in.TokenHint),
-			"oauth_authorize_url": strings.TrimSpace(in.OAuthAuthorizeURL),
-			"oauth_token_url":     strings.TrimSpace(in.OAuthTokenURL),
-			"oauth_token_body":    tokBody,
-			"oauth_scopes":        strings.TrimSpace(in.OAuthScopes),
-			"source":              src,
-			"updated_at_ms":       nowMs,
-		}).Error
-	if uerr != nil {
-		return false, uerr
-	}
-	if old.EndpointURL != in.EndpointURL || old.HeadersJSON != hdrStr || old.TokenHeader != tokHdr || old.TokenPrefix != prefix {
-		s.invalidateCatalogConnections(ctx, in.Slug, old.EndpointURL, in.EndpointURL, hdrStr)
-	}
-	return true, nil
-}
-
-// invalidateCatalogConnections clears cached MCP `tools/list` sessions for `slug` (matching `bot-lite` `InvalidateServer`)
-// and propagates catalog URL/header updates to existing connections that did not use a custom URL override.
-func (s *AppStore) invalidateCatalogConnections(ctx context.Context, slug, oldURL, newURL, newHeadersJSON string) {
-	var refs []controldb.AppConnectionRecord
-	if err := s.gdb.WithContext(ctx).
-		Select("connection_id, endpoint_url").
-		Where("LOWER(slug) = LOWER(?)", slug).
-		Find(&refs).Error; err != nil {
-		return
-	}
-
-	nowMs := time.Now().UnixMilli()
-	for _, r := range refs {
-		if oldURL != "" && newURL != "" && r.EndpointURL == oldURL {
-			_ = s.gdb.WithContext(ctx).
-				Model(&controldb.AppConnectionRecord{}).
-				Where("connection_id = ?", r.ConnectionID).
-				Updates(map[string]any{
-					"endpoint_url":  newURL,
-					"headers_json":  newHeadersJSON,
-					"updated_at_ms": nowMs,
-				}).Error
-		}
-		s.invalidateSession(r.ConnectionID)
-	}
+	return strings.TrimSpace(rec.OAuthClientID)
 }
 
 func (s *AppStore) SetOnAppConnected(fn func(ctx context.Context, caller auth.Principal, slug, connectionID string)) {
@@ -455,9 +293,16 @@ func (s *AppStore) ListCatalog(ctx context.Context, includeDisabled bool) ([]Cat
 		return nil, err
 	}
 
+	sharedGitHubClientID := ""
+	for i := range rows {
+		if strings.EqualFold(rows[i].Slug, "github") && strings.TrimSpace(rows[i].OAuthClientID) != "" {
+			sharedGitHubClientID = strings.TrimSpace(rows[i].OAuthClientID)
+			break
+		}
+	}
 	out := make([]CatalogApp, len(rows))
 	for i := range rows {
-		out[i] = fromDBAppCatalog(rows[i])
+		out[i] = s.decorateCatalogApp(fromDBAppCatalog(rows[i]), sharedGitHubClientID)
 	}
 	if includeDisabled && len(out) > 0 {
 		type slugCount struct {
@@ -494,7 +339,12 @@ func (s *AppStore) GetCatalogApp(ctx context.Context, idOrSlug string) (CatalogA
 	if err != nil {
 		return CatalogApp{}, err
 	}
-	return fromDBAppCatalog(rec), nil
+	a := fromDBAppCatalog(rec)
+	sharedGitHubClientID := ""
+	if a.OAuthClientID == "" && supportsGitHubDeviceFlow(a.Slug, a.Kind) && !strings.EqualFold(a.Slug, "github") {
+		sharedGitHubClientID = s.lookupSharedGitHubClientID(ctx)
+	}
+	return s.decorateCatalogApp(a, sharedGitHubClientID), nil
 }
 
 func (s *AppStore) ListCatalogForUser(ctx context.Context, caller auth.Principal) ([]CatalogApp, error) {
@@ -550,15 +400,10 @@ func (s *AppStore) SaveCatalogAppAdmin(ctx context.Context, in SaveCatalogAppInp
 	default:
 		return CatalogApp{}, ValidationError{Msg: "认证方式只能是 none / token / oauth"}
 	}
-	if authType == "oauth" {
-		if strings.TrimSpace(in.OAuthAuthorizeURL) == "" || strings.TrimSpace(in.OAuthTokenURL) == "" {
-			return CatalogApp{}, ValidationError{Msg: "OAuth 授权型应用必须填写授权地址与 Token 地址"}
-		}
-		if _, err := ssrf.ValidateExternalEndpoint(in.OAuthAuthorizeURL, true); err != nil {
-			return CatalogApp{}, ValidationError{Msg: "OAuth 授权地址不合法：" + err.Error()}
-		}
-		if _, err := ssrf.ValidateExternalEndpoint(in.OAuthTokenURL, true); err != nil {
-			return CatalogApp{}, ValidationError{Msg: "OAuth Token 地址不合法：" + err.Error()}
+	tokenCreateURL := strings.TrimSpace(in.TokenCreateURL)
+	if tokenCreateURL != "" {
+		if u, perr := url.Parse(tokenCreateURL); perr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return CatalogApp{}, ValidationError{Msg: "令牌生成链接必须是合法的 http/https 地址"}
 		}
 	}
 	appID := strings.TrimSpace(in.AppID)
@@ -571,6 +416,51 @@ func (s *AppStore) SaveCatalogAppAdmin(ctx context.Context, in SaveCatalogAppInp
 	}
 	if appID == "" {
 		appID = "cat_" + slug
+	}
+	oauthAuthPath := strings.TrimSpace(in.OAuthAuthorizePath)
+	if oauthAuthPath == "" {
+		oauthAuthPath = cur.OAuthAuthorizePath
+	}
+	oauthTokenPath := strings.TrimSpace(in.OAuthTokenPath)
+	if oauthTokenPath == "" {
+		oauthTokenPath = cur.OAuthTokenPath
+	}
+	oauthAuthURL := strings.TrimSpace(in.OAuthAuthorizeURL)
+	oauthTokenURL := strings.TrimSpace(in.OAuthTokenURL)
+	if authType == "oauth" {
+		// For `mcp_http` with both static OAuth URLs empty, leave them empty to enable
+		// standard MCP OAuth 2.1 auto-discovery (RFC 9728 / RFC 8414 / PKCE / DCR).
+		// For non-MCP kinds (e.g. self-hosted Gitea), auto-derive static URLs from path templates.
+		if kind != ConnKindMCPHTTP && (oauthAuthURL == "" || oauthTokenURL == "") {
+			derivedAuth, derivedTok := resolveCatalogOAuthEndpoints(CatalogApp{
+				Slug:               slug,
+				Kind:               kind,
+				EndpointURL:        endpoint,
+				OAuthAuthorizeURL:  oauthAuthURL,
+				OAuthTokenURL:      oauthTokenURL,
+				OAuthAuthorizePath: oauthAuthPath,
+				OAuthTokenPath:     oauthTokenPath,
+			}, "")
+			if oauthAuthURL == "" {
+				oauthAuthURL = derivedAuth
+			}
+			if oauthTokenURL == "" {
+				oauthTokenURL = derivedTok
+			}
+		}
+		if kind == ConnKindMCPHTTP && oauthAuthURL == "" && oauthTokenURL == "" {
+			// MCP OAuth 2.1 auto-discovery mode — no static authorize/token URLs required.
+		} else {
+			if oauthAuthURL == "" || oauthTokenURL == "" {
+				return CatalogApp{}, ValidationError{Msg: "OAuth 授权地址与 Token 地址需同时填写（MCP 服务可全部留空以启用自动发现）"}
+			}
+			if _, err := ssrf.ValidateExternalEndpoint(oauthAuthURL, true); err != nil {
+				return CatalogApp{}, ValidationError{Msg: "OAuth 授权地址不合法：" + err.Error()}
+			}
+			if _, err := ssrf.ValidateExternalEndpoint(oauthTokenURL, true); err != nil {
+				return CatalogApp{}, ValidationError{Msg: "OAuth Token 地址不合法：" + err.Error()}
+			}
+		}
 	}
 	// 编辑器没传图标时沿用原图标，避免管理员只改描述就把图标冲掉。
 	icon := cur.Icon
@@ -628,8 +518,11 @@ func (s *AppStore) SaveCatalogAppAdmin(ctx context.Context, in SaveCatalogAppInp
 		TokenPrefix:             tokPrefix,
 		HeadersJSON:             string(hdrJSON),
 		TokenHint:               strings.TrimSpace(in.TokenHint),
-		OAuthAuthorizeURL:       strings.TrimSpace(in.OAuthAuthorizeURL),
-		OAuthTokenURL:           strings.TrimSpace(in.OAuthTokenURL),
+		TokenCreateURL:          tokenCreateURL,
+		OAuthAuthorizeURL:       oauthAuthURL,
+		OAuthTokenURL:           oauthTokenURL,
+		OAuthAuthorizePath:      oauthAuthPath,
+		OAuthTokenPath:          oauthTokenPath,
 		OAuthTokenBody:          tokBody,
 		OAuthScopes:             strings.TrimSpace(in.OAuthScopes),
 		OAuthClientID:           strings.TrimSpace(in.OAuthClientID),
@@ -653,8 +546,11 @@ func (s *AppStore) SaveCatalogAppAdmin(ctx context.Context, in SaveCatalogAppInp
 				"token_prefix",
 				"headers_json",
 				"token_hint",
+				"token_create_url",
 				"oauth_authorize_url",
 				"oauth_token_url",
+				"oauth_authorize_path",
+				"oauth_token_path",
 				"oauth_token_body",
 				"oauth_scopes",
 				"oauth_client_id",
@@ -753,7 +649,7 @@ func (s *AppStore) ConnectCatalogApp(ctx context.Context, caller auth.Principal,
 	return s.saveCatalogConnection(ctx, caller, cat, sec, endpoint)
 }
 
-func (s *AppStore) saveCatalogConnection(ctx context.Context, caller auth.Principal, cat CatalogApp, token, endpointOverride string) (AppConnection, error) {
+func (s *AppStore) saveCatalogConnectionInternal(ctx context.Context, caller auth.Principal, cat CatalogApp, token, endpointOverride string) (AppConnection, error) {
 	endpoint := strings.TrimSpace(endpointOverride)
 	if endpoint == "" {
 		endpoint = cat.EndpointURL
@@ -769,7 +665,7 @@ func (s *AppStore) saveCatalogConnection(ctx context.Context, caller auth.Princi
 	}
 	prefix := cat.TokenPrefix
 	sec := strings.TrimSpace(token)
-	conn, err := s.SaveConnection(ctx, caller, SaveConnectionInput{
+	return s.SaveConnection(ctx, caller, SaveConnectionInput{
 		ConnectionID: existingID,
 		Name:         cat.Title,
 		Slug:         cat.Slug,
@@ -780,8 +676,29 @@ func (s *AppStore) saveCatalogConnection(ctx context.Context, caller auth.Princi
 		Secret:       &sec,
 		Headers:      cat.Headers,
 	})
+}
+
+func (s *AppStore) saveCatalogConnection(ctx context.Context, caller auth.Principal, cat CatalogApp, token, endpointOverride string) (AppConnection, error) {
+	conn, err := s.saveCatalogConnectionInternal(ctx, caller, cat, token, endpointOverride)
 	if err != nil {
 		return AppConnection{}, err
+	}
+	s.notifyAppConnected(ctx, caller, cat.Slug, conn.ConnectionID)
+	return conn, nil
+}
+
+func (s *AppStore) saveCatalogConnectionWithOAuth(ctx context.Context, caller auth.Principal, cat CatalogApp, bundle oauthTokenBundle, endpointOverride string) (AppConnection, error) {
+	conn, err := s.saveCatalogConnectionInternal(ctx, caller, cat, bundle.AccessToken, endpointOverride)
+	if err != nil {
+		return AppConnection{}, err
+	}
+	if strings.TrimSpace(bundle.RefreshToken) != "" || bundle.ExpiresAtMs > 0 {
+		if merr := s.saveConnectionOAuthMetadata(ctx, caller, conn.ConnectionID, bundle); merr != nil {
+			return AppConnection{}, merr
+		}
+		if updated, gerr := s.GetConnection(ctx, caller, conn.ConnectionID); gerr == nil {
+			conn = updated
+		}
 	}
 	s.notifyAppConnected(ctx, caller, cat.Slug, conn.ConnectionID)
 	return conn, nil
