@@ -57,6 +57,13 @@ func sha256Hex(b []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// hubContentSHA256 fingerprints a hub file exactly like vbot-hub scripts/validate.mjs:
+// over LF-normalized content. A catalog generated in a CRLF working tree (Windows) must
+// verify against the LF blobs GitHub serves, and vice versa.
+func hubContentSHA256(b []byte) string {
+	return sha256Hex([]byte(strings.ReplaceAll(string(b), "\r\n", "\n")))
+}
+
 func listHubFiles(dir, ext string) ([]string, error) {
 	entries, err := os.ReadDir(dir)
 	if os.IsNotExist(err) {
@@ -134,7 +141,7 @@ func validateHubDir(root string) (hubRemovedManifest, error) {
 		if _, err := bot.ParseBotSpecPackage(b); err != nil {
 			return hubRemovedManifest{}, fmt.Errorf("%s: %w", rel, err)
 		}
-		if err := check(rel, sha256Hex(b)); err != nil {
+		if err := check(rel, hubContentSHA256(b)); err != nil {
 			return hubRemovedManifest{}, err
 		}
 		active["bots"][slug] = true
@@ -181,7 +188,7 @@ func validateHubDir(root string) (hubRemovedManifest, error) {
 			return hubRemovedManifest{}, fmt.Errorf("%s: app_id %q 与 %s 重复", rel, appID, other)
 		}
 		appIDs[appID] = rel
-		if err := check(rel, sha256Hex(b)); err != nil {
+		if err := check(rel, hubContentSHA256(b)); err != nil {
 			return hubRemovedManifest{}, err
 		}
 		if err := checkHubIcon(rel, icon, entries[rel], read); err != nil {
@@ -209,7 +216,7 @@ func validateHubDir(root string) (hubRemovedManifest, error) {
 		if decl.Slug != slug {
 			return hubRemovedManifest{}, fmt.Errorf("%s: 文件名需与 slug %q 一致", rel, decl.Slug)
 		}
-		if err := check(rel, sha256Hex(b)); err != nil {
+		if err := check(rel, hubContentSHA256(b)); err != nil {
 			return hubRemovedManifest{}, err
 		}
 		active["plugins"][slug] = true

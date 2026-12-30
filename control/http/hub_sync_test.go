@@ -166,8 +166,9 @@ func (h *hubDirTransport) archive() ([]byte, error) {
 
 // buildTestHubCatalog mirrors vbot-hub scripts/validate.mjs: paths and fingerprints of every file plus tombstones.
 func buildTestHubCatalog(dir string) []byte {
+	// 与 scripts/validate.mjs 的 fileSha256 一致：按 LF 归一后取指纹，避免 CRLF/LF 工作区差异。
 	sum := func(b []byte) string {
-		s := sha256.Sum256(b)
+		s := sha256.Sum256([]byte(strings.ReplaceAll(string(b), "\r\n", "\n")))
 		return hex.EncodeToString(s[:])
 	}
 	files := func(sub, ext string) []string {
