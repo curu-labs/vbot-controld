@@ -16,6 +16,8 @@
 **/*.exe
 **/*.test
 **/*.out
+/web/admin/node_modules
+/web/admin/dist
 
 # Docs & Non-Build Files
 /docs
