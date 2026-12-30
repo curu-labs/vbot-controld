@@ -122,6 +122,7 @@ func computeHubDigest(root string) string {
 	hashDir("skills", filepath.Join(root, "skills"), ".md")
 	hashDir("mcp", filepath.Join(root, "mcp"), ".json")
 	hashDir("mcp-icons", filepath.Join(root, "mcp", "icons"), ".svg")
+	hashDir("plugins", filepath.Join(root, "plugins"), ".json")
 	raw, _ := os.ReadFile(filepath.Join(root, "catalog.json"))
 	h.Write([]byte("catalog:" + sha256Hex(raw) + "\n"))
 	return hex.EncodeToString(h.Sum(nil))

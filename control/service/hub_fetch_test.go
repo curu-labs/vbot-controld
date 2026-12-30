@@ -78,6 +78,7 @@ func TestDownloadHubExtractsOnlyWhitelistedFiles(t *testing.T) {
 		tarEntry{name: "skills/s.md", body: "x"},
 		tarEntry{name: "mcp/m.json", body: "{}"},
 		tarEntry{name: "mcp/icons/m.svg", body: "<svg/>"},
+		tarEntry{name: "plugins/p.json", body: "{}"},
 		// 以下都不在白名单里，必须被忽略而不是报错或写出去。
 		tarEntry{name: "README.md", body: "hi"},
 		tarEntry{name: "bots/sub/deep.json", body: "{}"},
@@ -109,7 +110,7 @@ func TestDownloadHubExtractsOnlyWhitelistedFiles(t *testing.T) {
 		}
 		return nil
 	})
-	if strings.Join(got, ",") != "bots/a.json,catalog.json,mcp/icons/m.svg,mcp/m.json,skills/s.md" {
+	if strings.Join(got, ",") != "bots/a.json,catalog.json,mcp/icons/m.svg,mcp/m.json,plugins/p.json,skills/s.md" {
 		t.Fatalf("extracted = %v", got)
 	}
 	if _, err := os.Stat(filepath.Join(filepath.Dir(snap.Dir), "escape.json")); err == nil {

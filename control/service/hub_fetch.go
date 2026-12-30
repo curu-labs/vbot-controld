@@ -28,7 +28,7 @@ const (
 )
 
 // hubArchivePathRE 是解压白名单：只认这几个目录下的一层文件，`../`、绝对路径天然进不来。
-var hubArchivePathRE = regexp.MustCompile(`^(catalog\.json|bots/[^/]+\.json|skills/[^/]+\.md|mcp/[^/]+\.json|mcp/icons/[^/]+\.svg)$`)
+var hubArchivePathRE = regexp.MustCompile(`^(catalog\.json|bots/[^/]+\.json|skills/[^/]+\.md|mcp/[^/]+\.json|mcp/icons/[^/]+\.svg|plugins/[^/]+\.json)$`)
 
 // hubSettings is the effective hub source (token already decrypted).
 type hubSettings struct {
