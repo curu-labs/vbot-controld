@@ -40,6 +40,10 @@ func (cp *Server) Engine() *gin.Engine {
 		c.Data(http.StatusOK, "application/json", []byte(`{"status":"ok"}`))
 	})
 
+	// 管理后台 Web：前端构建产物内嵌在二进制中，与 /api/v1 同源同端口。
+	engine.GET("/admin", serveAdminWeb(adminWebFS))
+	engine.GET("/admin/*filepath", serveAdminWeb(adminWebFS))
+
 	if cp.Runners != nil {
 		engine.Any("/ws/runner", gin.WrapF(cp.Runners.ServeWS))
 		engine.Any("/ws/desktop-tunnel", gin.WrapF(cp.Runners.ServeDesktopTunnelWS))
@@ -116,6 +120,7 @@ func isSafeCustomCallbackPath(customCb string) bool {
 		"/auth/local/login": true, "/auth/refresh": true,
 		"/auth/logout": true, "/auth/logout-all": true,
 		"/auth/token/exchange": true, "/auth/mcp/oauth/callback": true,
+		"/admin": true,
 	}
 	if reserved[customCb] {
 		return false
@@ -123,6 +128,7 @@ func isSafeCustomCallbackPath(customCb string) bool {
 	for _, prefix := range []string{
 		"/api/v1/",
 		"/webhooks/",
+		"/admin",
 	} {
 		if strings.HasPrefix(customCb, prefix) {
 			return false

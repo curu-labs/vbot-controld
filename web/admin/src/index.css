@@ -1,0 +1,183 @@
+@import "tailwindcss";
+
+/* 字体：仅打包 latin 子集，中文回落到系统字体 */
+@font-face {
+  font-family: "Inter Variable";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url("@fontsource-variable/inter/files/inter-latin-wght-normal.woff2") format("woff2-variations");
+}
+@font-face {
+  font-family: "Source Serif 4 Variable";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 200 900;
+  src: url("@fontsource-variable/source-serif-4/files/source-serif-4-latin-wght-normal.woff2")
+    format("woff2-variations");
+}
+@font-face {
+  font-family: "JetBrains Mono Variable";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 800;
+  src: url("@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2")
+    format("woff2-variations");
+}
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+/*
+ * 设计令牌：冷调灰白 + 深海军蓝强调色。
+ * 浅色 / 深色各一套，组件只引用变量名，切换主题只需在 <html> 上加 .dark。
+ */
+:root {
+  --background: #f6f7f9;
+  --surface: #ffffff;
+  --surface-2: #f0f2f5;
+  --surface-3: #e6e9ee;
+  --border: #e2e6ec;
+  --border-strong: #cfd5de;
+  --foreground: #1a1f2b;
+  --foreground-2: #4a5261;
+  --muted: #6b7382;
+  --primary: #1f3b66;
+  --primary-hover: #17305a;
+  --primary-soft: #e4ebf5;
+  --primary-foreground: #ffffff;
+  --success: #2f7a4d;
+  --success-soft: #e0efe6;
+  --warning: #96660f;
+  --warning-soft: #f8edd4;
+  --danger: #b23a2e;
+  --danger-soft: #f9e4e1;
+  --info: #2d5da6;
+  --info-soft: #e4ebf5;
+  --ring: rgb(31 59 102 / 0.45);
+  --sidebar: #eff1f4;
+  --overlay: rgb(20 25 35 / 0.35);
+}
+
+.dark {
+  --background: #121418;
+  --surface: #1a1d22;
+  --surface-2: #22262c;
+  --surface-3: #2b3038;
+  --border: #282c33;
+  --border-strong: #383e48;
+  --foreground: #e8eaee;
+  --foreground-2: #c2c8d2;
+  --muted: #8b93a1;
+  --primary: #5b8dcf;
+  --primary-hover: #6f9cd9;
+  --primary-soft: #1f3048;
+  --primary-foreground: #0f1626;
+  --success: #6fbb8d;
+  --success-soft: #1f3328;
+  --warning: #d9a24a;
+  --warning-soft: #3a2e17;
+  --danger: #e07b6b;
+  --danger-soft: #3f221d;
+  --info: #82aad6;
+  --info-soft: #1f2c3b;
+  --ring: rgb(91 141 207 / 0.55);
+  --sidebar: #15171b;
+  --overlay: rgb(0 0 0 / 0.55);
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
+  --color-surface-3: var(--surface-3);
+  --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
+  --color-foreground: var(--foreground);
+  --color-foreground-2: var(--foreground-2);
+  --color-muted: var(--muted);
+  --color-primary: var(--primary);
+  --color-primary-hover: var(--primary-hover);
+  --color-primary-soft: var(--primary-soft);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-success: var(--success);
+  --color-success-soft: var(--success-soft);
+  --color-warning: var(--warning);
+  --color-warning-soft: var(--warning-soft);
+  --color-danger: var(--danger);
+  --color-danger-soft: var(--danger-soft);
+  --color-info: var(--info);
+  --color-info-soft: var(--info-soft);
+  --color-ring: var(--ring);
+  --color-sidebar: var(--sidebar);
+  --color-overlay: var(--overlay);
+
+  --font-sans:
+    "Inter Variable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", "PingFang SC", "Hiragino Sans GB",
+    "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  --font-serif:
+    "Source Serif 4 Variable", ui-serif, Georgia, "Songti SC", "STSong", "Noto Serif CJK SC", serif;
+  --font-mono:
+    "JetBrains Mono Variable", ui-monospace, SFMono-Regular, Menlo, Consolas, "Noto Sans Mono CJK SC", monospace;
+
+  --radius-card: 0.75rem;
+  --shadow-card: 0 1px 2px 0 rgb(20 30 50 / 0.04);
+  --shadow-pop: 0 8px 24px -6px rgb(20 30 50 / 0.14), 0 0 0 1px var(--border);
+
+  --animate-fade-in: fade-in 150ms ease-out;
+  --animate-fade-out: fade-out 120ms ease-in;
+  --animate-pop-in: pop-in 160ms cubic-bezier(0.16, 1, 0.3, 1);
+  --animate-pop-out: pop-out 120ms ease-in;
+  --animate-rise-in: rise-in 180ms cubic-bezier(0.16, 1, 0.3, 1);
+
+  @keyframes fade-in {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+  @keyframes fade-out {
+    from { opacity: 1; }
+    to { opacity: 0; }
+  }
+  @keyframes pop-in {
+    from { opacity: 0; transform: translate(-50%, -50%) scale(0.96); }
+    to { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+  }
+  @keyframes pop-out {
+    from { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+    to { opacity: 0; transform: translate(-50%, -50%) scale(0.96); }
+  }
+  @keyframes rise-in {
+    from { opacity: 0; transform: translateY(4px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+  html {
+    color-scheme: light;
+  }
+  html.dark {
+    color-scheme: dark;
+  }
+  body {
+    @apply bg-background text-foreground font-sans antialiased;
+    font-feature-settings: "cv11", "ss01";
+  }
+  ::selection {
+    background: var(--primary-soft);
+  }
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--border-strong) transparent;
+  }
+}
+
+@utility tnum {
+  font-variant-numeric: tabular-nums;
+}
+
+@utility serif-title {
+  @apply font-serif font-semibold tracking-tight;
+}

@@ -16,6 +16,8 @@ node_modules/
 .pnpm-store/
 .turbo/
 apps/desktop-web/dist/
+web/admin/dist/*
+!web/admin/dist/.gitkeep
 coverage/
 *.tsbuildinfo
 
