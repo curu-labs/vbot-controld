@@ -4,6 +4,13 @@
 #   - provisionerd  -> ghcr.io/curu-labs/vbot-provisionerd
 #   - sandbox       -> ghcr.io/curu-labs/vbot-sandbox
 
+FROM --platform=$BUILDPLATFORM node:22-alpine AS web-builder
+WORKDIR /web
+COPY web/admin/package.json web/admin/package-lock.json web/admin/.npmrc ./
+RUN npm ci --no-audit --no-fund
+COPY web/admin/ ./
+RUN npm run build
+
 FROM --platform=$BUILDPLATFORM golang:1.26.2-alpine AS builder
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
@@ -12,6 +19,8 @@ COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod \
     go mod download
 COPY . .
+# 管理后台前端产物先于 go build 就位，供 web/embed.go 的 go:embed 使用。
+COPY --from=web-builder /web/dist /src/web/admin/dist
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
