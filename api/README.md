@@ -111,7 +111,7 @@
 - `GET /api/v1/bots/:botID/schedules` 响应包含 `reminders: ReminderView[]`；`GET /api/v1/bots/:botID/usage` 与 `GET /api/v1/user/usage` 包含按 `purpose: "main" | "compact" | "memory"` 的分类统计。
 - **身份与账户**：`/api/v1/auth/me`、`/api/v1/auth/password`、`/api/v1/user/{facts,llm,llm/probe,usage}`、`/api/v1/llm/models`
 - **员工花名册、记忆、技能、例行任务与交付物**：`/api/v1/bots/*`、`/api/v1/team-memories/*`、`/api/v1/memory-journal/:id/undo`、`/api/v1/skills/*`、`/api/v1/deliverables/:id/*`、`/api/v1/workspaces/{files,file}`
-- **连接器、集市分享、飞书、云电脑、VCoder 派单与管理后台**：`/api/v1/apps/*`、`/api/v1/ecosystem/connections/*`、`/api/v1/shares/:token*`、`/api/v1/market/templates/*`、`/api/v1/channels/feishu/*`、`/api/v1/integrations/cursor/*`、`/api/v1/imports/grok/*`、`/api/v1/machine*`、`/api/v1/sandboxes*`、`/api/v1/runners`、`/api/v1/coder/workspaces*`、`/api/v1/vcoder/tasks*`、`/api/v1/admin/*`
+- **连接器、集市分享、飞书、云电脑、VCoder 派单与管理后台**：`/api/v1/apps/*`、`/api/v1/ecosystem/connections/*`、`/api/v1/shares/:token*`、`/api/v1/market/templates/*`、`/api/v1/channels/feishu/*`、`/api/v1/machine*`、`/api/v1/sandboxes*`、`/api/v1/runners`、`/api/v1/coder/workspaces*`、`/api/v1/vcoder/tasks*`、`/api/v1/admin/*`
 
 ---
 

@@ -94,8 +94,11 @@ func TestDependencyDirection(t *testing.T) {
 					t.Errorf("%s imports %s: %s", path, rel, r.why)
 				}
 			}
-			if dir == "control/ecosystem" && under(rel, "control/ecosystem/grokimport") {
-				t.Errorf("%s imports %s: core ecosystem must not depend on the Grok/Cursor import subpackage", path, rel)
+			if under(rel, "control/ecosystem/grokimport") {
+				t.Errorf("%s imports %s: Grok/Cursor import has been extracted to the standalone vbot-hub offline CLI", path, rel)
+			}
+			if under(rel, "control/agent/websearch") {
+				t.Errorf("%s imports %s: web search must be integrated via standard platform-shared MCP rather than hardcoded in controld", path, rel)
 			}
 			if dir == "control/connectors/ssrf" && !under(rel, "telemetry") {
 				t.Errorf("%s imports %s: control/connectors/ssrf may only depend on telemetry", path, rel)

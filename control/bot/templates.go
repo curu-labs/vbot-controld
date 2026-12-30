@@ -98,6 +98,25 @@ func (s *SQLStore) ResolveTemplate(ctx context.Context, templateID string) (BotT
 	return MarketTemplateToBotTemplate(item), true
 }
 
+// LookupGettingStartedByRole finds the declarative `getting_started` skill declared on the
+// enabled market template matching `role`, avoiding hardcoded role-to-skill maps in controld.
+func (s *SQLStore) LookupGettingStartedByRole(ctx context.Context, role string) string {
+	cleanRole := strings.ToLower(strings.TrimSpace(role))
+	if cleanRole == "" {
+		return ""
+	}
+	items, err := s.ListOfficialTemplates(ctx)
+	if err != nil {
+		return ""
+	}
+	for _, tpl := range items {
+		if strings.EqualFold(strings.TrimSpace(tpl.Role), cleanRole) && strings.TrimSpace(tpl.GettingStarted) != "" {
+			return strings.TrimSpace(tpl.GettingStarted)
+		}
+	}
+	return ""
+}
+
 // SyncTemplatesFromDir loads declarative `bots/*.json` packages from `vbot-hub/bots` into `bot_market_templates`.
 // Following `bot-lite` (`SeedBuiltinTemplates`):
 // - Missing directory is a no-op (non-fatal); invalid individual files are logged and skipped.

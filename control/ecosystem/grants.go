@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -98,64 +99,45 @@ func (s *AppStore) ListBotGrants(ctx context.Context, caller auth.Principal, bot
 	return out, nil
 }
 
-// LookupGrantedForgeConnection returns non-secret connection metadata for an enabled `github` or `gitea`
-// connection granted to `botID` WITHOUT decrypting the stored credential from the Vault.
-func (s *AppStore) LookupGrantedForgeConnection(ctx context.Context, caller auth.Principal, botID, preferConnID string) (AppConnection, error) {
-	grants, err := s.ListBotGrants(ctx, caller, botID)
+const (
+	CapabilityCodeHost      = "code_host"
+	CapabilityWorkspaceHost = "workspace_host"
+	CapabilityWebSearch     = "web_search"
+)
+
+func (s *AppStore) catalogCapabilitiesBySlug(ctx context.Context) map[string][]string {
+	cats, err := s.ListCatalog(ctx, true)
 	if err != nil {
-		return AppConnection{}, err
+		return nil
 	}
-	grantedSet := make(map[string]bool)
-	for _, g := range grants {
-		if g.Enabled {
-			grantedSet[g.ConnectionID] = true
+	out := make(map[string][]string, len(cats))
+	for _, c := range cats {
+		if len(c.Provides) > 0 {
+			out[strings.ToLower(c.Slug)] = c.Provides
 		}
 	}
-	conns, err := s.ListConnections(ctx, caller)
-	if err != nil {
-		return AppConnection{}, err
-	}
-	for _, c := range conns {
-		if c.Kind != ConnKindGitHub && c.Kind != ConnKindGitea {
-			continue
-		}
-		if preferConnID != "" && c.ConnectionID != preferConnID {
-			continue
-		}
-		if grantedSet[c.ConnectionID] {
-			return c, nil
-		}
-	}
-	return AppConnection{}, errors.New("no authorized GitHub/Gitea connection granted to this Bot (configure & grant in Connections tab)")
+	return out
 }
 
-// WithGrantedForgeSecret scopes decrypted GitHub/Gitea credentials strictly to the outbound `fn` callback.
-func (s *AppStore) WithGrantedForgeSecret(
-	ctx context.Context,
-	caller auth.Principal,
-	botID, preferConnID string,
-	fn func(conn AppConnection, token string) error,
-) error {
-	conn, secret, err := s.FindGrantedForgeConnection(ctx, caller, botID, preferConnID)
-	if err != nil {
-		return err
+func connectionMatchesCapability(conn AppConnection, capability string, capsBySlug map[string][]string) bool {
+	if caps := capsBySlug[strings.ToLower(conn.Slug)]; len(caps) > 0 {
+		return toolInList(caps, capability)
 	}
-	return fn(conn, secret)
+	// Legacy fallback for existing connections before hub catalog re-sync populates `provides`.
+	switch capability {
+	case CapabilityCodeHost:
+		return conn.Kind == ConnKindGitHub || conn.Kind == ConnKindGitea
+	case CapabilityWorkspaceHost:
+		return conn.Kind == ConnKindCoder
+	default:
+		return false
+	}
 }
 
-// FindGrantedForgeConnection finds an enabled `github` or `gitea` connection granted to `botID`
-// and decrypts its credential for outbound execution.
-func (s *AppStore) FindGrantedForgeConnection(ctx context.Context, caller auth.Principal, botID, preferConnID string) (AppConnection, string, error) {
-	c, err := s.LookupGrantedForgeConnection(ctx, caller, botID, preferConnID)
-	if err != nil {
-		return AppConnection{}, "", err
-	}
-	return s.DecryptConnectionSecret(ctx, caller, c.ConnectionID)
-}
-
-// LookupGrantedCoderConnection returns non-secret metadata for an enabled `coder` connection
-// granted to `botID` (or user-scoped when `botID == ""`) WITHOUT decrypting the Vault ciphertext.
-func (s *AppStore) LookupGrantedCoderConnection(ctx context.Context, caller auth.Principal, botID, preferConnID string) (AppConnection, error) {
+// LookupGrantedConnectionByCapability returns non-secret connection metadata for an enabled
+// connection declaring `capability` in its catalog `provides` list (with legacy fallback),
+// granted to `botID` (or user-scoped when `botID == ""`), WITHOUT decrypting the Vault ciphertext.
+func (s *AppStore) LookupGrantedConnectionByCapability(ctx context.Context, caller auth.Principal, botID, capability, preferConnID string) (AppConnection, error) {
 	grantedSet := make(map[string]bool)
 	if strings.TrimSpace(botID) != "" {
 		grants, err := s.ListBotGrants(ctx, caller, botID)
@@ -172,8 +154,9 @@ func (s *AppStore) LookupGrantedCoderConnection(ctx context.Context, caller auth
 	if err != nil {
 		return AppConnection{}, err
 	}
+	capsBySlug := s.catalogCapabilitiesBySlug(ctx)
 	for _, c := range conns {
-		if c.Kind != ConnKindCoder {
+		if !connectionMatchesCapability(c, capability, capsBySlug) {
 			continue
 		}
 		if preferConnID != "" && c.ConnectionID != preferConnID {
@@ -183,10 +166,73 @@ func (s *AppStore) LookupGrantedCoderConnection(ctx context.Context, caller auth
 			return c, nil
 		}
 	}
-	return AppConnection{}, errors.New("no authorized K8s Coder connection found (connect your personal Coder token in Connections tab)")
+	return AppConnection{}, fmt.Errorf("no authorized %s connection granted to this Bot", capability)
 }
 
-// WithGrantedCoderSecret scopes decrypted Coder credentials strictly to the outbound `fn` callback.
+// WithGrantedCapabilitySecret scopes decrypted credentials for a capability-matched connection
+// strictly to the outbound `fn` callback.
+func (s *AppStore) WithGrantedCapabilitySecret(
+	ctx context.Context,
+	caller auth.Principal,
+	botID, capability, preferConnID string,
+	fn func(conn AppConnection, token string) error,
+) error {
+	c, err := s.LookupGrantedConnectionByCapability(ctx, caller, botID, capability, preferConnID)
+	if err != nil {
+		return err
+	}
+	conn, secret, err := s.DecryptConnectionSecret(ctx, caller, c.ConnectionID)
+	if err != nil {
+		return err
+	}
+	return fn(conn, secret)
+}
+
+// LookupGrantedForgeConnection returns non-secret connection metadata for an enabled code-host
+// connection granted to `botID` WITHOUT decrypting the stored credential from the Vault.
+func (s *AppStore) LookupGrantedForgeConnection(ctx context.Context, caller auth.Principal, botID, preferConnID string) (AppConnection, error) {
+	c, err := s.LookupGrantedConnectionByCapability(ctx, caller, botID, CapabilityCodeHost, preferConnID)
+	if err != nil {
+		return AppConnection{}, errors.New("no authorized GitHub/Gitea connection granted to this Bot (configure & grant in Connections tab)")
+	}
+	return c, nil
+}
+
+// WithGrantedForgeSecret scopes decrypted code-host credentials strictly to the outbound `fn` callback.
+func (s *AppStore) WithGrantedForgeSecret(
+	ctx context.Context,
+	caller auth.Principal,
+	botID, preferConnID string,
+	fn func(conn AppConnection, token string) error,
+) error {
+	conn, secret, err := s.FindGrantedForgeConnection(ctx, caller, botID, preferConnID)
+	if err != nil {
+		return err
+	}
+	return fn(conn, secret)
+}
+
+// FindGrantedForgeConnection finds an enabled code-host connection granted to `botID`
+// and decrypts its credential for outbound execution.
+func (s *AppStore) FindGrantedForgeConnection(ctx context.Context, caller auth.Principal, botID, preferConnID string) (AppConnection, string, error) {
+	c, err := s.LookupGrantedForgeConnection(ctx, caller, botID, preferConnID)
+	if err != nil {
+		return AppConnection{}, "", err
+	}
+	return s.DecryptConnectionSecret(ctx, caller, c.ConnectionID)
+}
+
+// LookupGrantedCoderConnection returns non-secret metadata for an enabled workspace-host connection
+// granted to `botID` (or user-scoped when `botID == ""`) WITHOUT decrypting the Vault ciphertext.
+func (s *AppStore) LookupGrantedCoderConnection(ctx context.Context, caller auth.Principal, botID, preferConnID string) (AppConnection, error) {
+	c, err := s.LookupGrantedConnectionByCapability(ctx, caller, botID, CapabilityWorkspaceHost, preferConnID)
+	if err != nil {
+		return AppConnection{}, errors.New("no authorized K8s Coder connection found (connect your personal Coder token in Connections tab)")
+	}
+	return c, nil
+}
+
+// WithGrantedCoderSecret scopes decrypted workspace-host credentials strictly to the outbound `fn` callback.
 func (s *AppStore) WithGrantedCoderSecret(
 	ctx context.Context,
 	caller auth.Principal,
@@ -200,8 +246,8 @@ func (s *AppStore) WithGrantedCoderSecret(
 	return fn(conn, secret)
 }
 
-// FindGrantedCoderConnection locates an enabled `coder` connection granted to `botID`
-// (or falls back to the user's sole Coder connection when `botID == ""`).
+// FindGrantedCoderConnection locates an enabled workspace-host connection granted to `botID`
+// (or falls back to the user's sole workspace-host connection when `botID == ""`).
 func (s *AppStore) FindGrantedCoderConnection(ctx context.Context, caller auth.Principal, botID, preferConnID string) (AppConnection, string, error) {
 	c, err := s.LookupGrantedCoderConnection(ctx, caller, botID, preferConnID)
 	if err != nil {

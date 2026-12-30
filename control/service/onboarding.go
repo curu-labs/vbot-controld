@@ -11,27 +11,6 @@ import (
 	"github.com/curu-labs/vbot-controld/control/llm"
 )
 
-func DefaultOnboardingSkillForRole(role string) string {
-	switch strings.ToLower(strings.TrimSpace(role)) {
-	case "chief":
-		return "assistant-getting-started"
-	case "swe":
-		return "swe-onboarding"
-	case "pr_review", "codereview":
-		return "codereview-onboarding"
-	case "plane":
-		return "plane-onboarding"
-	case "feishu":
-		return "feishu-onboarding"
-	case "committer":
-		return "committer-onboarding"
-	case "playtest":
-		return "playtest-onboarding"
-	default:
-		return ""
-	}
-}
-
 func truncateRunes(s string, max int) string {
 	r := []rune(strings.TrimSpace(s))
 	if len(r) > max {

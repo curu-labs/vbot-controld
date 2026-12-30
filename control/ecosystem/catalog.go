@@ -13,9 +13,16 @@ import (
 	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/connectors/ssrf"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
+	"github.com/curu-labs/vbot-controld/control/vault"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
+
+type DeviceFlowConfig struct {
+	DeviceCodeURL string `json:"device_code_url"`
+	TokenURL      string `json:"token_url"`
+	Scope         string `json:"scope,omitempty"`
+}
 
 type CatalogApp struct {
 	AppID              string            `json:"app_id"`
@@ -25,7 +32,12 @@ type CatalogApp struct {
 	Description        string            `json:"description"`
 	Kind               string            `json:"kind"`      // github | gitea | coder | mcp_http
 	AuthType           string            `json:"auth_type"` // token | oauth | none
+	Scope              string            `json:"scope"`     // user | platform
 	EndpointURL        string            `json:"endpoint_url"`
+	ProbePath          string            `json:"probe_path,omitempty"`
+	Provides           []string          `json:"provides,omitempty"`
+	AlwaysConfirm      []string          `json:"always_confirm,omitempty"`
+	DeviceFlow         *DeviceFlowConfig `json:"device_flow,omitempty"`
 	TokenHeader        string            `json:"token_header"`
 	TokenPrefix        string            `json:"token_prefix"`
 	Headers            map[string]string `json:"headers,omitempty"`
@@ -39,6 +51,8 @@ type CatalogApp struct {
 	OAuthScopes        string            `json:"oauth_scopes,omitempty"`
 	OAuthClientID      string            `json:"oauth_client_id,omitempty"`
 	HasClientSecret    bool              `json:"has_client_secret,omitempty"`
+	HasPlatformSecret  bool              `json:"has_platform_secret,omitempty"`
+	PlatformSecretMask string            `json:"platform_secret_mask,omitempty"`
 	NeedsUserClient    bool              `json:"needs_user_client,omitempty"`
 	SupportsDeviceFlow bool              `json:"supports_device_flow,omitempty"`
 	EndpointReady      bool              `json:"endpoint_ready,omitempty"`
@@ -50,6 +64,7 @@ type CatalogApp struct {
 	Connected          *AppConnection    `json:"connected,omitempty"`
 
 	oauthClientSecretCipher string
+	platformSecretCipher    string
 }
 
 type SaveCatalogAppInput struct {
@@ -60,7 +75,12 @@ type SaveCatalogAppInput struct {
 	Description        string            `json:"description"`
 	Kind               string            `json:"kind"`
 	AuthType           string            `json:"auth_type"`
+	Scope              string            `json:"scope,omitempty"` // user | platform
 	EndpointURL        string            `json:"endpoint_url"`
+	ProbePath          string            `json:"probe_path,omitempty"`
+	Provides           []string          `json:"provides,omitempty"`
+	AlwaysConfirm      []string          `json:"always_confirm,omitempty"`
+	DeviceFlow         *DeviceFlowConfig `json:"device_flow,omitempty"`
 	TokenHeader        string            `json:"token_header,omitempty"`
 	TokenPrefix        *string           `json:"token_prefix,omitempty"`
 	Headers            map[string]string `json:"headers,omitempty"`
@@ -74,6 +94,7 @@ type SaveCatalogAppInput struct {
 	OAuthScopes        string            `json:"oauth_scopes,omitempty"`
 	OAuthClientID      string            `json:"oauth_client_id,omitempty"`
 	OAuthClientSecret  *string           `json:"oauth_client_secret,omitempty"`
+	PlatformSecret     *string           `json:"platform_secret,omitempty"`
 	Enabled            *bool             `json:"enabled,omitempty"`
 }
 
@@ -93,16 +114,81 @@ type localFlowCancel struct {
 }
 
 type oauthRuntimeState struct {
-	mu                 sync.Mutex
-	deviceCancels      map[string]localFlowCancel
-	refreshLocks       map[string]*sync.Mutex
-	githubOAuthBaseURL string // overrideable in tests (defaults to "https://github.com")
-	onAppConnected     func(ctx context.Context, caller auth.Principal, slug, connectionID string)
+	mu                sync.Mutex
+	deviceCancels     map[string]localFlowCancel
+	refreshLocks      map[string]*sync.Mutex
+	deviceFlowBaseURL string // optional test override redirecting device flow host to a local mock server
+	onAppConnected    func(ctx context.Context, caller auth.Principal, slug, connectionID string)
 }
 
-func supportsGitHubDeviceFlow(slug, kind string) bool {
-	clean := strings.ToLower(strings.TrimSpace(slug))
-	return clean == "github" || clean == "github-mcp" || strings.EqualFold(strings.TrimSpace(kind), ConnKindGitHub)
+func normalizeCatalogScope(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), ScopePlatform) {
+		return ScopePlatform
+	}
+	return ScopeUser
+}
+
+func hasDeviceFlow(a CatalogApp) bool {
+	return a.DeviceFlow != nil &&
+		strings.TrimSpace(a.DeviceFlow.DeviceCodeURL) != "" &&
+		strings.TrimSpace(a.DeviceFlow.TokenURL) != ""
+}
+
+func normalizeStringList(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(items))
+	out := make([]string, 0, len(items))
+	for _, it := range items {
+		clean := strings.TrimSpace(it)
+		if clean == "" || seen[clean] {
+			continue
+		}
+		seen[clean] = true
+		out = append(out, clean)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func marshalStringListJSON(items []string) string {
+	clean := normalizeStringList(items)
+	if len(clean) == 0 {
+		return "[]"
+	}
+	b, _ := json.Marshal(clean)
+	return string(b)
+}
+
+func normalizeDeviceFlowConfig(df *DeviceFlowConfig) (*DeviceFlowConfig, string, error) {
+	if df == nil {
+		return nil, "", nil
+	}
+	codeURL := strings.TrimSpace(df.DeviceCodeURL)
+	tokURL := strings.TrimSpace(df.TokenURL)
+	scope := strings.TrimSpace(df.Scope)
+	if codeURL == "" && tokURL == "" {
+		return nil, "", nil
+	}
+	if codeURL == "" || tokURL == "" {
+		return nil, "", ValidationError{Msg: "device_flow 必须同时填写 device_code_url 与 token_url"}
+	}
+	if _, err := ssrf.ValidateExternalEndpoint(codeURL, true); err != nil {
+		return nil, "", ValidationError{Msg: "device_flow.device_code_url 不合法：" + err.Error()}
+	}
+	if _, err := ssrf.ValidateExternalEndpoint(tokURL, true); err != nil {
+		return nil, "", ValidationError{Msg: "device_flow.token_url 不合法：" + err.Error()}
+	}
+	clean := &DeviceFlowConfig{
+		DeviceCodeURL: codeURL,
+		TokenURL:      tokURL,
+		Scope:         scope,
+	}
+	b, _ := json.Marshal(clean)
+	return clean, string(b), nil
 }
 
 // isMCPOAuthDiscovery reports whether a catalog entry uses MCP Authorization Spec
@@ -113,20 +199,6 @@ func isMCPOAuthDiscovery(a CatalogApp) bool {
 		a.Kind == ConnKindMCPHTTP &&
 		strings.TrimSpace(a.OAuthAuthorizeURL) == "" &&
 		strings.TrimSpace(a.OAuthTokenURL) == ""
-}
-
-func defaultOAuthPathsForApp(slug, kind string) (authPath, tokenPath string) {
-	clean := strings.ToLower(strings.TrimSpace(slug))
-	switch {
-	case clean == "gitea" || clean == "gitea-mcp" || strings.EqualFold(strings.TrimSpace(kind), ConnKindGitea):
-		return "/login/oauth/authorize", "/login/oauth/access_token"
-	case clean == "gitlab" || clean == "gitlab-mcp":
-		return "/oauth/authorize", "/oauth/token"
-	case clean == "jira" || clean == "jira-dc":
-		return "/rest/oauth2/latest/authorize", "/rest/oauth2/latest/token"
-	default:
-		return "", ""
-	}
 }
 
 func deriveOAuthBaseURL(endpointURL string) string {
@@ -176,15 +248,6 @@ func resolveCatalogOAuthEndpoints(cat CatalogApp, endpointOverride string) (auth
 	}
 	authPath := strings.TrimSpace(cat.OAuthAuthorizePath)
 	tokenPath := strings.TrimSpace(cat.OAuthTokenPath)
-	if authPath == "" || tokenPath == "" {
-		defAuth, defTok := defaultOAuthPathsForApp(cat.Slug, cat.Kind)
-		if authPath == "" {
-			authPath = defAuth
-		}
-		if tokenPath == "" {
-			tokenPath = defTok
-		}
-	}
 	base := deriveOAuthBaseURL(effectiveEndpoint)
 	authURL = strings.TrimSpace(cat.OAuthAuthorizeURL)
 	tokenURL = strings.TrimSpace(cat.OAuthTokenURL)
@@ -210,7 +273,9 @@ func fromDBAppCatalog(r controldb.AppCatalogRecord) CatalogApp {
 		Description:             r.Description,
 		Kind:                    r.Kind,
 		AuthType:                r.AuthType,
+		Scope:                   normalizeCatalogScope(r.Scope),
 		EndpointURL:             r.EndpointURL,
+		ProbePath:               r.ProbePath,
 		TokenHeader:             r.TokenHeader,
 		TokenPrefix:             r.TokenPrefix,
 		TokenHint:               r.TokenHint,
@@ -222,26 +287,45 @@ func fromDBAppCatalog(r controldb.AppCatalogRecord) CatalogApp {
 		OAuthTokenBody:          r.OAuthTokenBody,
 		OAuthScopes:             r.OAuthScopes,
 		OAuthClientID:           r.OAuthClientID,
+		PlatformSecretMask:      r.PlatformSecretMask,
 		Source:                  r.Source,
 		Enabled:                 r.Enabled != 0,
 		UpdatedAtMs:             r.UpdatedAtMs,
 		oauthClientSecretCipher: r.OAuthClientSecretCipher,
+		platformSecretCipher:    r.PlatformSecretCipher,
 	}
 	a.HasClientSecret = a.oauthClientSecretCipher != ""
-	a.NeedsUserClient = a.AuthType == "oauth" && !isMCPOAuthDiscovery(a) && a.OAuthClientID == ""
-	a.SupportsDeviceFlow = supportsGitHubDeviceFlow(a.Slug, a.Kind)
+	a.HasPlatformSecret = a.platformSecretCipher != ""
+	if strings.TrimSpace(r.ProvidesJSON) != "" {
+		_ = json.Unmarshal([]byte(r.ProvidesJSON), &a.Provides)
+	}
+	if strings.TrimSpace(r.AlwaysConfirmJSON) != "" {
+		_ = json.Unmarshal([]byte(r.AlwaysConfirmJSON), &a.AlwaysConfirm)
+	}
+	if strings.TrimSpace(r.DeviceFlowJSON) != "" {
+		var df DeviceFlowConfig
+		if json.Unmarshal([]byte(r.DeviceFlowJSON), &df) == nil && df.DeviceCodeURL != "" && df.TokenURL != "" {
+			a.DeviceFlow = &df
+		}
+	}
+	a.NeedsUserClient = a.Scope != ScopePlatform && a.AuthType == "oauth" && !isMCPOAuthDiscovery(a) && a.OAuthClientID == ""
+	a.SupportsDeviceFlow = hasDeviceFlow(a)
 	a.EndpointReady = isCatalogEndpointReady(a.EndpointURL, a.Source)
 	_ = json.Unmarshal([]byte(r.HeadersJSON), &a.Headers)
 	return a
 }
 
-func (s *AppStore) decorateCatalogApp(a CatalogApp, sharedGitHubClientID string) CatalogApp {
+func (s *AppStore) decorateCatalogApp(a CatalogApp, sharedDeviceClientByURL map[string]string) CatalogApp {
 	a.EndpointReady = isCatalogEndpointReady(a.EndpointURL, a.Source)
-	a.SupportsDeviceFlow = supportsGitHubDeviceFlow(a.Slug, a.Kind)
-	a.NeedsUserClient = a.AuthType == "oauth" && !isMCPOAuthDiscovery(a) && a.OAuthClientID == ""
+	a.SupportsDeviceFlow = hasDeviceFlow(a)
+	a.NeedsUserClient = a.Scope != ScopePlatform && a.AuthType == "oauth" && !isMCPOAuthDiscovery(a) && a.OAuthClientID == ""
+	if a.Scope == ScopePlatform {
+		a.AuthReady = a.EndpointReady && (a.AuthType == "none" || a.HasPlatformSecret)
+		return a
+	}
 	deviceClientID := strings.TrimSpace(a.OAuthClientID)
-	if deviceClientID == "" && a.SupportsDeviceFlow {
-		deviceClientID = strings.TrimSpace(sharedGitHubClientID)
+	if deviceClientID == "" && a.SupportsDeviceFlow && sharedDeviceClientByURL != nil {
+		deviceClientID = strings.TrimSpace(sharedDeviceClientByURL[strings.TrimSpace(a.DeviceFlow.DeviceCodeURL)])
 	}
 	hasDeviceClient := a.SupportsDeviceFlow && deviceClientID != ""
 	a.AuthReady = a.EndpointReady && (a.AuthType == "none" ||
@@ -250,16 +334,28 @@ func (s *AppStore) decorateCatalogApp(a CatalogApp, sharedGitHubClientID string)
 	return a
 }
 
-func (s *AppStore) lookupSharedGitHubClientID(ctx context.Context) string {
-	var rec controldb.AppCatalogRecord
-	err := s.gdb.WithContext(ctx).
-		Select("oauth_client_id").
-		Where("LOWER(slug) = ?", "github").
-		First(&rec).Error
-	if err != nil {
+// lookupSharedDeviceClientID finds an admin-configured OAuth Client ID on any sibling catalog
+// entry that shares the exact same RFC 8628 `device_code_url`, avoiding duplicate entry without
+// hardcoding any vendor slug.
+func (s *AppStore) lookupSharedDeviceClientID(ctx context.Context, deviceCodeURL string) string {
+	want := strings.TrimSpace(deviceCodeURL)
+	if want == "" {
 		return ""
 	}
-	return strings.TrimSpace(rec.OAuthClientID)
+	var rows []controldb.AppCatalogRecord
+	if err := s.gdb.WithContext(ctx).
+		Select("oauth_client_id, device_flow_json").
+		Where("oauth_client_id <> '' AND device_flow_json <> ''").
+		Find(&rows).Error; err != nil {
+		return ""
+	}
+	for _, r := range rows {
+		var df DeviceFlowConfig
+		if json.Unmarshal([]byte(r.DeviceFlowJSON), &df) == nil && strings.TrimSpace(df.DeviceCodeURL) == want {
+			return strings.TrimSpace(r.OAuthClientID)
+		}
+	}
+	return ""
 }
 
 func (s *AppStore) SetOnAppConnected(fn func(ctx context.Context, caller auth.Principal, slug, connectionID string)) {
@@ -268,9 +364,10 @@ func (s *AppStore) SetOnAppConnected(fn func(ctx context.Context, caller auth.Pr
 	s.oauth.mu.Unlock()
 }
 
-func (s *AppStore) SetGitHubOAuthBaseURL(raw string) {
+// SetDeviceFlowBaseURL overrides the scheme+host of RFC 8628 device flow endpoints (for mock server tests).
+func (s *AppStore) SetDeviceFlowBaseURL(raw string) {
 	s.oauth.mu.Lock()
-	s.oauth.githubOAuthBaseURL = strings.TrimRight(strings.TrimSpace(raw), "/")
+	s.oauth.deviceFlowBaseURL = strings.TrimRight(strings.TrimSpace(raw), "/")
 	s.oauth.mu.Unlock()
 }
 
@@ -293,16 +390,20 @@ func (s *AppStore) ListCatalog(ctx context.Context, includeDisabled bool) ([]Cat
 		return nil, err
 	}
 
-	sharedGitHubClientID := ""
+	parsed := make([]CatalogApp, len(rows))
+	sharedDeviceClientByURL := make(map[string]string)
 	for i := range rows {
-		if strings.EqualFold(rows[i].Slug, "github") && strings.TrimSpace(rows[i].OAuthClientID) != "" {
-			sharedGitHubClientID = strings.TrimSpace(rows[i].OAuthClientID)
-			break
+		parsed[i] = fromDBAppCatalog(rows[i])
+		if hasDeviceFlow(parsed[i]) && strings.TrimSpace(parsed[i].OAuthClientID) != "" {
+			u := strings.TrimSpace(parsed[i].DeviceFlow.DeviceCodeURL)
+			if _, exists := sharedDeviceClientByURL[u]; !exists {
+				sharedDeviceClientByURL[u] = strings.TrimSpace(parsed[i].OAuthClientID)
+			}
 		}
 	}
 	out := make([]CatalogApp, len(rows))
-	for i := range rows {
-		out[i] = s.decorateCatalogApp(fromDBAppCatalog(rows[i]), sharedGitHubClientID)
+	for i := range parsed {
+		out[i] = s.decorateCatalogApp(parsed[i], sharedDeviceClientByURL)
 	}
 	if includeDisabled && len(out) > 0 {
 		type slugCount struct {
@@ -340,11 +441,13 @@ func (s *AppStore) GetCatalogApp(ctx context.Context, idOrSlug string) (CatalogA
 		return CatalogApp{}, err
 	}
 	a := fromDBAppCatalog(rec)
-	sharedGitHubClientID := ""
-	if a.OAuthClientID == "" && supportsGitHubDeviceFlow(a.Slug, a.Kind) && !strings.EqualFold(a.Slug, "github") {
-		sharedGitHubClientID = s.lookupSharedGitHubClientID(ctx)
+	var shared map[string]string
+	if a.OAuthClientID == "" && hasDeviceFlow(a) {
+		if cid := s.lookupSharedDeviceClientID(ctx, a.DeviceFlow.DeviceCodeURL); cid != "" {
+			shared = map[string]string{strings.TrimSpace(a.DeviceFlow.DeviceCodeURL): cid}
+		}
 	}
-	return s.decorateCatalogApp(a, sharedGitHubClientID), nil
+	return s.decorateCatalogApp(a, shared), nil
 }
 
 func (s *AppStore) ListCatalogForUser(ctx context.Context, caller auth.Principal) ([]CatalogApp, error) {
@@ -500,6 +603,61 @@ func (s *AppStore) SaveCatalogAppAdmin(ctx context.Context, in SaveCatalogAppInp
 	if in.Enabled != nil && !*in.Enabled {
 		enInt = 0
 	}
+	scope := cur.Scope
+	if strings.TrimSpace(in.Scope) != "" {
+		switch strings.ToLower(strings.TrimSpace(in.Scope)) {
+		case ScopeUser, ScopePlatform:
+			scope = normalizeCatalogScope(in.Scope)
+		default:
+			return CatalogApp{}, ValidationError{Msg: "作用域只能是 user 或 platform"}
+		}
+	} else if scope == "" {
+		scope = ScopeUser
+	}
+	if scope == ScopePlatform && kind != ConnKindMCPHTTP {
+		return CatalogApp{}, ValidationError{Msg: "平台共享模式仅支持 mcp_http 类型应用"}
+	}
+	probePath := strings.TrimSpace(in.ProbePath)
+	if probePath == "" {
+		probePath = cur.ProbePath
+	}
+	if probePath != "" && (!strings.HasPrefix(probePath, "/") || strings.ContainsAny(probePath, " \t\r\n")) {
+		return CatalogApp{}, ValidationError{Msg: "探活路径（probe_path）必须是以 / 开头的相对路径"}
+	}
+	provides := cur.Provides
+	if in.Provides != nil {
+		provides = normalizeStringList(in.Provides)
+	}
+	alwaysConfirm := cur.AlwaysConfirm
+	if in.AlwaysConfirm != nil {
+		alwaysConfirm = normalizeStringList(in.AlwaysConfirm)
+	}
+	dfCfg := cur.DeviceFlow
+	if in.DeviceFlow != nil {
+		dfCfg = in.DeviceFlow
+	}
+	_, deviceFlowJSON, dferr := normalizeDeviceFlowConfig(dfCfg)
+	if dferr != nil {
+		return CatalogApp{}, dferr
+	}
+	platformSecretCipher := cur.platformSecretCipher
+	platformSecretMask := cur.PlatformSecretMask
+	platformSecretChanged := false
+	if in.PlatformSecret != nil {
+		rawPlat := strings.TrimSpace(*in.PlatformSecret)
+		if rawPlat == "" {
+			platformSecretCipher = ""
+			platformSecretMask = ""
+		} else {
+			enc, err := s.vault.Encrypt(rawPlat)
+			if err != nil {
+				return CatalogApp{}, err
+			}
+			platformSecretCipher = enc
+			platformSecretMask = vault.MaskSecret(rawPlat)
+		}
+		platformSecretChanged = true
+	}
 	tokBody := strings.TrimSpace(in.OAuthTokenBody)
 	if tokBody == "" {
 		tokBody = "form"
@@ -513,7 +671,14 @@ func (s *AppStore) SaveCatalogAppAdmin(ctx context.Context, in SaveCatalogAppInp
 		Description:             strings.TrimSpace(in.Description),
 		Kind:                    kind,
 		AuthType:                authType,
+		Scope:                   scope,
 		EndpointURL:             endpoint,
+		ProbePath:               probePath,
+		ProvidesJSON:            marshalStringListJSON(provides),
+		AlwaysConfirmJSON:       marshalStringListJSON(alwaysConfirm),
+		DeviceFlowJSON:          deviceFlowJSON,
+		PlatformSecretCipher:    platformSecretCipher,
+		PlatformSecretMask:      platformSecretMask,
 		TokenHeader:             tokHdr,
 		TokenPrefix:             tokPrefix,
 		HeadersJSON:             string(hdrJSON),
@@ -541,7 +706,14 @@ func (s *AppStore) SaveCatalogAppAdmin(ctx context.Context, in SaveCatalogAppInp
 				"description",
 				"kind",
 				"auth_type",
+				"scope",
 				"endpoint_url",
+				"probe_path",
+				"provides_json",
+				"always_confirm_json",
+				"device_flow_json",
+				"platform_secret_cipher",
+				"platform_secret_mask",
 				"token_header",
 				"token_prefix",
 				"headers_json",
@@ -569,8 +741,9 @@ func (s *AppStore) SaveCatalogAppAdmin(ctx context.Context, in SaveCatalogAppInp
 		if len(curHdrJSON) == 0 || string(curHdrJSON) == "null" {
 			curHdrJSON = []byte("{}")
 		}
-		if cur.EndpointURL != endpoint || string(curHdrJSON) != string(hdrJSON) || cur.TokenHeader != tokHdr || cur.TokenPrefix != tokPrefix {
+		if cur.EndpointURL != endpoint || string(curHdrJSON) != string(hdrJSON) || cur.TokenHeader != tokHdr || cur.TokenPrefix != tokPrefix || cur.Scope != scope || platformSecretChanged {
 			s.invalidateCatalogConnections(ctx, slug, cur.EndpointURL, endpoint, string(hdrJSON))
+			s.invalidateSession(platformSessionKey(appID))
 		}
 	}
 	return s.GetCatalogApp(ctx, slug)
@@ -639,6 +812,7 @@ func (s *AppStore) ConnectCatalogApp(ctx context.Context, caller auth.Principal,
 		Slug:        cat.Slug,
 		Kind:        cat.Kind,
 		EndpointURL: endpoint,
+		ProbePath:   cat.ProbePath,
 		AuthHeader:  cat.TokenHeader,
 		AuthPrefix:  &prefix,
 		Secret:      &sec,
@@ -728,6 +902,12 @@ func (s *AppStore) BuildBotAppsPromptSection(ctx context.Context, caller auth.Pr
 	}
 	var connectableNames []string
 	for _, c := range cat {
+		if c.Scope == ScopePlatform {
+			if isPlatformSharedMCPReady(c) {
+				grantedNames = append(grantedNames, fmt.Sprintf("%s (%s，平台共享)", c.Title, c.Slug))
+			}
+			continue
+		}
 		if c.Connected == nil {
 			connectableNames = append(connectableNames, fmt.Sprintf("%s (%s)", c.Title, c.Slug))
 		}

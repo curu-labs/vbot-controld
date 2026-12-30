@@ -27,6 +27,10 @@ const AUTH_TYPES = [
   { value: 'token', label: '令牌' },
   { value: 'oauth', label: 'OAuth' },
 ]
+const APP_SCOPES = [
+  { value: 'user', label: '员工各自连接' },
+  { value: 'platform', label: '平台共享（管理员配一次全员可用）' },
+]
 
 /** 编辑器草稿：headers 存为 JSON 文本，保存时再解析。 */
 interface AppDraft {
@@ -37,6 +41,7 @@ interface AppDraft {
   description: string
   kind: string
   auth_type: CatalogApp['auth_type']
+  scope: 'user' | 'platform'
   oauth_mode: 'auto' | 'manual'
   endpoint_url: string
   headers_text: string
@@ -44,6 +49,11 @@ interface AppDraft {
   token_prefix: string
   token_hint: string
   token_create_url: string
+  platform_secret: string
+  has_platform_secret: boolean
+  platform_secret_mask: string
+  provides_text: string
+  always_confirm_text: string
   oauth_authorize_url: string
   oauth_token_url: string
   oauth_token_body: string
@@ -64,6 +74,7 @@ function draftFrom(app?: CatalogApp): AppDraft {
       description: '',
       kind: 'mcp_http',
       auth_type: 'token',
+      scope: 'user',
       oauth_mode: 'auto',
       endpoint_url: '',
       headers_text: '{}',
@@ -71,6 +82,11 @@ function draftFrom(app?: CatalogApp): AppDraft {
       token_prefix: 'Bearer ',
       token_hint: '',
       token_create_url: '',
+      platform_secret: '',
+      has_platform_secret: false,
+      platform_secret_mask: '',
+      provides_text: '',
+      always_confirm_text: '',
       oauth_authorize_url: '',
       oauth_token_url: '',
       oauth_token_body: 'form',
@@ -89,6 +105,7 @@ function draftFrom(app?: CatalogApp): AppDraft {
     description: app.description,
     kind: app.kind === 'github' || app.kind === 'gitea' || app.kind === 'coder' ? app.kind : 'mcp_http',
     auth_type: app.auth_type === 'none' || app.auth_type === 'oauth' ? app.auth_type : 'token',
+    scope: app.scope === 'platform' ? 'platform' : 'user',
     oauth_mode:
       (app.kind === 'mcp_http' || !app.kind) && !app.oauth_authorize_url && !app.oauth_token_url
         ? 'auto'
@@ -99,6 +116,11 @@ function draftFrom(app?: CatalogApp): AppDraft {
     token_prefix: app.token_prefix ?? 'Bearer ',
     token_hint: app.token_hint,
     token_create_url: app.token_create_url || '',
+    platform_secret: '',
+    has_platform_secret: Boolean(app.has_platform_secret),
+    platform_secret_mask: app.platform_secret_mask || '',
+    provides_text: (app.provides ?? []).join(', '),
+    always_confirm_text: (app.always_confirm ?? []).join(', '),
     oauth_authorize_url: app.oauth_authorize_url,
     oauth_token_url: app.oauth_token_url,
     oauth_token_body: app.oauth_token_body === 'json' ? 'json' : 'form',
@@ -144,6 +166,11 @@ function AppEditor({
     }
     setHeadersError(null)
     const isAutoOAuth = draft.auth_type === 'oauth' && draft.kind === 'mcp_http' && draft.oauth_mode === 'auto'
+    const splitCSV = (raw: string) =>
+      raw
+        .split(/[,，\n]/)
+        .map((s) => s.trim())
+        .filter(Boolean)
     onSubmit({
       ...(draft.app_id ? { app_id: draft.app_id } : {}),
       slug: draft.slug.trim(),
@@ -151,18 +178,22 @@ function AppEditor({
       description: draft.description.trim(),
       kind: draft.kind,
       auth_type: draft.auth_type,
+      scope: draft.kind === 'mcp_http' ? draft.scope : 'user',
       endpoint_url: draft.endpoint_url.trim(),
       headers,
       token_header: draft.token_header.trim() || 'Authorization',
       token_prefix: draft.token_prefix,
       token_hint: draft.token_hint.trim(),
       token_create_url: draft.token_create_url.trim(),
+      provides: splitCSV(draft.provides_text),
+      always_confirm: splitCSV(draft.always_confirm_text),
       oauth_authorize_url: isAutoOAuth ? '' : draft.oauth_authorize_url.trim(),
       oauth_token_url: isAutoOAuth ? '' : draft.oauth_token_url.trim(),
       oauth_token_body: draft.oauth_token_body,
       oauth_scopes: draft.oauth_scopes.trim(),
       oauth_client_id: draft.oauth_client_id.trim(),
       ...(draft.oauth_client_secret.trim() ? { oauth_client_secret: draft.oauth_client_secret.trim() } : {}),
+      ...(draft.scope === 'platform' && draft.platform_secret.trim() ? { platform_secret: draft.platform_secret.trim() } : {}),
       enabled: draft.enabled,
     })
   }
@@ -210,6 +241,22 @@ function AppEditor({
                 </SelectContent>
               </Select>
             </Field>
+            {draft.kind === 'mcp_http' && (
+              <Field label="共享范围" htmlFor="app-scope" className="sm:col-span-2" hint="平台共享模式下，管理员配好服务地址和凭据后全员免配置可用（适合搜索、公共知识库等）">
+                <Select value={draft.scope} onValueChange={(v) => set({ scope: v as 'user' | 'platform' })}>
+                  <SelectTrigger id="app-scope">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {APP_SCOPES.map((s) => (
+                      <SelectItem key={s.value} value={s.value}>
+                        {s.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </Field>
+            )}
           </div>
           <Field label="服务地址" htmlFor="app-endpoint" hint={draft.auth_type === 'oauth' ? undefined : 'MCP 服务 URL'}>
             <Input id="app-endpoint" className="font-mono" placeholder="https://mcp.example.com/mcp" value={draft.endpoint_url} onChange={(e) => set({ endpoint_url: e.target.value })} />
@@ -234,7 +281,17 @@ function AppEditor({
                 <Field label="令牌生成直达链接" htmlFor="app-token-create-url" hint="可选；员工端显示一键跳转按钮" className="sm:col-span-2">
                   <Input id="app-token-create-url" className="font-mono" placeholder="https://github.com/settings/tokens/new?scopes=repo" value={draft.token_create_url} onChange={(e) => set({ token_create_url: e.target.value })} />
                 </Field>
-                <Field label="OAuth Client ID（可选）" htmlFor="app-token-oauth-id" hint="GitHub 设备码登录用；保存即生效，无需重启服务" className="sm:col-span-2">
+                {draft.scope === 'platform' && (
+                  <Field
+                    label="平台共享令牌 / API Key"
+                    htmlFor="app-platform-secret"
+                    hint={draft.has_platform_secret ? `已加密保存（${draft.platform_secret_mask || '已配置'}），留空则不修改` : '使用 AES-256-GCM 加密存库，全员 AI 同事共用，保存即生效无需重启'}
+                    className="sm:col-span-2"
+                  >
+                    <Input id="app-platform-secret" type="password" autoComplete="new-password" placeholder="填入平台共享 API Key" value={draft.platform_secret} onChange={(e) => set({ platform_secret: e.target.value })} />
+                  </Field>
+                )}
+                <Field label="OAuth Client ID（可选）" htmlFor="app-token-oauth-id" hint="设备码登录用；保存即生效，无需重启服务" className="sm:col-span-2">
                   <Input id="app-token-oauth-id" className="font-mono" placeholder="Ov23li..." value={draft.oauth_client_id} onChange={(e) => set({ oauth_client_id: e.target.value })} />
                 </Field>
               </div>
@@ -400,6 +457,7 @@ export function AppsPage() {
             <div className="flex items-center gap-1.5">
               <span className="truncate font-medium text-foreground">{a.title || a.slug}</span>
               <Badge>{a.kind}</Badge>
+              {a.scope === 'platform' && <Badge tone="success">平台共享</Badge>}
               {a.source === 'hub' && <Badge tone="info">Hub</Badge>}
             </div>
             <div className="truncate text-xs text-muted" title={a.endpoint_url}>

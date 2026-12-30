@@ -136,7 +136,7 @@ func (cp *Server) handleBotOnboardingStart(c *gin.Context) {
 	}
 	candidateSkill := strings.TrimSpace(p.Skill)
 	if candidateSkill == "" && strings.TrimSpace(target.FirstSkill) == "" {
-		candidateSkill = service.DefaultOnboardingSkillForRole(target.Role)
+		candidateSkill = st.LookupGettingStartedByRole(ctx, target.Role)
 	}
 	if candidateSkill != "" {
 		if savedName, _ := st.SetFirstSkill(ctx, caller, target.BotID, candidateSkill); savedName != "" {

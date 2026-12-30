@@ -29,6 +29,9 @@ const (
 	ConnKindGitea   = "gitea"
 	ConnKindCoder   = "coder"
 
+	ScopeUser     = "user"
+	ScopePlatform = "platform"
+
 	PermModeDefault = ""
 	PermModeAllow   = "allow"
 	PermModeAsk     = "ask"
@@ -80,7 +83,8 @@ func isPlaceholderEndpoint(raw string) bool {
 	host := strings.ToLower(u.Hostname())
 	return host == "example.com" ||
 		strings.HasSuffix(host, ".example.com") ||
-		host == "mock.rancher.mcp"
+		strings.HasSuffix(host, ".invalid") ||
+		strings.HasSuffix(host, ".test")
 }
 
 // isCatalogEndpointReady reports whether a catalog entry's endpoint URL is ready for end-user
@@ -174,6 +178,7 @@ type SaveConnectionInput struct {
 	Slug         string            `json:"slug,omitempty"`
 	Kind         string            `json:"kind"`
 	EndpointURL  string            `json:"endpoint_url"`
+	ProbePath    string            `json:"probe_path,omitempty"`
 	AuthHeader   string            `json:"auth_header,omitempty"`
 	AuthPrefix   *string           `json:"auth_prefix,omitempty"`
 	Secret       *string           `json:"secret,omitempty"` // nil = preserve existing secret on update
@@ -197,16 +202,18 @@ type RemoteMcpTool struct {
 	Effective    string          `json:"effective_mode"` // allow | ask | deny
 }
 
-// ResolvedMcpRoute maps an exposed LLM tool (`mcp__<slug>__<tool>`) back to the user's encrypted connection.
+// ResolvedMcpRoute maps an exposed LLM tool (`mcp__<slug>__<tool>`) back to the user's or platform's encrypted connection.
 type ResolvedMcpRoute struct {
-	ExposedName  string
-	ConnectionID string
-	ServerSlug   string
-	ServerName   string
-	RemoteTool   string
-	Description  string // the remote tool's own description, shown on the approval card
-	Write        bool
-	Mode         string // allow | ask
+	ExposedName    string
+	ConnectionID   string
+	ServerSlug     string
+	ServerName     string
+	RemoteTool     string
+	Description    string // the remote tool's own description, shown on the approval card
+	Write          bool
+	Mode           string // allow | ask
+	AlwaysConfirm  bool   // declared in catalog `always_confirm` — cannot be bypassed by standing allow
+	PlatformShared bool   // true when backed by an admin-configured platform-shared catalog MCP
 }
 
 // AppStore manages multi-user encrypted connections, per-Bot grants, and Streamable HTTP MCP sessions.
@@ -240,9 +247,9 @@ func (s *AppStore) SetAllowPrivate(allow bool) {
 	s.httpClient = ssrf.NewSafeHTTPClient(45*time.Second, allow)
 }
 
-func (s *AppStore) allowPrivateForEndpoint(kind, endpoint string) bool {
+func (s *AppStore) allowPrivateForEndpoint(_ string, endpoint string) bool {
 	return s.allowPrivate ||
-		(kind == ConnKindCoder && s.trustedCoderURL != "" && strings.EqualFold(strings.TrimRight(endpoint, "/"), s.trustedCoderURL))
+		(s.trustedCoderURL != "" && strings.EqualFold(strings.TrimRight(endpoint, "/"), s.trustedCoderURL))
 }
 
 type streamableMcpSession struct {

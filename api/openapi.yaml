@@ -3124,111 +3124,6 @@ paths:
         default:
           $ref: "#/components/responses/Error"
 
-  /api/v1/integrations/cursor:
-    get:
-      tags: [Ecosystem]
-      operationId: getCursorIntegrationStatus
-      summary: 查询 Cursor 集成状态
-      responses:
-        "200":
-          description: Cursor 登录状态
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/CursorStatus"
-        default:
-          $ref: "#/components/responses/Error"
-
-  /api/v1/integrations/cursor/signin:
-    post:
-      tags: [Ecosystem]
-      operationId: signInCursorIntegration
-      summary: 登录 Cursor 集成
-      responses:
-        "200":
-          description: 登录地址
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [url]
-                properties:
-                  url:
-                    type: string
-        default:
-          $ref: "#/components/responses/Error"
-
-  /api/v1/integrations/cursor/signout:
-    post:
-      tags: [Ecosystem]
-      operationId: signOutCursorIntegration
-      summary: 退出 Cursor 集成
-      responses:
-        "200":
-          description: 退出结果
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [signed_out]
-                properties:
-                  signed_out:
-                    type: boolean
-        default:
-          $ref: "#/components/responses/Error"
-
-  /api/v1/imports/grok/preview:
-    post:
-      tags: [Ecosystem]
-      operationId: previewGrokImport
-      summary: 预览 Grok 导出包内容
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [link]
-              properties:
-                link:
-                  type: string
-      responses:
-        "200":
-          description: 预览结果或需登录 Cursor 提示
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/GrokPreviewResponse"
-        default:
-          $ref: "#/components/responses/Error"
-
-  /api/v1/imports/grok/import:
-    post:
-      tags: [Ecosystem]
-      operationId: executeGrokImport
-      summary: 执行 Grok 导出包导入
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [link]
-              properties:
-                link:
-                  type: string
-                runner_id:
-                  type: string
-      responses:
-        "200":
-          description: 导入创建的员工
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Bot"
-        default:
-          $ref: "#/components/responses/Error"
-
   /api/v1/coder/workspaces:
     get:
       tags: [Ecosystem]
@@ -6017,6 +5912,17 @@ components:
         effective_mode:
           type: string
 
+    DeviceFlowConfig:
+      type: object
+      required: [device_code_url, token_url]
+      properties:
+        device_code_url:
+          type: string
+        token_url:
+          type: string
+        scope:
+          type: string
+
     CatalogApp:
       type: object
       required: [app_id, slug, title, description, kind, auth_type, endpoint_url, token_header, token_prefix, token_hint, enabled, updated_at_ms]
@@ -6037,8 +5943,23 @@ components:
         auth_type:
           type: string
           enum: [token, oauth, none]
+        scope:
+          type: string
+          enum: [user, platform]
         endpoint_url:
           type: string
+        probe_path:
+          type: string
+        provides:
+          type: array
+          items:
+            type: string
+        always_confirm:
+          type: array
+          items:
+            type: string
+        device_flow:
+          $ref: "#/components/schemas/DeviceFlowConfig"
         token_header:
           type: string
         token_prefix:
@@ -6067,6 +5988,10 @@ components:
           type: string
         has_client_secret:
           type: boolean
+        has_platform_secret:
+          type: boolean
+        platform_secret_mask:
+          type: string
         needs_user_client:
           type: boolean
         supports_device_flow:
@@ -6107,8 +6032,23 @@ components:
         auth_type:
           type: string
           enum: [token, oauth, none]
+        scope:
+          type: string
+          enum: [user, platform]
         endpoint_url:
           type: string
+        probe_path:
+          type: string
+        provides:
+          type: array
+          items:
+            type: string
+        always_confirm:
+          type: array
+          items:
+            type: string
+        device_flow:
+          $ref: "#/components/schemas/DeviceFlowConfig"
         token_header:
           type: string
         token_prefix:
@@ -6136,6 +6076,8 @@ components:
         oauth_client_id:
           type: string
         oauth_client_secret:
+          type: string
+        platform_secret:
           type: string
         enabled:
           type: boolean
@@ -6270,86 +6212,6 @@ components:
         bound_open_id:
           type: string
         error:
-          type: string
-
-    CursorStatus:
-      type: object
-      required: [signed_in, waiting]
-      properties:
-        signed_in:
-          type: boolean
-        waiting:
-          type: boolean
-        login_url:
-          type: string
-        error:
-          type: string
-
-    GrokCard:
-      type: object
-      required: [share_id, name, url]
-      properties:
-        share_id:
-          type: string
-        name:
-          type: string
-        creator:
-          type: string
-        description:
-          type: string
-        color:
-          type: string
-        url:
-          type: string
-        slug:
-          type: string
-
-    GrokExportPkg:
-      type: object
-      required: [format, name, description, instructions, skills, routines, plugins, memories]
-      properties:
-        format:
-          type: string
-        name:
-          type: string
-        description:
-          type: string
-        instructions:
-          type: string
-        getting_started:
-          type: string
-        skills:
-          type: array
-          items:
-            $ref: "#/components/schemas/BotSpecSkill"
-        routines:
-          type: array
-          items: {}
-        plugins:
-          type: array
-          items: {}
-        memories:
-          type: array
-          items:
-            type: string
-
-    GrokPreviewResponse:
-      type: object
-      required: [need_cursor_auth]
-      properties:
-        need_cursor_auth:
-          type: boolean
-        expired:
-          type: boolean
-        message:
-          type: string
-        card:
-          $ref: "#/components/schemas/GrokCard"
-        grok_package:
-          $ref: "#/components/schemas/GrokExportPkg"
-        package:
-          $ref: "#/components/schemas/BotSpecPackage"
-        raw_json:
           type: string
 
     CoderWorkspaceSummary:

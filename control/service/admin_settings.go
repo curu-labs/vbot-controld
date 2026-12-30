@@ -10,6 +10,7 @@ import (
 	"time"
 
 	controldb "github.com/curu-labs/vbot-controld/control/db"
+	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	"github.com/curu-labs/vbot-controld/control/storage/quota"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
@@ -136,7 +137,7 @@ func (cp *ControlPlane) GetAdminRuntimeInfo() AdminRuntimeInfo {
 	}
 
 	oidcEnabled := cp.OIDC != nil && cp.OIDC.Enabled()
-	webSearchEnabled := cp.WebSearch != nil && cp.WebSearch.Enabled()
+	webSearchEnabled := cp.Apps != nil && cp.Apps.HasReadyPlatformCapability(context.Background(), ecosystem.CapabilityWebSearch)
 	hubStatus := cp.GetHubSyncStatus()
 
 	return AdminRuntimeInfo{

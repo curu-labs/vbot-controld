@@ -153,13 +153,19 @@ func TestStage2_DefaultRedirectURIMcpOAuthCallbackAndGitHubMCPDevice(t *testing.
 		t.Fatalf("expected OAuth callback with bot_id to auto-grant bot, got grants=%+v", grantsOut.Grants)
 	}
 
-	// 4. GitHub MCP Device Flow using admin DB-configured Client ID on `github` (live, no restart).
+	// 4. Generic RFC 8628 Device Flow using admin DB-configured Client ID (live, no restart).
+	sharedDF := map[string]any{
+		"device_code_url": "https://github.com/login/device/code",
+		"token_url":       "https://github.com/login/oauth/access_token",
+		"scope":           "repo read:org",
+	}
 	if res := doAPI(t, h.handler, h.adminTok, http.MethodPut, "/api/v1/admin/mcp-catalog", map[string]any{
 		"slug":            "github",
 		"title":           "GitHub",
 		"kind":            ecosystem.ConnKindGitHub,
 		"auth_type":       "token",
 		"endpoint_url":    "https://api.github.com",
+		"device_flow":     sharedDF,
 		"oauth_client_id": "Ov23liAdminDBHTTP",
 		"enabled":         true,
 	}); !res.OK() {
@@ -171,11 +177,12 @@ func TestStage2_DefaultRedirectURIMcpOAuthCallbackAndGitHubMCPDevice(t *testing.
 		"kind":         ecosystem.ConnKindMCPHTTP,
 		"auth_type":    "oauth",
 		"endpoint_url": mockSrv.URL + "/v1/mcp",
+		"device_flow":  sharedDF,
 		"enabled":      true,
 	}); !res.OK() {
 		t.Fatalf("save github-mcp catalog app failed: %d %s", res.Status, string(res.Body))
 	}
-	h.cp.Apps.SetGitHubOAuthBaseURL(mockSrv.URL)
+	h.cp.Apps.SetDeviceFlowBaseURL(mockSrv.URL)
 
 	if devStart := doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/apps/device/start", map[string]any{
 		"slug": "github-mcp",

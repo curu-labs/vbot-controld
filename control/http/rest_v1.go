@@ -260,7 +260,7 @@ func (cp *Server) registerV1Routes(engine *gin.Engine, reqAuthJSON, reqAdminJSON
 		authed.DELETE("/devices/:runnerID", cp.handleDeviceDelete)
 		authed.DELETE("/devices/:runnerID/rules", cp.handleDeviceRulesDelete)
 
-		// 3.6 Ecosystem connections, apps catalog, skills, Feishu, Cursor/Grok & VCoder/Coder
+		// 3.6 Ecosystem connections, apps catalog, skills, Feishu & VCoder/Coder
 		authed.GET("/ecosystem/connections", cp.handleEcosystemConnectionsList)
 		authed.PUT("/ecosystem/connections", cp.handleEcosystemConnectionsSave)
 		authed.POST("/ecosystem/connections/:id/test", cp.handleEcosystemConnectionsTest)
@@ -289,12 +289,6 @@ func (cp *Server) registerV1Routes(engine *gin.Engine, reqAuthJSON, reqAdminJSON
 		authed.PUT("/channels/feishu/push-policy", cp.handleFeishuPushPolicy)
 		authed.POST("/channels/feishu/scan", cp.handleFeishuScanStart)
 		authed.GET("/channels/feishu/scan/:flowID", cp.handleFeishuScanStatus)
-
-		authed.GET("/integrations/cursor", cp.handleCursorStatus)
-		authed.POST("/integrations/cursor/signin", cp.handleCursorSignIn)
-		authed.POST("/integrations/cursor/signout", cp.handleCursorSignOut)
-		authed.POST("/imports/grok/preview", cp.handleGrokPreview)
-		authed.POST("/imports/grok/import", cp.handleGrokImport)
 
 		authed.GET("/coder/workspaces", cp.handleCoderWorkspacesList)
 		authed.POST("/coder/workspaces/:id/wake", cp.handleCoderWorkspacesWake)

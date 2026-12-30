@@ -198,6 +198,14 @@ func (s *AppStore) upsertHubCatalogApp(ctx context.Context, in SaveCatalogAppInp
 	if in.Enabled != nil && !*in.Enabled {
 		enabledInt = 0
 	}
+	scope := normalizeCatalogScope(in.Scope)
+	probePath := strings.TrimSpace(in.ProbePath)
+	providesJSON := marshalStringListJSON(in.Provides)
+	alwaysConfirmJSON := marshalStringListJSON(in.AlwaysConfirm)
+	_, deviceFlowJSON, dferr := normalizeDeviceFlowConfig(in.DeviceFlow)
+	if dferr != nil {
+		return false, dferr
+	}
 	src := "hub:" + in.Slug
 
 	var old controldb.AppCatalogRecord
@@ -215,7 +223,12 @@ func (s *AppStore) upsertHubCatalogApp(ctx context.Context, in SaveCatalogAppInp
 			Description:             strings.TrimSpace(in.Description),
 			Kind:                    kind,
 			AuthType:                authType,
+			Scope:                   scope,
 			EndpointURL:             in.EndpointURL,
+			ProbePath:               probePath,
+			ProvidesJSON:            providesJSON,
+			AlwaysConfirmJSON:       alwaysConfirmJSON,
+			DeviceFlowJSON:          deviceFlowJSON,
 			TokenHeader:             tokHdr,
 			TokenPrefix:             prefix,
 			HeadersJSON:             hdrStr,
@@ -249,7 +262,12 @@ func (s *AppStore) upsertHubCatalogApp(ctx context.Context, in SaveCatalogAppInp
 		old.Description == strings.TrimSpace(in.Description) &&
 		old.Kind == kind &&
 		old.AuthType == authType &&
+		normalizeCatalogScope(old.Scope) == scope &&
 		old.EndpointURL == in.EndpointURL &&
+		old.ProbePath == probePath &&
+		old.ProvidesJSON == providesJSON &&
+		old.AlwaysConfirmJSON == alwaysConfirmJSON &&
+		old.DeviceFlowJSON == deviceFlowJSON &&
 		old.TokenHeader == tokHdr &&
 		old.TokenPrefix == prefix &&
 		old.HeadersJSON == hdrStr &&
@@ -275,7 +293,12 @@ func (s *AppStore) upsertHubCatalogApp(ctx context.Context, in SaveCatalogAppInp
 			"description":          strings.TrimSpace(in.Description),
 			"kind":                 kind,
 			"auth_type":            authType,
+			"scope":                scope,
 			"endpoint_url":         in.EndpointURL,
+			"probe_path":           probePath,
+			"provides_json":        providesJSON,
+			"always_confirm_json":  alwaysConfirmJSON,
+			"device_flow_json":     deviceFlowJSON,
 			"token_header":         tokHdr,
 			"token_prefix":         prefix,
 			"headers_json":         hdrStr,
@@ -294,8 +317,11 @@ func (s *AppStore) upsertHubCatalogApp(ctx context.Context, in SaveCatalogAppInp
 	if uerr != nil {
 		return false, uerr
 	}
-	if old.EndpointURL != in.EndpointURL || old.HeadersJSON != hdrStr || old.TokenHeader != tokHdr || old.TokenPrefix != prefix {
+	if old.EndpointURL != in.EndpointURL || old.HeadersJSON != hdrStr || old.TokenHeader != tokHdr || old.TokenPrefix != prefix || normalizeCatalogScope(old.Scope) != scope {
 		s.invalidateCatalogConnections(ctx, in.Slug, old.EndpointURL, in.EndpointURL, hdrStr)
+		if old.AppID != "" {
+			s.invalidateSession(platformSessionKey(old.AppID))
+		}
 	}
 	return true, nil
 }

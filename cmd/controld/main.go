@@ -15,7 +15,6 @@ import (
 
 	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
-	"github.com/curu-labs/vbot-controld/control/agent/websearch"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
 	controlhttp "github.com/curu-labs/vbot-controld/control/http"
 	localauth "github.com/curu-labs/vbot-controld/control/identity/local"
@@ -83,11 +82,6 @@ func main() {
 	sandboxIdleTTL := flag.Duration("sandbox-idle-ttl", 30*time.Minute, "Idle TTL before Cloud Sandbox VMs are reaped")
 	sandboxReadyTimeout := flag.Duration("sandbox-ready-timeout", 90*time.Second, "Timeout waiting for a newly created/woken sandbox runner to connect")
 
-	// Trusted Cloud WebSearch flags (Anthropic Messages WebSearch or Brave Search)
-	webSearchBackend := flag.String("websearch-backend", "", "WebSearch backend: anthropic | brave (auto-detected from env if unset)")
-	webSearchBaseURL := flag.String("websearch-base-url", "", "Anthropic-compatible WebSearch gateway base URL")
-	webSearchModel := flag.String("websearch-model", "", "WebSearch orchestration model")
-	webSearchMaxResults := flag.Int("websearch-max-results", 0, "Maximum results per WebSearch call")
 	vaultMasterKey := flag.String("vault-key", "", "AES-256-GCM master key material for encrypting stored user credentials (required, distinct from -jwt-secret)")
 	oidcStateSecret := flag.String("oidc-state-secret", "", "HMAC key for OIDC/OAuth login state (required with OIDC, distinct from -jwt-secret)")
 	allowPrivateMCP := flag.Bool("allow-private-mcp", false, "Allow private/internal IPs for self-hosted Gitea/MCP in trusted networks")
@@ -200,9 +194,6 @@ func main() {
 	applyEnvString("sandbox-ws-url", sandboxWSURL, "VBOT_SANDBOX_WS_URL")
 	applyEnvDuration("sandbox-idle-ttl", sandboxIdleTTL, "VBOT_SANDBOX_IDLE_TTL")
 	applyEnvDuration("sandbox-ready-timeout", sandboxReadyTimeout, "VBOT_SANDBOX_READY_TIMEOUT")
-	applyEnvString("websearch-backend", webSearchBackend, "VBOT_WEBSEARCH_BACKEND")
-	applyEnvString("websearch-base-url", webSearchBaseURL, "VBOT_WEBSEARCH_BASE_URL")
-	applyEnvString("websearch-model", webSearchModel, "VBOT_WEBSEARCH_MODEL")
 	applyEnvString("vault-key", vaultMasterKey, "VBOT_VAULT_KEY")
 	applyEnvString("vcoder-cloud-url", vcoderCloudURL, "VBOT_VCODER_CLOUD_URL")
 	applyEnvString("vcoder-service-token", vcoderServiceToken, "VBOT_VCODER_SERVICE_TOKEN")
@@ -414,17 +405,9 @@ func main() {
 		hub.SetDeviceTokenGuard(sandboxMgr.VerifyDeviceToken)
 	}
 
-	webSearchMgr := websearch.FromEnv(getenv, websearch.Config{
-		Backend:    *webSearchBackend,
-		BaseURL:    *webSearchBaseURL,
-		Model:      *webSearchModel,
-		MaxResults: *webSearchMaxResults,
-	})
-
 	catalog, defaultModel := service.LoadPlatformCatalogFromEnv(getenv)
 	rt := agent.New(store, nil, hub, agent.Config{Owner: *podID, MaxTurnsPerUser: *maxTurns})
 	cp := service.NewAuthenticatedControlPlane(rt, hub, modelProvider, authn)
-	cp.WebSearch = webSearchMgr
 	cp.Catalog = catalog
 	cp.DefaultModel = defaultModel
 	cp.CompactModel = strings.TrimSpace(getenv("VBOT_COMPACT_MODEL"))
@@ -479,7 +462,6 @@ func main() {
 		"redis", *redisAddr != "",
 		"auth", authn.Enabled(),
 		"oidc", oidcProv != nil && oidcProv.Enabled(),
-		"websearch", webSearchMgr.Enabled(),
 		"sandbox", *sandboxDriverName,
 	)
 

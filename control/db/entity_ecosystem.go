@@ -47,7 +47,14 @@ type AppCatalogRecord struct {
 	Description             string `gorm:"column:description;type:text;not null;default:''"`
 	Kind                    string `gorm:"column:kind;type:text;not null;default:''"`
 	AuthType                string `gorm:"column:auth_type;type:text;not null;default:''"`
+	Scope                   string `gorm:"column:scope;type:text;not null;default:'user'"`
 	EndpointURL             string `gorm:"column:endpoint_url;type:text;not null"`
+	ProbePath               string `gorm:"column:probe_path;type:text;not null;default:''"`
+	ProvidesJSON            string `gorm:"column:provides_json;type:text;not null;default:'[]'"`
+	AlwaysConfirmJSON       string `gorm:"column:always_confirm_json;type:text;not null;default:'[]'"`
+	DeviceFlowJSON          string `gorm:"column:device_flow_json;type:text;not null;default:''"`
+	PlatformSecretCipher    string `gorm:"column:platform_secret_cipher;type:text;not null;default:''"`
+	PlatformSecretMask      string `gorm:"column:platform_secret_mask;type:text;not null;default:''"`
 	TokenHeader             string `gorm:"column:token_header;type:text;not null;default:''"`
 	TokenPrefix             string `gorm:"column:token_prefix;type:text;not null;default:''"`
 	HeadersJSON             string `gorm:"column:headers_json;type:text;not null;default:''"`
@@ -133,28 +140,6 @@ type MCPSessionRecord struct {
 }
 
 func (MCPSessionRecord) TableName() string { return "mcp_sessions" }
-
-// CursorSessionRecord is the declarative GORM schema for `cursor_sessions`.
-type CursorSessionRecord struct {
-	UserID        string `gorm:"column:user_id;type:text;primaryKey"`
-	AccessCipher  string `gorm:"column:access_cipher;type:text;not null"`
-	RefreshCipher string `gorm:"column:refresh_cipher;type:text;not null;default:''"`
-	UpdatedAtMs   int64  `gorm:"column:updated_at_ms;not null"`
-}
-
-func (CursorSessionRecord) TableName() string { return "cursor_sessions" }
-
-// CursorPendingLoginRecord is the declarative GORM schema for `cursor_pending_logins`.
-type CursorPendingLoginRecord struct {
-	UserID         string `gorm:"column:user_id;type:text;primaryKey"`
-	LoginUUID      string `gorm:"column:login_uuid;type:text;not null"`
-	VerifierCipher string `gorm:"column:verifier_cipher;type:text;not null"`
-	LoginURL       string `gorm:"column:login_url;type:text;not null"`
-	StartedAtMs    int64  `gorm:"column:started_at_ms;not null"`
-	LastError      string `gorm:"column:last_error;type:text;not null;default:''"`
-}
-
-func (CursorPendingLoginRecord) TableName() string { return "cursor_pending_logins" }
 
 // UserLLMConfigRecord is the declarative GORM schema for `user_llm_configs`.
 type UserLLMConfigRecord struct {
