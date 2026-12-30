@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/curu-labs/vbot-controld/auth"
-	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/llm"
 )
 
@@ -50,16 +49,27 @@ func (s *AppStore) DiscoverTools(ctx context.Context, caller auth.Principal, con
 	sess := s.getOrCreateSession(conn)
 	headers := buildConnectionHeaders(conn, secret)
 	tools, err := s.fetchAllTools(ctx, sess, headers, conn.Slug)
+	if errors.Is(err, errMcpUnauthorized) && canRefreshOAuth(conn) {
+		if refreshed, newSecret, rerr := s.refreshConnectionToken(ctx, caller, conn, true); rerr == nil {
+			conn = refreshed
+			sess = s.getOrCreateSession(conn)
+			headers = buildConnectionHeaders(conn, newSecret)
+			tools, err = s.fetchAllTools(ctx, sess, headers, conn.Slug)
+		} else {
+			slog.WarnContext(ctx, "reactive oauth refresh failed during mcp tool discovery",
+				"connection_id", connID,
+				"server_slug", conn.Slug,
+				"error", rerr,
+			)
+		}
+	}
 	if err != nil {
 		if errors.Is(err, errMcpUnauthorized) {
 			slog.WarnContext(ctx, "mcp connection unauthorized during tool discovery, marking expired",
 				"connection_id", connID,
 				"server_slug", conn.Slug,
 			)
-			_ = s.gdb.WithContext(ctx).
-				Model(&controldb.AppConnectionRecord{}).
-				Where("connection_id = ?", connID).
-				Update("status", "expired").Error
+			s.markConnectionExpired(ctx, connID)
 		} else {
 			slog.WarnContext(ctx, "mcp tool discovery failed",
 				"connection_id", connID,
@@ -170,6 +180,24 @@ func (s *AppStore) CallGrantedMcpTool(ctx context.Context, caller auth.Principal
 		"name":      route.RemoteTool,
 		"arguments": argsPayload,
 	})
+	if errors.Is(err, errMcpUnauthorized) && canRefreshOAuth(conn) {
+		if refreshed, newSecret, rerr := s.refreshConnectionToken(ctx, caller, conn, true); rerr == nil {
+			conn = refreshed
+			sess = s.getOrCreateSession(conn)
+			headers = buildConnectionHeaders(conn, newSecret)
+			resRaw, err = s.callSessionRPC(ctx, sess, headers, "tools/call", map[string]any{
+				"name":      route.RemoteTool,
+				"arguments": argsPayload,
+			})
+		} else {
+			slog.WarnContext(ctx, "reactive oauth refresh failed during mcp tool call",
+				"connection_id", conn.ConnectionID,
+				"server_slug", route.ServerSlug,
+				"remote_tool", route.RemoteTool,
+				"error", rerr,
+			)
+		}
+	}
 	if err != nil {
 		if errors.Is(err, errMcpUnauthorized) {
 			slog.WarnContext(ctx, "mcp tool call unauthorized, marking connection expired",
@@ -177,10 +205,7 @@ func (s *AppStore) CallGrantedMcpTool(ctx context.Context, caller auth.Principal
 				"server_slug", route.ServerSlug,
 				"remote_tool", route.RemoteTool,
 			)
-			_ = s.gdb.WithContext(ctx).
-				Model(&controldb.AppConnectionRecord{}).
-				Where("connection_id = ?", conn.ConnectionID).
-				Update("status", "expired").Error
+			s.markConnectionExpired(ctx, conn.ConnectionID)
 			return fmt.Sprintf("MCP connection %q credential is unauthorized or expired; please update it in Connections settings.", conn.Name), true, nil
 		}
 		slog.WarnContext(ctx, "mcp tool call failed",

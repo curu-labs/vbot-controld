@@ -220,8 +220,11 @@ func (s *AppStore) upsertHubCatalogApp(ctx context.Context, in SaveCatalogAppInp
 			TokenPrefix:             prefix,
 			HeadersJSON:             hdrStr,
 			TokenHint:               strings.TrimSpace(in.TokenHint),
+			TokenCreateURL:          strings.TrimSpace(in.TokenCreateURL),
 			OAuthAuthorizeURL:       strings.TrimSpace(in.OAuthAuthorizeURL),
 			OAuthTokenURL:           strings.TrimSpace(in.OAuthTokenURL),
+			OAuthAuthorizePath:      strings.TrimSpace(in.OAuthAuthorizePath),
+			OAuthTokenPath:          strings.TrimSpace(in.OAuthTokenPath),
 			OAuthTokenBody:          tokBody,
 			OAuthScopes:             strings.TrimSpace(in.OAuthScopes),
 			OAuthClientID:           "",
@@ -251,8 +254,11 @@ func (s *AppStore) upsertHubCatalogApp(ctx context.Context, in SaveCatalogAppInp
 		old.TokenPrefix == prefix &&
 		old.HeadersJSON == hdrStr &&
 		old.TokenHint == strings.TrimSpace(in.TokenHint) &&
+		old.TokenCreateURL == strings.TrimSpace(in.TokenCreateURL) &&
 		old.OAuthAuthorizeURL == strings.TrimSpace(in.OAuthAuthorizeURL) &&
 		old.OAuthTokenURL == strings.TrimSpace(in.OAuthTokenURL) &&
+		old.OAuthAuthorizePath == strings.TrimSpace(in.OAuthAuthorizePath) &&
+		old.OAuthTokenPath == strings.TrimSpace(in.OAuthTokenPath) &&
 		old.OAuthTokenBody == tokBody &&
 		old.OAuthScopes == strings.TrimSpace(in.OAuthScopes) &&
 		old.Source == src {
@@ -263,22 +269,25 @@ func (s *AppStore) upsertHubCatalogApp(ctx context.Context, in SaveCatalogAppInp
 		Model(&controldb.AppCatalogRecord{}).
 		Where("slug = ?", in.Slug).
 		Updates(map[string]any{
-			"title":               strings.TrimSpace(in.Title),
-			"icon":                in.Icon,
-			"description":         strings.TrimSpace(in.Description),
-			"kind":                kind,
-			"auth_type":           authType,
-			"endpoint_url":        in.EndpointURL,
-			"token_header":        tokHdr,
-			"token_prefix":        prefix,
-			"headers_json":        hdrStr,
-			"token_hint":          strings.TrimSpace(in.TokenHint),
-			"oauth_authorize_url": strings.TrimSpace(in.OAuthAuthorizeURL),
-			"oauth_token_url":     strings.TrimSpace(in.OAuthTokenURL),
-			"oauth_token_body":    tokBody,
-			"oauth_scopes":        strings.TrimSpace(in.OAuthScopes),
-			"source":              src,
-			"updated_at_ms":       nowMs,
+			"title":                strings.TrimSpace(in.Title),
+			"icon":                 in.Icon,
+			"description":          strings.TrimSpace(in.Description),
+			"kind":                 kind,
+			"auth_type":            authType,
+			"endpoint_url":         in.EndpointURL,
+			"token_header":         tokHdr,
+			"token_prefix":         prefix,
+			"headers_json":         hdrStr,
+			"token_hint":           strings.TrimSpace(in.TokenHint),
+			"token_create_url":     strings.TrimSpace(in.TokenCreateURL),
+			"oauth_authorize_url":  strings.TrimSpace(in.OAuthAuthorizeURL),
+			"oauth_token_url":      strings.TrimSpace(in.OAuthTokenURL),
+			"oauth_authorize_path": strings.TrimSpace(in.OAuthAuthorizePath),
+			"oauth_token_path":     strings.TrimSpace(in.OAuthTokenPath),
+			"oauth_token_body":     tokBody,
+			"oauth_scopes":         strings.TrimSpace(in.OAuthScopes),
+			"source":               src,
+			"updated_at_ms":        nowMs,
 		}).Error
 	if uerr != nil {
 		return false, uerr

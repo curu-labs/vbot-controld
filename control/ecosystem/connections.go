@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -81,6 +83,29 @@ func isPlaceholderEndpoint(raw string) bool {
 		host == "mock.rancher.mcp"
 }
 
+// isCatalogEndpointReady reports whether a catalog entry's endpoint URL is ready for end-user
+// one-click connection without requiring the user to supply a custom instance URL first.
+// Un-customized hub defaults using bare single-label container hostnames (e.g. http://jira-mcp/mcp)
+// return false until an enterprise administrator saves a real endpoint in /admin.
+func isCatalogEndpointReady(endpoint, source string) bool {
+	trimmed := strings.TrimSpace(endpoint)
+	if trimmed == "" || isPlaceholderEndpoint(trimmed) {
+		return false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return false
+	}
+	if isHubCatalogSource(source) && !strings.Contains(host, ".") && host != "localhost" && net.ParseIP(host) == nil {
+		return false
+	}
+	return true
+}
+
 func isSupportedConnKind(kind string) bool {
 	switch kind {
 	case ConnKindMCPHTTP, ConnKindGitHub, ConnKindGitea, ConnKindCoder:
@@ -120,21 +145,27 @@ type ProbeResult struct {
 // AppConnection represents a user's encrypted credential & endpoint binding
 // (`mcp_http`, `github`, `gitea`, or `coder`) stored strictly inside the Control Plane.
 type AppConnection struct {
-	ConnectionID string            `json:"connection_id"`
-	UserID       string            `json:"user_id"`
-	Name         string            `json:"name"`
-	Slug         string            `json:"slug"`
-	Kind         string            `json:"kind"` // mcp_http | github | gitea | coder
-	EndpointURL  string            `json:"endpoint_url"`
-	AuthHeader   string            `json:"auth_header"`
-	AuthPrefix   string            `json:"auth_prefix"`
-	Headers      map[string]string `json:"headers,omitempty"`
-	HasSecret    bool              `json:"has_secret"`
-	SecretMask   string            `json:"secret_mask,omitempty"`
-	Status       string            `json:"status"` // ok | expired | error
-	CreatedAtMs  int64             `json:"created_at_ms"`
-	UpdatedAtMs  int64             `json:"updated_at_ms"`
-	secretCipher string
+	ConnectionID            string            `json:"connection_id"`
+	UserID                  string            `json:"user_id"`
+	Name                    string            `json:"name"`
+	Slug                    string            `json:"slug"`
+	Kind                    string            `json:"kind"` // mcp_http | github | gitea | coder
+	EndpointURL             string            `json:"endpoint_url"`
+	AuthHeader              string            `json:"auth_header"`
+	AuthPrefix              string            `json:"auth_prefix"`
+	Headers                 map[string]string `json:"headers,omitempty"`
+	HasSecret               bool              `json:"has_secret"`
+	SecretMask              string            `json:"secret_mask,omitempty"`
+	Status                  string            `json:"status"` // ok | expired | error
+	CreatedAtMs             int64             `json:"created_at_ms"`
+	UpdatedAtMs             int64             `json:"updated_at_ms"`
+	secretCipher            string
+	refreshTokenCipher      string
+	tokenExpiresAtMs        int64
+	oauthTokenURL           string
+	oauthTokenBody          string
+	oauthClientID           string
+	oauthClientSecretCipher string
 }
 
 type SaveConnectionInput struct {
@@ -272,20 +303,26 @@ func ExposedMcpToolName(slug, tool string) string {
 
 func fromDBAppConnection(rec controldb.AppConnectionRecord) AppConnection {
 	c := AppConnection{
-		ConnectionID: rec.ConnectionID,
-		UserID:       rec.UserID,
-		Name:         rec.Name,
-		Slug:         rec.Slug,
-		Kind:         rec.Kind,
-		EndpointURL:  rec.EndpointURL,
-		AuthHeader:   rec.AuthHeader,
-		AuthPrefix:   rec.AuthPrefix,
-		HasSecret:    rec.SecretCipher != "",
-		SecretMask:   rec.SecretMask,
-		Status:       rec.Status,
-		CreatedAtMs:  rec.CreatedAtMs,
-		UpdatedAtMs:  rec.UpdatedAtMs,
-		secretCipher: rec.SecretCipher,
+		ConnectionID:            rec.ConnectionID,
+		UserID:                  rec.UserID,
+		Name:                    rec.Name,
+		Slug:                    rec.Slug,
+		Kind:                    rec.Kind,
+		EndpointURL:             rec.EndpointURL,
+		AuthHeader:              rec.AuthHeader,
+		AuthPrefix:              rec.AuthPrefix,
+		HasSecret:               rec.SecretCipher != "",
+		SecretMask:              rec.SecretMask,
+		Status:                  rec.Status,
+		CreatedAtMs:             rec.CreatedAtMs,
+		UpdatedAtMs:             rec.UpdatedAtMs,
+		secretCipher:            rec.SecretCipher,
+		refreshTokenCipher:      rec.RefreshTokenCipher,
+		tokenExpiresAtMs:        rec.TokenExpiresAtMs,
+		oauthTokenURL:           rec.OAuthTokenURL,
+		oauthTokenBody:          rec.OAuthTokenBody,
+		oauthClientID:           rec.OAuthClientID,
+		oauthClientSecretCipher: rec.OAuthClientSecretCipher,
 	}
 	_ = json.Unmarshal([]byte(rec.HeadersJSON), &c.Headers)
 	return c
@@ -395,22 +432,32 @@ func (s *AppStore) SaveConnection(ctx context.Context, caller auth.Principal, in
 	}
 
 	if existing != nil {
+		updates := map[string]any{
+			"name":          conn.Name,
+			"slug":          conn.Slug,
+			"kind":          conn.Kind,
+			"endpoint_url":  conn.EndpointURL,
+			"auth_header":   conn.AuthHeader,
+			"auth_prefix":   conn.AuthPrefix,
+			"headers_json":  string(headersBytes),
+			"secret_cipher": conn.secretCipher,
+			"secret_mask":   conn.SecretMask,
+			"status":        "ok",
+			"updated_at_ms": conn.UpdatedAtMs,
+		}
+		if in.Secret != nil {
+			// Manual secret replacement invalidates any prior OAuth refresh session.
+			updates["refresh_token_cipher"] = ""
+			updates["token_expires_at_ms"] = int64(0)
+			updates["oauth_token_url"] = ""
+			updates["oauth_token_body"] = ""
+			updates["oauth_client_id"] = ""
+			updates["oauth_client_secret_cipher"] = ""
+		}
 		err = s.gdb.WithContext(ctx).
 			Model(&controldb.AppConnectionRecord{}).
 			Where("connection_id = ? AND user_id = ?", conn.ConnectionID, caller.UserID).
-			Updates(map[string]any{
-				"name":          conn.Name,
-				"slug":          conn.Slug,
-				"kind":          conn.Kind,
-				"endpoint_url":  conn.EndpointURL,
-				"auth_header":   conn.AuthHeader,
-				"auth_prefix":   conn.AuthPrefix,
-				"headers_json":  string(headersBytes),
-				"secret_cipher": conn.secretCipher,
-				"secret_mask":   conn.SecretMask,
-				"status":        "ok",
-				"updated_at_ms": conn.UpdatedAtMs,
-			}).Error
+			Updates(updates).Error
 	} else {
 		rec := controldb.AppConnectionRecord{
 			ConnectionID: conn.ConnectionID,
@@ -455,12 +502,67 @@ func (s *AppStore) GetConnection(ctx context.Context, caller auth.Principal, con
 	return c, nil
 }
 
+// saveConnectionOAuthMetadata stores encrypted refresh token and OAuth token-refresh metadata
+// alongside an existing connection (VBOT-84).
+func (s *AppStore) saveConnectionOAuthMetadata(ctx context.Context, caller auth.Principal, connID string, bundle oauthTokenBundle) error {
+	refreshCipher := ""
+	if strings.TrimSpace(bundle.RefreshToken) != "" {
+		enc, err := s.vault.Encrypt(strings.TrimSpace(bundle.RefreshToken))
+		if err != nil {
+			return err
+		}
+		refreshCipher = enc
+	}
+	clientSecretCipher := ""
+	if strings.TrimSpace(bundle.ClientSecret) != "" {
+		enc, err := s.vault.Encrypt(strings.TrimSpace(bundle.ClientSecret))
+		if err != nil {
+			return err
+		}
+		clientSecretCipher = enc
+	}
+	tokBody := strings.TrimSpace(bundle.TokenBody)
+	if tokBody == "" {
+		tokBody = "form"
+	}
+	return s.gdb.WithContext(ctx).
+		Model(&controldb.AppConnectionRecord{}).
+		Where("connection_id = ? AND user_id = ?", connID, caller.UserID).
+		Updates(map[string]any{
+			"refresh_token_cipher":       refreshCipher,
+			"token_expires_at_ms":        bundle.ExpiresAtMs,
+			"oauth_token_url":            strings.TrimSpace(bundle.TokenURL),
+			"oauth_token_body":           tokBody,
+			"oauth_client_id":            strings.TrimSpace(bundle.ClientID),
+			"oauth_client_secret_cipher": clientSecretCipher,
+			"updated_at_ms":              time.Now().UnixMilli(),
+		}).Error
+}
+
 // DecryptConnectionSecret decrypts the stored secret strictly inside the Control Plane for an outbound
-// Git Forge or MCP call. Plaintext is NEVER sent over RPC or into a Runner/Sandbox.
+// Git Forge or MCP call. When an OAuth refresh_token is stored and the access token is within the
+// refresh skew window, it transparently refreshes and rotates the credential before returning it.
+// Plaintext is NEVER sent over RPC or into a Runner/Sandbox.
 func (s *AppStore) DecryptConnectionSecret(ctx context.Context, caller auth.Principal, connID string) (AppConnection, string, error) {
 	c, err := s.GetConnection(ctx, caller, connID)
 	if err != nil {
 		return AppConnection{}, "", err
+	}
+	nowMs := time.Now().UnixMilli()
+	if shouldProactivelyRefresh(c, nowMs) {
+		refreshed, plain, rerr := s.refreshConnectionToken(ctx, caller, c, false)
+		if rerr == nil {
+			return refreshed, plain, nil
+		}
+		slog.WarnContext(ctx, "proactive oauth token refresh failed",
+			"connection_id", connID,
+			"server_slug", c.Slug,
+			"error", rerr,
+		)
+		if c.tokenExpiresAtMs > 0 && nowMs >= c.tokenExpiresAtMs {
+			s.markConnectionExpired(ctx, connID)
+			return AppConnection{}, "", fmt.Errorf("OAuth 令牌已过期且自动刷新失败，请重新授权连接「%s」：%w", c.Name, rerr)
+		}
 	}
 	if c.secretCipher == "" {
 		return c, "", nil

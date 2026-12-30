@@ -24,7 +24,7 @@ var (
 	hubIconRE    = regexp.MustCompile(`^icons/[a-z0-9]+(-[a-z0-9]+)*\.svg$`)
 	hubSecretRE  = regexp.MustCompile(`\b(sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|PMAK-[A-Za-z0-9-]{20,}|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,})\b`)
 	hubMCPKinds  = map[string]bool{"github": true, "gitea": true, "coder": true, "mcp_http": true}
-	hubAuthTypes = map[string]bool{"token": true, "oauth": true, "none": true}
+	hubAuthTypes = map[string]bool{"token": true, "oauth": true, "mcp_oauth": true, "none": true}
 )
 
 const hubMaxIconBytes = 12 * 1024
@@ -246,6 +246,11 @@ func validateHubMCP(root, rel, slug string, raw []byte) (icon, appID string, err
 	}
 	if u, err := url.Parse(in.EndpointURL); err != nil || u.Scheme == "" || u.Host == "" {
 		return "", "", fmt.Errorf("%s: endpoint_url 不是合法地址", rel)
+	}
+	if in.TokenCreateURL != "" {
+		if u, err := url.Parse(in.TokenCreateURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return "", "", fmt.Errorf("%s: token_create_url 不是合法地址", rel)
+		}
 	}
 	if in.Icon == "" {
 		return "", in.AppID, nil

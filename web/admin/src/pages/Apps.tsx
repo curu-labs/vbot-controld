@@ -20,11 +20,13 @@ const APP_KINDS = [
   { value: 'mcp_http', label: 'MCP (HTTP / SSE)' },
   { value: 'github', label: 'GitHub' },
   { value: 'gitea', label: 'Gitea' },
+  { value: 'coder', label: 'Coder' },
 ]
 const AUTH_TYPES = [
   { value: 'none', label: '无鉴权' },
   { value: 'token', label: '令牌' },
-  { value: 'oauth', label: 'OAuth' },
+  { value: 'oauth', label: 'OAuth 2.0' },
+  { value: 'mcp_oauth', label: 'MCP OAuth 2.1' },
 ]
 
 /** 编辑器草稿：headers 存为 JSON 文本，保存时再解析。 */
@@ -41,6 +43,7 @@ interface AppDraft {
   token_header: string
   token_prefix: string
   token_hint: string
+  token_create_url: string
   oauth_authorize_url: string
   oauth_token_url: string
   oauth_token_body: string
@@ -66,6 +69,7 @@ function draftFrom(app?: CatalogApp): AppDraft {
       token_header: 'Authorization',
       token_prefix: 'Bearer ',
       token_hint: '',
+      token_create_url: '',
       oauth_authorize_url: '',
       oauth_token_url: '',
       oauth_token_body: 'form',
@@ -82,13 +86,17 @@ function draftFrom(app?: CatalogApp): AppDraft {
     slug: app.slug,
     title: app.title,
     description: app.description,
-    kind: app.kind === 'github' || app.kind === 'gitea' ? app.kind : 'mcp_http',
-    auth_type: app.auth_type === 'none' || app.auth_type === 'oauth' ? app.auth_type : 'token',
+    kind: app.kind === 'github' || app.kind === 'gitea' || app.kind === 'coder' ? app.kind : 'mcp_http',
+    auth_type:
+      app.auth_type === 'none' || app.auth_type === 'oauth' || app.auth_type === 'mcp_oauth'
+        ? app.auth_type
+        : 'token',
     endpoint_url: app.endpoint_url,
     headers_text: JSON.stringify(app.headers ?? {}, null, 2),
     token_header: app.token_header || 'Authorization',
     token_prefix: app.token_prefix ?? 'Bearer ',
     token_hint: app.token_hint,
+    token_create_url: app.token_create_url || '',
     oauth_authorize_url: app.oauth_authorize_url,
     oauth_token_url: app.oauth_token_url,
     oauth_token_body: app.oauth_token_body === 'json' ? 'json' : 'form',
@@ -145,6 +153,7 @@ function AppEditor({
       token_header: draft.token_header.trim() || 'Authorization',
       token_prefix: draft.token_prefix,
       token_hint: draft.token_hint.trim(),
+      token_create_url: draft.token_create_url.trim(),
       oauth_authorize_url: draft.oauth_authorize_url.trim(),
       oauth_token_url: draft.oauth_token_url.trim(),
       oauth_token_body: draft.oauth_token_body,
@@ -219,18 +228,39 @@ function AppEditor({
                 <Field label="获取令牌的说明" htmlFor="app-token-hint" className="sm:col-span-2">
                   <Input id="app-token-hint" placeholder="在服务后台 Settings → API 中生成" value={draft.token_hint} onChange={(e) => set({ token_hint: e.target.value })} />
                 </Field>
+                <Field label="令牌生成直达链接" htmlFor="app-token-create-url" hint="可选；员工端显示一键跳转按钮" className="sm:col-span-2">
+                  <Input id="app-token-create-url" className="font-mono" placeholder="https://github.com/settings/tokens/new?scopes=repo" value={draft.token_create_url} onChange={(e) => set({ token_create_url: e.target.value })} />
+                </Field>
+              </div>
+            </div>
+          )}
+
+          {draft.auth_type === 'mcp_oauth' && (
+            <div className="rounded-lg border border-border p-4">
+              <div className="mb-2 text-sm font-medium text-foreground">MCP OAuth 2.1 自动发现</div>
+              <p className="text-xs leading-relaxed text-muted">
+                服务端将自动通过 RFC 9728 / RFC 8414 发现远端授权端点，并使用 PKCE 与 RFC 7591 动态客户端注册（DCR），员工可零配置一键授权。
+              </p>
+              <div className="mt-3">
+                <div className="text-[13px] font-medium text-foreground">回调地址</div>
+                <div className="mt-1.5 flex items-center justify-between gap-3 rounded-md bg-surface-2 px-3 py-2">
+                  <code className="truncate font-mono text-xs text-foreground-2">{callbackUrl}</code>
+                  <Button type="button" variant="ghost" size="sm" onClick={() => void navigator.clipboard?.writeText(callbackUrl)}>
+                    复制
+                  </Button>
+                </div>
               </div>
             </div>
           )}
 
           {draft.auth_type === 'oauth' && (
             <div className="rounded-lg border border-border p-4">
-              <div className="mb-3 text-sm font-medium text-foreground">OAuth 配置</div>
+              <div className="mb-3 text-sm font-medium text-foreground">OAuth 2.0 配置</div>
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <Field label="授权地址" htmlFor="app-oauth-auth">
+                <Field label="授权地址" htmlFor="app-oauth-auth" hint="Gitea / GitLab / Jira 留空可按服务地址自动推导">
                   <Input id="app-oauth-auth" className="font-mono" value={draft.oauth_authorize_url} onChange={(e) => set({ oauth_authorize_url: e.target.value })} />
                 </Field>
-                <Field label="令牌地址" htmlFor="app-oauth-token">
+                <Field label="令牌地址" htmlFor="app-oauth-token" hint="Gitea / GitLab / Jira 留空可按服务地址自动推导">
                   <Input id="app-oauth-token" className="font-mono" value={draft.oauth_token_url} onChange={(e) => set({ oauth_token_url: e.target.value })} />
                 </Field>
                 <Field label="Client ID" htmlFor="app-oauth-id">

@@ -15,40 +15,173 @@ import (
 	"time"
 
 	"github.com/curu-labs/vbot-controld/auth"
+	"github.com/curu-labs/vbot-controld/control/connectors/ssrf"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
+// BeginOAuthOptions configures an OAuth 2.0 / MCP OAuth 2.1 authorization code flow.
+type BeginOAuthOptions struct {
+	Slug             string
+	UserClientID     string
+	UserClientSecret string
+	RedirectURI      string
+	ReturnOrigin     string
+	EndpointURL      string
+	BotID            string
+}
+
+// OAuthCallbackResult is returned when an OAuth authorization code callback completes.
+type OAuthCallbackResult struct {
+	Connection   AppConnection
+	Caller       auth.Principal
+	ReturnOrigin string
+	BotID        string
+}
+
 // --- OAuth Authorization Code Flow (`apps.oauth.start` + `/auth/mcp/oauth/callback`) ---
 
 func (s *AppStore) BeginOAuthFlow(ctx context.Context, caller auth.Principal, slug, userClientID, userClientSecret, redirectURI, returnOrigin string) (string, error) {
-	cat, err := s.GetCatalogApp(ctx, slug)
+	return s.BeginOAuthFlowWithOptions(ctx, caller, BeginOAuthOptions{
+		Slug:             slug,
+		UserClientID:     userClientID,
+		UserClientSecret: userClientSecret,
+		RedirectURI:      redirectURI,
+		ReturnOrigin:     returnOrigin,
+	})
+}
+
+func (s *AppStore) BeginOAuthFlowWithOptions(ctx context.Context, caller auth.Principal, opts BeginOAuthOptions) (string, error) {
+	cat, err := s.GetCatalogApp(ctx, opts.Slug)
 	if err != nil {
 		return "", err
 	}
-	if cat.AuthType != "oauth" || cat.OAuthAuthorizeURL == "" || cat.OAuthTokenURL == "" {
-		return "", fmt.Errorf("应用「%s」未配置 OAuth 登录授权", cat.Title)
+	if !cat.Enabled {
+		return "", ValidationError{Msg: fmt.Sprintf("应用「%s」已下架或未启用", cat.Title)}
 	}
-	clientID := strings.TrimSpace(userClientID)
-	clientSecret := strings.TrimSpace(userClientSecret)
-	if clientID == "" {
-		clientID = cat.OAuthClientID
-		if cat.oauthClientSecretCipher != "" {
-			clientSecret, _ = s.vault.Decrypt(cat.oauthClientSecretCipher)
+
+	effectiveEndpoint := strings.TrimSpace(opts.EndpointURL)
+	if effectiveEndpoint == "" {
+		effectiveEndpoint = strings.TrimSpace(cat.EndpointURL)
+	}
+	if effectiveEndpoint != "" {
+		validEp, verr := ssrf.ValidateExternalEndpoint(effectiveEndpoint, s.allowPrivateForEndpoint(cat.Kind, effectiveEndpoint))
+		if verr != nil {
+			return "", ValidationError{Msg: "应用服务端地址不合法：" + verr.Error()}
+		}
+		effectiveEndpoint = validEp
+	}
+
+	var (
+		authURL      string
+		tokenURL     string
+		tokenBody    = strings.TrimSpace(cat.OAuthTokenBody)
+		scopes       = strings.TrimSpace(cat.OAuthScopes)
+		clientID     = strings.TrimSpace(opts.UserClientID)
+		clientSecret = strings.TrimSpace(opts.UserClientSecret)
+		resourceURL  string
+		usePKCE      bool
+	)
+	if tokenBody == "" {
+		tokenBody = "form"
+	}
+
+	useMCPOAuth := cat.AuthType == "mcp_oauth"
+	if !useMCPOAuth && cat.AuthType == "oauth" {
+		authURL, tokenURL = resolveCatalogOAuthEndpoints(cat, opts.EndpointURL)
+		if (authURL == "" || tokenURL == "") && cat.Kind == ConnKindMCPHTTP && effectiveEndpoint != "" {
+			useMCPOAuth = true
 		}
 	}
-	if clientID == "" || clientSecret == "" {
-		return "", errors.New("请提供应用的 OAuth Client ID 与 Client Secret（例如飞书自建应用 App ID / App Secret）")
+
+	if useMCPOAuth {
+		if effectiveEndpoint == "" || isPlaceholderEndpoint(effectiveEndpoint) {
+			return "", ValidationError{Msg: fmt.Sprintf("请先填写「%s」的实际服务地址后再发起授权", cat.Title)}
+		}
+		disc, derr := s.DiscoverMCPOAuth(ctx, effectiveEndpoint)
+		if derr != nil {
+			return "", derr
+		}
+		authURL = disc.AuthorizationEndpoint
+		tokenURL = disc.TokenEndpoint
+		resourceURL = disc.ResourceURL
+		tokenBody = "form"
+		usePKCE = true
+		if scopes == "" {
+			scopes = disc.Scopes
+		}
+		if clientID == "" && cat.OAuthClientID != "" {
+			clientID = cat.OAuthClientID
+			if cat.oauthClientSecretCipher != "" {
+				clientSecret, _ = s.vault.Decrypt(cat.oauthClientSecretCipher)
+			}
+		}
+		if clientID == "" {
+			regID, regSecret, rerr := s.resolveMCPOAuthClient(ctx, effectiveEndpoint, opts.RedirectURI, disc)
+			if rerr != nil {
+				return "", rerr
+			}
+			clientID = regID
+			clientSecret = regSecret
+		}
+	} else {
+		if cat.AuthType != "oauth" || authURL == "" || tokenURL == "" {
+			return "", ValidationError{Msg: fmt.Sprintf("应用「%s」未配置 OAuth 登录授权", cat.Title)}
+		}
+		allowPriv := s.allowPrivateForEndpoint(cat.Kind, effectiveEndpoint)
+		var verr error
+		if authURL, verr = ssrf.ValidateExternalEndpoint(authURL, allowPriv); verr != nil {
+			return "", ValidationError{Msg: "OAuth 授权地址不合法：" + verr.Error()}
+		}
+		if tokenURL, verr = ssrf.ValidateExternalEndpoint(tokenURL, allowPriv); verr != nil {
+			return "", ValidationError{Msg: "OAuth Token 地址不合法：" + verr.Error()}
+		}
+		if clientID == "" {
+			clientID = cat.OAuthClientID
+			if cat.oauthClientSecretCipher != "" {
+				clientSecret, _ = s.vault.Decrypt(cat.oauthClientSecretCipher)
+			}
+		}
+		if clientID == "" {
+			return "", ValidationError{Msg: "请提供应用的 OAuth Client ID 与 Client Secret（例如飞书自建应用 App ID / App Secret）"}
+		}
+		if clientSecret == "" && strings.EqualFold(tokenBody, "json") {
+			return "", ValidationError{Msg: "请提供应用的 OAuth Client ID 与 Client Secret（例如飞书自建应用 App ID / App Secret）"}
+		}
+		// Enable PKCE S256 for public OAuth clients (no client_secret) and standard form-based OAuth2 flows.
+		if clientSecret == "" || !strings.EqualFold(tokenBody, "json") {
+			usePKCE = true
+		}
 	}
+
 	var stateBytes [16]byte
 	_, _ = rand.Read(stateBytes[:])
 	state := hex.EncodeToString(stateBytes[:])
 
-	secretCipher, err := s.vault.Encrypt(clientSecret)
-	if err != nil {
-		return "", err
+	secretCipher := ""
+	if clientSecret != "" {
+		enc, err := s.vault.Encrypt(clientSecret)
+		if err != nil {
+			return "", err
+		}
+		secretCipher = enc
 	}
+
+	var codeChallenge, verifierCipher string
+	if usePKCE {
+		verifier, challenge, perr := generatePKCE()
+		if perr != nil {
+			return "", perr
+		}
+		encVer, eerr := s.vault.Encrypt(verifier)
+		if eerr != nil {
+			return "", eerr
+		}
+		codeChallenge = challenge
+		verifierCipher = encVer
+	}
+
 	nowMs := time.Now().UnixMilli()
 	expiresAtMs := time.Now().Add(15 * time.Minute).UnixMilli()
 	_ = s.gdb.WithContext(ctx).
@@ -60,26 +193,39 @@ func (s *AppStore) BeginOAuthFlow(ctx context.Context, caller auth.Principal, sl
 		AppSlug:            cat.Slug,
 		ClientID:           clientID,
 		ClientSecretCipher: secretCipher,
-		RedirectURI:        redirectURI,
-		ReturnOrigin:       returnOrigin,
+		CodeVerifierCipher: verifierCipher,
+		TokenURL:           tokenURL,
+		TokenBody:          tokenBody,
+		EndpointURL:        strings.TrimSpace(opts.EndpointURL),
+		ResourceURL:        resourceURL,
+		BotID:              strings.TrimSpace(opts.BotID),
+		RedirectURI:        strings.TrimSpace(opts.RedirectURI),
+		ReturnOrigin:       strings.TrimSpace(opts.ReturnOrigin),
 		ExpiresAtMs:        expiresAtMs,
 	}
 	if err := s.gdb.WithContext(ctx).Create(&rec).Error; err != nil {
 		return "", err
 	}
 
-	u, err := url.Parse(cat.OAuthAuthorizeURL)
+	u, err := url.Parse(authURL)
 	if err != nil {
 		return "", err
 	}
 	q := u.Query()
 	q.Set("response_type", "code")
 	q.Set("client_id", clientID)
-	if redirectURI != "" {
-		q.Set("redirect_uri", redirectURI)
+	if rec.RedirectURI != "" {
+		q.Set("redirect_uri", rec.RedirectURI)
 	}
-	if cat.OAuthScopes != "" {
-		q.Set("scope", cat.OAuthScopes)
+	if scopes != "" {
+		q.Set("scope", scopes)
+	}
+	if codeChallenge != "" {
+		q.Set("code_challenge", codeChallenge)
+		q.Set("code_challenge_method", "S256")
+	}
+	if resourceURL != "" {
+		q.Set("resource", resourceURL)
 	}
 	q.Set("state", state)
 	u.RawQuery = q.Encode()
@@ -87,9 +233,14 @@ func (s *AppStore) BeginOAuthFlow(ctx context.Context, caller auth.Principal, sl
 }
 
 func (s *AppStore) CompleteOAuthCallback(ctx context.Context, state, code string) (AppConnection, string, error) {
+	res, err := s.CompleteOAuthCallbackResult(ctx, state, code)
+	return res.Connection, res.ReturnOrigin, err
+}
+
+func (s *AppStore) CompleteOAuthCallbackResult(ctx context.Context, state, code string) (OAuthCallbackResult, error) {
 	cleanState := strings.TrimSpace(state)
 	if cleanState == "" {
-		return AppConnection{}, "", errors.New("OAuth state invalid or expired")
+		return OAuthCallbackResult{}, errors.New("OAuth state invalid or expired")
 	}
 	var consumed []controldb.OAuthStateTicketRecord
 	res := s.gdb.WithContext(ctx).
@@ -97,101 +248,174 @@ func (s *AppStore) CompleteOAuthCallback(ctx context.Context, state, code string
 		Where("state = ?", cleanState).
 		Delete(&consumed)
 	if res.Error != nil || len(consumed) == 0 || time.Now().UnixMilli() > consumed[0].ExpiresAtMs {
-		return AppConnection{}, "", errors.New("OAuth state invalid or expired")
+		return OAuthCallbackResult{}, errors.New("OAuth state invalid or expired")
 	}
 	tkt := consumed[0]
 	caller := auth.Principal{UserID: tkt.UserID}
-	returnOrigin := tkt.ReturnOrigin
-	if strings.TrimSpace(code) == "" {
-		return AppConnection{}, returnOrigin, errors.New("missing authorization code")
+	out := OAuthCallbackResult{
+		Caller:       caller,
+		ReturnOrigin: tkt.ReturnOrigin,
+		BotID:        tkt.BotID,
 	}
-	clientSecret, err := s.vault.Decrypt(tkt.ClientSecretCipher)
-	if err != nil {
-		return AppConnection{}, returnOrigin, err
+	if strings.TrimSpace(code) == "" {
+		return out, errors.New("missing authorization code")
+	}
+	clientSecret := ""
+	if tkt.ClientSecretCipher != "" {
+		sec, err := s.vault.Decrypt(tkt.ClientSecretCipher)
+		if err != nil {
+			return out, err
+		}
+		clientSecret = sec
+	}
+	codeVerifier := ""
+	if tkt.CodeVerifierCipher != "" {
+		ver, err := s.vault.Decrypt(tkt.CodeVerifierCipher)
+		if err != nil {
+			return out, err
+		}
+		codeVerifier = ver
 	}
 	app, err := s.GetCatalogApp(ctx, tkt.AppSlug)
 	if err != nil {
-		return AppConnection{}, returnOrigin, err
+		return out, err
+	}
+
+	tokenURL := strings.TrimSpace(tkt.TokenURL)
+	if tokenURL == "" {
+		_, tokenURL = resolveCatalogOAuthEndpoints(app, tkt.EndpointURL)
+	}
+	if tokenURL == "" {
+		return out, errors.New("missing OAuth token endpoint")
+	}
+	validTokenURL, err := ssrf.ValidateExternalEndpoint(tokenURL, s.allowPrivateForEndpoint(app.Kind, tokenURL))
+	if err != nil {
+		return out, err
+	}
+	tokenBody := strings.TrimSpace(tkt.TokenBody)
+	if tokenBody == "" {
+		tokenBody = strings.TrimSpace(app.OAuthTokenBody)
+	}
+	if tokenBody == "" {
+		tokenBody = "form"
 	}
 
 	var req *http.Request
-	if app.OAuthTokenBody == "json" {
-		payload, _ := json.Marshal(map[string]string{
-			"grant_type":    "authorization_code",
-			"client_id":     tkt.ClientID,
-			"client_secret": clientSecret,
-			"code":          code,
-			"redirect_uri":  tkt.RedirectURI,
-		})
-		req, err = http.NewRequestWithContext(ctx, http.MethodPost, app.OAuthTokenURL, bytes.NewReader(payload))
+	if strings.EqualFold(tokenBody, "json") {
+		payload := map[string]string{
+			"grant_type":   "authorization_code",
+			"client_id":    tkt.ClientID,
+			"code":         code,
+			"redirect_uri": tkt.RedirectURI,
+		}
+		if clientSecret != "" {
+			payload["client_secret"] = clientSecret
+		}
+		if codeVerifier != "" {
+			payload["code_verifier"] = codeVerifier
+		}
+		if tkt.ResourceURL != "" {
+			payload["resource"] = tkt.ResourceURL
+		}
+		raw, _ := json.Marshal(payload)
+		req, err = http.NewRequestWithContext(ctx, http.MethodPost, validTokenURL, bytes.NewReader(raw))
 		if err == nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
 	} else {
 		form := url.Values{
-			"grant_type":    {"authorization_code"},
-			"client_id":     {tkt.ClientID},
-			"client_secret": {clientSecret},
-			"code":          {code},
-			"redirect_uri":  {tkt.RedirectURI},
+			"grant_type":   {"authorization_code"},
+			"client_id":    {tkt.ClientID},
+			"code":         {code},
+			"redirect_uri": {tkt.RedirectURI},
 		}
-		req, err = http.NewRequestWithContext(ctx, http.MethodPost, app.OAuthTokenURL, strings.NewReader(form.Encode()))
+		if clientSecret != "" {
+			form.Set("client_secret", clientSecret)
+		}
+		if codeVerifier != "" {
+			form.Set("code_verifier", codeVerifier)
+		}
+		if tkt.ResourceURL != "" {
+			form.Set("resource", tkt.ResourceURL)
+		}
+		req, err = http.NewRequestWithContext(ctx, http.MethodPost, validTokenURL, strings.NewReader(form.Encode()))
 		if err == nil {
 			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		}
 	}
 	if err != nil {
-		return AppConnection{}, returnOrigin, err
+		return out, err
 	}
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
-		return AppConnection{}, returnOrigin, err
+		return out, err
 	}
 	defer resp.Body.Close()
 
-	var tokResp struct {
-		AccessToken string `json:"access_token"`
-		Data        struct {
-			AccessToken string `json:"access_token"`
-		} `json:"data"`
-		Error string `json:"error_description"`
+	tok, perr := parseOAuthTokenResponse(resp)
+	if perr != nil {
+		return out, perr
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&tokResp); err != nil {
-		return AppConnection{}, returnOrigin, err
-	}
-	accessTok := strings.TrimSpace(tokResp.AccessToken)
-	if accessTok == "" {
-		accessTok = strings.TrimSpace(tokResp.Data.AccessToken)
-	}
-	if accessTok == "" {
-		if tokResp.Error != "" {
-			return AppConnection{}, returnOrigin, errors.New(tokResp.Error)
+	if tok.AccessToken == "" {
+		if tok.ErrorMsg != "" {
+			return out, errors.New(tok.ErrorMsg)
 		}
-		return AppConnection{}, returnOrigin, fmt.Errorf("OAuth token endpoint did not return access_token (HTTP %d)", resp.StatusCode)
+		return out, fmt.Errorf("OAuth token endpoint did not return access_token (HTTP %d)", resp.StatusCode)
 	}
-	conn, err := s.saveCatalogConnection(ctx, caller, app, accessTok, "")
-	return conn, returnOrigin, err
+
+	var expiresAtMs int64
+	if tok.ExpiresInSec > 0 {
+		expiresAtMs = time.Now().UnixMilli() + tok.ExpiresInSec*1000
+	}
+	conn, err := s.saveCatalogConnectionWithOAuth(ctx, caller, app, oauthTokenBundle{
+		AccessToken:  tok.AccessToken,
+		RefreshToken: tok.RefreshToken,
+		ExpiresAtMs:  expiresAtMs,
+		TokenURL:     validTokenURL,
+		TokenBody:    tokenBody,
+		ClientID:     tkt.ClientID,
+		ClientSecret: clientSecret,
+	}, tkt.EndpointURL)
+	if err != nil {
+		return out, err
+	}
+	out.Connection = conn
+	return out, nil
 }
 
-// --- GitHub OAuth Device Code Flow (`0002-mcp` `device.go` parity) ---
+// --- GitHub OAuth Device Code Flow (`0002-mcp` `device.go` parity, supporting `github` & `github-mcp`) ---
 
 func deviceUserKey(caller auth.Principal, slug string) string {
 	return caller.UserID + "|" + strings.ToLower(slug)
 }
 
 func (s *AppStore) StartGitHubDeviceFlow(ctx context.Context, caller auth.Principal, userClientID string) (DeviceFlowStatus, error) {
-	cat, err := s.GetCatalogApp(ctx, "github")
+	return s.StartGitHubDeviceFlowForApp(ctx, caller, "github", userClientID)
+}
+
+func (s *AppStore) StartGitHubDeviceFlowForApp(ctx context.Context, caller auth.Principal, slug, userClientID string) (DeviceFlowStatus, error) {
+	targetSlug := strings.ToLower(strings.TrimSpace(slug))
+	if targetSlug == "" {
+		targetSlug = "github"
+	}
+	cat, err := s.GetCatalogApp(ctx, targetSlug)
 	if err != nil {
 		return DeviceFlowStatus{}, err
+	}
+	if !supportsGitHubDeviceFlow(cat.Slug, cat.Kind) {
+		return DeviceFlowStatus{}, ValidationError{Msg: fmt.Sprintf("应用「%s」不支持 GitHub 设备码登录", cat.Title)}
 	}
 	clientID := strings.TrimSpace(userClientID)
 	if clientID == "" {
 		clientID = strings.TrimSpace(cat.OAuthClientID)
 	}
 	if clientID == "" {
-		return DeviceFlowStatus{}, errors.New("请先配置 GitHub OAuth App Client ID 后再发起设备码登录（或直接粘贴 Personal Access Token）")
+		clientID = s.githubDeviceClientID()
+	}
+	if clientID == "" {
+		return DeviceFlowStatus{}, ValidationError{Msg: "请先配置 GitHub OAuth App Client ID 后再发起设备码登录（或直接粘贴 Personal Access Token）"}
 	}
 
 	s.oauth.mu.Lock()
@@ -201,9 +425,13 @@ func (s *AppStore) StartGitHubDeviceFlow(ctx context.Context, caller auth.Princi
 		ghBase = "https://github.com"
 	}
 
+	scopes := strings.TrimSpace(cat.OAuthScopes)
+	if scopes == "" {
+		scopes = "repo read:org"
+	}
 	form := url.Values{
 		"client_id": {clientID},
-		"scope":     {"repo read:org"},
+		"scope":     {scopes},
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ghBase+"/login/device/code", strings.NewReader(form.Encode()))
 	if err != nil {
@@ -245,9 +473,10 @@ func (s *AppStore) StartGitHubDeviceFlow(ctx context.Context, caller auth.Princi
 	var runBytes [16]byte
 	_, _ = rand.Read(runBytes[:])
 	runID := hex.EncodeToString(runBytes[:])
+	appSlug := strings.ToLower(cat.Slug)
 	status := DeviceFlowStatus{
 		State:           "pending",
-		AppSlug:         "github",
+		AppSlug:         appSlug,
 		UserCode:        dc.UserCode,
 		VerificationURI: dc.VerificationURI,
 		ExpiresAtMs:     exp.UnixMilli(),
@@ -255,7 +484,7 @@ func (s *AppStore) StartGitHubDeviceFlow(ctx context.Context, caller auth.Princi
 	nowMs := time.Now().UnixMilli()
 	rec := controldb.OAuthDeviceFlowRecord{
 		UserID:          caller.UserID,
-		AppSlug:         "github",
+		AppSlug:         appSlug,
 		RunID:           runID,
 		State:           "pending",
 		UserCode:        status.UserCode,
@@ -284,7 +513,7 @@ func (s *AppStore) StartGitHubDeviceFlow(ctx context.Context, caller auth.Princi
 	}
 
 	pollCtx, cancel := context.WithDeadline(context.Background(), exp)
-	key := deviceUserKey(caller, "github")
+	key := deviceUserKey(caller, appSlug)
 	s.oauth.mu.Lock()
 	if s.oauth.deviceCancels == nil {
 		s.oauth.deviceCancels = make(map[string]localFlowCancel)
@@ -295,7 +524,7 @@ func (s *AppStore) StartGitHubDeviceFlow(ctx context.Context, caller auth.Princi
 	s.oauth.deviceCancels[key] = localFlowCancel{runID: runID, cancel: cancel}
 	s.oauth.mu.Unlock()
 
-	go s.pollGitHubDeviceToken(pollCtx, caller, ghBase, clientID, dc.DeviceCode, time.Duration(dc.Interval)*time.Second, runID, cancel)
+	go s.pollGitHubDeviceToken(pollCtx, caller, appSlug, ghBase, clientID, dc.DeviceCode, time.Duration(dc.Interval)*time.Second, runID, cancel)
 	return status, nil
 }
 
@@ -321,10 +550,10 @@ func (s *AppStore) updateDeviceFlowStatus(ctx context.Context, caller auth.Princ
 		}).Error
 }
 
-func (s *AppStore) pollGitHubDeviceToken(ctx context.Context, caller auth.Principal, ghBase, clientID, deviceCode string, interval time.Duration, runID string, cancel context.CancelFunc) {
+func (s *AppStore) pollGitHubDeviceToken(ctx context.Context, caller auth.Principal, appSlug, ghBase, clientID, deviceCode string, interval time.Duration, runID string, cancel context.CancelFunc) {
 	defer func() {
 		cancel()
-		key := deviceUserKey(caller, "github")
+		key := deviceUserKey(caller, appSlug)
 		s.oauth.mu.Lock()
 		if cur, ok := s.oauth.deviceCancels[key]; ok && cur.runID == runID {
 			delete(s.oauth.deviceCancels, key)
@@ -341,13 +570,14 @@ func (s *AppStore) pollGitHubDeviceToken(ctx context.Context, caller auth.Princi
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
+	tokenURL := ghBase + "/login/oauth/access_token"
 	for {
 		select {
 		case <-ctx.Done():
-			s.updateDeviceFlowStatus(context.Background(), caller, "github", runID, "error", "", "设备码已过期或已取消")
+			s.updateDeviceFlowStatus(context.Background(), caller, appSlug, runID, "error", "", "设备码已过期或已取消")
 			return
 		case <-ticker.C:
-			if !s.deviceFlowPendingForRun(ctx, caller, "github", runID) {
+			if !s.deviceFlowPendingForRun(ctx, caller, appSlug, runID) {
 				return
 			}
 			form := url.Values{
@@ -355,7 +585,7 @@ func (s *AppStore) pollGitHubDeviceToken(ctx context.Context, caller auth.Princi
 				"device_code": {deviceCode},
 				"grant_type":  {"urn:ietf:params:oauth:grant-type:device_code"},
 			}
-			req, err := http.NewRequestWithContext(ctx, http.MethodPost, ghBase+"/login/oauth/access_token", strings.NewReader(form.Encode()))
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
 			if err != nil {
 				continue
 			}
@@ -366,8 +596,10 @@ func (s *AppStore) pollGitHubDeviceToken(ctx context.Context, caller auth.Princi
 				continue
 			}
 			var tr struct {
-				AccessToken string `json:"access_token"`
-				Error       string `json:"error"`
+				AccessToken  string          `json:"access_token"`
+				RefreshToken string          `json:"refresh_token"`
+				ExpiresIn    json.RawMessage `json:"expires_in"`
+				Error        string          `json:"error"`
 			}
 			_ = json.NewDecoder(io.LimitReader(resp.Body, 128<<10)).Decode(&tr)
 			resp.Body.Close()
@@ -375,21 +607,32 @@ func (s *AppStore) pollGitHubDeviceToken(ctx context.Context, caller auth.Princi
 			switch {
 			case tr.AccessToken != "":
 				bg := context.Background()
-				if !s.deviceFlowPendingForRun(bg, caller, "github", runID) {
+				if !s.deviceFlowPendingForRun(bg, caller, appSlug, runID) {
 					return
 				}
-				catGH, gerr := s.GetCatalogApp(bg, "github")
+				catGH, gerr := s.GetCatalogApp(bg, appSlug)
 				var conn AppConnection
 				var cerr error
 				if gerr != nil {
 					cerr = gerr
 				} else {
-					conn, cerr = s.saveCatalogConnection(bg, caller, catGH, tr.AccessToken, "")
+					var expiresAtMs int64
+					if sec := parseFlexibleInt64(tr.ExpiresIn); sec > 0 {
+						expiresAtMs = time.Now().UnixMilli() + sec*1000
+					}
+					conn, cerr = s.saveCatalogConnectionWithOAuth(bg, caller, catGH, oauthTokenBundle{
+						AccessToken:  tr.AccessToken,
+						RefreshToken: tr.RefreshToken,
+						ExpiresAtMs:  expiresAtMs,
+						TokenURL:     tokenURL,
+						TokenBody:    "form",
+						ClientID:     clientID,
+					}, "")
 				}
 				if cerr != nil {
-					s.updateDeviceFlowStatus(bg, caller, "github", runID, "error", "", cerr.Error())
+					s.updateDeviceFlowStatus(bg, caller, appSlug, runID, "error", "", cerr.Error())
 				} else {
-					s.updateDeviceFlowStatus(bg, caller, "github", runID, "done", conn.ConnectionID, "")
+					s.updateDeviceFlowStatus(bg, caller, appSlug, runID, "done", conn.ConnectionID, "")
 				}
 				return
 			case tr.Error == "authorization_pending":
@@ -397,7 +640,7 @@ func (s *AppStore) pollGitHubDeviceToken(ctx context.Context, caller auth.Princi
 			case tr.Error == "slow_down":
 				ticker.Reset(interval + 5*time.Second)
 			case tr.Error != "":
-				s.updateDeviceFlowStatus(context.Background(), caller, "github", runID, "error", "", tr.Error)
+				s.updateDeviceFlowStatus(context.Background(), caller, appSlug, runID, "error", "", tr.Error)
 				return
 			}
 		}

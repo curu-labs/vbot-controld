@@ -447,6 +447,7 @@ func main() {
 	cp.VCoderCloudURL = strings.TrimSpace(*vcoderCloudURL)
 	cp.VCoderServiceToken = strings.TrimSpace(*vcoderServiceToken)
 	cp.TrustedCoderURL = strings.TrimSpace(*trustedCoderURL)
+	cp.GitHubDeviceClientID = strings.TrimSpace(getenv("VBOT_GITHUB_OAUTH_CLIENT_ID"))
 	cp.SetVault(vault.New(strings.TrimSpace(*vaultMasterKey)))
 	if err := cp.LoadPlatformSettings(appCtx); err != nil {
 		slog.Warn("load platform settings failed", "error", err)
