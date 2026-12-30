@@ -1,9 +1,9 @@
 openapi: 3.1.0
 info:
   title: VBot Control Plane Client API (C2)
-  version: 3.4.0
+  version: 3.5.0
   description: |
-    VBot 控制面客户端契约（C2 v3.4.0），覆盖 `/api/v1/*` REST API、`/api/v1/sessions/{id}/events` SSE 实时事件流、
+    VBot 控制面客户端契约（C2 v3.5.0），覆盖 `/api/v1/*` REST API、`/api/v1/sessions/{id}/events` SSE 实时事件流、
     `/auth/*` 认证与 OIDC 端点以及 `/healthz` 健康探针。
 
     - 所有 2xx 响应直接返回业务 JSON（无外层 Envelope）。
@@ -4611,6 +4611,7 @@ components:
           type: string
           enum:
             - mcp_call
+            - plugin_call
             - app_connect
             - app_grant
             - feishu_connect
@@ -4630,6 +4631,12 @@ components:
           type: string
         description:
           type: string
+        plugin:
+          type: string
+          description: plugin_call 预览：插件标题（声明 title）
+        write:
+          type: boolean
+          description: plugin_call 预览：是否写操作
         app_id:
           type: string
         slug:
@@ -5126,6 +5133,23 @@ components:
             type: string
         is_primary:
           type: boolean
+        plugins:
+          type: array
+          description: 用户确认的插件工具清单；已连接的插件按此自动授权（未列出的声明工具显式 deny）
+          items:
+            $ref: "#/components/schemas/BotPluginRef"
+
+    BotPluginRef:
+      type: object
+      required: [app]
+      properties:
+        app:
+          type: string
+          description: 插件 slug（如 github）
+        tools:
+          type: array
+          items:
+            type: string
 
     UpdateBotInput:
       type: object
@@ -5197,6 +5221,11 @@ components:
           type: string
         suggested_schedule:
           type: string
+        plugins:
+          type: array
+          description: 模板声明的插件工具；创建页默认勾选、可取消
+          items:
+            $ref: "#/components/schemas/BotPluginRef"
 
     BotAuthorizationItem:
       type: object
@@ -5924,7 +5953,7 @@ components:
           type: string
         kind:
           type: string
-          enum: [mcp_http, github, gitea, coder]
+          enum: [mcp_http, plugin, coder]
         endpoint_url:
           type: string
         auth_header:
@@ -5959,7 +5988,7 @@ components:
           type: string
         kind:
           type: string
-          enum: [mcp_http, github, gitea, coder]
+          enum: [mcp_http, plugin, coder]
         endpoint_url:
           type: string
         auth_header:
@@ -6019,7 +6048,15 @@ components:
           type: string
         kind:
           type: string
-          enum: [github, gitea, mcp_http]
+          enum: [plugin, mcp_http, coder]
+        provider:
+          type: string
+          description: 来源标签（仅 plugin 条目）：vbot=平台插件 / official=官方
+        tools:
+          type: array
+          description: 声明工具列表（仅 plugin 条目），供目录卡片与授权勾选渲染
+          items:
+            $ref: "#/components/schemas/PluginToolView"
         auth_type:
           type: string
           enum: [token, oauth, none]
@@ -6063,6 +6100,21 @@ components:
         connected:
           $ref: "#/components/schemas/AppConnection"
 
+    PluginToolView:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+        write:
+          type: boolean
+          description: 写操作（默认需审批）
+        always_confirm:
+          type: boolean
+          description: 强制每次确认，ToolPerms=allow 也不可绕过
+
     SaveCatalogAppInput:
       type: object
       required: [slug, title, kind, auth_type, endpoint_url]
@@ -6079,7 +6131,7 @@ components:
           type: string
         kind:
           type: string
-          enum: [github, gitea, mcp_http]
+          enum: [plugin, mcp_http, coder]
         auth_type:
           type: string
           enum: [token, oauth, none]

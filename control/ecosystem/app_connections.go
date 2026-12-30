@@ -97,7 +97,7 @@ type AppConnection struct {
 	UserID       string            `json:"user_id"`
 	Name         string            `json:"name"`
 	Slug         string            `json:"slug"`
-	Kind         string            `json:"kind"` // mcp_http | github | gitea
+	Kind         string            `json:"kind"` // mcp_http | plugin | coder
 	EndpointURL  string            `json:"endpoint_url"`
 	AuthHeader   string            `json:"auth_header"`
 	AuthPrefix   string            `json:"auth_prefix"`

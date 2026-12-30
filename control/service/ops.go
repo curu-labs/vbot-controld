@@ -270,8 +270,61 @@ func (cp *ControlPlane) CreateBotWithPrimarySession(ctx context.Context, caller 
 		return bot.Bot{}, err
 	}
 	_ = sessions.SetBot(ctx, meta.SessionID, created.BotID)
+	cp.authorizeBotPlugins(ctx, caller, created.BotID, in.Plugins)
 	created.TurnStatus = meta.Status
 	return created, nil
+}
+
+// authorizeBotPlugins grants the user-confirmed plugin tool list to a freshly
+// created Bot. Only apps the user already connected are granted; unconnected
+// slugs are skipped (the creation UI points the user at "现在连接"). Imported
+// packages never set Plugins, so this path cannot fire for imports.
+func (cp *ControlPlane) authorizeBotPlugins(ctx context.Context, caller auth.Principal, botID string, refs []bot.BotPluginRef) {
+	apps := cp.Apps
+	if apps == nil || len(refs) == 0 || strings.TrimSpace(botID) == "" {
+		return
+	}
+	conns, err := apps.ListConnections(ctx, caller)
+	if err != nil {
+		slog.WarnContext(ctx, "plugin auto-grant skipped: list connections failed", "error", err)
+		return
+	}
+	bySlug := make(map[string]ecosystem.AppConnection, len(conns))
+	for _, c := range conns {
+		if c.Kind == ecosystem.ConnKindPlugin {
+			bySlug[strings.ToLower(c.Slug)] = c
+		}
+	}
+	for _, ref := range refs {
+		slug := strings.ToLower(strings.TrimSpace(ref.App))
+		if slug == "" {
+			continue
+		}
+		conn, ok := bySlug[slug]
+		if !ok {
+			continue
+		}
+		perms := make(map[string]string, len(ref.Tools))
+		for _, t := range ref.Tools {
+			perms[strings.TrimSpace(t)] = ecosystem.PermModeAllow
+		}
+		if decl, derr := apps.LoadPluginDecl(ctx, slug); derr == nil {
+			// 模板未列出的声明工具显式 deny，避免默认暴露整包。
+			for _, t := range decl.Tools {
+				if _, listed := perms[t.Name]; !listed {
+					perms[t.Name] = ecosystem.PermModeDeny
+				}
+			}
+		}
+		if gerr := apps.SaveBotGrant(ctx, caller, ecosystem.BotConnectionGrant{
+			BotID:        botID,
+			ConnectionID: conn.ConnectionID,
+			Enabled:      true,
+			ToolPerms:    perms,
+		}); gerr != nil {
+			slog.WarnContext(ctx, "plugin auto-grant failed", "slug", slug, "bot_id", botID, "error", gerr)
+		}
+	}
 }
 
 // reapIdleTakeovers ends desktop takeovers left idle and tells clients.

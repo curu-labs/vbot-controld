@@ -19,18 +19,19 @@ import (
 // Runtime truth lives in the `bot_market_templates` database table (synced dynamically from
 // external `vbot-hub/bots/*.json` or managed online via `admin.market.*` RPCs — zero hardcoded prompts).
 type BotTemplate struct {
-	TemplateID        string   `json:"template_id"`
-	Name              string   `json:"name"`
-	Avatar            string   `json:"avatar"`
-	Role              string   `json:"role"`
-	Tagline           string   `json:"tagline"`
-	Instructions      string   `json:"instructions"`
-	ToolsAllowlist    []string `json:"tools_allowlist"`
-	RequireRules      []string `json:"require_rules"`
-	AllowRules        []string `json:"allow_rules"`
-	DefaultPrimary    bool     `json:"default_primary"`
-	GettingStarted    string   `json:"getting_started,omitempty"`
-	SuggestedSchedule string   `json:"suggested_schedule,omitempty"`
+	TemplateID        string         `json:"template_id"`
+	Name              string         `json:"name"`
+	Avatar            string         `json:"avatar"`
+	Role              string         `json:"role"`
+	Tagline           string         `json:"tagline"`
+	Instructions      string         `json:"instructions"`
+	ToolsAllowlist    []string       `json:"tools_allowlist"`
+	RequireRules      []string       `json:"require_rules"`
+	AllowRules        []string       `json:"allow_rules"`
+	DefaultPrimary    bool           `json:"default_primary"`
+	GettingStarted    string         `json:"getting_started,omitempty"`
+	SuggestedSchedule string         `json:"suggested_schedule,omitempty"`
+	Plugins           []BotPluginRef `json:"plugins,omitempty"` // 模板声明的插件工具；创建页默认勾选、可取消
 }
 
 func isHubOrSeedSource(src string) bool {
@@ -63,6 +64,7 @@ func MarketTemplateToBotTemplate(item MarketTemplate) BotTemplate {
 		DefaultPrimary:    item.Package.DefaultPrimary || id == "chief-assistant",
 		GettingStarted:    strings.TrimSpace(item.Package.GettingStarted),
 		SuggestedSchedule: sched,
+		Plugins:           item.Package.Plugins,
 	}
 }
 

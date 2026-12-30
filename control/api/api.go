@@ -7,7 +7,7 @@ package api
 import "encoding/json"
 
 // Version of the C2 contract implemented by this server.
-const Version = "3.4.0"
+const Version = "3.5.0"
 
 // ── Session events (C2 §4) ──────────────────────────────────────────────────
 

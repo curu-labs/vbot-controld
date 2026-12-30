@@ -182,6 +182,14 @@ func CleanSharedChats(in []BotSharedChatSession) []BotSharedChatSession {
 	return out
 }
 
+// BotPluginRef names one declarative plugin package plus the tools a Bot is
+// authorized to use through it. Hub templates carry these for auto-grant on
+// create; imported packages must never auto-grant (per-item confirmation).
+type BotPluginRef struct {
+	App   string   `json:"app"`
+	Tools []string `json:"tools,omitempty"`
+}
+
 // BotSpecPackage is wire-compatible with Grok Bot / `bot-lite` (`format: "vcoderbot.grok/1"`)
 // while preserving `vbot`'s declarative allowlist, approval rules, and optional `vcoder_chats` transcripts.
 type BotSpecPackage struct {
@@ -198,7 +206,7 @@ type BotSpecPackage struct {
 	AllowRules     []string               `json:"allow_rules,omitempty"`
 	Skills         []BotSpecSkill         `json:"skills"`
 	Routines       []BotSpecRoutine       `json:"routines"`
-	Plugins        []any                  `json:"plugins"`
+	Plugins        []BotPluginRef         `json:"plugins"`
 	Memories       []string               `json:"memories"`
 	Chats          []BotSharedChatSession `json:"vcoder_chats,omitempty"`
 }
@@ -512,7 +520,7 @@ func (s *SQLStore) ExportBotSpec(ctx context.Context, caller auth.Principal, bot
 		AllowRules:     nonNilStrings(b.AllowRules),
 		Skills:         []BotSpecSkill{},
 		Routines:       []BotSpecRoutine{},
-		Plugins:        []any{},
+		Plugins:        []BotPluginRef{},
 		Memories:       []string{},
 	}
 

@@ -12,6 +12,7 @@ import (
 
 	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent/office"
+	"github.com/curu-labs/vbot-controld/control/bot"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	"github.com/curu-labs/vbot-controld/control/vault"
@@ -175,4 +176,42 @@ func TestExecutePluginTool_EndToEnd(t *testing.T) {
 func botProfile(botID string) (p office.BotRuntimeProfile) {
 	p.BotID = botID
 	return
+}
+
+func TestAuthorizeBotPlugins_GrantsListedAndDeniesRest(t *testing.T) {
+	cp, caller, connID := openPluginServiceTest(t)
+	cp.authorizeBotPlugins(context.Background(), caller, "bot-2", []bot.BotPluginRef{
+		{App: "github", Tools: []string{"repo_list"}},
+		{App: "not_connected", Tools: []string{"x"}},
+	})
+	grants, err := cp.Apps.ListBotGrants(context.Background(), caller, "bot-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(grants) != 1 {
+		t.Fatalf("expected exactly one grant (unconnected app skipped), got %d", len(grants))
+	}
+	g := grants[0]
+	if g.ConnectionID != connID || !g.Enabled {
+		t.Fatalf("grant wrong: %+v", g)
+	}
+	if g.ToolPerms["repo_list"] != ecosystem.PermModeAllow {
+		t.Fatalf("repo_list must be allow, got %q", g.ToolPerms["repo_list"])
+	}
+	// 声明里的 pr_comment（write）未列入模板 → 显式 deny，避免默认暴露整包。
+	if g.ToolPerms["pr_comment"] != ecosystem.PermModeDeny {
+		t.Fatalf("pr_comment must be deny, got %q", g.ToolPerms["pr_comment"])
+	}
+}
+
+func TestAuthorizeBotPlugins_NoRefsIsNoop(t *testing.T) {
+	cp, caller, _ := openPluginServiceTest(t)
+	cp.authorizeBotPlugins(context.Background(), caller, "bot-9", nil)
+	grants, err := cp.Apps.ListBotGrants(context.Background(), caller, "bot-9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(grants) != 0 {
+		t.Fatalf("expected no grants, got %d", len(grants))
+	}
 }

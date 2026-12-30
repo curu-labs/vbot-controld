@@ -26,8 +26,10 @@ type CatalogApp struct {
 	Title              string            `json:"title"`
 	Icon               string            `json:"icon,omitempty"` // 内嵌 SVG（data:image/svg+xml;base64,…）；为空时客户端回退显示首字母
 	Description        string            `json:"description"`
-	Kind               string            `json:"kind"`      // github | gitea | mcp_http
-	AuthType           string            `json:"auth_type"` // token | oauth | none
+	Kind               string            `json:"kind"`               // plugin | mcp_http | coder
+	Provider           string            `json:"provider,omitempty"` // vbot | official（仅 plugin 条目携带）
+	Tools              []PluginToolView  `json:"tools,omitempty"`    // 仅 plugin 条目：声明工具与写操作/强制确认标记
+	AuthType           string            `json:"auth_type"`          // token | oauth | none
 	EndpointURL        string            `json:"endpoint_url"`
 	TokenHeader        string            `json:"token_header"`
 	TokenPrefix        string            `json:"token_prefix"`
@@ -489,6 +491,12 @@ func (s *AppStore) GetCatalogApp(ctx context.Context, idOrSlug string) (CatalogA
 		Where("LOWER(app_id) = ? OR LOWER(slug) = ? OR LOWER(title) = ?", clean, clean, clean).
 		First(&rec).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
+		// hub 插件声明不落 app_catalog，连接流程在这里按 slug 解析投影条目。
+		if app, ok, perr := s.pluginCatalogAppBySlug(ctx, idOrSlug); perr != nil {
+			return CatalogApp{}, perr
+		} else if ok {
+			return app, nil
+		}
 		return CatalogApp{}, ErrConnectionNotFound
 	}
 	if err != nil {
@@ -501,6 +509,21 @@ func (s *AppStore) ListCatalogForUser(ctx context.Context, caller auth.Principal
 	cat, err := s.ListCatalog(ctx, false)
 	if err != nil {
 		return nil, err
+	}
+	pluginApps, err := s.pluginCatalogApps(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(pluginApps) > 0 {
+		have := make(map[string]bool, len(cat))
+		for i := range cat {
+			have[strings.ToLower(cat[i].Slug)] = true
+		}
+		for _, pa := range pluginApps {
+			if !have[strings.ToLower(pa.Slug)] {
+				cat = append(cat, pa)
+			}
+		}
 	}
 	conns, _ := s.ListConnections(ctx, caller)
 	bySlug := make(map[string]AppConnection, len(conns))

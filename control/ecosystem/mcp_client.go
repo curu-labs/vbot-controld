@@ -38,6 +38,10 @@ func (s *AppStore) DiscoverTools(ctx context.Context, caller auth.Principal, con
 		return nil, err
 	}
 	if conn.Kind != ConnKindMCPHTTP {
+		if conn.Kind == ConnKindPlugin {
+			// plugin 连接的工具来自声明而非 tools/list，无缓存语义。
+			return s.pluginConnectionTools(ctx, conn)
+		}
 		return []RemoteMcpTool{}, nil
 	}
 	if !forceRefresh {

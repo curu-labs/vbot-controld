@@ -72,11 +72,12 @@ type CreateBotInput struct {
 	FirstSkill   string `json:"first_skill,omitempty"`
 	Instructions string `json:"instructions"`
 
-	RunnerID       string   `json:"runner_id"`
-	ToolsAllowlist []string `json:"tools_allowlist"`
-	RequireRules   []string `json:"require_rules"`
-	AllowRules     []string `json:"allow_rules"`
-	IsPrimary      bool     `json:"is_primary"`
+	RunnerID       string         `json:"runner_id"`
+	ToolsAllowlist []string       `json:"tools_allowlist"`
+	RequireRules   []string       `json:"require_rules"`
+	AllowRules     []string       `json:"allow_rules"`
+	IsPrimary      bool           `json:"is_primary"`
+	Plugins        []BotPluginRef `json:"plugins,omitempty"` // 创建时用户确认的插件工具清单；已连接的自动授权
 }
 
 type UpdateBotInput struct {
