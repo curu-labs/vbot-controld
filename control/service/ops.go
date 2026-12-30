@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"sort"
 	"strings"
 	"time"
 
@@ -17,9 +16,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/bot"
-	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/devices"
-	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
 	"github.com/curu-labs/vbot-controld/sandbox"
 	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
@@ -27,126 +24,7 @@ import (
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
-	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
-
-// Authorization represents a remembered per-bot tool authorization scope.
-type Authorization struct {
-	Kind  string `json:"action_kind"`
-	Scope string `json:"scope"`
-}
-
-// AvailableScope pairs an Authorization with its human-readable label.
-type AvailableScope struct {
-	Authorization
-	Label string `json:"label"`
-}
-
-// McpScope uses the immutable connection id, never a user-editable server slug.
-func McpScope(rt ecosystem.ResolvedMcpRoute) Authorization {
-	return Authorization{Kind: "mcp_call", Scope: rt.ConnectionID + ":" + rt.RemoteTool}
-}
-
-func (cp *ControlPlane) botAuthorized(ctx context.Context, p auth.Principal, botID string, a Authorization) bool {
-	gdb, ok := cp.GORMDatabase()
-	if !ok {
-		return false
-	}
-	var count int64
-	err := gdb.WithContext(ctx).
-		Model(&controldb.BotAuthorizationRecord{}).
-		Where("user_id = ? AND bot_id = ? AND action_kind = ? AND scope = ?",
-			p.UserID, botID, a.Kind, a.Scope).
-		Limit(1).
-		Count(&count).Error
-	return err == nil && count > 0
-}
-
-func WriteAuthorization(ctx context.Context, tx *gorm.DB, p auth.Principal, botID string, a Authorization) error {
-	connID, tool, ok := strings.Cut(a.Scope, ":")
-	if !ok || tool == "" || a.Kind != "mcp_call" {
-		return auth.ErrForbidden
-	}
-	var grant controldb.BotAppGrantRecord
-	res := tx.WithContext(ctx).
-		Model(&grant).
-		Clauses(clause.Returning{Columns: []clause.Column{{Name: "tool_perms_json"}}}).
-		Where("user_id = ? AND bot_id = ? AND connection_id = ? AND enabled = 1",
-			p.UserID, botID, connID).
-		UpdateColumn("enabled", gorm.Expr("enabled"))
-	if res.Error != nil {
-		return res.Error
-	}
-	if res.RowsAffected == 0 {
-		return auth.ErrForbidden
-	}
-	var current map[string]string
-	if json.Unmarshal([]byte(grant.ToolPermsJSON), &current) != nil || current[tool] == ecosystem.PermModeDeny {
-		return auth.ErrForbidden
-	}
-	rec := controldb.BotAuthorizationRecord{
-		UserID:      p.UserID,
-		BotID:       botID,
-		ActionKind:  a.Kind,
-		Scope:       a.Scope,
-		CreatedAtMs: time.Now().UnixMilli(),
-	}
-	return tx.WithContext(ctx).
-		Clauses(clause.OnConflict{DoNothing: true}).
-		Create(&rec).Error
-}
-
-func (cp *ControlPlane) SaveAuthorizations(ctx context.Context, p auth.Principal, id string, items []Authorization) error {
-	gdb, ok := cp.GORMDatabase()
-	if !ok {
-		return auth.ErrForbidden
-	}
-	return gdb.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		res := tx.Model(&controldb.BotRecord{}).
-			Where("user_id = ? AND bot_id = ?", p.UserID, id).
-			UpdateColumn("bot_id", gorm.Expr("bot_id"))
-		if res.Error != nil {
-			return res.Error
-		}
-		if res.RowsAffected != 1 {
-			return auth.ErrForbidden
-		}
-		if err := tx.Where("user_id = ? AND bot_id = ?", p.UserID, id).
-			Delete(&controldb.BotAuthorizationRecord{}).Error; err != nil {
-			return err
-		}
-		for _, a := range items {
-			if err := WriteAuthorization(ctx, tx, p, id, a); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-}
-
-func (cp *ControlPlane) ResolveBotAuthScopes(ctx context.Context, caller auth.Principal, botID string) (map[Authorization]bool, []AvailableScope, error) {
-	st := cp.Bots
-	if st == nil || cp.Apps == nil {
-		return nil, nil, auth.ErrForbidden
-	}
-	if _, err := st.GetBot(ctx, caller, botID); err != nil {
-		return nil, nil, auth.ErrForbidden
-	}
-	_, routes := cp.Apps.ResolveBotMcpTools(ctx, caller, botID)
-	allowed := map[Authorization]bool{}
-	scopes := []AvailableScope{}
-	for _, rt := range routes {
-		if rt.Mode != ecosystem.PermModeAsk {
-			continue
-		}
-		a := McpScope(rt)
-		allowed[a] = true
-		scopes = append(scopes, AvailableScope{a, rt.ServerName + " / " + rt.RemoteTool})
-	}
-	sort.Slice(scopes, func(i, j int) bool { return scopes[i].Scope < scopes[j].Scope })
-	return allowed, scopes, nil
-}
 
 // StartScheduler runs the runtime tick (due inbox items, remote tasks, stale
 // actions) and turns due routines into reminders.

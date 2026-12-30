@@ -21,6 +21,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/connectors/gitforge"
 	"github.com/curu-labs/vbot-controld/control/devices"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
+	"github.com/curu-labs/vbot-controld/control/ecosystem/grokimport"
 	localauth "github.com/curu-labs/vbot-controld/control/identity/local"
 	"github.com/curu-labs/vbot-controld/control/identity/sso"
 	"github.com/curu-labs/vbot-controld/control/llm"
@@ -62,6 +63,7 @@ type ControlPlane struct {
 	Sandboxes             *providersvc.Manager
 	Bots                  *bot.SQLStore
 	Apps                  *ecosystem.AppStore
+	Grok                  *grokimport.Store
 	Models                *models.Store
 	LocalAuth             *localauth.Store
 	Forge                 *gitforge.Client
@@ -103,6 +105,11 @@ type ControlPlane struct {
 	WebHosted        bool
 
 	settingsMu sync.RWMutex
+
+	draining           atomic.Bool
+	drainStreamsMu     sync.Mutex
+	drainStreamsCh     chan struct{}
+	drainStreamsClosed bool
 }
 
 // NewAuthenticatedControlPlane wires the control plane as the runtime's host.
@@ -178,6 +185,9 @@ func (cp *ControlPlane) initSubsystems() {
 		})
 		cp.Apps = apps
 	}
+	if grok, err := grokimport.NewStore(gdb, cp.vault); err == nil {
+		cp.Grok = grok
+	}
 	if ms, err := models.NewStore(gdb, cp.vault, cp.AllowPrivateEndpoints); err == nil {
 		cp.Models = ms
 	}
@@ -202,6 +212,54 @@ func (cp *ControlPlane) SetVault(v *vault.Vault) {
 	}
 	cp.vault = v
 	cp.initSubsystems()
+}
+
+// SetDraining toggles pod readiness for graceful shutdown (/readyz returns 503 when draining).
+func (cp *ControlPlane) SetDraining(draining bool) {
+	cp.draining.Store(draining)
+}
+
+// ReadyStatus checks whether this control-plane instance is ready to accept traffic.
+func (cp *ControlPlane) ReadyStatus(ctx context.Context) (bool, string) {
+	if cp.draining.Load() {
+		return false, "draining"
+	}
+	if gdb, ok := cp.GORMDatabase(); ok {
+		if sqlDB, err := gdb.DB(); err == nil {
+			if err := sqlDB.PingContext(ctx); err != nil {
+				return false, "database_unavailable"
+			}
+		}
+	}
+	return true, "ok"
+}
+
+// StreamShutdownCh returns a channel closed when the server begins terminating
+// long-lived HTTP streams (such as SSE) during graceful shutdown.
+func (cp *ControlPlane) StreamShutdownCh() <-chan struct{} {
+	cp.drainStreamsMu.Lock()
+	defer cp.drainStreamsMu.Unlock()
+	if cp.drainStreamsCh == nil {
+		cp.drainStreamsCh = make(chan struct{})
+		if cp.drainStreamsClosed {
+			close(cp.drainStreamsCh)
+		}
+	}
+	return cp.drainStreamsCh
+}
+
+// CloseStreams signals long-lived HTTP streams (e.g. SSE) to close cleanly so
+// clients reconnect to a healthy peer pod using Last-Event-ID.
+func (cp *ControlPlane) CloseStreams() {
+	cp.drainStreamsMu.Lock()
+	defer cp.drainStreamsMu.Unlock()
+	if cp.drainStreamsClosed {
+		return
+	}
+	cp.drainStreamsClosed = true
+	if cp.drainStreamsCh != nil {
+		close(cp.drainStreamsCh)
+	}
 }
 
 // AuthenticateRequest authenticates a client request by its Authorization

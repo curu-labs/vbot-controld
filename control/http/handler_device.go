@@ -1,12 +1,12 @@
 package controlhttp
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 
-	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/api"
-	"github.com/curu-labs/vbot-controld/control/devices"
+	"github.com/curu-labs/vbot-controld/control/service"
 	"github.com/gin-gonic/gin"
 )
 
@@ -45,38 +45,12 @@ func (cp *Server) handleDeviceSetGrant(c *gin.Context) {
 		abortHTTPError(c, badRequestErr("invalid device grant"))
 		return
 	}
-	records, err := cp.DesktopRecords(ctx, caller)
+	dev, err := cp.UpdateDeviceGrant(ctx, caller, p.RunnerID, p.Grant, p.Name)
 	if err != nil {
 		abortDomainError(c, err)
 		return
 	}
-	for _, d := range records {
-		if d.RunnerID != p.RunnerID {
-			continue
-		}
-		gdb, ok := cp.GORMDatabase()
-		if !ok {
-			abortDomainError(c, auth.ErrForbidden)
-			return
-		}
-		if err := (devices.Registry{GDB: gdb}).Update(ctx, caller, d, "device.set_grant", p.Grant, strings.TrimSpace(p.Name), ""); err != nil {
-			abortDomainError(c, err)
-			return
-		}
-		fresh, err := cp.DesktopRecords(ctx, caller)
-		if err != nil {
-			abortDomainError(c, err)
-			return
-		}
-		for _, v := range fresh {
-			if v.RunnerID == p.RunnerID {
-				c.JSON(http.StatusOK, api.DeviceSetGrantResult{Device: v.DeviceView})
-				return
-			}
-		}
-		break
-	}
-	abortDomainError(c, auth.ErrForbidden)
+	c.JSON(http.StatusOK, api.DeviceSetGrantResult{Device: dev})
 }
 
 func (cp *Server) handleDeviceDelete(c *gin.Context) {
@@ -86,32 +60,15 @@ func (cp *Server) handleDeviceDelete(c *gin.Context) {
 		abortHTTPError(c, badRequestErr("missing runner_id"))
 		return
 	}
-	records, err := cp.DesktopRecords(ctx, caller)
-	if err != nil {
+	if err := cp.DeleteDevice(ctx, caller, runnerID); err != nil {
+		if errors.Is(err, service.ErrDeviceOnline) {
+			abortHTTPError(c, badRequestErr(err.Error()))
+			return
+		}
 		abortDomainError(c, err)
 		return
 	}
-	for _, d := range records {
-		if d.RunnerID != runnerID {
-			continue
-		}
-		if d.Online {
-			abortHTTPError(c, badRequestErr("请先断开这台电脑"))
-			return
-		}
-		gdb, ok := cp.GORMDatabase()
-		if !ok {
-			abortDomainError(c, auth.ErrForbidden)
-			return
-		}
-		if err := (devices.Registry{GDB: gdb}).Update(ctx, caller, d, "device.delete", "", "", ""); err != nil {
-			abortDomainError(c, err)
-			return
-		}
-		c.JSON(http.StatusOK, gin.H{"deleted": true})
-		return
-	}
-	abortDomainError(c, auth.ErrForbidden)
+	c.JSON(http.StatusOK, gin.H{"deleted": true})
 }
 
 func (cp *Server) handleDeviceRulesDelete(c *gin.Context) {
@@ -126,36 +83,10 @@ func (cp *Server) handleDeviceRulesDelete(c *gin.Context) {
 		abortHTTPError(c, badRequestErr("missing rule"))
 		return
 	}
-	records, err := cp.DesktopRecords(ctx, caller)
+	rules, err := cp.DeleteDeviceRule(ctx, caller, runnerID, rule)
 	if err != nil {
 		abortDomainError(c, err)
 		return
 	}
-	for _, d := range records {
-		if d.RunnerID != runnerID {
-			continue
-		}
-		gdb, ok := cp.GORMDatabase()
-		if !ok {
-			abortDomainError(c, auth.ErrForbidden)
-			return
-		}
-		if err := (devices.Registry{GDB: gdb}).Update(ctx, caller, d, "device.rules.delete", "", "", rule); err != nil {
-			abortDomainError(c, err)
-			return
-		}
-		fresh, err := cp.DesktopRecords(ctx, caller)
-		if err != nil {
-			abortDomainError(c, err)
-			return
-		}
-		for _, v := range fresh {
-			if v.RunnerID == runnerID {
-				c.JSON(http.StatusOK, gin.H{"runner_id": runnerID, "allow_rules": v.AllowRules})
-				return
-			}
-		}
-		break
-	}
-	abortDomainError(c, auth.ErrForbidden)
+	c.JSON(http.StatusOK, gin.H{"runner_id": runnerID, "allow_rules": rules})
 }

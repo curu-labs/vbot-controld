@@ -402,30 +402,6 @@ func IsBrowserTool(toolName string) bool {
 	}
 }
 
-func IsForgeCloudTool(toolName string) bool {
-	switch toolName {
-	case ToolRepoList, ToolPRList, ToolPRFetch, ToolPRComment, ToolPRResolveThread:
-		return true
-	default:
-		return false
-	}
-}
-
-func IsBotCloudDispatchedTool(toolName string) bool {
-	switch toolName {
-	case ToolDeliverFile, ToolScheduleList, ToolScheduleCreate, ToolScheduleUpdate, ToolScheduleDelete, ToolNotifyFeishu, ToolRequestTakeover,
-		ToolSkillList, ToolSkillLoad, ToolSkillSave, ToolSkillDelete,
-		ToolBotExport, ToolBotUpdateProfile, ToolCreateBot,
-		ToolAppConnect, ToolAppGrant, ToolAppRevoke,
-		ToolRequestFeishuConnect, ToolRequestFeishuPair, ToolSetAway:
-		return true
-	}
-	return IsForgeCloudTool(toolName) ||
-		IsBrowserTool(toolName) ||
-		IsVCoderCloudTool(toolName) ||
-		strings.HasPrefix(toolName, "mcp__")
-}
-
 // IsToolPermittedForBot checks whether toolName is permitted for prof.
 // Note: MCP tools resolved by ControlPlane are already filtered to apps granted
 // to prof.BotID; intrinsic colleague tools are shared across colleagues, while

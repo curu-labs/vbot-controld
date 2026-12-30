@@ -32,8 +32,9 @@ func EffectiveMcpToolMode(explicit string, readOnlyHint bool) string {
 }
 
 // DiscoverTools queries (or returns SQL-cached) `tools/list` from a `mcp_http` connection.
+// Cache hits read metadata only and never decrypt Vault secrets.
 func (s *AppStore) DiscoverTools(ctx context.Context, caller auth.Principal, connID string, forceRefresh bool) ([]RemoteMcpTool, error) {
-	conn, secret, err := s.DecryptConnectionSecret(ctx, caller, connID)
+	conn, err := s.GetConnection(ctx, caller, connID)
 	if err != nil {
 		return nil, err
 	}
@@ -44,6 +45,11 @@ func (s *AppStore) DiscoverTools(ctx context.Context, caller auth.Principal, con
 		if _, _, cachedTools, cachedAtMs, ok := s.loadMcpSession(ctx, conn.ConnectionID, conn.EndpointURL); ok && cachedAtMs > 0 && time.Since(time.UnixMilli(cachedAtMs)) < mcpToolCacheTTL {
 			return cachedTools, nil
 		}
+	}
+
+	conn, secret, err := s.DecryptConnectionSecret(ctx, caller, connID)
+	if err != nil {
+		return nil, err
 	}
 
 	sess := s.getOrCreateSession(conn)
