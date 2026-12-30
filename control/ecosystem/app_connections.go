@@ -137,6 +137,7 @@ type RemoteMcpTool struct {
 	InputSchema  json.RawMessage `json:"inputSchema,omitempty"`
 	ReadOnlyHint bool            `json:"read_only"`
 	Effective    string          `json:"effective_mode"` // allow | ask | deny
+	Source       string          `json:"source,omitempty"` // mcp | plugin：工具来自 MCP 服务还是挂靠的插件声明
 }
 
 // ResolvedMcpRoute maps an exposed LLM tool (`mcp__<slug>__<tool>`) back to the user's encrypted connection.
@@ -754,12 +755,12 @@ func (s *AppStore) ListBotGrants(ctx context.Context, caller auth.Principal, bot
 }
 
 // LookupGrantedForgeConnection returns non-secret connection metadata for an
-// enabled, dispatch-capable plugin connection granted to `botID`, WITHOUT
-// decrypting the stored credential from the Vault.
+// enabled connection granted to `botID` whose bound plugin is dispatch-capable
+// (dispatch.capable=true), WITHOUT decrypting the stored credential.
 //
-// "Dispatch-capable" is declared by the plugin package (dispatch.capable=true)
-// and read at runtime from plugin_declarations by connection slug; there is no
-// kind-based allowlist left to maintain when a new platform is onboarded.
+// Both legacy direct plugin connections and host application connections
+// (e.g. github-mcp hosting the github plugin) qualify; capability is read at
+// runtime from plugin_declarations, so no kind-based allowlist is maintained.
 func (s *AppStore) LookupGrantedForgeConnection(ctx context.Context, caller auth.Principal, botID, preferConnID string) (AppConnection, error) {
 	grants, err := s.ListBotGrants(ctx, caller, botID)
 	if err != nil {
@@ -776,32 +777,19 @@ func (s *AppStore) LookupGrantedForgeConnection(ctx context.Context, caller auth
 		return AppConnection{}, err
 	}
 	for _, c := range conns {
-		if c.Kind != ConnKindPlugin {
-			continue
-		}
 		if preferConnID != "" && c.ConnectionID != preferConnID {
 			continue
 		}
 		if !grantedSet[c.ConnectionID] {
 			continue
 		}
-		capable, derr := s.pluginDispatchCapable(ctx, c.Slug)
-		if derr != nil || !capable {
+		decl, derr := s.pluginForConnection(ctx, c)
+		if derr != nil || decl.Dispatch == nil || !decl.Dispatch.Capable {
 			continue
 		}
 		return c, nil
 	}
 	return AppConnection{}, errors.New("no dispatch-capable plugin connection granted to this Bot (configure & grant in Connections tab)")
-}
-
-// pluginDispatchCapable reports whether the plugin bound to slug may be used
-// by the vcoder dispatch pipeline.
-func (s *AppStore) pluginDispatchCapable(ctx context.Context, slug string) (bool, error) {
-	decl, err := s.loadPluginDecl(ctx, slug)
-	if err != nil {
-		return false, err
-	}
-	return decl.Dispatch != nil && decl.Dispatch.Capable, nil
 }
 
 // WithGrantedForgeSecret scopes decrypted GitHub/Gitea credentials strictly to the outbound `fn` callback.

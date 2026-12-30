@@ -204,6 +204,41 @@ func TestAuthorizeBotPlugins_GrantsListedAndDeniesRest(t *testing.T) {
 	}
 }
 
+func TestAuthorizeBotPlugins_HostAppConnection(t *testing.T) {
+	ctx := context.Background()
+	cp, caller, _ := openPluginServiceTest(t)
+	// 宿主态声明：github 挂到 github-mcp，只需授权宿主连接。
+	dir := t.TempDir()
+	hostDecl := strings.Replace(pluginToolDecl, `"slug": "github",`, `"slug": "github", "host_app": "github-mcp",`, 1)
+	if err := os.WriteFile(filepath.Join(dir, "github.json"), []byte(hostDecl), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cp.Apps.SyncPluginsFromDir(ctx, dir); err != nil {
+		t.Fatal(err)
+	}
+	secret := "pat-1"
+	mcp, err := cp.Apps.SaveConnection(ctx, caller, ecosystem.SaveConnectionInput{
+		Name: "GitHub (MCP)", Slug: "github-mcp", Kind: ecosystem.ConnKindMCPHTTP,
+		EndpointURL: "https://api.githubcopilot.com/mcp/", Secret: &secret,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp.authorizeBotPlugins(ctx, caller, "bot-host", []bot.BotPluginRef{
+		{App: "github", Tools: []string{"repo_list"}},
+	})
+	grants, err := cp.Apps.ListBotGrants(ctx, caller, "bot-host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(grants) != 1 || grants[0].ConnectionID != mcp.ConnectionID {
+		t.Fatalf("grant must land on the host connection, got %+v", grants)
+	}
+	if grants[0].ToolPerms["repo_list"] != ecosystem.PermModeAllow || grants[0].ToolPerms["pr_comment"] != ecosystem.PermModeDeny {
+		t.Fatalf("tool perms wrong: %+v", grants[0].ToolPerms)
+	}
+}
+
 func TestAuthorizeBotPlugins_NoRefsIsNoop(t *testing.T) {
 	cp, caller, _ := openPluginServiceTest(t)
 	cp.authorizeBotPlugins(context.Background(), caller, "bot-9", nil)

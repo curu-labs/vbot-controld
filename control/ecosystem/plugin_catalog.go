@@ -90,6 +90,7 @@ func pluginCatalogApp(decl *plugins.PluginDecl, source string, updatedAtMs int64
 		Title:       decl.Title,
 		Description: decl.Description,
 		Kind:        ConnKindPlugin,
+		AttachTo:    decl.HostApp,
 		AuthType:    authType,
 		EndpointURL: decl.Auth.DefaultEndpoint,
 		TokenHeader: tokenHeader,
@@ -103,10 +104,10 @@ func pluginCatalogApp(decl *plugins.PluginDecl, source string, updatedAtMs int64
 	}
 }
 
-// pluginConnectionTools lists the declared tools of a plugin connection in the
-// RemoteMcpTool shape the grant UI already renders (read_only mirrors !write).
+// pluginConnectionTools lists the declared tools a connection's plugin exposes,
+// in the RemoteMcpTool shape the grant UI already renders (read_only = !write).
 func (s *AppStore) pluginConnectionTools(ctx context.Context, conn AppConnection) ([]RemoteMcpTool, error) {
-	decl, err := s.loadPluginDecl(ctx, conn.Slug)
+	decl, err := s.pluginForConnection(ctx, conn)
 	if err != nil {
 		return []RemoteMcpTool{}, nil
 	}
@@ -118,6 +119,7 @@ func (s *AppStore) pluginConnectionTools(ctx context.Context, conn AppConnection
 			Description:  t.Description,
 			ReadOnlyHint: !t.Write,
 			Effective:    EffectiveMcpToolMode("", !t.Write),
+			Source:       "plugin",
 		})
 	}
 	return tools, nil

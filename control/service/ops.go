@@ -291,16 +291,19 @@ func (cp *ControlPlane) authorizeBotPlugins(ctx context.Context, caller auth.Pri
 	}
 	bySlug := make(map[string]ecosystem.AppConnection, len(conns))
 	for _, c := range conns {
-		if c.Kind == ecosystem.ConnKindPlugin {
-			bySlug[strings.ToLower(c.Slug)] = c
-		}
+		bySlug[strings.ToLower(c.Slug)] = c
 	}
 	for _, ref := range refs {
 		slug := strings.ToLower(strings.TrimSpace(ref.App))
 		if slug == "" {
 			continue
 		}
-		conn, ok := bySlug[slug]
+		// 插件随宿主应用连接（github → github-mcp）；旧式独立插件连接仍按自身 slug 命中。
+		hostSlug := slug
+		if decl, derr := apps.LoadPluginDecl(ctx, slug); derr == nil && strings.TrimSpace(decl.HostApp) != "" {
+			hostSlug = strings.ToLower(strings.TrimSpace(decl.HostApp))
+		}
+		conn, ok := bySlug[hostSlug]
 		if !ok {
 			continue
 		}

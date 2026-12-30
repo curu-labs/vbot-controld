@@ -2673,6 +2673,9 @@ paths:
                     type: array
                     items:
                       $ref: "#/components/schemas/RemoteMcpTool"
+                  mcp_error:
+                    type: string
+                    description: MCP 工具发现失败时的告警（此时 tools 只含挂靠插件的声明工具）
         default:
           $ref: "#/components/responses/Error"
 
@@ -6031,6 +6034,10 @@ components:
           type: boolean
         effective_mode:
           type: string
+        source:
+          type: string
+          enum: [mcp, plugin]
+          description: 工具来源：MCP 服务（tools/list）或挂靠该连接的插件声明
 
     CatalogApp:
       type: object
@@ -6052,6 +6059,9 @@ components:
         provider:
           type: string
           description: 来源标签（仅 plugin 条目）：vbot=平台插件 / official=官方
+        attach_to:
+          type: string
+          description: 宿主应用 slug（仅 plugin 条目）。非空时插件是宿主应用的附加能力：随宿主连接共享凭据，不单独展示或连接
         tools:
           type: array
           description: 声明工具列表（仅 plugin 条目），供目录卡片与授权勾选渲染

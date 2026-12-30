@@ -17,18 +17,24 @@ const FormatVersion = "vbot.plugin/1"
 
 // PluginDecl is the top-level structure of plugins/<slug>.json.
 type PluginDecl struct {
-	Format         string            `json:"format"`
-	Slug           string            `json:"slug"`
-	Family         string            `json:"family,omitempty"`
-	Title          string            `json:"title"`
-	Icon           string            `json:"icon,omitempty"`
-	Description    string            `json:"description"`
-	Provider       string            `json:"provider,omitempty"` // "vbot" | "official"
-	Auth           AuthDecl          `json:"auth"`
-	Dispatch       *DispatchDecl     `json:"dispatch,omitempty"`
-	SecretBindings map[string]string `json:"secret_bindings,omitempty"` // alias -> connection slug
-	Probe          *RequestDecl      `json:"probe,omitempty"`
-	Tools          []ToolDecl        `json:"tools"`
+	Format      string   `json:"format"`
+	Slug        string   `json:"slug"`
+	Family      string   `json:"family,omitempty"`
+	Title       string   `json:"title"`
+	Icon        string   `json:"icon,omitempty"`
+	Description string   `json:"description"`
+	Provider    string   `json:"provider,omitempty"` // "vbot" | "official"
+	Auth        AuthDecl `json:"auth"`
+	// HostApp 非空时该插件不是独立应用：工具挂在宿主应用（如 github-mcp）的连接上，
+	// 共享宿主连接的凭据与授权，不再单独连接。
+	HostApp string `json:"host_app,omitempty"`
+	// EndpointFromHost 非空时 REST 基址 = 宿主连接端点 origin + 该路径（如 Gitea 的 /api/v1）；
+	// 为空时用 Auth.DefaultEndpoint。
+	EndpointFromHost string            `json:"endpoint_from_host,omitempty"`
+	Dispatch         *DispatchDecl     `json:"dispatch,omitempty"`
+	SecretBindings   map[string]string `json:"secret_bindings,omitempty"` // alias -> connection slug
+	Probe            *RequestDecl      `json:"probe,omitempty"`
+	Tools            []ToolDecl        `json:"tools"`
 }
 
 // AuthDecl renders the connection form and drives token injection.

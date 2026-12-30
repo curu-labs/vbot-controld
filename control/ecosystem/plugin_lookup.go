@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/curu-labs/vbot-controld/auth"
@@ -15,9 +16,36 @@ import (
 // ConnKindPlugin marks a connection whose tools come from a declarative plugin.
 const ConnKindPlugin = "plugin"
 
-// ResolveBotPluginTools returns ToolSpecs for every enabled plugin connection
-// granted to botID. It is the plugin counterpart of ResolveBotMcpTools:
-// grants -> kind='plugin' connections -> declaration by slug -> tools not denied.
+// pluginForConnection resolves the declaration that owns conn: a legacy direct
+// plugin connection (kind=plugin, slug==decl.slug), or a host application
+// connection whose slug a plugin declares as host_app (e.g. github-mcp).
+func (s *AppStore) pluginForConnection(ctx context.Context, conn AppConnection) (*plugins.PluginDecl, error) {
+	if conn.Kind == ConnKindPlugin {
+		return s.loadPluginDecl(ctx, conn.Slug)
+	}
+	rows, err := s.ListPluginDeclarations(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		if row.Enabled == 0 {
+			continue
+		}
+		decl, derr := s.loadPluginDecl(ctx, row.Slug)
+		if derr != nil {
+			continue
+		}
+		if strings.EqualFold(decl.HostApp, conn.Slug) {
+			return decl, nil
+		}
+	}
+	return nil, plugins.ErrNotFound
+}
+
+// ResolveBotPluginTools returns ToolSpecs for every plugin whose host
+// connection (or legacy direct plugin connection) is granted to botID:
+// grants -> connection -> declaration (slug==conn.Slug or host_app==conn.Slug)
+// -> tools not denied.
 //
 // Tool names keep their declared form (repo_list, pr_fetch, ...); when the same
 // name arrives from two granted plugin connections, deduplicateToolName appends
@@ -43,14 +71,11 @@ func (s *AppStore) ResolveBotPluginTools(ctx context.Context, caller auth.Princi
 	used := map[string]bool{}
 	var specs []llm.ToolSpec
 	for _, conn := range conns {
-		if conn.Kind != ConnKindPlugin {
-			continue
-		}
 		perms, granted := permByConn[conn.ConnectionID]
 		if !granted {
 			continue
 		}
-		decl, derr := s.loadPluginDecl(ctx, conn.Slug)
+		decl, derr := s.pluginForConnection(ctx, conn)
 		if derr != nil {
 			continue
 		}
@@ -108,7 +133,7 @@ func (s *AppStore) ResolvePluginToolRoute(ctx context.Context, caller auth.Princ
 	// When the model passed connection_id explicitly, honour it first.
 	if preferConnID != "" {
 		for _, conn := range conns {
-			if conn.ConnectionID != preferConnID || conn.Kind != ConnKindPlugin {
+			if conn.ConnectionID != preferConnID {
 				continue
 			}
 			perms, ok := granted[conn.ConnectionID]
@@ -121,9 +146,6 @@ func (s *AppStore) ResolvePluginToolRoute(ctx context.Context, caller auth.Princ
 		}
 	}
 	for _, conn := range conns {
-		if conn.Kind != ConnKindPlugin {
-			continue
-		}
 		perms, ok := granted[conn.ConnectionID]
 		if !ok {
 			continue
@@ -136,7 +158,7 @@ func (s *AppStore) ResolvePluginToolRoute(ctx context.Context, caller auth.Princ
 }
 
 func (s *AppStore) routeFor(ctx context.Context, conn AppConnection, toolName string, perms map[string]string) *PluginToolRoute {
-	decl, err := s.loadPluginDecl(ctx, conn.Slug)
+	decl, err := s.pluginForConnection(ctx, conn)
 	if err != nil {
 		return nil
 	}
@@ -150,7 +172,7 @@ func (s *AppStore) routeFor(ctx context.Context, conn AppConnection, toolName st
 	return &PluginToolRoute{
 		ExposedName:    toolName,
 		ConnectionID:   conn.ConnectionID,
-		PluginSlug:     conn.Slug,
+		PluginSlug:     decl.Slug,
 		ConnectionSlug: conn.Slug,
 		ToolName:       toolName,
 		Decl:           tool,
@@ -176,13 +198,13 @@ func (s *AppStore) FindGrantedPluginConnection(ctx context.Context, caller auth.
 		return AppConnection{}, "", err
 	}
 	for _, c := range conns {
-		if c.Kind != ConnKindPlugin {
-			continue
-		}
 		if preferConnID != "" && c.ConnectionID != preferConnID {
 			continue
 		}
 		if !grantedSet[c.ConnectionID] {
+			continue
+		}
+		if _, derr := s.pluginForConnection(ctx, c); derr != nil {
 			continue
 		}
 		gotConn, secret, derr := s.DecryptConnectionSecret(ctx, caller, c.ConnectionID)
@@ -204,15 +226,27 @@ func (s *AppStore) WithGrantedPluginSecret(ctx context.Context, caller auth.Prin
 	return fn(conn, secret)
 }
 
-// PluginEndpoint returns the effective endpoint for a plugin connection,
-// falling back to the declaration default when the user left it blank.
+// PluginEndpoint returns the REST endpoint the plugin's tools call for conn.
+// A direct plugin connection uses its own (or the declaration default) endpoint;
+// a host application connection uses the declaration default, or the host
+// origin + endpoint_from_host for self-hosted platforms (e.g. Gitea /api/v1).
 func (s *AppStore) PluginEndpoint(ctx context.Context, conn AppConnection) (string, error) {
-	if ep := strings.TrimSpace(conn.EndpointURL); ep != "" {
-		return pluginEndpoint(ep)
-	}
-	decl, err := s.loadPluginDecl(ctx, conn.Slug)
+	decl, err := s.pluginForConnection(ctx, conn)
 	if err != nil {
 		return "", err
+	}
+	if conn.Kind == ConnKindPlugin {
+		if ep := strings.TrimSpace(conn.EndpointURL); ep != "" {
+			return pluginEndpoint(ep)
+		}
+		return pluginEndpoint(decl.Auth.DefaultEndpoint)
+	}
+	if rel := strings.TrimSpace(decl.EndpointFromHost); rel != "" {
+		u, perr := url.Parse(strings.TrimSpace(conn.EndpointURL))
+		if perr != nil || u.Scheme == "" || u.Host == "" {
+			return "", fmt.Errorf("host connection %q has no usable endpoint", conn.Slug)
+		}
+		return pluginEndpoint(u.Scheme + "://" + u.Host + "/" + strings.TrimLeft(rel, "/"))
 	}
 	return pluginEndpoint(decl.Auth.DefaultEndpoint)
 }
@@ -241,6 +275,24 @@ func (s *AppStore) PluginForgeKind(ctx context.Context, slug string) (string, er
 		return "", fmt.Errorf("plugin %q is not dispatch-capable", slug)
 	}
 	return decl.Dispatch.ForgeKind, nil
+}
+
+// DispatchForgeInfo returns the forge_kind and REST base URL the vcoder-cloud
+// dispatch payload must carry for conn's plugin. The URL is the platform REST
+// endpoint (not the host MCP endpoint), so vcoder talks to the real platform.
+func (s *AppStore) DispatchForgeInfo(ctx context.Context, conn AppConnection) (kind, forgeURL string, err error) {
+	decl, derr := s.pluginForConnection(ctx, conn)
+	if derr != nil {
+		return "", "", derr
+	}
+	if decl.Dispatch == nil || strings.TrimSpace(decl.Dispatch.ForgeKind) == "" {
+		return "", "", fmt.Errorf("plugin %q is not dispatch-capable", decl.Slug)
+	}
+	endpoint, eerr := s.PluginEndpoint(ctx, conn)
+	if eerr != nil {
+		return "", "", eerr
+	}
+	return decl.Dispatch.ForgeKind, endpoint, nil
 }
 
 // PluginHTTPClient returns the SSRF-guarded HTTP client used for plugin calls.

@@ -26,10 +26,11 @@ type CatalogApp struct {
 	Title              string            `json:"title"`
 	Icon               string            `json:"icon,omitempty"` // 内嵌 SVG（data:image/svg+xml;base64,…）；为空时客户端回退显示首字母
 	Description        string            `json:"description"`
-	Kind               string            `json:"kind"`               // plugin | mcp_http | coder
-	Provider           string            `json:"provider,omitempty"` // vbot | official（仅 plugin 条目携带）
-	Tools              []PluginToolView  `json:"tools,omitempty"`    // 仅 plugin 条目：声明工具与写操作/强制确认标记
-	AuthType           string            `json:"auth_type"`          // token | oauth | none
+	Kind               string            `json:"kind"`                // plugin | mcp_http | coder
+	Provider           string            `json:"provider,omitempty"`  // vbot | official（仅 plugin 条目携带）
+	AttachTo           string            `json:"attach_to,omitempty"` // 宿主应用 slug：插件随宿主连接，不单独展示/连接
+	Tools              []PluginToolView  `json:"tools,omitempty"`     // 仅 plugin 条目：声明工具与写操作/强制确认标记
+	AuthType           string            `json:"auth_type"`           // token | oauth | none
 	EndpointURL        string            `json:"endpoint_url"`
 	TokenHeader        string            `json:"token_header"`
 	TokenPrefix        string            `json:"token_prefix"`
@@ -738,6 +739,9 @@ func (s *AppStore) ConnectCatalogApp(ctx context.Context, caller auth.Principal,
 	}
 	if !cat.Enabled {
 		return AppConnection{}, ValidationError{Msg: fmt.Sprintf("应用「%s」已下架或未启用", cat.Title)}
+	}
+	if cat.AttachTo != "" {
+		return AppConnection{}, ValidationError{Msg: fmt.Sprintf("「%s」是 %s 的附加能力，连接宿主应用即可使用，无需单独填写令牌", cat.Title, cat.AttachTo)}
 	}
 	sec := strings.TrimSpace(token)
 	switch cat.AuthType {

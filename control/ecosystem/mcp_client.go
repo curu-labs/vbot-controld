@@ -76,6 +76,46 @@ func (s *AppStore) DiscoverTools(ctx context.Context, caller auth.Principal, con
 	return tools, nil
 }
 
+// DiscoverGrantTools is DiscoverTools plus the tools of any plugin hosted by
+// this connection (e.g. the review five on github-mcp). The grant UI and the
+// tool-permission checks share this one list; MCP tool routing never sees the
+// appended names.
+//
+// When MCP discovery fails but the connection hosts a plugin, the plugin tools
+// are still returned together with a non-fatal warning: the plugin calls a
+// different endpoint, so a down MCP server must not lock the user out of
+// managing plugin tool permissions.
+func (s *AppStore) DiscoverGrantTools(ctx context.Context, caller auth.Principal, connID string, forceRefresh bool) ([]RemoteMcpTool, string, error) {
+	tools, err := s.DiscoverTools(ctx, caller, connID, forceRefresh)
+	conn, derr := s.GetConnection(ctx, caller, connID)
+	if derr != nil {
+		return nil, "", derr
+	}
+	extra, perr := s.pluginConnectionTools(ctx, conn)
+	if perr != nil {
+		extra = nil
+	}
+	if err != nil {
+		if len(extra) == 0 {
+			return nil, "", err
+		}
+		return extra, err.Error(), nil
+	}
+	if len(extra) == 0 {
+		return tools, "", nil
+	}
+	names := make(map[string]bool, len(tools))
+	for _, t := range tools {
+		names[t.ExposedName] = true
+	}
+	for _, t := range extra {
+		if !names[t.ExposedName] {
+			tools = append(tools, t)
+		}
+	}
+	return tools, "", nil
+}
+
 // ResolveBotMcpTools returns LLM `ToolSpec`s and `ResolvedMcpRoute`s for all `mcp_http` connections
 // granted to `botID`. Tools with `deny` mode are omitted; write tools default to `ask`.
 func (s *AppStore) ResolveBotMcpTools(ctx context.Context, caller auth.Principal, botID string) ([]llm.ToolSpec, map[string]ResolvedMcpRoute) {
@@ -568,6 +608,7 @@ func (s *AppStore) fetchAllTools(ctx context.Context, sess *streamableMcpSession
 				Name:         t.Name,
 				ExposedName:  ExposedMcpToolName(slug, t.Name),
 				Description:  t.Description,
+				Source:       "mcp",
 				InputSchema:  t.InputSchema,
 				ReadOnlyHint: t.Annotations.ReadOnlyHint,
 				Effective:    EffectiveMcpToolMode("", t.Annotations.ReadOnlyHint),

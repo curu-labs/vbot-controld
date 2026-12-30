@@ -204,12 +204,12 @@ func (cp *ControlPlane) BuildDispatchRequestWithVaultSecrets(
 		// ran but could never open a PR. Surface the missing connection instead
 		// of swallowing it, so the Bot learns the task is incomplete.
 		if err := apps.WithGrantedForgeSecret(ctx, caller, botID, "", func(fConn ecosystem.AppConnection, fSec string) error {
-			forgeKind, kerr := apps.PluginForgeKind(ctx, fConn.Slug)
+			forgeKind, forgeURL, kerr := apps.DispatchForgeInfo(ctx, fConn)
 			if kerr != nil {
 				return kerr
 			}
 			in.ForgeKind = forgeKind
-			in.ForgeURL = fConn.EndpointURL
+			in.ForgeURL = forgeURL
 			in.ForgeToken = fSec
 			return nil
 		}); err != nil {

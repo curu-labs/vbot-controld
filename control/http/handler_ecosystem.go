@@ -125,12 +125,12 @@ func (cp *Server) handleEcosystemConnectionsTools(c *gin.Context) {
 		abortHTTPError(c, badRequestErr("missing connection_id"))
 		return
 	}
-	tools, err := apps.DiscoverTools(ctx, caller, connID, queryBool(c, "refresh"))
+	tools, mcpErr, err := apps.DiscoverGrantTools(ctx, caller, connID, queryBool(c, "refresh"))
 	if err != nil {
 		abortDomainError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"tools": tools})
+	c.JSON(http.StatusOK, gin.H{"tools": tools, "mcp_error": mcpErr})
 }
 
 func (cp *Server) handleBotGrantsList(c *gin.Context) {
