@@ -1,11 +1,8 @@
 package controlhttp
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -13,17 +10,10 @@ import (
 	"time"
 
 	"github.com/curu-labs/vbot-controld/auth"
-	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/http/middleware"
 	"github.com/curu-labs/vbot-controld/control/http/response"
-	"github.com/curu-labs/vbot-controld/control/runner/protocol"
-	providermodel "github.com/curu-labs/vbot-controld/sandbox-provider/model"
-	"github.com/curu-labs/vbot-controld/telemetry"
 	"github.com/gin-gonic/gin"
 )
-
-// ssePingInterval keeps SSE connections alive through reverse proxies and NATs.
-const ssePingInterval = 18 * time.Second
 
 // requireActiveUser ensures authenticated requests come from non-disabled accounts
 // (except GET /api/v1/auth/me which disabled users may still call to inspect status).
@@ -74,8 +64,6 @@ func queryBool(c *gin.Context, key string) bool {
 	return v == "1" || v == "true" || v == "yes"
 }
 
-// --- Core Auth, Sandbox, Runner, Workspace Handlers ---
-
 func (cp *Server) restAuthWhoami(c *gin.Context) {
 	caller, _ := middleware.Principal(c)
 	ctx := auth.WithPrincipal(c.Request.Context(), caller)
@@ -115,120 +103,6 @@ func (cp *Server) restAuthWhoami(c *gin.Context) {
 		res["auth_source"] = authSource
 	}
 	c.JSON(http.StatusOK, res)
-}
-
-func (cp *Server) restSandboxProvision(c *gin.Context) {
-	if cp.Sandboxes == nil {
-		abortHTTPError(c, internalErr("cloud sandbox pool is not enabled"))
-		return
-	}
-	var req providermodel.ProvisionRequest
-	if err := bindJSON(c, &req); err != nil {
-		abortHTTPError(c, badRequestErr(err.Error()))
-		return
-	}
-	ctx, caller := requestContext(c)
-	inst, err := cp.Sandboxes.Provision(ctx, caller, req)
-	if err != nil {
-		abortDomainError(c, err)
-		return
-	}
-	c.JSON(http.StatusOK, inst)
-}
-
-func (cp *Server) restSandboxList(c *gin.Context) {
-	caller, _ := middleware.Principal(c)
-	var list []providermodel.SandboxInstance
-	if cp.Sandboxes != nil {
-		list = cp.Sandboxes.ListForUser(caller)
-	}
-	if list == nil {
-		list = []providermodel.SandboxInstance{}
-	}
-	c.JSON(http.StatusOK, gin.H{"sandboxes": list})
-}
-
-func (cp *Server) restSandboxRelease(c *gin.Context) {
-	if cp.Sandboxes == nil {
-		abortHTTPError(c, internalErr("cloud sandbox pool is not enabled"))
-		return
-	}
-	sandboxID := strings.TrimSpace(c.Param("sandboxID"))
-	if sandboxID == "" {
-		abortHTTPError(c, badRequestErr("missing sandbox_id"))
-		return
-	}
-	ctx, caller := requestContext(c)
-	if err := cp.Sandboxes.Release(ctx, caller, sandboxID); err != nil {
-		abortDomainError(c, err)
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{"released": true})
-}
-
-func (cp *Server) restRunnerList(c *gin.Context) {
-	ctx, caller := requestContext(c)
-	runners := cp.Runners.ListRunners(ctx, caller)
-	c.JSON(http.StatusOK, gin.H{"runners": runners})
-}
-
-func (cp *Server) restWorkspaceFiles(c *gin.Context) {
-	runnerID := strings.TrimSpace(c.Query("runner_id"))
-	if runnerID == "" {
-		abortHTTPError(c, badRequestErr("missing runner_id"))
-		return
-	}
-	maxFiles := 300
-	if v, ok, err := queryInt(c, "max_files"); err != nil {
-		abortHTTPError(c, badRequestErr(err.Error()))
-		return
-	} else if ok && v > 0 && v <= 1000 {
-		maxFiles = v
-	}
-	ctx, caller := requestContext(c)
-	if err := cp.AuthorizeRunner(ctx, caller, runnerID); err != nil {
-		abortDomainError(c, err)
-		return
-	}
-	snap, err := cp.Runners.WorkspaceSnapshot(ctx, runnerID, protocol.WorkspaceSnapshotParams{
-		MaxFiles:      maxFiles,
-		IncludeGit:    true,
-		IncludeSkills: true,
-	})
-	if err != nil {
-		abortDomainError(c, err)
-		return
-	}
-	c.JSON(http.StatusOK, snap)
-}
-
-func (cp *Server) restWorkspaceReadFile(c *gin.Context) {
-	runnerID := strings.TrimSpace(c.Query("runner_id"))
-	filePath := strings.TrimSpace(c.Query("path"))
-	if runnerID == "" || filePath == "" {
-		abortHTTPError(c, badRequestErr("missing runner_id or path"))
-		return
-	}
-	ctx, caller := requestContext(c)
-	if err := cp.AuthorizeRunner(ctx, caller, runnerID); err != nil {
-		abortDomainError(c, err)
-		return
-	}
-	rawArgs, _ := json.Marshal(map[string]any{"file_path": filePath})
-	res, err := cp.Runners.ExecuteTool(ctx, runnerID, protocol.ToolExecuteParams{
-		ToolName:  "fs.read",
-		Arguments: rawArgs,
-		TimeoutMs: 15_000,
-	}, nil)
-	if err != nil {
-		abortDomainError(c, err)
-		return
-	}
-	if res.Status != protocol.ToolStatusOk {
-		abortHTTPError(c, internalErr(res.Output))
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{"path": filePath, "content": res.Output})
 }
 
 // --- Session Export & Deliverable Content (supports both JSON and binary/markdown) ---
@@ -272,152 +146,6 @@ func (cp *Server) restDeliverableContent(c *gin.Context) {
 		return
 	}
 	cp.serveDeliverableContentHTTP(c)
-}
-
-// --- SSE Real-Time Session Events Stream (`GET /api/v1/sessions/:id/events`) ---
-
-func writeSSEEvent(w io.Writer, flusher http.Flusher, evt protocol.SessionEventParams) error {
-	raw, err := json.Marshal(evt)
-	if err != nil {
-		return err
-	}
-	var sb strings.Builder
-	// Only persistent events carry `id: <seq>` so transient events do not advance Last-Event-ID.
-	if evt.Seq > 0 && !api.Transient(evt.Kind) {
-		fmt.Fprintf(&sb, "id: %d\n", evt.Seq)
-	}
-	fmt.Fprintf(&sb, "event: session.event\n")
-	fmt.Fprintf(&sb, "data: %s\n\n", raw)
-	if _, err := io.WriteString(w, sb.String()); err != nil {
-		return err
-	}
-	flusher.Flush()
-	return nil
-}
-
-func (cp *Server) serveSessionEventsSSE(c *gin.Context) {
-	ctx, caller := requestContext(c)
-
-	sessionID := strings.TrimSpace(c.Param("id"))
-	if sessionID == "" {
-		abortHTTPError(c, badRequestErr("missing session id"))
-		return
-	}
-	if cp.Agent == nil {
-		abortHTTPError(c, internalErr("agent runtime unavailable"))
-		return
-	}
-	if _, err := cp.AuthorizedSession(ctx, caller, sessionID); err != nil {
-		abortDomainError(c, err)
-		return
-	}
-
-	events := cp.Agent.Store()
-	mode := strings.ToLower(strings.TrimSpace(c.Query("mode")))
-	afterSeqRaw := strings.TrimSpace(c.GetHeader("Last-Event-ID"))
-	if afterSeqRaw == "" {
-		afterSeqRaw = strings.TrimSpace(c.Query("after_seq"))
-	}
-
-	var afterSeq uint64
-	if mode == "live" || strings.EqualFold(afterSeqRaw, "latest") {
-		tail, err := events.LatestEventSeq(ctx, sessionID)
-		if err != nil {
-			abortHTTPError(c, internalErr(err.Error()))
-			return
-		}
-		afterSeq = tail
-	} else if afterSeqRaw != "" {
-		v, err := strconv.ParseUint(afterSeqRaw, 10, 64)
-		if err != nil {
-			abortHTTPError(c, badRequestErr("invalid after_seq / Last-Event-ID"))
-			return
-		}
-		afterSeq = v
-	}
-
-	flusher, ok := c.Writer.(http.Flusher)
-	if !ok {
-		abortHTTPError(c, internalErr("streaming unsupported"))
-		return
-	}
-
-	// Subscribe BEFORE listing replay history so no event in the gap is missed.
-	liveCh, unsub := events.SubscribeEvents(sessionID)
-	defer unsub()
-
-	history, err := events.ListEventsSince(ctx, sessionID, afterSeq)
-	if err != nil {
-		abortHTTPError(c, internalErr(err.Error()))
-		return
-	}
-
-	ctx = telemetry.WithAttrs(ctx, telemetry.SessionID(sessionID))
-	sseStart := time.Now()
-	eventsSent := 0
-	disconnectReason := "completed"
-	slog.InfoContext(ctx, "sse connected", "after_seq", afterSeq)
-	defer func() {
-		slog.InfoContext(ctx, "sse disconnected",
-			"duration_ms", time.Since(sseStart).Milliseconds(),
-			"events_sent", eventsSent,
-			"reason", disconnectReason,
-		)
-	}()
-
-	h := c.Writer.Header()
-	h.Set("Content-Type", "text/event-stream; charset=utf-8")
-	h.Set("Cache-Control", "no-cache, no-transform")
-	h.Set("Connection", "keep-alive")
-	h.Set("X-Accel-Buffering", "no")
-	c.Writer.WriteHeader(http.StatusOK)
-	flusher.Flush()
-
-	minSeq := afterSeq
-	for _, evt := range history {
-		if evt.Seq > minSeq {
-			minSeq = evt.Seq
-		}
-		if err := writeSSEEvent(c.Writer, flusher, evt); err != nil {
-			disconnectReason = "write_error"
-			return
-		}
-		eventsSent++
-	}
-
-	pingTicker := time.NewTicker(ssePingInterval)
-	defer pingTicker.Stop()
-	drainCh := cp.StreamShutdownCh()
-
-	for {
-		select {
-		case <-ctx.Done():
-			disconnectReason = "client_closed"
-			return
-		case <-drainCh:
-			disconnectReason = "server_draining"
-			return
-		case <-pingTicker.C:
-			if _, err := io.WriteString(c.Writer, ": ping\n\n"); err != nil {
-				disconnectReason = "ping_error"
-				return
-			}
-			flusher.Flush()
-		case evt, ok := <-liveCh:
-			if !ok {
-				disconnectReason = "channel_closed"
-				return
-			}
-			if evt.Seq > minSeq {
-				minSeq = evt.Seq
-				if err := writeSSEEvent(c.Writer, flusher, evt); err != nil {
-					disconnectReason = "write_error"
-					return
-				}
-				eventsSent++
-			}
-		}
-	}
 }
 
 // registerV1Routes mounts all C2 v3 `/api/v1/...` REST and SSE endpoints on the Gin engine.
