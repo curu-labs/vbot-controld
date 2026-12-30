@@ -42,6 +42,7 @@ type hubCatalog struct {
 	Bots    []hubCatalogEntry   `json:"bots"`
 	Skills  []hubCatalogEntry   `json:"skills"`
 	MCP     []hubCatalogEntry   `json:"mcp"`
+	Plugins []hubCatalogEntry   `json:"plugins"`
 	Removed *hubRemovedManifest `json:"removed"`
 }
 
@@ -94,7 +95,7 @@ func validateHubDir(root string) (hubRemovedManifest, error) {
 	}
 	want := map[string]string{}
 	entries := map[string]hubCatalogEntry{}
-	for _, list := range [][]hubCatalogEntry{cat.Bots, cat.Skills, cat.MCP} {
+	for _, list := range [][]hubCatalogEntry{cat.Bots, cat.Skills, cat.MCP, cat.Plugins} {
 		for _, e := range list {
 			want[e.Path] = e.SHA256
 			entries[e.Path] = e

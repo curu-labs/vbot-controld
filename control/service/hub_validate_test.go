@@ -11,12 +11,13 @@ import (
 )
 
 const (
-	testBotJSON  = `{"format":"vcoderbot.grok/1","name":"Helper","description":"d","instructions":"i","skills":[],"routines":[]}`
-	testSkillMD  = "---\nname: demo-skill\ndescription: Demo\n---\n\nBody.\n"
-	testMCPJSON  = `{"app_id":"builtin-demo","slug":"demo","title":"Demo","description":"d","kind":"mcp_http","auth_type":"token","endpoint_url":"https://demo.example/mcp"}`
-	testMCPIcon  = `{"app_id":"builtin-demo","slug":"demo","title":"Demo","description":"d","kind":"mcp_http","auth_type":"token","endpoint_url":"https://demo.example/mcp","icon":"icons/demo.svg"}`
-	testSVG      = `<svg viewBox="0 0 1 1"></svg>`
-	testOtherSVG = `<svg viewBox="0 0 2 2"></svg>`
+	testBotJSON    = `{"format":"vcoderbot.grok/1","name":"Helper","description":"d","instructions":"i","skills":[],"routines":[]}`
+	testSkillMD    = "---\nname: demo-skill\ndescription: Demo\n---\n\nBody.\n"
+	testMCPJSON    = `{"app_id":"builtin-demo","slug":"demo","title":"Demo","description":"d","kind":"mcp_http","auth_type":"token","endpoint_url":"https://demo.example/mcp"}`
+	testMCPIcon    = `{"app_id":"builtin-demo","slug":"demo","title":"Demo","description":"d","kind":"mcp_http","auth_type":"token","endpoint_url":"https://demo.example/mcp","icon":"icons/demo.svg"}`
+	testSVG        = `<svg viewBox="0 0 1 1"></svg>`
+	testOtherSVG   = `<svg viewBox="0 0 2 2"></svg>`
+	testPluginJSON = `{"format":"vbot.plugin/1","slug":"github","title":"GitHub","description":"d","auth":{"type":"token","default_endpoint":"https://api.github.com"},"tools":[{"name":"repo_list","request":{"method":"GET","path":"/user/repos"}}]}`
 )
 
 // writeHubFixture lays files out under a temp dir and builds catalog.json the way vbot-hub's validate.mjs does.
@@ -25,7 +26,7 @@ func writeHubFixture(t *testing.T, files map[string]string, removed *hubRemovedM
 	t.Helper()
 	root := t.TempDir()
 	cat := map[string]any{"version": 1}
-	var bots, skills, mcps []map[string]any
+	var bots, skills, mcps, plugins []map[string]any
 	for rel, content := range files {
 		dst := filepath.Join(root, filepath.FromSlash(rel))
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
@@ -36,26 +37,31 @@ func writeHubFixture(t *testing.T, files map[string]string, removed *hubRemovedM
 		}
 		switch {
 		case strings.HasPrefix(rel, "bots/"):
-			bots = append(bots, map[string]any{"path": rel, "sha256": sha256Hex([]byte(content))})
+			bots = append(bots, map[string]any{"path": rel, "sha256": hubContentSHA256([]byte(content))})
 		case strings.HasPrefix(rel, "skills/"):
 			n, d, b, err := bot.ParseSkillMarkdown(content)
-			sum := sha256Hex([]byte(content))
+			sum := hubContentSHA256([]byte(content))
 			if err == nil {
 				sum = bot.SkillSHA256(n, d, b)
 			}
 			skills = append(skills, map[string]any{"path": rel, "sha256": sum})
 		case strings.HasPrefix(rel, "mcp/") && strings.HasSuffix(rel, ".json"):
-			e := map[string]any{"path": rel, "sha256": sha256Hex([]byte(content))}
+			e := map[string]any{"path": rel, "sha256": hubContentSHA256([]byte(content))}
 			var app struct{ Icon string }
 			_ = json.Unmarshal([]byte(content), &app)
 			if app.Icon != "" {
 				e["icon"] = app.Icon
-				e["icon_sha256"] = sha256Hex([]byte(files["mcp/"+app.Icon]))
+				e["icon_sha256"] = hubContentSHA256([]byte(files["mcp/"+app.Icon]))
 			}
 			mcps = append(mcps, e)
+		case strings.HasPrefix(rel, "plugins/") && strings.HasSuffix(rel, ".json"):
+			plugins = append(plugins, map[string]any{"path": rel, "sha256": hubContentSHA256([]byte(content))})
 		}
 	}
 	cat["bots"], cat["skills"], cat["mcp"] = bots, skills, mcps
+	if plugins != nil {
+		cat["plugins"] = plugins
+	}
 	if removed != nil {
 		cat["removed"] = removed
 	}
@@ -82,6 +88,31 @@ func TestValidateHubDirAcceptsCompleteHub(t *testing.T) {
 	}
 	if len(removed.Bots) != 2 {
 		t.Fatalf("removed = %+v", removed)
+	}
+}
+
+// catalog.json 的 plugins 段必须参与登记与指纹核对，否则插件包会让整批同步被拒。
+func TestValidateHubDirAcceptsPluginPackages(t *testing.T) {
+	files := map[string]string{
+		"bots/helper.json":    testBotJSON,
+		"plugins/github.json": testPluginJSON,
+	}
+	root := writeHubFixture(t, files, nil, nil)
+	if _, err := validateHubDir(root); err != nil {
+		t.Fatalf("hub with plugins must pass: %v", err)
+	}
+
+	root = writeHubFixture(t, files, nil, func(cat map[string]any) {
+		cat["plugins"] = []map[string]any{{"path": "plugins/github.json", "sha256": strings.Repeat("0", 64)}}
+	})
+	if _, err := validateHubDir(root); err == nil {
+		t.Fatal("stale plugin fingerprint must be rejected")
+	}
+
+	// 文件在目录里但 catalog 没登记，也必须拒绝。
+	root = writeHubFixture(t, files, nil, func(cat map[string]any) { delete(cat, "plugins") })
+	if _, err := validateHubDir(root); err == nil {
+		t.Fatal("unregistered plugin file must be rejected")
 	}
 }
 
