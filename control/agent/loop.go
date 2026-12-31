@@ -439,7 +439,7 @@ func (r *Runtime) step(ctx context.Context, st *runState, stepIndex int) (bool, 
 			out = Result{Output: "已取消。", IsError: true}
 		} else {
 			spanName := "tool.execute"
-			if strings.HasPrefix(c.Name, "mcp__") {
+			if strings.HasPrefix(c.Name, "mcp__") || c.Name == "mcp_call_tool" {
 				spanName = "mcp.call"
 			}
 			tctx, tspan := telemetry.Tracer("control/agent").Start(ctx, spanName,

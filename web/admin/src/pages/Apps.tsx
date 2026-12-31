@@ -18,8 +18,6 @@ import { cn } from '../lib/utils'
 
 const APP_KINDS = [
   { value: 'mcp_http', label: 'MCP (HTTP / SSE)' },
-  { value: 'github', label: 'GitHub' },
-  { value: 'gitea', label: 'Gitea' },
   { value: 'coder', label: 'Coder' },
 ]
 const AUTH_TYPES = [
@@ -44,6 +42,7 @@ interface AppDraft {
   scope: 'user' | 'platform'
   oauth_mode: 'auto' | 'manual'
   endpoint_url: string
+  service_url: string
   headers_text: string
   token_header: string
   token_prefix: string
@@ -77,6 +76,7 @@ function draftFrom(app?: CatalogApp): AppDraft {
       scope: 'user',
       oauth_mode: 'auto',
       endpoint_url: '',
+      service_url: '',
       headers_text: '{}',
       token_header: 'Authorization',
       token_prefix: 'Bearer ',
@@ -103,14 +103,15 @@ function draftFrom(app?: CatalogApp): AppDraft {
     slug: app.slug,
     title: app.title,
     description: app.description,
-    kind: app.kind === 'github' || app.kind === 'gitea' || app.kind === 'coder' ? app.kind : 'mcp_http',
+    kind: app.kind === 'coder' ? app.kind : 'mcp_http',
     auth_type: app.auth_type === 'none' || app.auth_type === 'oauth' ? app.auth_type : 'token',
     scope: app.scope === 'platform' ? 'platform' : 'user',
     oauth_mode:
-      (app.kind === 'mcp_http' || !app.kind) && !app.oauth_authorize_url && !app.oauth_token_url
+      (app.kind === 'mcp_http' || !app.kind) && !app.oauth_authorize_url && !app.oauth_token_url && !app.oauth_authorize_path && !app.oauth_token_path
         ? 'auto'
         : 'manual',
     endpoint_url: app.endpoint_url,
+    service_url: app.service_url || '',
     headers_text: JSON.stringify(app.headers ?? {}, null, 2),
     token_header: app.token_header || 'Authorization',
     token_prefix: app.token_prefix ?? 'Bearer ',
@@ -180,6 +181,7 @@ function AppEditor({
       auth_type: draft.auth_type,
       scope: draft.kind === 'mcp_http' ? draft.scope : 'user',
       endpoint_url: draft.endpoint_url.trim(),
+      service_url: draft.service_url.trim(),
       headers,
       token_header: draft.token_header.trim() || 'Authorization',
       token_prefix: draft.token_prefix,
@@ -261,6 +263,11 @@ function AppEditor({
           <Field label="服务地址" htmlFor="app-endpoint" hint={draft.auth_type === 'oauth' ? undefined : 'MCP 服务 URL'}>
             <Input id="app-endpoint" className="font-mono" placeholder="https://mcp.example.com/mcp" value={draft.endpoint_url} onChange={(e) => set({ endpoint_url: e.target.value })} />
           </Field>
+          {draft.kind === 'mcp_http' && (
+            <Field label="上游基础地址（可选）" htmlFor="app-service-url" hint="当 MCP 服务与主站/Git API 域名不同时填写（如 GitHub 为 https://api.github.com，侧车 gitea-mcp-server 填 Gitea 实例根地址）">
+              <Input id="app-service-url" className="font-mono" placeholder="https://git.corp.internal" value={draft.service_url} onChange={(e) => set({ service_url: e.target.value })} />
+            </Field>
+          )}
           <Field label="说明" htmlFor="app-desc">
             <Textarea id="app-desc" rows={2} value={draft.description} onChange={(e) => set({ description: e.target.value })} />
           </Field>

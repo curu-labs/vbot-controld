@@ -161,9 +161,10 @@ func TestMultiReplica_GitHubDeviceFlowAcrossPods(t *testing.T) {
 	_, err := podA.SaveCatalogAppAdmin(ctx, SaveCatalogAppInput{
 		Slug:        "github",
 		Title:       "GitHub",
-		Kind:        ConnKindGitHub,
-		AuthType:    "token",
-		EndpointURL: "https://api.github.com",
+		Kind:        ConnKindMCPHTTP,
+		AuthType:    "oauth",
+		EndpointURL: "https://api.githubcopilot.com/mcp/",
+		ServiceURL:  "https://api.github.com",
 		DeviceFlow: &DeviceFlowConfig{
 			DeviceCodeURL: "https://github.com/login/device/code",
 			TokenURL:      "https://github.com/login/oauth/access_token",

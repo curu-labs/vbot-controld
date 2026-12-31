@@ -162,9 +162,10 @@ func TestStage2_DefaultRedirectURIMcpOAuthCallbackAndGitHubMCPDevice(t *testing.
 	if res := doAPI(t, h.handler, h.adminTok, http.MethodPut, "/api/v1/admin/mcp-catalog", map[string]any{
 		"slug":            "github",
 		"title":           "GitHub",
-		"kind":            ecosystem.ConnKindGitHub,
-		"auth_type":       "token",
-		"endpoint_url":    "https://api.github.com",
+		"kind":            ecosystem.ConnKindMCPHTTP,
+		"auth_type":       "oauth",
+		"endpoint_url":    "https://api.githubcopilot.com/mcp/",
+		"service_url":     "https://api.github.com",
 		"device_flow":     sharedDF,
 		"oauth_client_id": "Ov23liAdminDBHTTP",
 		"enabled":         true,
@@ -172,26 +173,26 @@ func TestStage2_DefaultRedirectURIMcpOAuthCallbackAndGitHubMCPDevice(t *testing.
 		t.Fatalf("save github catalog app failed: %d %s", res.Status, string(res.Body))
 	}
 	if res := doAPI(t, h.handler, h.adminTok, http.MethodPut, "/api/v1/admin/mcp-catalog", map[string]any{
-		"slug":         "github-mcp",
-		"title":        "GitHub (MCP)",
+		"slug":         "github-ent",
+		"title":        "GitHub Enterprise",
 		"kind":         ecosystem.ConnKindMCPHTTP,
 		"auth_type":    "oauth",
 		"endpoint_url": mockSrv.URL + "/v1/mcp",
 		"device_flow":  sharedDF,
 		"enabled":      true,
 	}); !res.OK() {
-		t.Fatalf("save github-mcp catalog app failed: %d %s", res.Status, string(res.Body))
+		t.Fatalf("save github-ent catalog app failed: %d %s", res.Status, string(res.Body))
 	}
 	h.cp.Apps.SetDeviceFlowBaseURL(mockSrv.URL)
 
 	if devStart := doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/apps/device/start", map[string]any{
-		"slug": "github-mcp",
+		"slug": "github-ent",
 	}); !devStart.OK() {
-		t.Fatalf("POST /api/v1/apps/device/start(github-mcp) failed: %d %s", devStart.Status, string(devStart.Body))
+		t.Fatalf("POST /api/v1/apps/device/start(github-ent) failed: %d %s", devStart.Status, string(devStart.Body))
 	}
-	waitFor(t, "github-mcp device code flow authorized", func() bool {
+	waitFor(t, "github-ent device code flow authorized", func() bool {
 		var st ecosystem.DeviceFlowStatus
-		doAPI(t, h.handler, h.aliceTok, http.MethodGet, "/api/v1/apps/device/github-mcp", nil).Decode(t, &st)
-		return st.State == "done" && st.AppSlug == "github-mcp"
+		doAPI(t, h.handler, h.aliceTok, http.MethodGet, "/api/v1/apps/device/github-ent", nil).Decode(t, &st)
+		return st.State == "done" && st.AppSlug == "github-ent"
 	})
 }

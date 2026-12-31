@@ -12,7 +12,6 @@ import (
 	"github.com/curu-labs/vbot-controld/control/agent/office"
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/bot"
-	"github.com/curu-labs/vbot-controld/control/connectors/gitforge"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/policy"
@@ -37,10 +36,10 @@ func (cp *ControlPlane) ResolveRunnerExecutor() RunnerToolExecutor {
 func (cp *ControlPlane) ResolveBotCloudTools(ctx context.Context, caller auth.Principal, runnerID string, prof office.BotRuntimeProfile) []llm.ToolSpec {
 	var out []llm.ToolSpec
 	if apps := cp.Apps; apps != nil {
-		mcpSpecs, _ := apps.ResolveBotMcpTools(ctx, caller, prof.BotID)
-		out = append(out, mcpSpecs...)
-		if _, err := apps.LookupGrantedForgeConnection(ctx, caller, prof.BotID, ""); err == nil {
-			out = append(out, office.BotForgeToolSpecs()...)
+		mcpRes := apps.ResolveBotMcpCatalog(ctx, caller, prof.BotID)
+		out = append(out, mcpRes.DirectSpecs...)
+		if len(mcpRes.Servers) > 0 {
+			out = append(out, office.BotMcpMetaToolSpecs()...)
 		}
 		if _, err := apps.LookupGrantedCoderConnection(ctx, caller, prof.BotID, ""); err == nil {
 			out = append(out, office.BotVCoderCloudToolSpecs()...)
@@ -83,9 +82,6 @@ func (cp *ControlPlane) PrepareBotCloudTool(
 	if cp.Apps == nil {
 		return false, "", "", nil, nil
 	}
-	if handled, verdict, reason, outboundPreview, err = cp.prepareForgeTool(ctx, caller, prof, toolName, rawArgs); handled {
-		return handled, verdict, reason, outboundPreview, err
-	}
 	return cp.prepareMcpTool(ctx, caller, prof, toolName, rawArgs)
 }
 
@@ -126,94 +122,44 @@ func (cp *ControlPlane) prepareOfficeCloudTool(
 	return false, "", "", nil, nil
 }
 
-func (cp *ControlPlane) prepareForgeTool(
+type mcpCallToolArgs struct {
+	Server    string          `json:"server"`
+	Tool      string          `json:"tool"`
+	Arguments json.RawMessage `json:"arguments"`
+}
+
+func (cp *ControlPlane) prepareMcpRoute(
 	ctx context.Context,
 	caller auth.Principal,
 	prof office.BotRuntimeProfile,
-	toolName string,
-	rawArgs json.RawMessage,
+	rt ecosystem.ResolvedMcpRoute,
+	argsForDLP json.RawMessage,
 ) (bool, policy.Verdict, string, any, error) {
-	switch toolName {
-	case office.ToolRepoList:
-		var p struct {
-			ConnectionID string `json:"connection_id"`
-		}
-		_ = json.Unmarshal(rawArgs, &p)
-		if _, err := cp.Apps.LookupGrantedForgeConnection(ctx, caller, prof.BotID, p.ConnectionID); err != nil {
-			return true, "", "", nil, err
-		}
-		return true, policy.VerdictAllow, "", nil, nil
-
-	case office.ToolPRList:
-		var p struct {
-			ConnectionID string `json:"connection_id"`
-			gitforge.ListPullRequestsInput
-		}
-		if err := json.Unmarshal(rawArgs, &p); err != nil {
-			return true, "", "", nil, fmt.Errorf("invalid pr_list arguments: %w", err)
-		}
-		if _, _, err := gitforge.ValidateRepoSlug(p.Repo); err != nil {
-			return true, "", "", nil, err
-		}
-		if _, err := cp.Apps.LookupGrantedForgeConnection(ctx, caller, prof.BotID, p.ConnectionID); err != nil {
-			return true, "", "", nil, err
-		}
-		return true, policy.VerdictAllow, "", nil, nil
-
-	case office.ToolPRFetch:
-		var p struct {
-			Repo         string `json:"repo"`
-			PRNumber     int    `json:"pr_number"`
-			ConnectionID string `json:"connection_id"`
-		}
-		if err := json.Unmarshal(rawArgs, &p); err != nil {
-			return true, "", "", nil, fmt.Errorf("invalid pr_fetch arguments: %w", err)
-		}
-		if _, _, err := gitforge.ValidateRepoSlug(p.Repo); err != nil {
-			return true, "", "", nil, err
-		}
-		if p.PRNumber <= 0 {
-			return true, "", "", nil, errors.New("pr_number must be > 0")
-		}
-		if _, err := cp.Apps.LookupGrantedForgeConnection(ctx, caller, prof.BotID, p.ConnectionID); err != nil {
-			return true, "", "", nil, err
-		}
-		return true, policy.VerdictAllow, "", nil, nil
-
-	case office.ToolPRComment:
-		var p struct {
-			ConnectionID string `json:"connection_id"`
-			gitforge.CreateReviewInput
-		}
-		if err := json.Unmarshal(rawArgs, &p); err != nil {
-			return true, "", "", nil, fmt.Errorf("invalid pr_comment arguments: %w", err)
-		}
-		if _, _, err := gitforge.ValidateRepoSlug(p.Repo); err != nil {
-			return true, "", "", nil, err
-		}
-		if p.PRNumber <= 0 || strings.TrimSpace(p.Body) == "" {
-			return true, "", "", nil, errors.New("repo, pr_number, and body are required for pr_comment")
-		}
-		conn, err := cp.Apps.LookupGrantedForgeConnection(ctx, caller, prof.BotID, p.ConnectionID)
-		if err != nil {
-			return true, "", "", nil, err
-		}
-		event := strings.ToUpper(strings.TrimSpace(p.Event))
-		if event == "" {
-			event = "COMMENT"
-		}
-		preview := map[string]any{
-			"kind":            "pr_comment",
-			"connection_name": conn.Name,
-			"forge_kind":      conn.Kind,
-			"repo":            p.Repo,
-			"pr_number":       p.PRNumber,
-			"event":           event,
-			"inline_count":    len(p.Comments),
-		}
-		return true, policy.VerdictAsk, fmt.Sprintf("向 %s#%d 发布代码评审结论（%s）", p.Repo, p.PRNumber, event), preview, nil
+	if err := ecosystem.CheckOutboundToolArgs(argsForDLP); err != nil {
+		return true, policy.VerdictDeny, err.Error(), nil, nil
 	}
-	return false, "", "", nil, nil
+	canRemember := !rt.AlwaysConfirm && !rt.PlatformShared
+	preview := map[string]any{
+		"kind":            "mcp_call",
+		"connection_id":   rt.ConnectionID,
+		"bot_id":          prof.BotID,
+		"server_name":     rt.ServerName,
+		"tool_name":       rt.RemoteTool,
+		"description":     rt.Description,
+		"write":           rt.Write,
+		"destructive":     rt.Destructive,
+		"always_confirm":  rt.AlwaysConfirm,
+		"platform_shared": rt.PlatformShared,
+		"can_remember":    canRemember,
+	}
+	if !rt.AlwaysConfirm && (rt.Mode == ecosystem.PermModeAllow || cp.botAuthorized(ctx, caller, prof.BotID, McpScope(rt))) {
+		return true, policy.VerdictAllow, "", preview, nil
+	}
+	reason := fmt.Sprintf("调用外部应用 [%s] 写操作工具 %s", rt.ServerName, rt.RemoteTool)
+	if rt.Destructive {
+		reason = fmt.Sprintf("调用外部应用 [%s] 高风险破坏性工具 %s（需每次确认）", rt.ServerName, rt.RemoteTool)
+	}
+	return true, policy.VerdictAsk, reason, preview, nil
 }
 
 func (cp *ControlPlane) prepareMcpTool(
@@ -223,6 +169,20 @@ func (cp *ControlPlane) prepareMcpTool(
 	toolName string,
 	rawArgs json.RawMessage,
 ) (bool, policy.Verdict, string, any, error) {
+	switch toolName {
+	case office.ToolMcpDiscoverTools:
+		return true, policy.VerdictAllow, "", nil, nil
+	case office.ToolMcpCallTool:
+		var p mcpCallToolArgs
+		if err := json.Unmarshal(rawArgs, &p); err != nil {
+			return true, "", "", nil, fmt.Errorf("invalid mcp_call_tool arguments: %w", err)
+		}
+		rt, err := cp.Apps.LookupBotMcpRoute(ctx, caller, prof.BotID, p.Server, p.Tool)
+		if err != nil {
+			return true, "", "", nil, err
+		}
+		return cp.prepareMcpRoute(ctx, caller, prof, rt, p.Arguments)
+	}
 	if !strings.HasPrefix(toolName, "mcp__") {
 		return false, "", "", nil, nil
 	}
@@ -231,24 +191,7 @@ func (cp *ControlPlane) prepareMcpTool(
 	if !ok {
 		return false, "", "", nil, nil
 	}
-	if err := ecosystem.CheckOutboundToolArgs(rawArgs); err != nil {
-		return true, policy.VerdictDeny, err.Error(), nil, nil
-	}
-	preview := map[string]any{
-		"kind":            "mcp_call",
-		"connection_id":   rt.ConnectionID,
-		"bot_id":          prof.BotID,
-		"server_name":     rt.ServerName,
-		"tool_name":       rt.RemoteTool,
-		"description":     rt.Description,
-		"write":           rt.Write,
-		"always_confirm":  rt.AlwaysConfirm,
-		"platform_shared": rt.PlatformShared,
-	}
-	if !rt.AlwaysConfirm && (rt.Mode == ecosystem.PermModeAllow || cp.botAuthorized(ctx, caller, prof.BotID, McpScope(rt))) {
-		return true, policy.VerdictAllow, "", preview, nil
-	}
-	return true, policy.VerdictAsk, fmt.Sprintf("调用外部应用 [%s] 写操作工具 %s", rt.ServerName, rt.RemoteTool), preview, nil
+	return cp.prepareMcpRoute(ctx, caller, prof, rt, rawArgs)
 }
 
 func (cp *ControlPlane) ExecuteBotCloudTool(
@@ -278,11 +221,34 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 	if handled, out, isErr, taint, err := cp.executeOfficeCloudTool(ctx, caller, sessionID, turnID, runnerID, prof, toolName, rawArgs); handled {
 		return out, isErr, taint, err
 	}
-	if cp.Apps == nil || cp.Forge == nil {
+	if cp.Apps == nil {
 		return "", true, false, errors.New("ecosystem store unavailable")
 	}
-	if handled, out, isErr, taint, err := cp.executeForgeTool(ctx, caller, prof, toolName, rawArgs); handled {
-		return out, isErr, taint, err
+	switch toolName {
+	case office.ToolMcpDiscoverTools:
+		var p struct {
+			Server        string `json:"server"`
+			Query         string `json:"query"`
+			IncludeSchema *bool  `json:"include_schema"`
+		}
+		if len(rawArgs) > 0 {
+			if err := json.Unmarshal(rawArgs, &p); err != nil {
+				return "", true, false, fmt.Errorf("invalid mcp_discover_tools arguments: %w", err)
+			}
+		}
+		out, err := cp.Apps.DiscoverBotMcpTools(ctx, caller, prof.BotID, p.Server, p.Query, p.IncludeSchema)
+		return out, err != nil, false, err
+	case office.ToolMcpCallTool:
+		var p mcpCallToolArgs
+		if err := json.Unmarshal(rawArgs, &p); err != nil {
+			return "", true, false, fmt.Errorf("invalid mcp_call_tool arguments: %w", err)
+		}
+		rt, err := cp.Apps.LookupBotMcpRoute(ctx, caller, prof.BotID, p.Server, p.Tool)
+		if err != nil {
+			return "", true, false, err
+		}
+		out, isErr, err := cp.Apps.CallGrantedMcpTool(ctx, caller, prof.BotID, rt, p.Arguments)
+		return out, isErr, true, err
 	}
 	if strings.HasPrefix(toolName, "mcp__") {
 		_, routes := cp.Apps.ResolveBotMcpTools(ctx, caller, prof.BotID)
@@ -387,89 +353,4 @@ func (cp *ControlPlane) executeNotifyFeishu(
 		return "", err
 	}
 	return "已将通知发送至用户的飞书私聊。", nil
-}
-
-func (cp *ControlPlane) executeForgeTool(
-	ctx context.Context,
-	caller auth.Principal,
-	prof office.BotRuntimeProfile,
-	toolName string,
-	rawArgs json.RawMessage,
-) (bool, string, bool, bool, error) {
-	switch toolName {
-	case office.ToolRepoList:
-		var p struct {
-			ConnectionID string `json:"connection_id"`
-			Limit        int    `json:"limit"`
-		}
-		_ = json.Unmarshal(rawArgs, &p)
-		var out string
-		err := cp.Apps.WithGrantedForgeSecret(ctx, caller, prof.BotID, p.ConnectionID, func(conn ecosystem.AppConnection, secret string) error {
-			repos, lerr := cp.Forge.ListRepos(ctx, conn, secret, p.Limit)
-			if lerr != nil {
-				return lerr
-			}
-			out = gitforge.FormatRepoList(conn.Name, repos)
-			return nil
-		})
-		return true, out, err != nil, false, err
-
-	case office.ToolPRList:
-		var p struct {
-			ConnectionID string `json:"connection_id"`
-			gitforge.ListPullRequestsInput
-		}
-		if err := json.Unmarshal(rawArgs, &p); err != nil {
-			return true, "", true, false, err
-		}
-		var formatted string
-		err := cp.Apps.WithGrantedForgeSecret(ctx, caller, prof.BotID, p.ConnectionID, func(conn ecosystem.AppConnection, secret string) error {
-			var lerr error
-			_, formatted, lerr = cp.Forge.ListPullRequests(ctx, conn, secret, p.ListPullRequestsInput)
-			return lerr
-		})
-		return true, formatted, err != nil, false, err
-
-	case office.ToolPRFetch:
-		var p struct {
-			Repo         string `json:"repo"`
-			PRNumber     int    `json:"pr_number"`
-			ConnectionID string `json:"connection_id"`
-		}
-		if err := json.Unmarshal(rawArgs, &p); err != nil {
-			return true, "", true, false, err
-		}
-		var view gitforge.PullRequestView
-		err := cp.Apps.WithGrantedForgeSecret(ctx, caller, prof.BotID, p.ConnectionID, func(conn ecosystem.AppConnection, secret string) error {
-			var ferr error
-			view, ferr = cp.Forge.FetchPullRequest(ctx, conn, secret, p.Repo, p.PRNumber)
-			return ferr
-		})
-		if err != nil {
-			return true, "", true, false, err
-		}
-		formatted, _ := json.MarshalIndent(view, "", "  ")
-		// PR bodies and diffs come from external repository contributors -> mark turn tainted.
-		return true, string(formatted), false, true, nil
-
-	case office.ToolPRComment:
-		var p struct {
-			ConnectionID string `json:"connection_id"`
-			gitforge.CreateReviewInput
-		}
-		if err := json.Unmarshal(rawArgs, &p); err != nil {
-			return true, "", true, false, err
-		}
-		var reviewURL string
-		err := cp.Apps.WithGrantedForgeSecret(ctx, caller, prof.BotID, p.ConnectionID, func(conn ecosystem.AppConnection, secret string) error {
-			var serr error
-			reviewURL, serr = cp.Forge.SubmitReview(ctx, conn, secret, p.CreateReviewInput)
-			return serr
-		})
-		if err != nil {
-			return true, "", true, false, err
-		}
-		return true, fmt.Sprintf("Published PR review to %s#%d: %s", p.Repo, p.PRNumber, reviewURL), false, false, nil
-	}
-	return false, "", false, false, nil
 }

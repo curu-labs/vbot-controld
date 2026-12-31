@@ -5833,7 +5833,7 @@ components:
           type: string
         kind:
           type: string
-          enum: [mcp_http, github, gitea, coder]
+          enum: [mcp_http, coder]
         endpoint_url:
           type: string
         auth_header:
@@ -5868,7 +5868,7 @@ components:
           type: string
         kind:
           type: string
-          enum: [mcp_http, github, gitea, coder]
+          enum: [mcp_http, coder]
         endpoint_url:
           type: string
         auth_header:
@@ -5909,6 +5909,8 @@ components:
           $ref: "#/components/schemas/JSONObject"
         read_only:
           type: boolean
+        destructive:
+          type: boolean
         effective_mode:
           type: string
 
@@ -5939,7 +5941,7 @@ components:
           type: string
         kind:
           type: string
-          enum: [github, gitea, coder, mcp_http]
+          enum: [coder, mcp_http]
         auth_type:
           type: string
           enum: [token, oauth, none]
@@ -5947,6 +5949,8 @@ components:
           type: string
           enum: [user, platform]
         endpoint_url:
+          type: string
+        service_url:
           type: string
         probe_path:
           type: string
@@ -6028,7 +6032,7 @@ components:
           type: string
         kind:
           type: string
-          enum: [github, gitea, coder, mcp_http]
+          enum: [coder, mcp_http]
         auth_type:
           type: string
           enum: [token, oauth, none]
@@ -6036,6 +6040,8 @@ components:
           type: string
           enum: [user, platform]
         endpoint_url:
+          type: string
+        service_url:
           type: string
         probe_path:
           type: string

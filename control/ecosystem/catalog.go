@@ -30,10 +30,11 @@ type CatalogApp struct {
 	Title              string            `json:"title"`
 	Icon               string            `json:"icon,omitempty"` // 内嵌 SVG（data:image/svg+xml;base64,…）；为空时客户端回退显示首字母
 	Description        string            `json:"description"`
-	Kind               string            `json:"kind"`      // github | gitea | coder | mcp_http
+	Kind               string            `json:"kind"`      // mcp_http | coder
 	AuthType           string            `json:"auth_type"` // token | oauth | none
 	Scope              string            `json:"scope"`     // user | platform
 	EndpointURL        string            `json:"endpoint_url"`
+	ServiceURL         string            `json:"service_url,omitempty"`
 	ProbePath          string            `json:"probe_path,omitempty"`
 	Provides           []string          `json:"provides,omitempty"`
 	AlwaysConfirm      []string          `json:"always_confirm,omitempty"`
@@ -77,6 +78,7 @@ type SaveCatalogAppInput struct {
 	AuthType           string            `json:"auth_type"`
 	Scope              string            `json:"scope,omitempty"` // user | platform
 	EndpointURL        string            `json:"endpoint_url"`
+	ServiceURL         string            `json:"service_url,omitempty"`
 	ProbePath          string            `json:"probe_path,omitempty"`
 	Provides           []string          `json:"provides,omitempty"`
 	AlwaysConfirm      []string          `json:"always_confirm,omitempty"`
@@ -193,12 +195,14 @@ func normalizeDeviceFlowConfig(df *DeviceFlowConfig) (*DeviceFlowConfig, string,
 
 // isMCPOAuthDiscovery reports whether a catalog entry uses MCP Authorization Spec
 // auto-discovery (RFC 9728 + RFC 8414 + PKCE + RFC 7591 DCR): `auth_type == "oauth"`
-// on an `mcp_http` app without static authorize/token URLs configured.
+// on an `mcp_http` app without static authorize/token URLs or relative path templates.
 func isMCPOAuthDiscovery(a CatalogApp) bool {
 	return a.AuthType == "oauth" &&
 		a.Kind == ConnKindMCPHTTP &&
 		strings.TrimSpace(a.OAuthAuthorizeURL) == "" &&
-		strings.TrimSpace(a.OAuthTokenURL) == ""
+		strings.TrimSpace(a.OAuthTokenURL) == "" &&
+		strings.TrimSpace(a.OAuthAuthorizePath) == "" &&
+		strings.TrimSpace(a.OAuthTokenPath) == ""
 }
 
 func deriveOAuthBaseURL(endpointURL string) string {
@@ -244,7 +248,11 @@ func resolveCatalogOAuthEndpoints(cat CatalogApp, endpointOverride string) (auth
 	}
 	effectiveEndpoint := override
 	if effectiveEndpoint == "" {
-		effectiveEndpoint = strings.TrimSpace(cat.EndpointURL)
+		if strings.TrimSpace(cat.ServiceURL) != "" {
+			effectiveEndpoint = strings.TrimSpace(cat.ServiceURL)
+		} else {
+			effectiveEndpoint = strings.TrimSpace(cat.EndpointURL)
+		}
 	}
 	authPath := strings.TrimSpace(cat.OAuthAuthorizePath)
 	tokenPath := strings.TrimSpace(cat.OAuthTokenPath)
@@ -275,6 +283,7 @@ func fromDBAppCatalog(r controldb.AppCatalogRecord) CatalogApp {
 		AuthType:                r.AuthType,
 		Scope:                   normalizeCatalogScope(r.Scope),
 		EndpointURL:             r.EndpointURL,
+		ServiceURL:              r.ServiceURL,
 		ProbePath:               r.ProbePath,
 		TokenHeader:             r.TokenHeader,
 		TokenPrefix:             r.TokenPrefix,
@@ -490,9 +499,16 @@ func (s *AppStore) SaveCatalogAppAdmin(ctx context.Context, in SaveCatalogAppInp
 		kind = ConnKindMCPHTTP
 	}
 	switch kind {
-	case ConnKindMCPHTTP, ConnKindGitHub, ConnKindGitea, ConnKindCoder:
+	case ConnKindMCPHTTP, ConnKindCoder:
 	default:
 		return CatalogApp{}, ValidationError{Msg: fmt.Sprintf("不支持的应用类型 %q", kind)}
+	}
+	serviceURL := strings.TrimSpace(in.ServiceURL)
+	if serviceURL != "" {
+		if _, err := ssrf.ValidateExternalEndpoint(serviceURL, true); err != nil {
+			return CatalogApp{}, ValidationError{Msg: "上游服务基础地址（service_url）不合法：" + err.Error()}
+		}
+		serviceURL = strings.TrimRight(serviceURL, "/")
 	}
 	authType := strings.TrimSpace(in.AuthType)
 	if authType == "" {
@@ -531,14 +547,14 @@ func (s *AppStore) SaveCatalogAppAdmin(ctx context.Context, in SaveCatalogAppInp
 	oauthAuthURL := strings.TrimSpace(in.OAuthAuthorizeURL)
 	oauthTokenURL := strings.TrimSpace(in.OAuthTokenURL)
 	if authType == "oauth" {
-		// For `mcp_http` with both static OAuth URLs empty, leave them empty to enable
-		// standard MCP OAuth 2.1 auto-discovery (RFC 9728 / RFC 8414 / PKCE / DCR).
-		// For non-MCP kinds (e.g. self-hosted Gitea), auto-derive static URLs from path templates.
-		if kind != ConnKindMCPHTTP && (oauthAuthURL == "" || oauthTokenURL == "") {
+		// Derive static OAuth URLs from relative path templates when provided (e.g. self-hosted Gitea),
+		// otherwise leave both empty on `mcp_http` apps to enable standard MCP OAuth 2.1 auto-discovery.
+		if (oauthAuthURL == "" || oauthTokenURL == "") && (oauthAuthPath != "" || oauthTokenPath != "") {
 			derivedAuth, derivedTok := resolveCatalogOAuthEndpoints(CatalogApp{
 				Slug:               slug,
 				Kind:               kind,
 				EndpointURL:        endpoint,
+				ServiceURL:         serviceURL,
 				OAuthAuthorizeURL:  oauthAuthURL,
 				OAuthTokenURL:      oauthTokenURL,
 				OAuthAuthorizePath: oauthAuthPath,
@@ -673,6 +689,7 @@ func (s *AppStore) SaveCatalogAppAdmin(ctx context.Context, in SaveCatalogAppInp
 		AuthType:                authType,
 		Scope:                   scope,
 		EndpointURL:             endpoint,
+		ServiceURL:              serviceURL,
 		ProbePath:               probePath,
 		ProvidesJSON:            marshalStringListJSON(provides),
 		AlwaysConfirmJSON:       marshalStringListJSON(alwaysConfirm),
@@ -708,6 +725,7 @@ func (s *AppStore) SaveCatalogAppAdmin(ctx context.Context, in SaveCatalogAppInp
 				"auth_type",
 				"scope",
 				"endpoint_url",
+				"service_url",
 				"probe_path",
 				"provides_json",
 				"always_confirm_json",
@@ -741,8 +759,8 @@ func (s *AppStore) SaveCatalogAppAdmin(ctx context.Context, in SaveCatalogAppInp
 		if len(curHdrJSON) == 0 || string(curHdrJSON) == "null" {
 			curHdrJSON = []byte("{}")
 		}
-		if cur.EndpointURL != endpoint || string(curHdrJSON) != string(hdrJSON) || cur.TokenHeader != tokHdr || cur.TokenPrefix != tokPrefix || cur.Scope != scope || platformSecretChanged {
-			s.invalidateCatalogConnections(ctx, slug, cur.EndpointURL, endpoint, string(hdrJSON))
+		if cur.EndpointURL != endpoint || cur.Kind != kind || string(curHdrJSON) != string(hdrJSON) || cur.TokenHeader != tokHdr || cur.TokenPrefix != tokPrefix || cur.Scope != scope || platformSecretChanged {
+			s.invalidateCatalogConnections(ctx, slug, cur.Kind, kind, cur.EndpointURL, endpoint, tokHdr, tokPrefix, string(hdrJSON))
 			s.invalidateSession(platformSessionKey(appID))
 		}
 	}
@@ -879,11 +897,17 @@ func (s *AppStore) saveCatalogConnectionWithOAuth(ctx context.Context, caller au
 }
 
 // BuildBotAppsPromptSection summarizes granted, grantable, and connectable external apps
-// so the Bot knows when to call `app_connect`, `app_grant`, or `app_revoke` (`0002-mcp` §6.1).
+// plus a lightweight `<mcp_servers>` directory (using cached SQL metadata only, never
+// decrypting Vault secrets) so the Bot knows when to call `app_connect`, `app_grant`,
+// `mcp_discover_tools`, or `mcp_call_tool`.
 func (s *AppStore) BuildBotAppsPromptSection(ctx context.Context, caller auth.Principal, botID string) string {
 	cat, err := s.ListCatalogForUser(ctx, caller)
 	if err != nil {
 		return ""
+	}
+	catBySlug := make(map[string]CatalogApp, len(cat))
+	for _, c := range cat {
+		catBySlug[strings.ToLower(c.Slug)] = c
 	}
 	conns, _ := s.ListConnections(ctx, caller)
 	grants, _ := s.ListBotGrants(ctx, caller, botID)
@@ -893,9 +917,15 @@ func (s *AppStore) BuildBotAppsPromptSection(ctx context.Context, caller auth.Pr
 	}
 	var grantedNames []string
 	var grantableNames []string
+	var mcpLines []string
+	userGrantedSlugs := make(map[string]bool)
 	for _, conn := range conns {
 		if grantByConn[conn.ConnectionID] {
 			grantedNames = append(grantedNames, fmt.Sprintf("%s (%s)", conn.Name, conn.Slug))
+			if conn.Kind == ConnKindMCPHTTP {
+				userGrantedSlugs[strings.ToLower(conn.Slug)] = true
+				mcpLines = append(mcpLines, s.formatMcpServerPromptLine(ctx, conn.ConnectionID, conn.Slug, conn.Name, conn.EndpointURL, catBySlug[strings.ToLower(conn.Slug)].Provides, false))
+			}
 		} else {
 			grantableNames = append(grantableNames, fmt.Sprintf("%s (%s)", conn.Name, conn.Slug))
 		}
@@ -905,6 +935,9 @@ func (s *AppStore) BuildBotAppsPromptSection(ctx context.Context, caller auth.Pr
 		if c.Scope == ScopePlatform {
 			if isPlatformSharedMCPReady(c) {
 				grantedNames = append(grantedNames, fmt.Sprintf("%s (%s，平台共享)", c.Title, c.Slug))
+				if !userGrantedSlugs[strings.ToLower(c.Slug)] {
+					mcpLines = append(mcpLines, s.formatMcpServerPromptLine(ctx, platformSessionKey(c.AppID), c.Slug, c.Title, strings.TrimRight(strings.TrimSpace(c.EndpointURL), "/"), c.Provides, true))
+				}
 			}
 			continue
 		}
@@ -926,5 +959,34 @@ func (s *AppStore) BuildBotAppsPromptSection(ctx context.Context, caller auth.Pr
 	if len(connectableNames) > 0 {
 		sb.WriteString("- 平台提供、用户尚未连接（需要时可调用 `app_connect(app)` 弹连接卡片）的应用：" + strings.Join(connectableNames, "、") + "\n")
 	}
+	if len(mcpLines) > 0 {
+		sb.WriteString("\n<mcp_servers>\n")
+		for _, line := range mcpLines {
+			sb.WriteString(line)
+			sb.WriteByte('\n')
+		}
+		sb.WriteString("</mcp_servers>\n")
+		sb.WriteString("提示：工具数较多的 MCP 服务按需发现，使用 `mcp_discover_tools(server, query)` 查工具定义，再用 `mcp_call_tool(server, tool, arguments)` 调用（已直接暴露的 `mcp__*` 工具也可直接调用）。\n")
+	}
 	return sb.String()
+}
+
+func (s *AppStore) formatMcpServerPromptLine(ctx context.Context, connID, slug, name, endpointURL string, provides []string, platformShared bool) string {
+	var meta []string
+	if platformShared {
+		meta = append(meta, "platform-shared")
+	}
+	if len(provides) > 0 {
+		meta = append(meta, "provides: "+strings.Join(provides, ","))
+	}
+	if _, _, cachedTools, cachedAtMs, ok := s.loadMcpSession(ctx, connID, endpointURL); ok && cachedAtMs > 0 {
+		if len(cachedTools) > DirectMcpServerToolLimit {
+			meta = append(meta, fmt.Sprintf("%d tools, on-demand via mcp_discover_tools/mcp_call_tool", len(cachedTools)))
+		} else {
+			meta = append(meta, fmt.Sprintf("%d tools", len(cachedTools)))
+		}
+	} else {
+		meta = append(meta, "use mcp_discover_tools")
+	}
+	return fmt.Sprintf("- %s (%s; %s)", slug, name, strings.Join(meta, "; "))
 }

@@ -136,13 +136,15 @@ func (cp *ControlPlane) memoryTool(spec llm.ToolSpec, prof office.BotRuntimeProf
 }
 
 var readOnlyCloudTools = map[string]bool{
-	office.ToolScheduleList: true,
-	office.ToolRepoList:     true, office.ToolPRList: true, office.ToolPRFetch: true,
-	office.ToolSkillList: true, office.ToolSkillLoad: true, office.ToolCoderWorkspacesList: true, office.ToolVCoderTaskStatus: true,
+	office.ToolScheduleList:        true,
+	office.ToolMcpDiscoverTools:    true,
+	office.ToolSkillList:           true,
+	office.ToolSkillLoad:           true,
+	office.ToolCoderWorkspacesList: true,
+	office.ToolVCoderTaskStatus:    true,
 }
 
 var alwaysConfirmTools = map[string]bool{
-	office.ToolPRComment:            true,
 	office.ToolRequestTakeover:      true,
 	office.ToolScheduleCreate:       true,
 	office.ToolScheduleUpdate:       true,
@@ -183,6 +185,13 @@ func (cp *ControlPlane) cloudTool(spec llm.ToolSpec, prof office.BotRuntimeProfi
 				return pf, nil
 			case readOnlyCloudTools[c.Name]:
 				return agent.Preflight{Effect: protocol.EffectNone, Preview: preview}, nil
+			}
+			if pm, ok := preview.(map[string]any); ok {
+				if kind, _ := pm["kind"].(string); kind == "mcp_call" {
+					if write, _ := pm["write"].(bool); !write {
+						return agent.Preflight{Effect: protocol.EffectNone, Preview: preview}, nil
+					}
+				}
 			}
 			return agent.Preflight{Effect: protocol.EffectSandbox, Preview: preview}, nil
 		},

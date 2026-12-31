@@ -28,35 +28,52 @@ import (
 func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndSWEReview(t *testing.T) {
 	const secretPAT = "ghp_TopSecretNeverInSandbox9876"
 
-	// 1. Office employees may read the PR but cannot publish branches.
+	// 1. Mock authenticated GitHub Streamable HTTP MCP server (replaces legacy hardcoded gitforge REST client).
 	var closed atomic.Value
 	var receivedAuthHeader atomic.Value
 
 	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		receivedAuthHeader.Store(r.Header.Get("Authorization"))
+		var req struct {
+			ID     int64           `json:"id"`
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
 		w.Header().Set("Content-Type", "application/json")
-		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/user":
-			_ = json.NewEncoder(w).Encode(map[string]any{"login": "alice", "id": 1})
-		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/vbot/pulls/7":
+		switch req.Method {
+		case "initialize":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"number":   7,
-				"title":    "Fix token refresh race",
-				"state":    "open",
-				"html_url": "https://github.example/acme/vbot/pull/7",
-				"body":     "Fixes concurrent token refresh",
-				"user":     map[string]any{"login": "alice"},
-				"base":     map[string]any{"ref": "main"},
-				"head":     map[string]any{"ref": "feat/refresh"},
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  map[string]any{"protocolVersion": "2025-03-26"},
 			})
-		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/vbot/pulls/7/files":
-			_ = json.NewEncoder(w).Encode([]map[string]any{
-				{"filename": "auth.go", "status": "modified", "additions": 5, "deletions": 1, "patch": "@@ -1 +1,5 @@\n+mu.Lock()"},
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"tools": []map[string]any{
+						{
+							"name":        "get_pull_request",
+							"description": "Read pull request metadata and diff",
+							"annotations": map[string]any{"readOnlyHint": true},
+						},
+					},
+				},
 			})
-		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/vbot/pulls/7/comments":
-			w.Write([]byte("[]"))
+		case "tools/call":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"content": []map[string]any{{"type": "text", "text": `{"number":7,"title":"Fix token refresh race"}`}},
+				},
+			})
 		default:
-			t.Errorf("unexpected GitForge request %s %s", r.Method, r.URL.Path)
+			t.Errorf("unexpected GitHub MCP request %s %s (%s)", r.Method, r.URL.Path, req.Method)
 			http.NotFound(w, r)
 		}
 	}))
@@ -139,10 +156,10 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndSWEReview(t *testing.T) {
 	// 4. Test an approved MCP update following an untrusted PR read.
 	var approvedResult atomic.Value
 	prov := llm.NewScriptedProvider(
-		// Read-only MCP tool + pr_fetch run at once.
+		// Read-only MCP tools run at once (both direct and meta-tool `mcp_call_tool`).
 		toolCallStep(
 			llm.ToolCall{ID: "c_mcp_ro", Name: "mcp__tracker__list_tickets", Arguments: json.RawMessage(`{}`)},
-			llm.ToolCall{ID: "c_pr_ro", Name: "pr_fetch", Arguments: json.RawMessage(`{"repo":"acme/vbot","pr_number":7}`)},
+			llm.ToolCall{ID: "c_pr_ro", Name: office.ToolMcpCallTool, Arguments: json.RawMessage(`{"server":"github","tool":"get_pull_request","arguments":{"repo":"acme/vbot","pr_number":7}}`)},
 		),
 		toolCallStep(llm.ToolCall{ID: "legacy", Name: "swe_propose_pr", Arguments: json.RawMessage(`{"repo":"acme/vbot","title":"obsolete"}`)}),
 		toolCallStep(llm.ToolCall{ID: "close", Name: "mcp__tracker__close_ticket", Arguments: json.RawMessage(`{"id":"TICKET-101"}`)}),
@@ -173,12 +190,12 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndSWEReview(t *testing.T) {
 		return res.Body
 	}
 
-	// 5. Save encrypted GitHub connection & Streamable HTTP MCP connection; verify secret is masked!
+	// 5. Save encrypted GitHub MCP connection & Streamable HTTP MCP connection; verify secret is masked!
 	pat := secretPAT
 	rawGH := apiCall(http.MethodPut, "/api/v1/ecosystem/connections", ecosystem.SaveConnectionInput{
 		Name:        "GitHub Enterprise",
 		Slug:        "github",
-		Kind:        ecosystem.ConnKindGitHub,
+		Kind:        ecosystem.ConnKindMCPHTTP,
 		EndpointURL: ghServer.URL,
 		Secret:      &pat,
 	})

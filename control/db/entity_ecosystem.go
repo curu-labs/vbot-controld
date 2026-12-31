@@ -49,6 +49,7 @@ type AppCatalogRecord struct {
 	AuthType                string `gorm:"column:auth_type;type:text;not null;default:''"`
 	Scope                   string `gorm:"column:scope;type:text;not null;default:'user'"`
 	EndpointURL             string `gorm:"column:endpoint_url;type:text;not null"`
+	ServiceURL              string `gorm:"column:service_url;type:text;not null;default:''"`
 	ProbePath               string `gorm:"column:probe_path;type:text;not null;default:''"`
 	ProvidesJSON            string `gorm:"column:provides_json;type:text;not null;default:'[]'"`
 	AlwaysConfirmJSON       string `gorm:"column:always_confirm_json;type:text;not null;default:'[]'"`

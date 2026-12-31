@@ -13,7 +13,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/connectors/ssrf"
 )
 
-// ProbeConnection validates connection fields and executes a live handshake against the remote MCP / Forge / Coder endpoint.
+// ProbeConnection validates connection fields and executes a live handshake against the remote MCP or HTTP endpoint.
 func (s *AppStore) ProbeConnection(ctx context.Context, in SaveConnectionInput, existingSecret string) (ProbeResult, error) {
 	kind := strings.ToLower(strings.TrimSpace(in.Kind))
 	if !isSupportedConnKind(kind) {
@@ -42,7 +42,7 @@ func (s *AppStore) ProbeConnection(ctx context.Context, in SaveConnectionInput, 
 	if in.Secret != nil && strings.TrimSpace(*in.Secret) != "" {
 		secret = strings.TrimSpace(*in.Secret)
 	}
-	if (kind == ConnKindGitHub || kind == ConnKindGitea || kind == ConnKindCoder) && secret == "" {
+	if kind == ConnKindCoder && secret == "" {
 		return ProbeResult{}, ValidationError{Msg: "请填写访问令牌 / API Key"}
 	}
 
@@ -117,24 +117,12 @@ func (s *AppStore) probeHTTPAPI(ctx context.Context, kind, validURL, probePath s
 	probePath = strings.TrimSpace(probePath)
 	var probeURL string
 	if probePath != "" {
-		base := validURL
-		if kind == ConnKindGitea && !strings.HasSuffix(base, "/api/v1") && !strings.HasPrefix(probePath, "/api/v1") {
-			base += "/api/v1"
-		}
 		if !strings.HasPrefix(probePath, "/") {
 			probePath = "/" + probePath
 		}
-		probeURL = base + probePath
+		probeURL = validURL + probePath
 	} else {
 		switch kind {
-		case ConnKindGitHub:
-			probeURL = validURL + "/user"
-		case ConnKindGitea:
-			base := validURL
-			if !strings.HasSuffix(base, "/api/v1") {
-				base += "/api/v1"
-			}
-			probeURL = base + "/user"
 		case ConnKindCoder:
 			probeURL = validURL + "/api/v2/users/me"
 		default:

@@ -204,13 +204,13 @@ func TestSelfHostedOAuthTemplateAndGitHubMCPDeviceFlow(t *testing.T) {
 
 	ctx := context.Background()
 
-	// 1. Self-hosted Gitea admin sets endpoint + auth_type=oauth with declarative OAuth paths.
+	// 1. Self-hosted Gitea MCP admin sets endpoint + auth_type=oauth with declarative OAuth paths.
 	gitea, err := podA.SaveCatalogAppAdmin(ctx, SaveCatalogAppInput{
 		Slug:               "gitea",
 		Title:              "Corp Gitea",
-		Kind:               ConnKindGitea,
+		Kind:               ConnKindMCPHTTP,
 		AuthType:           "oauth",
-		EndpointURL:        "https://git.corp.internal/api/v1",
+		EndpointURL:        "https://git.corp.internal/mcp",
 		OAuthAuthorizePath: "/login/oauth/authorize",
 		OAuthTokenPath:     "/login/oauth/access_token",
 		OAuthClientID:      "gitea_corp_cid",
@@ -237,50 +237,51 @@ func TestSelfHostedOAuthTemplateAndGitHubMCPDeviceFlow(t *testing.T) {
 	if _, err := podA.SaveCatalogAppAdmin(ctx, SaveCatalogAppInput{
 		Slug:          "github",
 		Title:         "GitHub",
-		Kind:          ConnKindGitHub,
-		AuthType:      "token",
-		EndpointURL:   "https://api.github.com",
+		Kind:          ConnKindMCPHTTP,
+		AuthType:      "oauth",
+		EndpointURL:   "https://api.githubcopilot.com/mcp/",
+		ServiceURL:    "https://api.github.com",
 		DeviceFlow:    sharedDF,
 		OAuthClientID: "Ov23liAdminConfiguredDB",
 	}); err != nil {
 		t.Fatalf("SaveCatalogAppAdmin github: %v", err)
 	}
 	ghMCP, err := podA.SaveCatalogAppAdmin(ctx, SaveCatalogAppInput{
-		Slug:        "github-mcp",
-		Title:       "GitHub (MCP)",
+		Slug:        "github-ent",
+		Title:       "GitHub Enterprise",
 		Kind:        ConnKindMCPHTTP,
 		AuthType:    "token",
 		EndpointURL: "https://api.githubcopilot.com/mcp/",
 		DeviceFlow:  sharedDF,
 	})
 	if err != nil {
-		t.Fatalf("SaveCatalogAppAdmin github-mcp: %v", err)
+		t.Fatalf("SaveCatalogAppAdmin github-ent: %v", err)
 	}
 	if !ghMCP.SupportsDeviceFlow || !ghMCP.AuthReady {
-		t.Fatalf("expected github-mcp SupportsDeviceFlow & AuthReady via shared device_code_url client ID, got %+v", ghMCP)
+		t.Fatalf("expected github-ent SupportsDeviceFlow & AuthReady via shared device_code_url client ID, got %+v", ghMCP)
 	}
 
 	alice := auth.Principal{UserID: "alice"}
-	st, err := podA.StartDeviceFlow(ctx, alice, "github-mcp", "")
-	if err != nil || st.State != "pending" || st.AppSlug != "github-mcp" {
-		t.Fatalf("StartDeviceFlow(github-mcp): st=%+v err=%v", st, err)
+	st, err := podA.StartDeviceFlow(ctx, alice, "github-ent", "")
+	if err != nil || st.State != "pending" || st.AppSlug != "github-ent" {
+		t.Fatalf("StartDeviceFlow(github-ent): st=%+v err=%v", st, err)
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		bSt := podB.GetDeviceFlowStatus(alice, "github-mcp")
+		bSt := podB.GetDeviceFlowStatus(alice, "github-ent")
 		if bSt.State == "done" && bSt.ConnectionID != "" {
 			conn, err := podB.GetConnection(ctx, alice, bSt.ConnectionID)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if conn.Slug != "github-mcp" || conn.refreshTokenCipher == "" {
-				t.Fatalf("expected github-mcp connection with persisted refresh_token, got %+v", conn)
+			if conn.Slug != "github-ent" || conn.refreshTokenCipher == "" {
+				t.Fatalf("expected github-ent connection with persisted refresh_token, got %+v", conn)
 			}
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	t.Fatalf("github-mcp device flow did not complete: %+v", podB.GetDeviceFlowStatus(alice, "github-mcp"))
+	t.Fatalf("github-ent device flow did not complete: %+v", podB.GetDeviceFlowStatus(alice, "github-ent"))
 }
 
 func boolPtr(b bool) *bool { return &b }
