@@ -335,9 +335,10 @@ func TestM6_AppCatalogOAuthDeviceAndInChatAutoResume(t *testing.T) {
 		t.Fatalf("expected 200 on oauth callback, got %d: %s", cbRec.Code, cbRec.Body.String())
 	}
 
-	// Test GitHub Device Code flow
-	h.cp.Apps.SetGitHubOAuthBaseURL(oauthSrv.URL)
+	// Test RFC 8628 Device Code flow driven by hub catalog `device_flow`
+	h.cp.Apps.SetDeviceFlowBaseURL(oauthSrv.URL)
 	if devStart := doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/apps/device/start", map[string]any{
+		"slug":      "github",
 		"client_id": "Iv1.mockgithub",
 	}); !devStart.OK() {
 		t.Fatalf("POST /api/v1/apps/device/start failed: status=%d body=%s", devStart.Status, string(devStart.Body))

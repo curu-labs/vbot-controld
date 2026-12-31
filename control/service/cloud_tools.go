@@ -86,7 +86,7 @@ func (cp *ControlPlane) PrepareBotCloudTool(
 	if handled, verdict, reason, outboundPreview, err = cp.prepareForgeTool(ctx, caller, prof, toolName, rawArgs); handled {
 		return handled, verdict, reason, outboundPreview, err
 	}
-	return cp.prepareMcpTool(ctx, caller, prof, toolName)
+	return cp.prepareMcpTool(ctx, caller, prof, toolName, rawArgs)
 }
 
 func (cp *ControlPlane) prepareOfficeCloudTool(
@@ -221,6 +221,7 @@ func (cp *ControlPlane) prepareMcpTool(
 	caller auth.Principal,
 	prof office.BotRuntimeProfile,
 	toolName string,
+	rawArgs json.RawMessage,
 ) (bool, policy.Verdict, string, any, error) {
 	if !strings.HasPrefix(toolName, "mcp__") {
 		return false, "", "", nil, nil
@@ -230,16 +231,21 @@ func (cp *ControlPlane) prepareMcpTool(
 	if !ok {
 		return false, "", "", nil, nil
 	}
-	preview := map[string]any{
-		"kind":          "mcp_call",
-		"connection_id": rt.ConnectionID,
-		"bot_id":        prof.BotID,
-		"server_name":   rt.ServerName,
-		"tool_name":     rt.RemoteTool,
-		"description":   rt.Description,
-		"write":         rt.Write,
+	if err := ecosystem.CheckOutboundToolArgs(rawArgs); err != nil {
+		return true, policy.VerdictDeny, err.Error(), nil, nil
 	}
-	if rt.Mode == ecosystem.PermModeAllow || cp.botAuthorized(ctx, caller, prof.BotID, McpScope(rt)) {
+	preview := map[string]any{
+		"kind":            "mcp_call",
+		"connection_id":   rt.ConnectionID,
+		"bot_id":          prof.BotID,
+		"server_name":     rt.ServerName,
+		"tool_name":       rt.RemoteTool,
+		"description":     rt.Description,
+		"write":           rt.Write,
+		"always_confirm":  rt.AlwaysConfirm,
+		"platform_shared": rt.PlatformShared,
+	}
+	if !rt.AlwaysConfirm && (rt.Mode == ecosystem.PermModeAllow || cp.botAuthorized(ctx, caller, prof.BotID, McpScope(rt))) {
 		return true, policy.VerdictAllow, "", preview, nil
 	}
 	return true, policy.VerdictAsk, fmt.Sprintf("调用外部应用 [%s] 写操作工具 %s", rt.ServerName, rt.RemoteTool), preview, nil

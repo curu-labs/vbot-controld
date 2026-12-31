@@ -555,8 +555,6 @@ func (s *Store) DeleteUserData(ctx context.Context, userID string) error {
 			&controldb.BotAppGrantRecord{},
 			&controldb.AppConnectionRecord{},
 			&controldb.UserLLMConfigRecord{},
-			&controldb.CursorSessionRecord{},
-			&controldb.CursorPendingLoginRecord{},
 			&controldb.OAuthStateTicketRecord{},
 			&controldb.OAuthDeviceFlowRecord{},
 			&controldb.FeishuBindCodeRecord{},

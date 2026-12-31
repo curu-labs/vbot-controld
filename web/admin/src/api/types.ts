@@ -276,6 +276,12 @@ export interface AuditLogItem {
 
 // ---- 应用目录 / 同事模板 / 公共技能 ----
 
+export interface DeviceFlowConfig {
+  device_code_url: string
+  token_url: string
+  scope?: string
+}
+
 export interface CatalogApp {
   app_id: string
   slug: string
@@ -284,7 +290,12 @@ export interface CatalogApp {
   description: string
   kind: string
   auth_type: 'none' | 'token' | 'oauth'
+  scope?: 'user' | 'platform'
   endpoint_url: string
+  probe_path?: string
+  provides?: string[]
+  always_confirm?: string[]
+  device_flow?: DeviceFlowConfig
   token_header: string
   token_prefix: string
   headers: Record<string, string>
@@ -298,6 +309,8 @@ export interface CatalogApp {
   oauth_scopes: string
   oauth_client_id: string
   has_client_secret: boolean
+  has_platform_secret?: boolean
+  platform_secret_mask?: string
   source: string
   enabled: boolean
   connection_count: number
@@ -311,7 +324,12 @@ export interface SaveCatalogAppInput {
   description: string
   kind: string
   auth_type: CatalogApp['auth_type']
+  scope?: 'user' | 'platform'
   endpoint_url: string
+  probe_path?: string
+  provides?: string[]
+  always_confirm?: string[]
+  device_flow?: DeviceFlowConfig
   token_header?: string
   token_prefix?: string
   headers?: Record<string, string>
@@ -325,6 +343,7 @@ export interface SaveCatalogAppInput {
   oauth_scopes?: string
   oauth_client_id?: string
   oauth_client_secret?: string
+  platform_secret?: string
   enabled?: boolean
 }
 

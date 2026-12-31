@@ -25,6 +25,8 @@ var (
 	hubSecretRE  = regexp.MustCompile(`\b(sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|PMAK-[A-Za-z0-9-]{20,}|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,})\b`)
 	hubMCPKinds  = map[string]bool{"github": true, "gitea": true, "coder": true, "mcp_http": true}
 	hubAuthTypes = map[string]bool{"token": true, "oauth": true, "none": true}
+	hubScopes    = map[string]bool{"": true, "user": true, "platform": true}
+	hubCapTagRE  = regexp.MustCompile(`^[a-z0-9]+([_-][a-z0-9]+)*$`)
 )
 
 const hubMaxIconBytes = 12 * 1024
@@ -241,11 +243,39 @@ func validateHubMCP(root, rel, slug string, raw []byte) (icon, appID string, err
 		return "", "", fmt.Errorf("%s: 不支持的 kind %q", rel, in.Kind)
 	case !hubAuthTypes[in.AuthType]:
 		return "", "", fmt.Errorf("%s: 不支持的 auth_type %q", rel, in.AuthType)
+	case !hubScopes[in.Scope]:
+		return "", "", fmt.Errorf("%s: 不支持的 scope %q（仅支持 user / platform）", rel, in.Scope)
 	case in.OAuthClientSecret != nil && *in.OAuthClientSecret != "":
 		return "", "", fmt.Errorf("%s: 公共目录不能包含 oauth_client_secret", rel)
+	case in.PlatformSecret != nil && *in.PlatformSecret != "":
+		return "", "", fmt.Errorf("%s: 公共目录不能包含 platform_secret", rel)
 	}
 	if u, err := url.Parse(in.EndpointURL); err != nil || u.Scheme == "" || u.Host == "" {
 		return "", "", fmt.Errorf("%s: endpoint_url 不是合法地址", rel)
+	}
+	if in.ProbePath != "" && (!strings.HasPrefix(in.ProbePath, "/") || strings.ContainsAny(in.ProbePath, " \t\r\n")) {
+		return "", "", fmt.Errorf("%s: probe_path 必须是以 / 开头的相对路径", rel)
+	}
+	for _, capTag := range in.Provides {
+		if !hubCapTagRE.MatchString(capTag) {
+			return "", "", fmt.Errorf("%s: provides 包含非法能力标识 %q", rel, capTag)
+		}
+	}
+	for _, toolName := range in.AlwaysConfirm {
+		if strings.TrimSpace(toolName) == "" {
+			return "", "", fmt.Errorf("%s: always_confirm 不能包含空工具名", rel)
+		}
+	}
+	if in.DeviceFlow != nil {
+		if strings.TrimSpace(in.DeviceFlow.DeviceCodeURL) == "" || strings.TrimSpace(in.DeviceFlow.TokenURL) == "" {
+			return "", "", fmt.Errorf("%s: device_flow 必须同时填写 device_code_url 与 token_url", rel)
+		}
+		if u, err := url.Parse(in.DeviceFlow.DeviceCodeURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return "", "", fmt.Errorf("%s: device_flow.device_code_url 不是合法地址", rel)
+		}
+		if u, err := url.Parse(in.DeviceFlow.TokenURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return "", "", fmt.Errorf("%s: device_flow.token_url 不是合法地址", rel)
+		}
 	}
 	if in.TokenCreateURL != "" {
 		if u, err := url.Parse(in.TokenCreateURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {

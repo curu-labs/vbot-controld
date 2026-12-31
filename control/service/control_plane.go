@@ -15,13 +15,11 @@ import (
 	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/agent/office"
-	"github.com/curu-labs/vbot-controld/control/agent/websearch"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/connectors/channel"
 	"github.com/curu-labs/vbot-controld/control/connectors/gitforge"
 	"github.com/curu-labs/vbot-controld/control/devices"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
-	"github.com/curu-labs/vbot-controld/control/ecosystem/grokimport"
 	localauth "github.com/curu-labs/vbot-controld/control/identity/local"
 	"github.com/curu-labs/vbot-controld/control/identity/sso"
 	"github.com/curu-labs/vbot-controld/control/llm"
@@ -53,7 +51,6 @@ type ControlPlane struct {
 	Authn       *auth.Authenticator
 	// VerifyBearer replaces Authn's token check; only tests set it.
 	VerifyBearer          func(token string) (auth.Principal, error)
-	WebSearch             *websearch.Search
 	Catalog               *llm.ModelCatalog
 	DefaultModel          string
 	CompactModel          string
@@ -63,7 +60,6 @@ type ControlPlane struct {
 	Sandboxes             *providersvc.Manager
 	Bots                  *bot.SQLStore
 	Apps                  *ecosystem.AppStore
-	Grok                  *grokimport.Store
 	Models                *models.Store
 	LocalAuth             *localauth.Store
 	Forge                 *gitforge.Client
@@ -184,9 +180,6 @@ func (cp *ControlPlane) initSubsystems() {
 			cp.AutoResolvePendingToolGate(ctx, caller, office.ToolAppConnect, slug)
 		})
 		cp.Apps = apps
-	}
-	if grok, err := grokimport.NewStore(gdb, cp.vault); err == nil {
-		cp.Grok = grok
 	}
 	if ms, err := models.NewStore(gdb, cp.vault, cp.AllowPrivateEndpoints); err == nil {
 		cp.Models = ms

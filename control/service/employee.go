@@ -11,7 +11,6 @@ import (
 	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/agent/office"
-	"github.com/curu-labs/vbot-controld/control/agent/websearch"
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/llm"
@@ -120,9 +119,6 @@ func (cp *ControlPlane) serviceTools(ctx context.Context, caller auth.Principal,
 			out = append(out, cp.cloudTool(spec, prof))
 		}
 	}
-	if cp.WebSearch != nil && cp.WebSearch.Enabled() && office.IsToolPermittedForBot(websearch.ToolName, prof) {
-		out = append(out, cp.webSearchTool())
-	}
 	return out
 }
 
@@ -172,7 +168,15 @@ func (cp *ControlPlane) cloudTool(spec llm.ToolSpec, prof office.BotRuntimeProfi
 			case verdict == policy.VerdictDeny:
 				return agent.Preflight{}, &agent.DeniedError{Reason: reason}
 			case verdict == policy.VerdictAsk:
-				pf := agent.Preflight{Effect: protocol.EffectExternal, Reason: reason, Preview: preview, AlwaysConfirm: alwaysConfirmTools[c.Name]}
+				mustConfirm := alwaysConfirmTools[c.Name]
+				if !mustConfirm {
+					if pm, ok := preview.(map[string]any); ok {
+						if ac, _ := pm["always_confirm"].(bool); ac {
+							mustConfirm = true
+						}
+					}
+				}
+				pf := agent.Preflight{Effect: protocol.EffectExternal, Reason: reason, Preview: preview, AlwaysConfirm: mustConfirm}
 				if c.Name == office.ToolRequestTakeover {
 					pf.Kind = agent.ActionTakeover
 				}
@@ -188,23 +192,6 @@ func (cp *ControlPlane) cloudTool(spec llm.ToolSpec, prof office.BotRuntimeProfi
 			}
 			out, isErr, taint, err := cp.ExecuteBotCloudTool(ctx, c.Session.Principal(), c.Session.SessionID, c.RunID, c.Session.RunnerID, prof, c.Name, c.Args)
 			return agent.Result{Output: out, IsError: isErr, Taint: taint}, err
-		},
-	}
-}
-
-func (cp *ControlPlane) webSearchTool() agent.Tool {
-	return agent.Tool{
-		Spec: cp.WebSearch.Spec(time.Now()), Background: true,
-		Prepare: func(_ context.Context, c agent.Call) (agent.Preflight, error) {
-			preview, err := cp.WebSearch.Check(c.Args)
-			if err != nil {
-				return agent.Preflight{}, &agent.DeniedError{Reason: err.Error()}
-			}
-			return agent.Preflight{Effect: protocol.EffectNone, Preview: preview}, nil
-		},
-		Run: func(ctx context.Context, c agent.Call) (agent.Result, error) {
-			out, err := cp.WebSearch.Run(ctx, c.Args)
-			return agent.Result{Output: out, Taint: true}, err
 		},
 	}
 }

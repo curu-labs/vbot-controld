@@ -385,57 +385,82 @@ func (s *AppStore) CompleteOAuthCallbackResult(ctx context.Context, state, code 
 	return out, nil
 }
 
-// --- GitHub OAuth Device Code Flow (`0002-mcp` `device.go` parity, supporting `github` & `github-mcp`) ---
+// --- Generic RFC 8628 OAuth 2.0 Device Authorization Flow (driven by catalog `device_flow`) ---
 
 func deviceUserKey(caller auth.Principal, slug string) string {
 	return caller.UserID + "|" + strings.ToLower(slug)
 }
 
-func (s *AppStore) StartGitHubDeviceFlow(ctx context.Context, caller auth.Principal, userClientID string) (DeviceFlowStatus, error) {
-	return s.StartGitHubDeviceFlowForApp(ctx, caller, "github", userClientID)
+func applyDeviceFlowBaseOverride(rawURL, baseOverride string) string {
+	baseOverride = strings.TrimRight(strings.TrimSpace(baseOverride), "/")
+	if baseOverride == "" {
+		return strings.TrimSpace(rawURL)
+	}
+	orig, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return strings.TrimSpace(rawURL)
+	}
+	base, err := url.Parse(baseOverride)
+	if err != nil || base.Scheme == "" || base.Host == "" {
+		return strings.TrimSpace(rawURL)
+	}
+	orig.Scheme = base.Scheme
+	orig.Host = base.Host
+	if base.Path != "" && base.Path != "/" {
+		orig.Path = strings.TrimRight(base.Path, "/") + orig.Path
+	}
+	return orig.String()
 }
 
-func (s *AppStore) StartGitHubDeviceFlowForApp(ctx context.Context, caller auth.Principal, slug, userClientID string) (DeviceFlowStatus, error) {
+// StartDeviceFlow starts an RFC 8628 OAuth 2.0 Device Authorization Grant for any catalog app
+// that declares `device_flow` (`device_code_url` and `token_url`).
+func (s *AppStore) StartDeviceFlow(ctx context.Context, caller auth.Principal, slug, userClientID string) (DeviceFlowStatus, error) {
 	targetSlug := strings.ToLower(strings.TrimSpace(slug))
 	if targetSlug == "" {
-		targetSlug = "github"
+		return DeviceFlowStatus{}, ValidationError{Msg: "请指定要使用设备码登录的应用标识（slug）"}
 	}
 	cat, err := s.GetCatalogApp(ctx, targetSlug)
 	if err != nil {
 		return DeviceFlowStatus{}, err
 	}
-	if !supportsGitHubDeviceFlow(cat.Slug, cat.Kind) {
-		return DeviceFlowStatus{}, ValidationError{Msg: fmt.Sprintf("应用「%s」不支持 GitHub 设备码登录", cat.Title)}
+	if !hasDeviceFlow(cat) {
+		return DeviceFlowStatus{}, ValidationError{Msg: fmt.Sprintf("应用「%s」未配置设备码登录（device_flow）", cat.Title)}
 	}
 	clientID := strings.TrimSpace(userClientID)
 	if clientID == "" {
 		clientID = strings.TrimSpace(cat.OAuthClientID)
 	}
-	if clientID == "" && !strings.EqualFold(cat.Slug, "github") {
-		// Reuse the admin-configured GitHub OAuth App Client ID from `github` catalog entry
-		// so configuring GitHub once in /admin immediately enables Device Flow for `github-mcp` too.
-		clientID = s.lookupSharedGitHubClientID(ctx)
+	if clientID == "" {
+		clientID = s.lookupSharedDeviceClientID(ctx, cat.DeviceFlow.DeviceCodeURL)
 	}
 	if clientID == "" {
-		return DeviceFlowStatus{}, ValidationError{Msg: "请先在管理后台配置 GitHub OAuth App Client ID 后再发起设备码登录（或直接粘贴 Personal Access Token）"}
+		return DeviceFlowStatus{}, ValidationError{Msg: fmt.Sprintf("请先在管理后台为「%s」配置 OAuth Client ID 后再发起设备码登录（或直接粘贴个人访问令牌）", cat.Title)}
 	}
 
 	s.oauth.mu.Lock()
-	ghBase := s.oauth.githubOAuthBaseURL
+	baseOverride := s.oauth.deviceFlowBaseURL
 	s.oauth.mu.Unlock()
-	if ghBase == "" {
-		ghBase = "https://github.com"
+	deviceCodeURL := applyDeviceFlowBaseOverride(cat.DeviceFlow.DeviceCodeURL, baseOverride)
+	tokenURL := applyDeviceFlowBaseOverride(cat.DeviceFlow.TokenURL, baseOverride)
+	allowPrivate := s.allowPrivate || baseOverride != ""
+	if _, verr := ssrf.ValidateExternalEndpoint(deviceCodeURL, allowPrivate); verr != nil {
+		return DeviceFlowStatus{}, ValidationError{Msg: "设备码接口地址不合法：" + verr.Error()}
+	}
+	if _, verr := ssrf.ValidateExternalEndpoint(tokenURL, allowPrivate); verr != nil {
+		return DeviceFlowStatus{}, ValidationError{Msg: "设备码令牌接口地址不合法：" + verr.Error()}
 	}
 
 	scopes := strings.TrimSpace(cat.OAuthScopes)
 	if scopes == "" {
-		scopes = "repo read:org"
+		scopes = strings.TrimSpace(cat.DeviceFlow.Scope)
 	}
 	form := url.Values{
 		"client_id": {clientID},
-		"scope":     {scopes},
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ghBase+"/login/device/code", strings.NewReader(form.Encode()))
+	if scopes != "" {
+		form.Set("scope", scopes)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, deviceCodeURL, strings.NewReader(form.Encode()))
 	if err != nil {
 		return DeviceFlowStatus{}, err
 	}
@@ -463,7 +488,7 @@ func (s *AppStore) StartGitHubDeviceFlowForApp(ctx context.Context, caller auth.
 		if dc.Error != "" {
 			return DeviceFlowStatus{}, errors.New(dc.Error)
 		}
-		return DeviceFlowStatus{}, fmt.Errorf("GitHub device code request failed (HTTP %d)", resp.StatusCode)
+		return DeviceFlowStatus{}, fmt.Errorf("device code request failed (HTTP %d)", resp.StatusCode)
 	}
 	if dc.ExpiresIn <= 0 {
 		dc.ExpiresIn = 600
@@ -526,7 +551,7 @@ func (s *AppStore) StartGitHubDeviceFlowForApp(ctx context.Context, caller auth.
 	s.oauth.deviceCancels[key] = localFlowCancel{runID: runID, cancel: cancel}
 	s.oauth.mu.Unlock()
 
-	go s.pollGitHubDeviceToken(pollCtx, caller, appSlug, ghBase, clientID, dc.DeviceCode, time.Duration(dc.Interval)*time.Second, runID, cancel)
+	go s.pollDeviceToken(pollCtx, caller, appSlug, tokenURL, clientID, dc.DeviceCode, time.Duration(dc.Interval)*time.Second, runID, cancel)
 	return status, nil
 }
 
@@ -552,7 +577,7 @@ func (s *AppStore) updateDeviceFlowStatus(ctx context.Context, caller auth.Princ
 		}).Error
 }
 
-func (s *AppStore) pollGitHubDeviceToken(ctx context.Context, caller auth.Principal, appSlug, ghBase, clientID, deviceCode string, interval time.Duration, runID string, cancel context.CancelFunc) {
+func (s *AppStore) pollDeviceToken(ctx context.Context, caller auth.Principal, appSlug, tokenURL, clientID, deviceCode string, interval time.Duration, runID string, cancel context.CancelFunc) {
 	defer func() {
 		cancel()
 		key := deviceUserKey(caller, appSlug)
@@ -566,13 +591,12 @@ func (s *AppStore) pollGitHubDeviceToken(ctx context.Context, caller auth.Princi
 		interval = 50 * time.Millisecond
 	}
 	// Allow fast polling when testing against loopback mock servers
-	if strings.HasPrefix(ghBase, "http://127.0.0.1") || strings.HasPrefix(ghBase, "http://localhost") {
+	if strings.HasPrefix(tokenURL, "http://127.0.0.1") || strings.HasPrefix(tokenURL, "http://localhost") {
 		interval = 40 * time.Millisecond
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
-	tokenURL := ghBase + "/login/oauth/access_token"
 	for {
 		select {
 		case <-ctx.Done():
@@ -612,7 +636,7 @@ func (s *AppStore) pollGitHubDeviceToken(ctx context.Context, caller auth.Princi
 				if !s.deviceFlowPendingForRun(bg, caller, appSlug, runID) {
 					return
 				}
-				catGH, gerr := s.GetCatalogApp(bg, appSlug)
+				catApp, gerr := s.GetCatalogApp(bg, appSlug)
 				var conn AppConnection
 				var cerr error
 				if gerr != nil {
@@ -622,7 +646,7 @@ func (s *AppStore) pollGitHubDeviceToken(ctx context.Context, caller auth.Princi
 					if sec := parseFlexibleInt64(tr.ExpiresIn); sec > 0 {
 						expiresAtMs = time.Now().UnixMilli() + sec*1000
 					}
-					conn, cerr = s.saveCatalogConnectionWithOAuth(bg, caller, catGH, oauthTokenBundle{
+					conn, cerr = s.saveCatalogConnectionWithOAuth(bg, caller, catApp, oauthTokenBundle{
 						AccessToken:  tr.AccessToken,
 						RefreshToken: tr.RefreshToken,
 						ExpiresAtMs:  expiresAtMs,
@@ -652,7 +676,7 @@ func (s *AppStore) pollGitHubDeviceToken(ctx context.Context, caller auth.Princi
 func (s *AppStore) GetDeviceFlowStatus(caller auth.Principal, slug string) DeviceFlowStatus {
 	slug = strings.ToLower(strings.TrimSpace(slug))
 	if slug == "" {
-		slug = "github"
+		return DeviceFlowStatus{State: "none"}
 	}
 	var rec controldb.OAuthDeviceFlowRecord
 	err := s.gdb.WithContext(context.Background()).
@@ -680,7 +704,7 @@ func (s *AppStore) GetDeviceFlowStatus(caller auth.Principal, slug string) Devic
 func (s *AppStore) CancelDeviceFlow(caller auth.Principal, slug string) {
 	slug = strings.ToLower(strings.TrimSpace(slug))
 	if slug == "" {
-		slug = "github"
+		return
 	}
 	_ = s.gdb.WithContext(context.Background()).
 		Where("user_id = ? AND app_slug = ?", caller.UserID, slug).

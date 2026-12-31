@@ -63,8 +63,6 @@ var schemaModels = []any{
 	&OAuthDynamicClientRecord{},
 	&OAuthDeviceFlowRecord{},
 	&MCPSessionRecord{},
-	&CursorSessionRecord{},
-	&CursorPendingLoginRecord{},
 	&UserLLMConfigRecord{},
 	&UserDeviceRecord{},
 	&DeviceRuleRecord{},

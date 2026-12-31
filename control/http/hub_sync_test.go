@@ -71,14 +71,14 @@ func resolveTestHubDir(t *testing.T) string {
 		_ = os.WriteFile(filepath.Join(root, "skills", sk+".md"), []byte(md), 0o644)
 	}
 	mcpApps := []string{
-		`{"app_id":"builtin-github","slug":"github","title":"GitHub","description":"GitHub","kind":"github","auth_type":"token","endpoint_url":"https://api.github.com"}`,
-		`{"app_id":"builtin-gitea","slug":"gitea","title":"Gitea","description":"Gitea","kind":"gitea","auth_type":"token","endpoint_url":"https://gitea.cn/api/v1","token_prefix":""}`,
-		`{"app_id":"builtin-coder","slug":"coder","title":"K8s Coder","description":"Coder","kind":"coder","auth_type":"token","endpoint_url":"https://coder.example.com","token_header":"Coder-Session-Token","token_prefix":""}`,
+		`{"app_id":"builtin-github","slug":"github","title":"GitHub","description":"GitHub","kind":"github","auth_type":"token","endpoint_url":"https://api.github.com","probe_path":"/user","provides":["code_host"],"device_flow":{"device_code_url":"https://github.com/login/device/code","token_url":"https://github.com/login/oauth/access_token","scope":"repo read:org"}}`,
+		`{"app_id":"builtin-gitea","slug":"gitea","title":"Gitea","description":"Gitea","kind":"gitea","auth_type":"token","endpoint_url":"https://gitea.cn/api/v1","probe_path":"/user","provides":["code_host"],"oauth_authorize_path":"/login/oauth/authorize","oauth_token_path":"/login/oauth/access_token","token_prefix":""}`,
+		`{"app_id":"builtin-coder","slug":"coder","title":"K8s Coder","description":"Coder","kind":"coder","auth_type":"token","endpoint_url":"https://coder.example.com","probe_path":"/api/v2/users/me","provides":["workspace_host"],"token_header":"Coder-Session-Token","token_prefix":""}`,
 		`{"app_id":"builtin-plane","slug":"plane","title":"Plane","description":"Plane","kind":"mcp_http","auth_type":"token","endpoint_url":"https://mcp.plane.so/http/mcp"}`,
 		`{"app_id":"builtin-jira","slug":"jira","title":"Jira","description":"Jira","kind":"mcp_http","auth_type":"token","endpoint_url":"http://jira-mcp/mcp","token_prefix":"Token "}`,
 		`{"app_id":"builtin-confluence","slug":"confluence","title":"Confluence","description":"Confluence","kind":"mcp_http","auth_type":"token","endpoint_url":"http://confluence-mcp/mcp","token_prefix":"Token "}`,
 		`{"app_id":"builtin-feishu","slug":"feishu","title":"飞书云文档","description":"Feishu","kind":"mcp_http","auth_type":"oauth","endpoint_url":"https://mcp.feishu.cn/mcp","token_header":"X-Lark-MCP-UAT","token_prefix":"","oauth_authorize_url":"https://accounts.feishu.cn/open-apis/authen/v1/authorize","oauth_token_url":"https://open.feishu.cn/open-apis/authen/v2/oauth/token","oauth_token_body":"json","oauth_scopes":"docx:document:readonly offline_access"}`,
-		`{"app_id":"builtin-rancher","slug":"rancher","title":"Rancher","description":"Rancher","kind":"mcp_http","auth_type":"token","endpoint_url":"https://mock.rancher.mcp","token_header":"R_token","token_prefix":""}`,
+		`{"app_id":"builtin-rancher","slug":"rancher","title":"Rancher","description":"Rancher","kind":"mcp_http","auth_type":"token","endpoint_url":"https://rancher.example.com/mcp","token_header":"R_token","token_prefix":""}`,
 		`{"app_id":"builtin-postman","slug":"postman","title":"Postman","description":"Postman","kind":"mcp_http","auth_type":"token","endpoint_url":"https://mcp.postman.com/mcp"}`,
 	}
 	for _, raw := range mcpApps {

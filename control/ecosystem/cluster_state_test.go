@@ -154,8 +154,8 @@ func TestMultiReplica_GitHubDeviceFlowAcrossPods(t *testing.T) {
 	})
 
 	podA, podB := openSharedAppStores(t, mux)
-	podA.SetGitHubOAuthBaseURL("http://127.0.0.1")
-	podB.SetGitHubOAuthBaseURL("http://127.0.0.1")
+	podA.SetDeviceFlowBaseURL("http://127.0.0.1")
+	podB.SetDeviceFlowBaseURL("http://127.0.0.1")
 
 	ctx := context.Background()
 	_, err := podA.SaveCatalogAppAdmin(ctx, SaveCatalogAppInput{
@@ -164,15 +164,20 @@ func TestMultiReplica_GitHubDeviceFlowAcrossPods(t *testing.T) {
 		Kind:        ConnKindGitHub,
 		AuthType:    "token",
 		EndpointURL: "https://api.github.com",
+		DeviceFlow: &DeviceFlowConfig{
+			DeviceCodeURL: "https://github.com/login/device/code",
+			TokenURL:      "https://github.com/login/oauth/access_token",
+			Scope:         "repo read:org",
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	alice := auth.Principal{UserID: "alice"}
-	st, err := podA.StartGitHubDeviceFlow(ctx, alice, "gh_client_1")
+	st, err := podA.StartDeviceFlow(ctx, alice, "github", "gh_client_1")
 	if err != nil || st.State != "pending" || st.UserCode != "ABCD-1234" {
-		t.Fatalf("StartGitHubDeviceFlow: st=%+v err=%v", st, err)
+		t.Fatalf("StartDeviceFlow: st=%+v err=%v", st, err)
 	}
 
 	// Pod B sees pending status immediately via SQL.
@@ -188,7 +193,7 @@ func TestMultiReplica_GitHubDeviceFlowAcrossPods(t *testing.T) {
 
 	// Start a second flow on Pod A and approve it -> Pod B sees "done" + ConnectionID.
 	allowToken.Store(true)
-	if _, err := podA.StartGitHubDeviceFlow(ctx, alice, "gh_client_1"); err != nil {
+	if _, err := podA.StartDeviceFlow(ctx, alice, "github", "gh_client_1"); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(2 * time.Second)

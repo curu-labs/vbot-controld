@@ -78,7 +78,13 @@ func (s *AppStore) ProbeConnection(ctx context.Context, in SaveConnectionInput, 
 	if kind == ConnKindMCPHTTP {
 		return s.probeMCPConnection(probeCtx, validURL, tempConn.Slug, secret, headers)
 	}
-	return s.probeHTTPAPI(probeCtx, kind, validURL, headers)
+	probePath := strings.TrimSpace(in.ProbePath)
+	if probePath == "" && tempConn.Slug != "" {
+		if cat, cerr := s.GetCatalogApp(ctx, tempConn.Slug); cerr == nil && strings.TrimSpace(cat.ProbePath) != "" {
+			probePath = strings.TrimSpace(cat.ProbePath)
+		}
+	}
+	return s.probeHTTPAPI(probeCtx, kind, validURL, probePath, headers)
 }
 
 func (s *AppStore) probeMCPConnection(ctx context.Context, validURL, slug, secret string, headers map[string]string) (ProbeResult, error) {
@@ -107,19 +113,33 @@ func (s *AppStore) probeMCPConnection(ctx context.Context, validURL, slug, secre
 	}, nil
 }
 
-func (s *AppStore) probeHTTPAPI(ctx context.Context, kind, validURL string, headers map[string]string) (ProbeResult, error) {
+func (s *AppStore) probeHTTPAPI(ctx context.Context, kind, validURL, probePath string, headers map[string]string) (ProbeResult, error) {
+	probePath = strings.TrimSpace(probePath)
 	var probeURL string
-	switch kind {
-	case ConnKindGitHub:
-		probeURL = validURL + "/user"
-	case ConnKindGitea:
+	if probePath != "" {
 		base := validURL
-		if !strings.HasSuffix(base, "/api/v1") {
+		if kind == ConnKindGitea && !strings.HasSuffix(base, "/api/v1") && !strings.HasPrefix(probePath, "/api/v1") {
 			base += "/api/v1"
 		}
-		probeURL = base + "/user"
-	case ConnKindCoder:
-		probeURL = validURL + "/api/v2/users/me"
+		if !strings.HasPrefix(probePath, "/") {
+			probePath = "/" + probePath
+		}
+		probeURL = base + probePath
+	} else {
+		switch kind {
+		case ConnKindGitHub:
+			probeURL = validURL + "/user"
+		case ConnKindGitea:
+			base := validURL
+			if !strings.HasSuffix(base, "/api/v1") {
+				base += "/api/v1"
+			}
+			probeURL = base + "/user"
+		case ConnKindCoder:
+			probeURL = validURL + "/api/v2/users/me"
+		default:
+			return ProbeResult{}, ValidationError{Msg: "缺少探活路径（probe_path），无法校验服务连通性"}
+		}
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)

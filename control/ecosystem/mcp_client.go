@@ -84,64 +84,92 @@ func (s *AppStore) DiscoverTools(ctx context.Context, caller auth.Principal, con
 }
 
 // ResolveBotMcpTools returns LLM `ToolSpec`s and `ResolvedMcpRoute`s for all `mcp_http` connections
-// granted to `botID`. Tools with `deny` mode are omitted; write tools default to `ask`.
+// granted to `botID` plus any ready admin-configured platform-shared `mcp_http` catalog apps.
+// Tools with `deny` mode are omitted; write tools and catalog `always_confirm` tools default to `ask`.
 func (s *AppStore) ResolveBotMcpTools(ctx context.Context, caller auth.Principal, botID string) ([]llm.ToolSpec, map[string]ResolvedMcpRoute) {
 	routes := make(map[string]ResolvedMcpRoute)
 	if s == nil || botID == "" {
 		return nil, routes
 	}
-	grants, err := s.ListBotGrants(ctx, caller, botID)
-	if err != nil || len(grants) == 0 {
-		return nil, routes
-	}
 	var specs []llm.ToolSpec
 	usedNames := make(map[string]bool)
-	for _, g := range grants {
-		if !g.Enabled {
-			continue
+	userGrantedSlugs := make(map[string]bool)
+
+	catalogBySlug := make(map[string]CatalogApp)
+	if cats, cerr := s.ListCatalog(ctx, true); cerr == nil {
+		for _, c := range cats {
+			catalogBySlug[strings.ToLower(c.Slug)] = c
 		}
-		conn, err := s.GetConnection(ctx, caller, g.ConnectionID)
-		if err != nil || conn.Kind != ConnKindMCPHTTP {
-			continue
-		}
-		tools, err := s.DiscoverTools(ctx, caller, conn.ConnectionID, false)
-		if err != nil {
-			continue
-		}
-		for _, t := range tools {
-			mode := EffectiveMcpToolMode(g.ToolPerms[t.Name], t.ReadOnlyHint)
-			if mode == PermModeDeny {
+	}
+
+	grants, err := s.ListBotGrants(ctx, caller, botID)
+	if err == nil {
+		for _, g := range grants {
+			if !g.Enabled {
 				continue
 			}
-			exposed := deduplicateToolName(ExposedMcpToolName(conn.Slug, t.Name), usedNames)
-			usedNames[exposed] = true
-			schema := t.InputSchema
-			if len(schema) == 0 || string(schema) == "null" {
-				schema = json.RawMessage(`{"type":"object","properties":{}}`)
+			conn, err := s.GetConnection(ctx, caller, g.ConnectionID)
+			if err != nil || conn.Kind != ConnKindMCPHTTP {
+				continue
 			}
-			specs = append(specs, llm.ToolSpec{
-				Name:        exposed,
-				Description: fmt.Sprintf("[MCP:%s] %s", conn.Name, t.Description),
-				InputSchema: schema,
-			})
-			routes[exposed] = ResolvedMcpRoute{
-				ExposedName:  exposed,
-				ConnectionID: conn.ConnectionID,
-				ServerSlug:   conn.Slug,
-				ServerName:   conn.Name,
-				RemoteTool:   t.Name,
-				Description:  t.Description,
-				Write:        !t.ReadOnlyHint,
-				Mode:         mode,
+			userGrantedSlugs[strings.ToLower(conn.Slug)] = true
+			tools, err := s.DiscoverTools(ctx, caller, conn.ConnectionID, false)
+			if err != nil {
+				continue
+			}
+			catApp := catalogBySlug[strings.ToLower(conn.Slug)]
+			for _, t := range tools {
+				alwaysConfirm := toolInList(catApp.AlwaysConfirm, t.Name)
+				mode := EffectiveMcpToolMode(g.ToolPerms[t.Name], t.ReadOnlyHint)
+				if mode == PermModeDeny {
+					continue
+				}
+				if alwaysConfirm {
+					mode = PermModeAsk
+				}
+				exposed := deduplicateToolName(ExposedMcpToolName(conn.Slug, t.Name), usedNames)
+				usedNames[exposed] = true
+				schema := t.InputSchema
+				if len(schema) == 0 || string(schema) == "null" {
+					schema = json.RawMessage(`{"type":"object","properties":{}}`)
+				}
+				specs = append(specs, llm.ToolSpec{
+					Name:        exposed,
+					Description: fmt.Sprintf("[MCP:%s] %s", conn.Name, t.Description),
+					InputSchema: schema,
+				})
+				routes[exposed] = ResolvedMcpRoute{
+					ExposedName:   exposed,
+					ConnectionID:  conn.ConnectionID,
+					ServerSlug:    conn.Slug,
+					ServerName:    conn.Name,
+					RemoteTool:    t.Name,
+					Description:   t.Description,
+					Write:         !t.ReadOnlyHint,
+					Mode:          mode,
+					AlwaysConfirm: alwaysConfirm,
+				}
 			}
 		}
+	}
+
+	platSpecs, platRoutes := s.resolvePlatformMcpTools(ctx, userGrantedSlugs, usedNames)
+	specs = append(specs, platSpecs...)
+	for k, v := range platRoutes {
+		routes[k] = v
 	}
 	return specs, routes
 }
 
-// CallGrantedMcpTool invokes a remote Streamable HTTP MCP tool using the user's encrypted credential
-// strictly from the Control Plane, re-verifying grant status at execution time.
+// CallGrantedMcpTool invokes a remote Streamable HTTP MCP tool using the user's or platform's encrypted credential
+// strictly from the Control Plane, re-verifying grant status and outbound DLP at execution time.
 func (s *AppStore) CallGrantedMcpTool(ctx context.Context, caller auth.Principal, botID string, route ResolvedMcpRoute, rawArgs json.RawMessage) (string, bool, error) {
+	if err := CheckOutboundToolArgs(rawArgs); err != nil {
+		return "", true, err
+	}
+	if route.PlatformShared {
+		return s.callPlatformMcpTool(ctx, route, rawArgs)
+	}
 	grants, err := s.ListBotGrants(ctx, caller, botID)
 	if err != nil {
 		return "", true, err
@@ -218,31 +246,7 @@ func (s *AppStore) CallGrantedMcpTool(ctx context.Context, caller auth.Principal
 		return "", true, err
 	}
 
-	var parsed struct {
-		IsError           bool            `json:"isError"`
-		StructuredContent json.RawMessage `json:"structuredContent"`
-		Content           []struct {
-			Type     string          `json:"type"`
-			Text     string          `json:"text"`
-			Resource json.RawMessage `json:"resource"`
-		} `json:"content"`
-	}
-	if err := json.Unmarshal(resRaw, &parsed); err != nil {
-		return string(resRaw), false, nil
-	}
-	var out []string
-	for _, c := range parsed.Content {
-		switch {
-		case c.Text != "":
-			out = append(out, c.Text)
-		case len(c.Resource) > 0:
-			out = append(out, string(c.Resource))
-		}
-	}
-	if len(out) == 0 && len(parsed.StructuredContent) > 0 {
-		out = append(out, string(parsed.StructuredContent))
-	}
-	return strings.Join(out, "\n"), parsed.IsError, nil
+	return formatMcpCallResult(resRaw), isMcpCallResultError(resRaw), nil
 }
 
 func deduplicateToolName(base string, used map[string]bool) string {

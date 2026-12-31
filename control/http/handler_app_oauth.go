@@ -228,7 +228,7 @@ func (cp *Server) handleAppsDeviceStart(c *gin.Context) {
 		abortHTTPError(c, badRequestErr(err.Error()))
 		return
 	}
-	st, err := apps.StartGitHubDeviceFlowForApp(ctx, caller, p.Slug, p.ClientID)
+	st, err := apps.StartDeviceFlow(ctx, caller, p.Slug, p.ClientID)
 	if err != nil {
 		abortDomainError(c, err)
 		return
