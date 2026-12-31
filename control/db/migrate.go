@@ -68,12 +68,15 @@ var schemaModels = []any{
 	&DeviceRuleRecord{},
 	&DesktopTakeoverRecord{},
 
-	// Feishu channel, durable jobs & token quotas
-	&FeishuConfigRecord{},
-	&FeishuEventDedupRecord{},
-	&FeishuApprovalCardRecord{},
-	&FeishuBindCodeRecord{},
-	&FeishuQRScanRecord{},
+	// Generic channel gateway & remote task engines
+	&ChannelAdapterRecord{},
+	&ChannelBindingRecord{},
+	&ChannelBindCodeRecord{},
+	&ChannelInboundEventRecord{},
+	&ChannelActionDeliveryRecord{},
+	&RemoteTaskEngineRecord{},
+
+	// Durable jobs, token quotas & platform settings
 	&VBotJobRecord{},
 	&VBotTokenLimitRecord{},
 	&PlatformSettingRecord{},

@@ -63,6 +63,16 @@ func (cp *Server) Engine() *gin.Engine {
 		engine.HEAD("/internal/desktop-proxy/:sandbox_id/*filepath", cp.handleInternalDesktopProxy)
 	}
 
+	// Internal S2S Channel Gateway inbound endpoints (HMAC-SHA256 authenticated per adapter)
+	internalCh := engine.Group("/internal/channel-gateway/:channel/inbound")
+	{
+		internalCh.POST("/message", cp.handleChannelGatewayInboundMessage)
+		internalCh.POST("/approval", cp.handleChannelGatewayInboundApproval)
+		internalCh.POST("/question", cp.handleChannelGatewayInboundQuestion)
+		internalCh.POST("/redeem-bind-code", cp.handleChannelGatewayInboundRedeemBindCode)
+		internalCh.POST("/onboarding-connected", cp.handleChannelGatewayInboundOnboardingConnected)
+	}
+
 	// Authentication & Enterprise Identity endpoints (consolidated under /auth/*)
 	engine.GET("/auth/config", cp.serveAuthConfig)
 	engine.GET("/auth/login", cp.serveAuthLogin)
@@ -91,13 +101,8 @@ func (cp *Server) Engine() *gin.Engine {
 	// C2 v3 Client HTTP REST + SSE API (`/api/v1/...`)
 	cp.registerV1Routes(engine, reqAuthJSON, reqAdminJSON)
 
-	// Webhooks
-	webhooks := engine.Group("/webhooks")
-	{
-		webhooks.POST("/vcoder", cp.serveVCoderWebhook)
-		webhooks.POST("/feishu/events", cp.serveFeishuEvents)
-		webhooks.POST("/feishu/card", cp.serveFeishuCardAction)
-	}
+	// Webhooks (signed remote task engine status callbacks)
+	engine.POST("/webhooks/remote-task/:engine", cp.serveRemoteTaskWebhook)
 
 	engine.NoMethod(func(c *gin.Context) {
 		response.AbortCodeJSON(c, http.StatusMethodNotAllowed, response.CodeNotFound, http.StatusText(http.StatusMethodNotAllowed))
@@ -138,6 +143,7 @@ func isSafeCustomCallbackPath(customCb string) bool {
 	}
 	for _, prefix := range []string{
 		"/api/v1/",
+		"/internal/",
 		"/webhooks/",
 		"/admin",
 	} {

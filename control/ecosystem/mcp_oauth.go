@@ -202,7 +202,7 @@ func (s *AppStore) probeMCPWWWAuthenticate(ctx context.Context, validEndpoint st
 // DiscoverMCPOAuth runs MCP Authorization Spec discovery (RFC 9728 Protected Resource Metadata
 // followed by RFC 8414 / OIDC Authorization Server Metadata) against a remote MCP endpoint.
 func (s *AppStore) DiscoverMCPOAuth(ctx context.Context, endpointURL string) (MCPOAuthDiscovery, error) {
-	allowPrivate := s.allowPrivateForEndpoint(ConnKindMCPHTTP, endpointURL)
+	allowPrivate := s.isPrivateAllowed()
 	validEndpoint, err := ssrf.ValidateExternalEndpoint(endpointURL, allowPrivate)
 	if err != nil {
 		return MCPOAuthDiscovery{}, ValidationError{Msg: "MCP 服务地址不合法：" + err.Error()}

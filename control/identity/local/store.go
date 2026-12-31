@@ -557,8 +557,9 @@ func (s *Store) DeleteUserData(ctx context.Context, userID string) error {
 			&controldb.UserLLMConfigRecord{},
 			&controldb.OAuthStateTicketRecord{},
 			&controldb.OAuthDeviceFlowRecord{},
-			&controldb.FeishuBindCodeRecord{},
-			&controldb.FeishuQRScanRecord{},
+			&controldb.ChannelBindingRecord{},
+			&controldb.ChannelBindCodeRecord{},
+			&controldb.ChannelActionDeliveryRecord{},
 			&controldb.UserRecord{},
 		}
 		for _, m := range modelsByUser {

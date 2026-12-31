@@ -63,8 +63,8 @@ func parseFlexibleInt64(raw json.RawMessage) int64 {
 	return 0
 }
 
-// parseOAuthTokenResponse parses OAuth 2.0 / 2.1 JSON responses, Feishu nested `data` envelopes,
-// and urlencoded fallback responses (e.g. classic GitHub OAuth).
+// parseOAuthTokenResponse parses OAuth 2.0 / 2.1 JSON responses, nested `data` envelopes,
+// and urlencoded fallback responses.
 func parseOAuthTokenResponse(resp *http.Response) (parsedOAuthToken, error) {
 	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxOAuthMetaBodyBytes))
 	if err != nil {
@@ -224,7 +224,7 @@ func (s *AppStore) refreshConnectionToken(ctx context.Context, caller auth.Princ
 		clientSecret = strings.TrimSpace(sec)
 	}
 
-	tokenURL, err := ssrf.ValidateExternalEndpoint(latest.oauthTokenURL, s.allowPrivateForEndpoint(latest.Kind, latest.oauthTokenURL))
+	tokenURL, err := ssrf.ValidateExternalEndpoint(latest.oauthTokenURL, s.isPrivateAllowed())
 	if err != nil {
 		return AppConnection{}, "", err
 	}

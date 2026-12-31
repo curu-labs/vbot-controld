@@ -25,7 +25,7 @@ import (
 
 const (
 	ConnKindMCPHTTP = "mcp_http"
-	ConnKindCoder   = "coder"
+	ConnKindHTTPAPI = "http_api"
 
 	ScopeUser     = "user"
 	ScopePlatform = "platform"
@@ -115,29 +115,27 @@ func isCatalogEndpointReady(endpoint, source string) bool {
 	return true
 }
 
+func normalizeConnKind(raw string) string {
+	return strings.ToLower(strings.TrimSpace(raw))
+}
+
 func isSupportedConnKind(kind string) bool {
-	switch kind {
-	case ConnKindMCPHTTP, ConnKindCoder:
+	switch normalizeConnKind(kind) {
+	case ConnKindMCPHTTP, ConnKindHTTPAPI:
 		return true
 	default:
 		return false
 	}
 }
 
-func resolveAuthHeaderAndPrefix(kind, rawHeader string, rawPrefix *string) (header, prefix string) {
+func resolveAuthHeaderAndPrefix(_ string, rawHeader string, rawPrefix *string) (header, prefix string) {
 	header = strings.TrimSpace(rawHeader)
 	if header == "" {
-		if kind == ConnKindCoder {
-			header = "Coder-Session-Token"
-		} else {
-			header = "Authorization"
-		}
+		header = "Authorization"
 	}
 	prefix = "Bearer "
 	if rawPrefix != nil {
 		prefix = *rawPrefix
-	} else if kind == ConnKindCoder {
-		prefix = ""
 	}
 	return header, prefix
 }
@@ -150,13 +148,13 @@ type ProbeResult struct {
 }
 
 // AppConnection represents a user's encrypted credential & endpoint binding
-// (`mcp_http` or `coder`) stored strictly inside the Control Plane.
+// (`mcp_http` or `http_api`) stored strictly inside the Control Plane.
 type AppConnection struct {
 	ConnectionID            string            `json:"connection_id"`
 	UserID                  string            `json:"user_id"`
 	Name                    string            `json:"name"`
 	Slug                    string            `json:"slug"`
-	Kind                    string            `json:"kind"` // mcp_http | coder
+	Kind                    string            `json:"kind"` // mcp_http | http_api
 	EndpointURL             string            `json:"endpoint_url"`
 	AuthHeader              string            `json:"auth_header"`
 	AuthPrefix              string            `json:"auth_prefix"`
@@ -238,19 +236,14 @@ type McpServerSummary struct {
 
 // AppStore manages multi-user encrypted connections, per-Bot grants, and Streamable HTTP MCP sessions.
 type AppStore struct {
-	gdb             *gorm.DB
-	vault           *vault.Vault
-	allowPrivate    bool
-	trustedCoderURL string
-	httpClient      *http.Client
+	gdb          *gorm.DB
+	vault        *vault.Vault
+	allowPrivate bool
+	httpClient   *http.Client
 
 	mu           sync.Mutex
 	nextMcpReqID atomic.Int64
 	oauth        oauthRuntimeState
-}
-
-func (s *AppStore) SetTrustedCoderURL(raw string) {
-	s.trustedCoderURL = strings.TrimRight(strings.TrimSpace(raw), "/")
 }
 
 // SetAllowPrivate updates the private-network MCP endpoint policy at runtime.
@@ -267,9 +260,10 @@ func (s *AppStore) SetAllowPrivate(allow bool) {
 	s.httpClient = ssrf.NewSafeHTTPClient(45*time.Second, allow)
 }
 
-func (s *AppStore) allowPrivateForEndpoint(_ string, endpoint string) bool {
-	return s.allowPrivate ||
-		(s.trustedCoderURL != "" && strings.EqualFold(strings.TrimRight(endpoint, "/"), s.trustedCoderURL))
+func (s *AppStore) isPrivateAllowed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.allowPrivate
 }
 
 type streamableMcpSession struct {
@@ -282,9 +276,13 @@ type streamableMcpSession struct {
 
 // WithTx returns a view of the store whose queries all run inside tx (see bot.SQLStore.WithTx).
 func (s *AppStore) WithTx(tx *gorm.DB) *AppStore {
+	s.mu.Lock()
+	allow := s.allowPrivate
+	hc := s.httpClient
+	s.mu.Unlock()
 	return &AppStore{
-		gdb: tx, vault: s.vault, allowPrivate: s.allowPrivate, trustedCoderURL: s.trustedCoderURL,
-		httpClient: s.httpClient,
+		gdb: tx, vault: s.vault, allowPrivate: allow,
+		httpClient: hc,
 	}
 }
 
@@ -334,7 +332,7 @@ func fromDBAppConnection(rec controldb.AppConnectionRecord) AppConnection {
 		UserID:                  rec.UserID,
 		Name:                    rec.Name,
 		Slug:                    rec.Slug,
-		Kind:                    rec.Kind,
+		Kind:                    normalizeConnKind(rec.Kind),
 		EndpointURL:             rec.EndpointURL,
 		AuthHeader:              rec.AuthHeader,
 		AuthPrefix:              rec.AuthPrefix,
@@ -356,31 +354,37 @@ func fromDBAppConnection(rec controldb.AppConnectionRecord) AppConnection {
 }
 
 func (s *AppStore) SaveConnection(ctx context.Context, caller auth.Principal, in SaveConnectionInput) (AppConnection, error) {
-	kind := strings.ToLower(strings.TrimSpace(in.Kind))
+	kind := normalizeConnKind(in.Kind)
 	if !isSupportedConnKind(kind) {
-		return AppConnection{}, fmt.Errorf("unsupported connection kind %q (expected mcp_http or coder)", in.Kind)
+		return AppConnection{}, fmt.Errorf("unsupported connection kind %q (expected mcp_http or http_api)", in.Kind)
 	}
 
 	name := strings.TrimSpace(in.Name)
 	if name == "" {
-		if kind == ConnKindCoder {
-			name = "K8s Coder"
-		} else {
-			return AppConnection{}, errors.New("connection name is required")
-		}
+		return AppConnection{}, errors.New("connection name is required")
 	}
 
 	endpoint := strings.TrimSpace(in.EndpointURL)
-	if endpoint == "" && kind == ConnKindCoder && s.trustedCoderURL != "" {
-		endpoint = s.trustedCoderURL
-	}
-	validURL, err := ssrf.ValidateExternalEndpoint(endpoint, s.allowPrivateForEndpoint(kind, endpoint))
+	validURL, err := ssrf.ValidateExternalEndpoint(endpoint, s.isPrivateAllowed())
 	if err != nil {
 		return AppConnection{}, err
 	}
 	validURL = strings.TrimRight(validURL, "/")
 
-	authHeader, authPrefix := resolveAuthHeaderAndPrefix(kind, in.AuthHeader, in.AuthPrefix)
+	rawHeader := strings.TrimSpace(in.AuthHeader)
+	rawPrefix := in.AuthPrefix
+	if rawHeader == "" && strings.TrimSpace(in.Slug) != "" {
+		if cat, cerr := s.GetCatalogApp(ctx, in.Slug); cerr == nil {
+			if strings.TrimSpace(cat.TokenHeader) != "" {
+				rawHeader = strings.TrimSpace(cat.TokenHeader)
+			}
+			if rawPrefix == nil {
+				p := cat.TokenPrefix
+				rawPrefix = &p
+			}
+		}
+	}
+	authHeader, authPrefix := resolveAuthHeaderAndPrefix(kind, rawHeader, rawPrefix)
 	if IsReservedHeader(authHeader) {
 		return AppConnection{}, fmt.Errorf("header %q is reserved and cannot be overridden", authHeader)
 	}

@@ -16,17 +16,17 @@ import (
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/agent/office"
 	"github.com/curu-labs/vbot-controld/control/bot"
-	"github.com/curu-labs/vbot-controld/control/connectors/channel"
+	"github.com/curu-labs/vbot-controld/control/channel"
 	"github.com/curu-labs/vbot-controld/control/devices"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	localauth "github.com/curu-labs/vbot-controld/control/identity/local"
 	"github.com/curu-labs/vbot-controld/control/identity/sso"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/models"
+	"github.com/curu-labs/vbot-controld/control/remotetask"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/storage/quota"
 	"github.com/curu-labs/vbot-controld/control/vault"
-	"github.com/curu-labs/vbot-controld/control/vcoder"
 	providerdb "github.com/curu-labs/vbot-controld/sandbox-provider/db"
 	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
 	"gorm.io/gorm"
@@ -61,17 +61,12 @@ type ControlPlane struct {
 	Apps                  *ecosystem.AppStore
 	Models                *models.Store
 	LocalAuth             *localauth.Store
-	Feishu                *channel.FeishuBridge
+	Channels              *channel.Gateway
+	RemoteTasks           *remotetask.Store
 	Takeovers             *devices.Coordinator
-	vcoderWebhookURL      string
-	vcoderWebhookSecret   string
-	VCoderCloud           *vcoder.Client
-	VCoderCloudURL        string
-	VCoderServiceToken    string
-	TrustedCoderURL       string
 	HubTransport          http.RoundTripper // vbot-hub 下载用；nil 时克隆 http.DefaultTransport，测试注入假 GitHub
 	hubCheck              hubCheckState
-	FeishuHTTPClient      *http.Client
+	ChannelHTTPClient     *http.Client
 	BrowserExecutor       func(ctx context.Context, runnerID, op string, rawArgs json.RawMessage) (string, error)
 	RunnerExec            RunnerToolExecutor
 	AllowPrivateEndpoints bool
@@ -143,13 +138,6 @@ func (cp *ControlPlane) initSubsystems() {
 	if cp.vault == nil {
 		cp.vault = vault.New("")
 	}
-	cp.VCoderCloud = vcoder.NewClient(vcoder.ClientConfig{
-		BaseURL:         cp.VCoderCloudURL,
-		ServiceToken:    cp.VCoderServiceToken,
-		TrustedCoderURL: cp.TrustedCoderURL,
-		AllowPrivate:    cp.AllowPrivateEndpoints,
-		Authn:           cp.Authn,
-	})
 	gdb, ok := cp.GORMDatabase()
 	if !ok {
 		return
@@ -172,7 +160,6 @@ func (cp *ControlPlane) initSubsystems() {
 		}
 	}
 	if apps, err := ecosystem.NewAppStore(gdb, cp.vault, cp.AllowPrivateEndpoints); err == nil {
-		apps.SetTrustedCoderURL(cp.TrustedCoderURL)
 		apps.SetOnAppConnected(func(ctx context.Context, caller auth.Principal, slug, _ string) {
 			cp.AutoResolvePendingToolGate(ctx, caller, office.ToolAppConnect, slug)
 		})
@@ -181,14 +168,19 @@ func (cp *ControlPlane) initSubsystems() {
 	if ms, err := models.NewStore(gdb, cp.vault, cp.AllowPrivateEndpoints); err == nil {
 		cp.Models = ms
 	}
-	if fb, err := channel.NewFeishuBridge(gdb, cp.vault, cp.FeishuHTTPClient); err == nil {
-		fb.SetOnScanConnected(func(ctx context.Context, caller auth.Principal, _ string, paired bool) {
-			cp.AutoResolvePendingToolGate(ctx, caller, office.ToolRequestFeishuConnect, "")
-			if paired {
-				cp.AutoResolvePendingToolGate(ctx, caller, office.ToolRequestFeishuPair, "")
+	if gw, err := channel.NewGateway(gdb, cp.vault, cp.ChannelHTTPClient); err == nil {
+		gw.SetOnConfigured(func(ctx context.Context, caller auth.Principal, _ string, configured bool, externalUserID string) {
+			if configured {
+				cp.AutoResolvePendingToolGate(ctx, caller, office.ToolChannelConnect, "")
+			}
+			if externalUserID != "" {
+				cp.AutoResolvePendingToolGate(ctx, caller, office.ToolChannelPair, "")
 			}
 		})
-		cp.Feishu = fb
+		cp.Channels = gw
+	}
+	if rtStore, err := remotetask.NewStore(gdb, cp.vault, cp.Authn); err == nil {
+		cp.RemoteTasks = rtStore
 	}
 	cp.BindSandboxStore()
 	cp.BindOIDCStore()

@@ -420,3 +420,69 @@ export interface SaveSkillInput {
   text?: string
   enabled?: boolean
 }
+
+// ---- 消息通道适配器（/api/v1/admin/channels）----
+
+export interface ChannelAdapter {
+  channel_id: string
+  title: string
+  description?: string
+  endpoint_url: string
+  has_secret: boolean
+  secret_mask?: string
+  capabilities?: string[]
+  enabled: boolean
+  updated_at_ms: number
+}
+
+export interface SaveChannelAdapterInput {
+  channel_id: string
+  title: string
+  description?: string
+  endpoint_url: string
+  /** 省略表示更新时保留已有密钥；新建时必填（至少 16 位） */
+  auth_secret?: string
+  capabilities?: string[]
+  enabled?: boolean
+}
+
+// ---- 远程任务引擎（/api/v1/admin/remote-task-engines）----
+
+export interface RemoteTaskEngine {
+  engine_id: string
+  slug: string
+  title: string
+  base_url: string
+  service_token_header: string
+  has_service_token: boolean
+  service_token_mask?: string
+  workspaces_path: string
+  webhook_url?: string
+  has_webhook_secret: boolean
+  webhook_secret_mask?: string
+  webhook_sig_header: string
+  workspace_capability: string
+  code_host_capability: string
+  enabled: boolean
+  is_default: boolean
+  updated_at_ms: number
+}
+
+export interface SaveRemoteTaskEngineInput {
+  engine_id?: string
+  slug: string
+  title: string
+  base_url: string
+  service_token_header?: string
+  /** 省略保留原值，传空串清除 */
+  service_token?: string
+  workspaces_path?: string
+  webhook_url?: string
+  /** 省略保留原值，传空串清除；非空时至少 32 字节且与 webhook_url 成对出现 */
+  webhook_secret?: string
+  webhook_sig_header?: string
+  workspace_capability?: string
+  code_host_capability?: string
+  enabled?: boolean
+  is_default?: boolean
+}

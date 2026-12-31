@@ -167,7 +167,7 @@ type Task struct {
 	foreground                       bool
 	Handle                           string `json:"handle"`
 	SessionID                        string `json:"session_id"`
-	Kind                             string `json:"kind"` // api.TaskRunnerTool | api.TaskVCoder
+	Kind                             string `json:"kind"` // api.TaskRunnerTool | api.TaskRemote
 	Title                            string `json:"title"`
 	RemoteID                         string `json:"remote_id,omitempty"`
 	Status                           string `json:"status"`

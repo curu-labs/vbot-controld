@@ -33,7 +33,7 @@ const (
 	ToolScheduleCreate  = "schedule_create"
 	ToolScheduleUpdate  = "schedule_update"
 	ToolScheduleDelete  = "schedule_delete"
-	ToolNotifyFeishu    = "notify_feishu"
+	ToolNotifyChannel   = "notify_channel"
 	ToolRequestTakeover = "request_takeover"
 
 	ToolSkillList        = "skill_list"
@@ -44,12 +44,12 @@ const (
 	ToolBotUpdateProfile = "bot_update_profile"
 	ToolCreateBot        = "create_bot"
 
-	ToolAppConnect           = "app_connect"
-	ToolAppGrant             = "app_grant"
-	ToolAppRevoke            = "app_revoke"
-	ToolRequestFeishuConnect = "request_feishu_connect"
-	ToolRequestFeishuPair    = "request_feishu_pair_code"
-	ToolSetAway              = "set_away"
+	ToolAppConnect     = "app_connect"
+	ToolAppGrant       = "app_grant"
+	ToolAppRevoke      = "app_revoke"
+	ToolChannelConnect = "channel_connect"
+	ToolChannelPair    = "channel_pair"
+	ToolSetAway        = "set_away"
 
 	ToolMcpDiscoverTools = "mcp_discover_tools"
 	ToolMcpCallTool      = "mcp_call_tool"
@@ -63,18 +63,18 @@ const (
 	ToolBrowserScreenshot = "browser_screenshot"
 	ToolBrowserUpload     = "browser_upload"
 
-	ToolCoderWorkspacesList = "coder_workspaces_list"
-	ToolCoderWorkspaceWake  = "coder_workspace_wake"
-	ToolVCoderTaskDispatch  = "vcoder_task_dispatch"
-	ToolVCoderTaskStatus    = "vcoder_task_status"
-	ToolVCoderTaskSteer     = "vcoder_task_steer"
-	ToolVCoderTaskCancel    = "vcoder_task_cancel"
+	ToolRemoteWorkspacesList = "remote_workspaces_list"
+	ToolRemoteWorkspaceWake  = "remote_workspace_wake"
+	ToolRemoteTaskDispatch   = "remote_task_dispatch"
+	ToolRemoteTaskStatus     = "remote_task_status"
+	ToolRemoteTaskSteer      = "remote_task_steer"
+	ToolRemoteTaskCancel     = "remote_task_cancel"
 )
 
 // intrinsicColleagueTools are VBot's built-in colleague lifecycle & collaboration
-// primitives (each enforcing its own least-privilege or approval gate). External
-// engineering dispatch tools (coder_*, vcoder_task_*) are NOT force-allowed here so
-// restricted read-only roles cannot dispatch remote coding tasks unless allowlisted.
+// primitives (each enforcing its own least-privilege or approval gate). Remote task
+// dispatch tools are NOT force-allowed here so restricted read-only roles cannot
+// dispatch remote execution tasks unless allowlisted.
 var intrinsicColleagueTools = map[string]bool{
 	ToolMemorySave:       true,
 	ToolMemoryForget:     true,
@@ -85,7 +85,7 @@ var intrinsicColleagueTools = map[string]bool{
 	ToolScheduleCreate:   true,
 	ToolScheduleUpdate:   true,
 	ToolScheduleDelete:   true,
-	ToolNotifyFeishu:     true,
+	ToolNotifyChannel:    true,
 	ToolRequestTakeover:  true,
 	ToolSkillList:        true,
 	ToolSkillLoad:        true,
@@ -135,7 +135,7 @@ func ComputerToolSpecs() []llm.ToolSpec {
 		{
 			Name: "Bash",
 			Description: `Executes shell or data-processing commands (e.g. python3 scripts for CSV/Excel/JSON analysis, jq, curl, health checks) inside the user's Office VM (/workspace).
-- For heavy multi-file repository compilation or software engineering tasks, dispatch to vcoder-cloud (K8s Coder Workspace) instead of compiling inside the Office VM.`,
+- For heavy multi-file repository compilation or software engineering tasks, dispatch to the configured remote task engine instead of compiling inside the Office VM.`,
 			InputSchema: json.RawMessage(`{"type":"object","properties":{"command":{"type":"string","description":"Shell command to execute"},"cwd":{"type":"string","description":"Optional working directory within /workspace"},"description":{"type":"string","description":"Short 5-10 word summary"},"run_in_background":{"type":"boolean","description":"Run in background and inspect or cancel via tasks"}},"required":["command"],"additionalProperties":false}`),
 		},
 	}
@@ -189,9 +189,9 @@ func BotIntrinsicToolSpecs() []llm.ToolSpec {
 			InputSchema: json.RawMessage(`{"type":"object","properties":{"schedule_id":{"type":"string","description":"要删除的定时任务 ID，如 sched_xxx"},"reminder_id":{"type":"string","description":"要取消的待触发一次性提醒 ID，如 in_xxx"}}}`),
 		},
 		{
-			Name:        ToolNotifyFeishu,
-			Description: "将关键告警、任务结论或进展摘要主动推送至用户绑定的飞书私聊（无需指定收件人）。",
-			InputSchema: json.RawMessage(`{"type":"object","required":["message"],"properties":{"message":{"type":"string","description":"要发送到用户飞书私聊的正文"}}}`),
+			Name:        ToolNotifyChannel,
+			Description: "将关键告警、任务结论或进展摘要主动推送至用户绑定的外部消息通道（未指定 channel 时默认发往用户已绑定的消息通道）。",
+			InputSchema: json.RawMessage(`{"type":"object","required":["message"],"properties":{"channel":{"type":"string","description":"可选：目标通道标识；留空自动选择用户已绑定的通道"},"message":{"type":"string","description":"要发送到外部消息通道的正文"}}}`),
 		},
 		{
 			Name:        ToolRequestTakeover,
@@ -205,8 +205,8 @@ func BotIntrinsicToolSpecs() []llm.ToolSpec {
 		},
 		{
 			Name:        ToolSkillLoad,
-			Description: "按技能名称读取完整的云端技能操作规程（如 swe-onboarding、codereview-onboarding、plane-onboarding 等）。",
-			InputSchema: json.RawMessage(`{"type":"object","required":["name"],"properties":{"name":{"type":"string","description":"技能名称，如 swe-onboarding"}}}`),
+			Description: "按技能名称读取完整的云端技能操作规程。",
+			InputSchema: json.RawMessage(`{"type":"object","required":["name"],"properties":{"name":{"type":"string","description":"技能名称"}}}`),
 		},
 		{
 			Name:        ToolSkillSave,
@@ -235,12 +235,12 @@ func BotIntrinsicToolSpecs() []llm.ToolSpec {
 		},
 		{
 			Name:        ToolAppConnect,
-			Description: "当需要使用平台预置目录中用户尚未连接的外部应用（如 github / gitea / plane / jira / confluence / feishu / rancher / postman）时，弹出连接引导卡让用户安全配置凭据（你不会接触任何令牌）。",
-			InputSchema: json.RawMessage(`{"type":"object","required":["app"],"properties":{"app":{"type":"string","description":"应用标识，如 plane、github、jira、feishu"}}}`),
+			Description: "当需要使用平台预置目录中用户尚未连接的外部应用时，弹出连接引导卡让用户安全配置凭据（你不会接触任何令牌）。",
+			InputSchema: json.RawMessage(`{"type":"object","required":["app"],"properties":{"app":{"type":"string","description":"应用标识（slug）"}}}`),
 		},
 		{
 			Name:        ToolAppGrant,
-			Description: "向用户申请授权使用某个已连接但尚未授权给你的外部应用（用户批准后即可调用其 MCP 或代码仓库工具）。",
+			Description: "向用户申请授权使用某个已连接但尚未授权给你的外部应用（用户批准后即可调用其 MCP 或远端工具）。",
 			InputSchema: json.RawMessage(`{"type":"object","required":["app"],"properties":{"app":{"type":"string","description":"已连接的应用标识或名称"}}}`),
 		},
 		{
@@ -250,23 +250,24 @@ func BotIntrinsicToolSpecs() []llm.ToolSpec {
 		},
 		{
 			Name:        ToolSetAway,
-			Description: "切换用户的飞书外出模式（away=true 表示离开电脑需飞书推送；away=false 表示回到桌面免打扰）。",
-			InputSchema: json.RawMessage(`{"type":"object","required":["away"],"properties":{"away":{"type":"boolean","description":"是否开启外出模式"}}}`),
+			Description: "切换用户的消息通道外出模式（away=true 表示离开电脑需主动推送；away=false 表示回到桌面免打扰）。",
+			InputSchema: json.RawMessage(`{"type":"object","required":["away"],"properties":{"away":{"type":"boolean","description":"是否开启外出模式"},"channel":{"type":"string","description":"可选：指定通道标识；留空作用于所有已绑定通道"}}}`),
 		},
 	}
 }
 
-func BotFeishuOnboardingToolSpecs() []llm.ToolSpec {
+// BotChannelOnboardingToolSpecs exposes generic channel connection & pairing tools.
+func BotChannelOnboardingToolSpecs() []llm.ToolSpec {
 	return []llm.ToolSpec{
 		{
-			Name:        ToolRequestFeishuConnect,
-			Description: "弹出飞书应用连接卡片（支持飞书扫码一键创建应用或填写 AppID/AppSecret，凭据仅存于控制面加密仓）。",
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"replace":{"type":"boolean","description":"仅用户明确要求更换飞书应用时设为 true"}}}`),
+			Name:        ToolChannelConnect,
+			Description: "弹出外部消息通道安全连接卡片（支持扫码一键接入或填写应用凭据，凭据由通道适配器加密托管）。",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"channel":{"type":"string","description":"可选：通道标识；留空自动选择默认已启用通道"},"replace":{"type":"boolean","description":"仅用户明确要求更换通道应用时设为 true"}}}`),
 		},
 		{
-			Name:        ToolRequestFeishuPair,
-			Description: "为用户生成 10 分钟有效的一次性飞书私聊配对码卡片，用户在飞书私聊发送「绑定 <配对码>」即可完成绑定。",
-			InputSchema: json.RawMessage(`{"type":"object","properties":{}}`),
+			Name:        ToolChannelPair,
+			Description: "为用户生成 10 分钟有效的一次性通道配对码卡片，用户在外部消息通道私聊发送配对指令即可完成账号绑定。",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"channel":{"type":"string","description":"可选：通道标识；留空自动选择默认已启用通道"}}}`),
 		},
 	}
 }
@@ -275,13 +276,13 @@ func BotMcpMetaToolSpecs() []llm.ToolSpec {
 	return []llm.ToolSpec{
 		{
 			Name:        ToolMcpDiscoverTools,
-			Description: "按需查询已授权或平台共享 MCP 服务的工具清单与参数 schema（纯只读）。工具较多的服务（如 GitHub / Gitea / Jira）不会在每轮全部展开，先用此工具按 server 或 query 关键词检索准确工具名与参数，再用 mcp_call_tool 调用。",
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"server":{"type":"string","description":"可选：MCP 服务标识（slug，如 github、gitea、plane、jira）或名称；留空则列出全部可用服务"},"query":{"type":"string","description":"可选：空格分隔的检索关键词（匹配工具名与描述，如 pull request / issue / branch / review）"},"include_schema":{"type":"boolean","description":"是否返回工具完整 input_schema（指定 server 或 query 时默认 true，超限时自动摘要）"}}}`),
+			Description: "按需查询已授权或平台共享 MCP 服务的工具清单与参数 schema（纯只读）。工具较多的服务不会在每轮全部展开，先用此工具按 server 或 query 关键词检索准确工具名与参数，再用 mcp_call_tool 调用。",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"server":{"type":"string","description":"可选：MCP 服务标识（slug）或名称；留空则列出全部可用服务"},"query":{"type":"string","description":"可选：空格分隔的检索关键词（匹配工具名与描述，如 pull request / issue / branch / review）"},"include_schema":{"type":"boolean","description":"是否返回工具完整 input_schema（指定 server 或 query 时默认 true，超限时自动摘要）"}}}`),
 		},
 		{
 			Name:        ToolMcpCallTool,
 			Description: "调用已授权或平台共享 MCP 服务上的指定远端工具（凭据留在控制面加密仓，写操作与高风险操作由策略与用户审批卡把关）。调用前若不确定参数结构，请先用 mcp_discover_tools 核实。",
-			InputSchema: json.RawMessage(`{"type":"object","required":["server","tool"],"properties":{"server":{"type":"string","description":"MCP 服务标识（slug，如 github、gitea、plane）或连接 ID"},"tool":{"type":"string","description":"通过 mcp_discover_tools 查到的远端工具名"},"arguments":{"type":"object","description":"传给该工具的 JSON 参数对象"}}}`),
+			InputSchema: json.RawMessage(`{"type":"object","required":["server","tool"],"properties":{"server":{"type":"string","description":"MCP 服务标识（slug）或连接 ID"},"tool":{"type":"string","description":"通过 mcp_discover_tools 查到的远端工具名"},"arguments":{"type":"object","description":"传给该工具的 JSON 参数对象"}}}`),
 		},
 	}
 }
@@ -331,48 +332,53 @@ func BotBrowserToolSpecs() []llm.ToolSpec {
 	}
 }
 
-func BotVCoderCloudToolSpecs() []llm.ToolSpec {
+// BotRemoteTaskToolSpecs exposes vendor-agnostic remote workspace & asynchronous task engine tools.
+func BotRemoteTaskToolSpecs() []llm.ToolSpec {
 	return []llm.ToolSpec{
 		{
-			Name:        ToolCoderWorkspacesList,
-			Description: "列出用户在现有 K8s Coder 集群中的常驻主力研发工作区（Workspace 名称、运行/休眠状态、Runner 在线状态与 Coder Web IDE 地址）。",
-			InputSchema: json.RawMessage(`{"type":"object","properties":{}}`),
+			Name:        ToolRemoteWorkspacesList,
+			Description: "列出用户在远程开发集群中的常驻研发工作区（工作区名称、运行/休眠状态、在线状态与 Web IDE 地址）。",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"engine":{"type":"string","description":"可选：指定远程任务引擎标识；留空使用平台默认引擎"}}}`),
 		},
 		{
-			Name:        ToolCoderWorkspaceWake,
-			Description: "按需唤醒用户处于 stopped 休眠态的常驻 K8s Coder 研发工作区（触发 Coder transition=start，绝不新建或销毁工作区）。",
-			InputSchema: json.RawMessage(`{"type":"object","required":["workspace_name"],"properties":{"workspace_name":{"type":"string","description":"Coder 工作区名称，如 dev-main"},"workspace_owner":{"type":"string","description":"可选所有者用户名"}}}`),
+			Name:        ToolRemoteWorkspaceWake,
+			Description: "按需唤醒用户处于休眠态的远程研发工作区（仅唤醒已有工作区，绝不新建或销毁工作区）。",
+			InputSchema: json.RawMessage(`{"type":"object","required":["workspace_name"],"properties":{"engine":{"type":"string","description":"可选：指定远程任务引擎标识"},"workspace_name":{"type":"string","description":"目标远程工作区名称，如 dev-main"},"workspace_owner":{"type":"string","description":"可选所有者用户名"}}}`),
 		},
 		{
-			Name:        ToolVCoderTaskDispatch,
-			Description: "将仓库级代码开发、Bug 修复、编译测试或 PR 提审任务派发给 VCoder Cloud（自动唤醒用户的常驻 K8s Coder 工作区，并在物理锁定的独立 Git Worktree ~/.vcoder/worktrees/<repo>-<task_id> 内执行，不触碰开发者主工作树）。派发后任务在后台执行，完成时结果会作为消息进入你的收件箱，不需要轮询。",
-			InputSchema: json.RawMessage(`{"type":"object","required":["workspace_name","repo_path","prompt"],"properties":{"workspace_name":{"type":"string","description":"目标常驻 Coder 工作区名称"},"workspace_owner":{"type":"string","description":"可选 Coder 用户名"},"repo_path":{"type":"string","description":"Coder $HOME 下的仓库相对路径，如 workspace/order-svc"},"base_branch":{"type":"string","description":"基准分支，默认 main"},"title":{"type":"string","description":"任务简短标题"},"prompt":{"type":"string","description":"完整的工程需求背景、修改边界与测试验收标准"},"forge_repo":{"type":"string","description":"可选远端 GitHub/Gitea owner/repo，用于单测通过后提交 swe/* PR 审批卡"}}}`),
+			Name:        ToolRemoteTaskDispatch,
+			Description: "将仓库级代码开发、Bug 修复、编译测试或 PR 提审任务派发给远程任务引擎（在远程工作区的独立隔离 Git Worktree 内执行，不触碰开发者主工作树）。派发后任务在后台执行，完成、失败或需要审批时结果会作为消息进入你的收件箱，无需轮询。",
+			InputSchema: json.RawMessage(`{"type":"object","required":["workspace_name","repo_path","prompt"],"properties":{"engine":{"type":"string","description":"可选：指定远程任务引擎标识"},"workspace_name":{"type":"string","description":"目标常驻远程工作区名称"},"workspace_owner":{"type":"string","description":"可选工作区所有者用户名"},"repo_path":{"type":"string","description":"工作区 $HOME 下的仓库相对路径，如 workspace/order-svc"},"base_branch":{"type":"string","description":"基准分支，默认 main"},"title":{"type":"string","description":"任务简短标题"},"prompt":{"type":"string","description":"完整的工程需求背景、修改边界与测试验收标准"},"forge_repo":{"type":"string","description":"可选远端代码托管 owner/repo，用于单测通过后提交 PR 审批卡"}}}`),
 		},
 		{
-			Name:        ToolVCoderTaskStatus,
-			Description: "查询已派发给 VCoder Cloud 的编程任务进度、变更摘要、待审批门控（Plan / PR Diff）、PR 链接及一键打开 Coder Web IDE / VS Code 直连该 Worktree 的深链。",
-			InputSchema: json.RawMessage(`{"type":"object","required":["task_id"],"properties":{"task_id":{"type":"string","description":"编程任务 ID，如 vct_xxx"}}}`),
+			Name:        ToolRemoteTaskStatus,
+			Description: "查询已派发的远程任务进度、变更摘要、待审批门控（Plan / PR Diff）、PR 链接及一键打开 Web IDE / VS Code 直连该 Worktree 的深链。",
+			InputSchema: json.RawMessage(`{"type":"object","required":["task_id"],"properties":{"engine":{"type":"string","description":"可选：指定远程任务引擎标识"},"task_id":{"type":"string","description":"远程任务 ID"}}}`),
 		},
 		{
-			Name:        ToolVCoderTaskSteer,
-			Description: "向正在 Coder 工作区中运行的 VCoder Cloud 编程任务追加补充指导意见或紧急调整方向（priority='now' 实时抢占，'next' 下一步生效）。",
-			InputSchema: json.RawMessage(`{"type":"object","required":["task_id","prompt"],"properties":{"task_id":{"type":"string","description":"编程任务 ID"},"prompt":{"type":"string","description":"补充指导指令"},"priority":{"type":"string","enum":["now","next"]}}}`),
+			Name:        ToolRemoteTaskSteer,
+			Description: "向正在远程工作区中运行的任务追加补充指导意见或紧急调整方向（priority='now' 实时抢占，'next' 下一步生效）。",
+			InputSchema: json.RawMessage(`{"type":"object","required":["task_id","prompt"],"properties":{"engine":{"type":"string","description":"可选：指定远程任务引擎标识"},"task_id":{"type":"string","description":"远程任务 ID"},"prompt":{"type":"string","description":"补充指导指令"},"priority":{"type":"string","enum":["now","next"]}}}`),
 		},
 		{
-			Name:        ToolVCoderTaskCancel,
-			Description: "取消正在运行的 VCoder Cloud 编程任务。",
-			InputSchema: json.RawMessage(`{"type":"object","required":["task_id"],"properties":{"task_id":{"type":"string","description":"编程任务 ID"}}}`),
+			Name:        ToolRemoteTaskCancel,
+			Description: "取消正在运行的远程任务。",
+			InputSchema: json.RawMessage(`{"type":"object","required":["task_id"],"properties":{"engine":{"type":"string","description":"可选：指定远程任务引擎标识"},"task_id":{"type":"string","description":"远程任务 ID"}}}`),
 		},
 	}
 }
 
-func IsVCoderCloudTool(toolName string) bool {
+func IsRemoteTaskTool(toolName string) bool {
 	switch toolName {
-	case ToolCoderWorkspacesList, ToolCoderWorkspaceWake, ToolVCoderTaskDispatch, ToolVCoderTaskStatus, ToolVCoderTaskSteer, ToolVCoderTaskCancel:
+	case ToolRemoteWorkspacesList, ToolRemoteWorkspaceWake, ToolRemoteTaskDispatch, ToolRemoteTaskStatus, ToolRemoteTaskSteer, ToolRemoteTaskCancel:
 		return true
 	default:
 		return false
 	}
+}
+
+func IsChannelOnboardingTool(toolName string) bool {
+	return toolName == ToolChannelConnect || toolName == ToolChannelPair
 }
 
 func IsBrowserTool(toolName string) bool {
@@ -385,10 +391,6 @@ func IsBrowserTool(toolName string) bool {
 }
 
 // IsToolPermittedForBot checks whether toolName is permitted for prof.
-// Note: MCP tools (direct `mcp__*` and meta-tools `mcp_discover_tools`/`mcp_call_tool`)
-// are already scoped to apps granted to prof.BotID or ready platform-shared MCPs;
-// intrinsic colleague tools are shared across colleagues, while workspace, browser,
-// and VCoder Cloud dispatch tools obey ToolsAllowlist (matched case-insensitively).
 func IsToolPermittedForBot(toolName string, prof BotRuntimeProfile) bool {
 	if intrinsicColleagueTools[toolName] ||
 		strings.HasPrefix(toolName, "mcp__") ||

@@ -20,7 +20,7 @@ func TestOfficeTemplatesAndSilentPatrol(t *testing.T) {
 		inspected.Store(true)
 		for _, spec := range req.Tools {
 			switch spec.Name {
-			case "no_update", "Write", "Edit", "swe_propose_pr", "vcoder_task_dispatch":
+			case "no_update", "Write", "Edit", "swe_propose_pr", "vcoder_task_dispatch", "remote_task_dispatch":
 				t.Errorf("unexpected patrol operation %s", spec.Name)
 			}
 		}
@@ -42,7 +42,7 @@ func TestOfficeTemplatesAndSilentPatrol(t *testing.T) {
 		t.Fatal("empty template catalog")
 	}
 	known := map[string]bool{agent.ToolSend: true, agent.ToolHistory: true, agent.ToolTasks: true, agent.ToolNotesUpdate: true, agent.ToolRemindMe: true, agent.ToolAskUserQuestion: true}
-	for _, specs := range [][]llm.ToolSpec{office.ComputerToolSpecs(), office.BotIntrinsicToolSpecs(), office.BotFeishuOnboardingToolSpecs(), office.BotMcpMetaToolSpecs(), office.BotBrowserToolSpecs(), office.BotVCoderCloudToolSpecs()} {
+	for _, specs := range [][]llm.ToolSpec{office.ComputerToolSpecs(), office.BotIntrinsicToolSpecs(), office.BotChannelOnboardingToolSpecs(), office.BotMcpMetaToolSpecs(), office.BotBrowserToolSpecs(), office.BotRemoteTaskToolSpecs()} {
 		for _, s := range specs {
 			known[s.Name] = true
 		}

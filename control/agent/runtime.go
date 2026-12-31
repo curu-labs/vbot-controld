@@ -365,7 +365,7 @@ func (r *Runtime) finishTask(ctx context.Context, t Task, status, result string)
 	r.finishTaskTainted(ctx, t, status, result, false)
 }
 
-// TrackRemoteTask records a job running elsewhere (e.g. a VCoder task); Tick
+// TrackRemoteTask records a job running on a remote task engine; Tick
 // polls it through Host.PollTask and reports completion to the inbox.
 func (r *Runtime) TrackRemoteTask(ctx context.Context, sessionID, kind, remoteID, title string, timeout time.Duration) (Task, error) {
 	t, err := r.store.CreateTask(ctx, Task{SessionID: sessionID, Kind: kind, RemoteID: remoteID, Title: title, TimeoutMs: timeout.Milliseconds()})
@@ -435,7 +435,7 @@ type Decision struct {
 	// Args replaces the frozen arguments (an approval edited by the user).
 	Args    json.RawMessage
 	Answers map[string]string
-	// Via names where the user answered (desktop, feishu…), for the event.
+	// Via names where the user answered (desktop, channel_id…), for the event.
 	Via string
 	// Decision is the approval decision reported to clients (allow_once,
 	// allow_with_patch, allow_always); empty means allow_once or deny by Allow.

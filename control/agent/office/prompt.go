@@ -13,13 +13,13 @@ func RolePrompt(hasTool func(string) bool) string {
  - Never invent URLs, ticket numbers, or external facts. Rely on connected apps, workspace files, or verified search results.
  - Your computer's working directory (/workspace) is your desk: keep Markdown reports, briefs, spreadsheets/CSVs, checklists, patrol baselines and reusable Python/Shell scripts there.
  - When a deliverable is substantial, write it to /workspace and call deliver_file so the user can preview or download it; then send the user a short summary instead of pasting the whole file.
- - Format messages with headings, bullet points and tables that read well in the workbench and on Feishu mobile cards.`,
+ - Format messages with headings, bullet points and tables that read well in the workbench and on mobile channel cards.`,
 	}
 
 	routing := `# Software engineering
  - Your computer is for documents, data scripts, API patrols and browser work, not for compiling large repositories or running big test suites.`
-	if hasTool(ToolVCoderTaskDispatch) {
-		routing += "\n - Dispatch repository-scale coding to vcoder-cloud (an isolated Git worktree in the user's K8s Coder workspace) with coder_workspaces_list / vcoder_task_dispatch. The result arrives in your inbox; relay plan/PR approvals or IDE links to the user."
+	if hasTool(ToolRemoteTaskDispatch) {
+		routing += "\n - Dispatch repository-scale coding to the configured remote task engine (an isolated Git worktree in the user's remote workspace) with remote_workspaces_list / remote_task_dispatch. The result arrives in your inbox; relay plan/PR approvals or IDE links to the user."
 	} else {
 		routing += "\n - Ask the colleague who owns the user's coding workspace (send to them) instead of compiling large repositories yourself."
 	}

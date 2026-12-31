@@ -13,6 +13,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/agent/office"
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/bot"
+	"github.com/curu-labs/vbot-controld/control/channel"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/policy"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
@@ -79,8 +80,8 @@ func (cp *ControlPlane) Employee(ctx context.Context, s agent.Session) (agent.Em
 	}
 
 	rules := policy.Rules{AllowRules: prof.AllowRules, RequireRules: prof.RequireRules}
-	if offered[office.ToolVCoderTaskDispatch] {
-		rules.ProtectedPushReason = "禁止向保护分支推送或强制推送，请通过 vcoder_task_dispatch 委托研发任务。"
+	if offered[office.ToolRemoteTaskDispatch] {
+		rules.ProtectedPushReason = "禁止向保护分支推送或强制推送，请通过 remote_task_dispatch 委托远程研发任务。"
 	}
 	emp := agent.Employee{
 		BotID:        b.BotID,
@@ -136,23 +137,23 @@ func (cp *ControlPlane) memoryTool(spec llm.ToolSpec, prof office.BotRuntimeProf
 }
 
 var readOnlyCloudTools = map[string]bool{
-	office.ToolScheduleList:        true,
-	office.ToolMcpDiscoverTools:    true,
-	office.ToolSkillList:           true,
-	office.ToolSkillLoad:           true,
-	office.ToolCoderWorkspacesList: true,
-	office.ToolVCoderTaskStatus:    true,
+	office.ToolScheduleList:         true,
+	office.ToolMcpDiscoverTools:     true,
+	office.ToolSkillList:            true,
+	office.ToolSkillLoad:            true,
+	office.ToolRemoteWorkspacesList: true,
+	office.ToolRemoteTaskStatus:     true,
 }
 
 var alwaysConfirmTools = map[string]bool{
-	office.ToolRequestTakeover:      true,
-	office.ToolScheduleCreate:       true,
-	office.ToolScheduleUpdate:       true,
-	office.ToolScheduleDelete:       true,
-	office.ToolAppConnect:           true,
-	office.ToolAppGrant:             true,
-	office.ToolRequestFeishuConnect: true,
-	office.ToolRequestFeishuPair:    true,
+	office.ToolRequestTakeover: true,
+	office.ToolScheduleCreate:  true,
+	office.ToolScheduleUpdate:  true,
+	office.ToolScheduleDelete:  true,
+	office.ToolAppConnect:      true,
+	office.ToolAppGrant:        true,
+	office.ToolChannelConnect:  true,
+	office.ToolChannelPair:     true,
 }
 
 func (cp *ControlPlane) cloudTool(spec llm.ToolSpec, prof office.BotRuntimeProfile) agent.Tool {
@@ -286,134 +287,160 @@ func (cp *ControlPlane) ResolveBot(ctx context.Context, s agent.Session, name st
 	return "", "", "", fmt.Errorf("花名册里没有 %q", ref)
 }
 
-// SentToUser pushes the message to Feishu while the user is away from the desk
-// (unless the user disabled proactive Feishu push notifications).
+// SentToUser pushes the message to bound external channels while the user is away from the desk
+// (unless the user disabled proactive channel push notifications).
 func (cp *ControlPlane) SentToUser(ctx context.Context, s agent.Session, botName, text string) {
-	fb := cp.Feishu
-	if fb == nil {
+	gw := cp.Channels
+	if gw == nil {
 		return
 	}
-	if cfg, err := fb.GetConfig(ctx, s.Principal()); err == nil && cfg.PushEnabled && cfg.Away && cfg.BoundOpenID != "" {
-		_ = fb.SendPrivateText(ctx, s.Principal(), botName, text)
+	caller := s.Principal()
+	bindings, err := gw.ListBoundChannels(ctx, caller)
+	if err != nil {
+		return
+	}
+	msg := text
+	if strings.TrimSpace(botName) != "" {
+		msg = fmt.Sprintf("【%s】%s", botName, text)
+	}
+	for _, b := range bindings {
+		if b.PushEnabled && b.Away {
+			_ = gw.SendText(ctx, caller, b.ChannelID, msg)
+		}
 	}
 }
 
-// ActionResolved closes the action's Feishu card when it was handled
+// ActionResolved closes the action's external channel cards when it was handled
 // anywhere, or expired.
 func (cp *ControlPlane) ActionResolved(ctx context.Context, a agent.Action, decision, via string) {
-	cp.SyncFeishuApprovalResolved(ctx, a.ActionID, via, decision)
+	cp.SyncChannelActionResolved(ctx, a.ActionID, via, decision)
 }
 
-func shouldSkipFeishuActionPush(a agent.Action) bool {
+func shouldSkipChannelActionPush(a agent.Action) bool {
 	switch a.ToolName {
-	case office.ToolRequestFeishuConnect, office.ToolRequestFeishuPair, office.ToolAppConnect:
+	case office.ToolChannelConnect, office.ToolChannelPair, office.ToolAppConnect:
 		return true
 	}
 	return false
 }
 
-func (cp *ControlPlane) isUserActiveOnFeishu(ctx context.Context, caller auth.Principal) bool {
-	if cp.Agent == nil {
+func (cp *ControlPlane) pushActionToChannel(ctx context.Context, b channel.UserBinding, sessionID, botName string, a agent.Action) bool {
+	gw := cp.Channels
+	if gw == nil || shouldSkipChannelActionPush(a) {
 		return false
 	}
-	latest := cp.Agent.Store().LatestInboundUserMessageText(ctx, caller.UserID)
-	return strings.HasPrefix(strings.TrimSpace(latest), "【来自用户飞书私聊】")
-}
-
-func (cp *ControlPlane) pushActionToFeishu(ctx context.Context, caller auth.Principal, sessionID, botName string, a agent.Action) bool {
-	fb := cp.Feishu
-	if fb == nil || shouldSkipFeishuActionPush(a) {
+	if !gw.ClaimActionDelivery(ctx, a.ActionID, b.ChannelID, b.UserID, sessionID) {
 		return false
 	}
-	if !fb.ClaimActionPush(ctx, caller, sessionID, a.ActionID) {
-		return false
-	}
+	caller := auth.Principal{UserID: b.UserID}
 	switch a.Kind {
 	case agent.ActionQuestion:
-		msgID, err := fb.PushQuestionCard(ctx, caller, sessionID, a.ActionID, botName, agent.QuestionsOf(a))
+		msgID, err := gw.PushQuestion(ctx, b, channel.BuildOutboundQuestion(b, sessionID, a.ActionID, botName, agent.QuestionsOf(a)))
 		if err != nil || msgID == "" {
-			fb.ReleaseActionPush(ctx, a.ActionID)
+			gw.ReleaseActionClaim(ctx, a.ActionID, b.ChannelID)
 			return false
 		}
+		gw.SaveActionDelivery(ctx, channel.ActionDelivery{
+			ActionID: a.ActionID, ChannelID: b.ChannelID, UserID: b.UserID, SessionID: sessionID,
+			ExternalMessageID: msgID, Status: channel.DeliveryStatusPending,
+		})
 		return true
 	case agent.ActionTakeover:
-		if err := fb.SendPrivateText(ctx, caller, botName, "需要你在桌面端接管云电脑："+a.Reason+"\n完成后在远程桌面窗口点「交还控制」，我会继续。"); err != nil {
-			fb.ReleaseActionPush(ctx, a.ActionID)
+		notice := fmt.Sprintf("【%s】需要你在桌面端接管云电脑：%s\n完成后在远程桌面窗口点「交还控制」，我会继续。", botName, a.Reason)
+		if err := gw.SendText(ctx, caller, b.ChannelID, notice); err != nil {
+			gw.ReleaseActionClaim(ctx, a.ActionID, b.ChannelID)
 			return false
 		}
-		fb.MarkActionNotified(ctx, a.ActionID, "notified_takeover")
+		gw.SaveActionDelivery(ctx, channel.ActionDelivery{
+			ActionID: a.ActionID, ChannelID: b.ChannelID, UserID: b.UserID, SessionID: sessionID,
+			Status: "notified_takeover",
+		})
 		return true
 	default:
-		msgID, err := fb.PushApprovalCard(ctx, caller, sessionID, a.ActionID, botName, a.ToolName, a.Reason)
+		msgID, err := gw.PushApproval(ctx, b, channel.OutboundPushApprovalRequest{
+			SessionID: sessionID,
+			ActionID:  a.ActionID,
+			BotName:   botName,
+			ToolName:  a.ToolName,
+			Reason:    a.Reason,
+			Arguments: a.Arguments,
+			Tainted:   a.Tainted,
+			Preview:   a.Preview,
+		})
 		if err != nil || msgID == "" {
-			fb.ReleaseActionPush(ctx, a.ActionID)
+			gw.ReleaseActionClaim(ctx, a.ActionID, b.ChannelID)
 			return false
 		}
+		gw.SaveActionDelivery(ctx, channel.ActionDelivery{
+			ActionID: a.ActionID, ChannelID: b.ChannelID, UserID: b.UserID, SessionID: sessionID,
+			ExternalMessageID: msgID, Status: channel.DeliveryStatusPending,
+		})
 		return true
 	}
 }
 
-// ActionCreated pushes pending actions to Feishu immediately only when Feishu
+// ActionCreated pushes pending actions to external channels immediately only when
 // push is enabled AND (user is in away mode, delay is 0, or the user's latest
-// message came from Feishu DM). Otherwise, while the user is in the App, the
-// scheduler pushes only if the action remains unanswered past `push_delay_sec`.
+// structured activity came from that channel). Otherwise, while the user is in the App,
+// the scheduler pushes only if the action remains unanswered past `push_delay_sec`.
 func (cp *ControlPlane) ActionCreated(ctx context.Context, s agent.Session, botName string, a agent.Action) {
-	fb := cp.Feishu
-	if fb == nil || shouldSkipFeishuActionPush(a) {
+	gw := cp.Channels
+	if gw == nil || shouldSkipChannelActionPush(a) {
 		return
 	}
 	caller := s.Principal()
-	cfg, err := fb.GetConfig(ctx, caller)
-	if err != nil || !cfg.PushEnabled || cfg.BoundOpenID == "" || !cfg.HasSecret {
+	bindings, err := gw.ListBoundChannels(ctx, caller)
+	if err != nil || len(bindings) == 0 {
 		return
 	}
-	if cfg.Away || cfg.PushDelaySec <= 0 || cp.isUserActiveOnFeishu(ctx, caller) {
-		cp.pushActionToFeishu(ctx, caller, s.SessionID, botName, a)
+	for _, b := range bindings {
+		if !b.PushEnabled {
+			continue
+		}
+		if b.Away || b.PushDelaySec <= 0 || gw.IsUserActiveOnChannel(ctx, caller, b.ChannelID) {
+			cp.pushActionToChannel(ctx, b, s.SessionID, botName, a)
+		}
 	}
 }
 
-// dispatchDelayedFeishuPushes forwards still-pending approvals, questions, and
-// takeovers to Feishu once they have waited unanswered past the user's
-// configured `push_delay_sec`.
-func (cp *ControlPlane) dispatchDelayedFeishuPushes(ctx context.Context, now time.Time) int {
-	fb := cp.Feishu
-	if fb == nil || cp.Agent == nil {
+// dispatchDelayedChannelPushes forwards still-pending approvals, questions, and
+// takeovers to bound external channels once they have waited unanswered past
+// the user's configured `push_delay_sec`.
+func (cp *ControlPlane) dispatchDelayedChannelPushes(ctx context.Context, now time.Time) int {
+	gw := cp.Channels
+	if gw == nil || cp.Agent == nil {
 		return 0
 	}
-	configs, err := fb.ListPushEnabledConfigs(ctx)
-	if err != nil || len(configs) == 0 {
+	bindings, err := gw.ListPushEligibleBindings(ctx)
+	if err != nil || len(bindings) == 0 {
 		return 0
 	}
 	bots := cp.Bots
 	nowMs := now.UnixMilli()
 	pushed := 0
-	for _, cfg := range configs {
-		caller := auth.Principal{UserID: cfg.UserID}
-		acts, aerr := cp.Agent.Store().PendingActionsForUser(ctx, cfg.UserID)
+	for _, b := range bindings {
+		acts, aerr := cp.Agent.Store().PendingActionsForUser(ctx, b.UserID)
 		if aerr != nil || len(acts) == 0 {
 			continue
 		}
-		delayMs := int64(cfg.PushDelaySec) * 1000
-		if cfg.Away || delayMs < 0 {
+		delayMs := int64(b.PushDelaySec) * 1000
+		if b.Away || delayMs < 0 {
 			delayMs = 0
 		}
 		for _, a := range acts {
-			if shouldSkipFeishuActionPush(a) {
+			if shouldSkipChannelActionPush(a) {
 				continue
 			}
 			if nowMs-a.CreatedAtMs < delayMs {
 				continue
 			}
-			if _, exists := fb.GetCardRecord(ctx, a.ActionID); exists {
-				continue
-			}
 			botName := "VBot"
 			if bots != nil {
-				if b, ok, berr := bots.GetBotBySession(ctx, a.SessionID); berr == nil && ok && strings.TrimSpace(b.Name) != "" {
-					botName = b.Name
+				if bt, ok, berr := bots.GetBotBySession(ctx, a.SessionID); berr == nil && ok && strings.TrimSpace(bt.Name) != "" {
+					botName = bt.Name
 				}
 			}
-			if cp.pushActionToFeishu(ctx, caller, a.SessionID, botName, a) {
+			if cp.pushActionToChannel(ctx, b, a.SessionID, botName, a) {
 				pushed++
 			}
 		}

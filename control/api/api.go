@@ -119,10 +119,9 @@ type TurnFailed struct {
 	RetryAfterMs int64  `json:"retry_after_ms,omitempty"`
 }
 
-// Resolution channels reported in *_resolved / *_answered events.
+// Resolution channels reported in *_resolved / *_answered events (or a registered channel_id).
 const (
 	ViaDesktop = "desktop"
-	ViaFeishu  = "feishu"
 	ViaSystem  = "system"
 )
 
@@ -190,7 +189,7 @@ type NotesUpdated struct {
 // Background task kinds.
 const (
 	TaskRunnerTool = "runner_tool"
-	TaskVCoder     = "vcoder"
+	TaskRemote     = "remote_task"
 )
 
 type TaskStarted struct {
@@ -359,7 +358,8 @@ type QuestionSpec struct {
 }
 
 type ActionPreview struct {
-	Kind               string         `json:"kind,omitempty"` // mcp_call | app_connect | app_grant | feishu_connect | feishu_pair | schedule_create | schedule_update | schedule_delete | skill_save | skill_delete | web_search | device_call | questions | takeover
+	Kind               string         `json:"kind,omitempty"` // mcp_call | app_connect | app_grant | channel_connect | channel_pair | schedule_create | schedule_update | schedule_delete | skill_save | skill_delete | web_search | device_call | questions | takeover
+	ChannelID          string         `json:"channel_id,omitempty"`
 	ServerName         string         `json:"server_name,omitempty"`
 	ToolName           string         `json:"tool_name,omitempty"`
 	Description        string         `json:"description,omitempty"`

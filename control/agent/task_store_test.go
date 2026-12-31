@@ -103,7 +103,7 @@ func TestRemotePollIntervalSurvivesLeaseRelease(t *testing.T) {
 	h := newHarness(t, Config{})
 	ctx := t.Context()
 	s := h.rt.Store()
-	job, err := s.CreateTask(ctx, Task{SessionID: h.sess.SessionID, Kind: api.TaskVCoder, RemoteID: "remote"})
+	job, err := s.CreateTask(ctx, Task{SessionID: h.sess.SessionID, Kind: api.TaskRemote, RemoteID: "remote"})
 	if err != nil {
 		t.Fatal(err)
 	}

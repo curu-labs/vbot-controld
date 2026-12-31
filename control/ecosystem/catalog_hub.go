@@ -182,7 +182,7 @@ func (s *AppStore) upsertHubCatalogApp(ctx context.Context, in SaveCatalogAppInp
 	if in.TokenPrefix != nil {
 		prefix = *in.TokenPrefix
 	}
-	kind := strings.TrimSpace(in.Kind)
+	kind := normalizeConnKind(in.Kind)
 	if kind == "" {
 		kind = ConnKindMCPHTTP
 	}

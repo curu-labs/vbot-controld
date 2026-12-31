@@ -85,9 +85,6 @@ func main() {
 	vaultMasterKey := flag.String("vault-key", "", "AES-256-GCM master key material for encrypting stored user credentials (required, distinct from -jwt-secret)")
 	oidcStateSecret := flag.String("oidc-state-secret", "", "HMAC key for OIDC/OAuth login state (required with OIDC, distinct from -jwt-secret)")
 	allowPrivateMCP := flag.Bool("allow-private-mcp", false, "Allow private/internal IPs for self-hosted Gitea/MCP in trusted networks")
-	vcoderCloudURL := flag.String("vcoder-cloud-url", "", "VCoder Cloud SWE control-plane URL (e.g. http://vcoder-cloudd.vbot-system.svc.cluster.local:8788)")
-	vcoderServiceToken := flag.String("vcoder-service-token", "", "Shared service token between controld and vcoder-cloudd")
-	trustedCoderURL := flag.String("coder-url", "", "Trusted cluster K8s Coder base URL (e.g. http://coder.coder.svc.cluster.local)")
 	shutdownDrainDelay := flag.Duration("shutdown-drain-delay", 0, "Optional delay after marking /readyz unready before closing HTTP listeners (env VBOT_SHUTDOWN_DRAIN_DELAY)")
 	flag.Parse()
 
@@ -195,9 +192,6 @@ func main() {
 	applyEnvDuration("sandbox-idle-ttl", sandboxIdleTTL, "VBOT_SANDBOX_IDLE_TTL")
 	applyEnvDuration("sandbox-ready-timeout", sandboxReadyTimeout, "VBOT_SANDBOX_READY_TIMEOUT")
 	applyEnvString("vault-key", vaultMasterKey, "VBOT_VAULT_KEY")
-	applyEnvString("vcoder-cloud-url", vcoderCloudURL, "VBOT_VCODER_CLOUD_URL")
-	applyEnvString("vcoder-service-token", vcoderServiceToken, "VBOT_VCODER_SERVICE_TOKEN")
-	applyEnvString("coder-url", trustedCoderURL, "VBOT_CODER_URL")
 	applyEnvBool("allow-private-mcp", allowPrivateMCP, "VBOT_ALLOW_PRIVATE_MCP")
 	applyEnvDuration("shutdown-drain-delay", shutdownDrainDelay, "VBOT_SHUTDOWN_DRAIN_DELAY")
 
@@ -427,9 +421,6 @@ func main() {
 	cp.ProviderKind = strings.TrimSpace(*providerKind)
 	cp.LLMBaseURL = resolvedBaseURL
 	cp.OIDCProviderName = strings.TrimSpace(*oidcProviderName)
-	cp.VCoderCloudURL = strings.TrimSpace(*vcoderCloudURL)
-	cp.VCoderServiceToken = strings.TrimSpace(*vcoderServiceToken)
-	cp.TrustedCoderURL = strings.TrimSpace(*trustedCoderURL)
 	cp.SetVault(vault.New(strings.TrimSpace(*vaultMasterKey)))
 	if err := cp.LoadPlatformSettings(appCtx); err != nil {
 		slog.Warn("load platform settings failed", "error", err)
@@ -439,10 +430,6 @@ func main() {
 		os.Exit(1)
 	} else if created {
 		slog.Warn("created built-in initial admin account; change its password after first login", "username", localauth.InitialAdminUsername)
-	}
-	if err := cp.ConfigureVCoderWebhook(getenv("VBOT_VCODER_WEBHOOK_URL"), getenv("VBOT_VCODER_WEBHOOK_SECRET")); err != nil {
-		slog.Error("configure vcoder webhook failed", "error", err)
-		os.Exit(1)
 	}
 	// hub 仓库、分支、间隔都在管理后台配置（docs/design/hub-remote-sync.md）。
 	cp.StartHubSync(appCtx)

@@ -135,7 +135,7 @@ func (s *Store) claimTask(ctx context.Context, candidate Task, now int64, trigge
 	// Reserve the next scheduled read in the same CAS. Signed callbacks and
 	// explicit stops bypass the interval but never an active owner's lease.
 	var next int64
-	if candidate.Kind == api.TaskVCoder {
+	if candidate.Kind == api.TaskRemote {
 		next = now + (15 * time.Second).Milliseconds()
 	}
 	q := s.gdb.WithContext(ctx).

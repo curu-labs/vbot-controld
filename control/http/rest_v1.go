@@ -260,7 +260,7 @@ func (cp *Server) registerV1Routes(engine *gin.Engine, reqAuthJSON, reqAdminJSON
 		authed.DELETE("/devices/:runnerID", cp.handleDeviceDelete)
 		authed.DELETE("/devices/:runnerID/rules", cp.handleDeviceRulesDelete)
 
-		// 3.6 Ecosystem connections, apps catalog, skills, Feishu & VCoder/Coder
+		// 3.6 Ecosystem connections, apps catalog, skills, Channel Gateway & Remote Tasks
 		authed.GET("/ecosystem/connections", cp.handleEcosystemConnectionsList)
 		authed.PUT("/ecosystem/connections", cp.handleEcosystemConnectionsSave)
 		authed.POST("/ecosystem/connections/:id/test", cp.handleEcosystemConnectionsTest)
@@ -282,22 +282,25 @@ func (cp *Server) registerV1Routes(engine *gin.Engine, reqAuthJSON, reqAdminJSON
 		authed.POST("/skills/:id/undo", cp.handleSkillsUndo)
 		authed.DELETE("/skills/:id", cp.handleSkillsDelete)
 
-		authed.GET("/channels/feishu", cp.handleFeishuStatus)
-		authed.PUT("/channels/feishu", cp.handleFeishuConfigure)
-		authed.POST("/channels/feishu/bind-code", cp.handleFeishuBindCode)
-		authed.PUT("/channels/feishu/away", cp.handleFeishuSetAway)
-		authed.PUT("/channels/feishu/push-policy", cp.handleFeishuPushPolicy)
-		authed.POST("/channels/feishu/scan", cp.handleFeishuScanStart)
-		authed.GET("/channels/feishu/scan/:flowID", cp.handleFeishuScanStatus)
+		// Generic Channel Gateway user routes
+		authed.GET("/channels", cp.handleChannelsList)
+		authed.GET("/channels/:channel", cp.handleChannelStatus)
+		authed.PUT("/channels/:channel", cp.handleChannelConfigure)
+		authed.POST("/channels/:channel/bind-code", cp.handleChannelBindCode)
+		authed.PUT("/channels/:channel/away", cp.handleChannelSetAway)
+		authed.PUT("/channels/:channel/push-policy", cp.handleChannelPushPolicy)
+		authed.POST("/channels/:channel/onboarding/start", cp.handleChannelOnboardingStart)
+		authed.GET("/channels/:channel/onboarding/:flowID", cp.handleChannelOnboardingStatus)
 
-		authed.GET("/coder/workspaces", cp.handleCoderWorkspacesList)
-		authed.POST("/coder/workspaces/:id/wake", cp.handleCoderWorkspacesWake)
-		authed.GET("/vcoder/tasks", cp.handleVCoderTasksList)
-		authed.GET("/vcoder/tasks/:id", cp.handleVCoderTasksGet)
-		authed.POST("/vcoder/tasks", cp.handleVCoderTasksDispatch)
-		authed.POST("/vcoder/tasks/:id/steer", cp.handleVCoderTasksSteer)
-		authed.POST("/vcoder/tasks/:id/approve", cp.handleVCoderTasksApprove)
-		authed.POST("/vcoder/tasks/:id/cancel", cp.handleVCoderTasksCancel)
+		// Generic Remote Task Engine & Workspace routes
+		authed.GET("/remote-workspaces", cp.handleRemoteWorkspacesList)
+		authed.POST("/remote-workspaces/:id/wake", cp.handleRemoteWorkspacesWake)
+		authed.GET("/remote-tasks", cp.handleRemoteTasksList)
+		authed.GET("/remote-tasks/:id", cp.handleRemoteTasksGet)
+		authed.POST("/remote-tasks", cp.handleRemoteTasksDispatch)
+		authed.POST("/remote-tasks/:id/steer", cp.handleRemoteTasksSteer)
+		authed.POST("/remote-tasks/:id/approve", cp.handleRemoteTasksApprove)
+		authed.POST("/remote-tasks/:id/cancel", cp.handleRemoteTasksCancel)
 	}
 
 	// 3.7 Platform Admin [Admin]
@@ -332,5 +335,13 @@ func (cp *Server) registerV1Routes(engine *gin.Engine, reqAuthJSON, reqAdminJSON
 		admin.POST("/market/:id/toggle", cp.handleAdminMarketToggle)
 		admin.POST("/market/import-batch", cp.handleAdminMarketImportBatch)
 		admin.DELETE("/market/:id", cp.handleAdminMarketDelete)
+		admin.GET("/channels", cp.handleAdminChannelsList)
+		admin.PUT("/channels", cp.handleAdminChannelsSave)
+		admin.POST("/channels/:channel/toggle", cp.handleAdminChannelsToggle)
+		admin.DELETE("/channels/:channel", cp.handleAdminChannelsDelete)
+		admin.GET("/remote-task-engines", cp.handleAdminRemoteTaskEnginesList)
+		admin.PUT("/remote-task-engines", cp.handleAdminRemoteTaskEnginesSave)
+		admin.POST("/remote-task-engines/:engine/toggle", cp.handleAdminRemoteTaskEnginesToggle)
+		admin.DELETE("/remote-task-engines/:engine", cp.handleAdminRemoteTaskEnginesDelete)
 	}
 }

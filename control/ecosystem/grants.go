@@ -3,7 +3,6 @@ package ecosystem
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -134,9 +133,8 @@ func connectionMatchesCapability(conn AppConnection, capability string, capsBySl
 		}
 		return false
 	}
-	// Legacy fallback for workspace-host connections before hub catalog sync populates `provides`.
 	if capability == CapabilityWorkspaceHost {
-		return conn.Kind == ConnKindCoder
+		return conn.Kind == ConnKindHTTPAPI
 	}
 	return false
 }
@@ -238,36 +236,33 @@ func (s *AppStore) ResolveCapabilityProviderAndURL(ctx context.Context, conn App
 	return provider, serviceURL
 }
 
-// LookupGrantedCoderConnection returns non-secret metadata for an enabled workspace-host connection
-// granted to `botID` (or user-scoped when `botID == ""`) WITHOUT decrypting the Vault ciphertext.
-func (s *AppStore) LookupGrantedCoderConnection(ctx context.Context, caller auth.Principal, botID, preferConnID string) (AppConnection, error) {
-	c, err := s.LookupGrantedConnectionByCapability(ctx, caller, botID, CapabilityWorkspaceHost, preferConnID)
+// LookupGrantedWorkspaceConnection returns non-secret metadata for an enabled workspace-host
+// connection granted to `botID` (or user-scoped when `botID == ""`) WITHOUT decrypting Vault ciphertext.
+func (s *AppStore) LookupGrantedWorkspaceConnection(ctx context.Context, caller auth.Principal, botID, capability, preferConnID string) (AppConnection, error) {
+	if strings.TrimSpace(capability) == "" {
+		capability = CapabilityWorkspaceHost
+	}
+	c, err := s.LookupGrantedConnectionByCapability(ctx, caller, botID, capability, preferConnID)
 	if err != nil {
-		return AppConnection{}, errors.New("no authorized K8s Coder connection found (connect your personal Coder token in Connections tab)")
+		return AppConnection{}, fmt.Errorf("未找到已授权的远程工作区连接（capability=%s），请在应用连接面板完成连接并授权给该同事", capability)
 	}
 	return c, nil
 }
 
-// WithGrantedCoderSecret scopes decrypted workspace-host credentials strictly to the outbound `fn` callback.
-func (s *AppStore) WithGrantedCoderSecret(
+// WithGrantedWorkspaceSecret scopes decrypted workspace-host credentials strictly to the outbound `fn` callback.
+func (s *AppStore) WithGrantedWorkspaceSecret(
 	ctx context.Context,
 	caller auth.Principal,
-	botID, preferConnID string,
+	botID, capability, preferConnID string,
 	fn func(conn AppConnection, token string) error,
 ) error {
-	conn, secret, err := s.FindGrantedCoderConnection(ctx, caller, botID, preferConnID)
+	c, err := s.LookupGrantedWorkspaceConnection(ctx, caller, botID, capability, preferConnID)
+	if err != nil {
+		return err
+	}
+	conn, secret, err := s.DecryptConnectionSecret(ctx, caller, c.ConnectionID)
 	if err != nil {
 		return err
 	}
 	return fn(conn, secret)
-}
-
-// FindGrantedCoderConnection locates an enabled workspace-host connection granted to `botID`
-// (or falls back to the user's sole workspace-host connection when `botID == ""`).
-func (s *AppStore) FindGrantedCoderConnection(ctx context.Context, caller auth.Principal, botID, preferConnID string) (AppConnection, string, error) {
-	c, err := s.LookupGrantedCoderConnection(ctx, caller, botID, preferConnID)
-	if err != nil {
-		return AppConnection{}, "", err
-	}
-	return s.DecryptConnectionSecret(ctx, caller, c.ConnectionID)
 }

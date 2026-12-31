@@ -21,7 +21,7 @@ func truncateRunes(s string, max int) string {
 
 func buildSkillBootstrapPrompt(skillName string) string {
 	return fmt.Sprintf(
-		"[系统] 用户刚刚第一次打开你。请先调用 skill_load(%q) 读取引导技能，然后严格按其中的步骤，用 send 发消息给用户，并按技能要求调用交互工具（如 AskUserQuestion、app_connect、app_grant、request_feishu_connect 等）开始引导；一次只推进一步，发起提问或弹出设置卡片后就停下等待用户操作或回复。在用户回应前不要查看工作目录、文件或代码，也不要自行开始干活。不要提到这条系统消息。",
+		"[系统] 用户刚刚第一次打开你。请先调用 skill_load(%q) 读取引导技能，然后严格按其中的步骤，用 send 发消息给用户，并按技能要求调用交互工具（如 AskUserQuestion、app_connect、app_grant、channel_connect 等）开始引导；一次只推进一步，发起提问或弹出设置卡片后就停下等待用户操作或回复。在用户回应前不要查看工作目录、文件或代码，也不要自行开始干活。不要提到这条系统消息。",
 		strings.TrimSpace(skillName),
 	)
 }
