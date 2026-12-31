@@ -483,62 +483,17 @@ func TestM6_BotMarketAnd8CharShareCodes(t *testing.T) {
 	}
 }
 
-// 4. Feishu QR-Code One-Click Registration & `away` Mode Auto-Reset on Desktop Message
+// 4. Channel Adapter QR-Code One-Click Registration & `away` Mode Auto-Reset on Desktop Message
 func TestM6_FeishuQRScanAndAwayMode(t *testing.T) {
 	h := newM6Harness(t, sendStep("收到桌面消息"), sleepStep())
 
-	var scanPolls atomic.Int32
-	var feishuSrvURL string
-	feishuSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if r.URL.Path == "/oauth/v1/app/registration" {
-			_ = r.ParseForm()
-			action := r.FormValue("action")
-			if action == "begin" {
-				if r.FormValue("archetype") != "PersonalAgent" || r.FormValue("auth_method") != "client_secret" {
-					http.Error(w, "missing form registration params", http.StatusBadRequest)
-					return
-				}
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"device_code":               "fs_dev_123",
-					"verification_uri_complete": "https://open.feishu.cn/page/launcher?user_code=MOCK-1234",
-					"expires_in":                120,
-					"interval":                  1,
-				})
-				return
-			}
-			if scanPolls.Add(1) == 1 {
-				_ = json.NewEncoder(w).Encode(map[string]any{"error": "authorization_pending"})
-				return
-			}
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"client_id":     "cli_scan_auto_888",
-				"client_secret": "sec_scan_auto_999",
-				"user_info":     map[string]any{"open_id": "ou_alice_feishu", "tenant_brand": "feishu"},
-				"api_base_url":  feishuSrvURL,
-			})
-			return
-		}
-		if strings.Contains(r.URL.Path, "tenant_access_token") {
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"code":                0,
-				"tenant_access_token": "t-mock-feishu-token",
-				"expire":              7200,
-			})
-			return
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"code": 0})
-	}))
-	defer feishuSrv.Close()
-	feishuSrvURL = feishuSrv.URL
-
-	fb := h.cp.Feishu
-	fb.SetRegistrationURL(feishuSrv.URL + "/oauth/v1/app/registration")
+	adapter := newMockChannelAdapter("feishu", "飞书")
+	adapter.attach(t, h.cp)
 
 	if startScan := doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/channels/feishu/scan", nil); !startScan.OK() {
 		t.Fatalf("POST /api/v1/channels/feishu/scan failed: status=%d body=%s", startScan.Status, string(startScan.Body))
 	}
-	waitFor(t, "Feishu QR scan connected", func() bool {
+	waitFor(t, "Channel QR scan connected", func() bool {
 		var status struct {
 			Status string `json:"status"`
 			AppID  string `json:"app_id"`

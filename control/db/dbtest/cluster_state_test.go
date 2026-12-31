@@ -10,9 +10,10 @@ import (
 	"time"
 
 	"github.com/curu-labs/vbot-controld/auth"
-	"github.com/curu-labs/vbot-controld/control/connectors/channel"
+	"github.com/curu-labs/vbot-controld/control/channel"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
+	"github.com/curu-labs/vbot-controld/control/remotetask"
 	"github.com/curu-labs/vbot-controld/control/vault"
 	providerdb "github.com/curu-labs/vbot-controld/sandbox-provider/db"
 	providermodel "github.com/curu-labs/vbot-controld/sandbox-provider/model"
@@ -30,31 +31,43 @@ func TestClusterStateTablesAcrossSQLiteAndPostgres(t *testing.T) {
 			v := vault.New(strings.Repeat("k", 32))
 			alice := auth.Principal{UserID: "alice"}
 
-			// 1. Feishu bind code generated on podA, redeemed atomically on podB (replay rejected).
-			fbA, err := channel.NewFeishuBridge(gdb, v, nil)
+			// 1. Generic Channel Gateway: live adapter registry, atomic bind code redemption,
+			// composite transactional event dedup, and action delivery claim across replicas.
+			gwA, err := channel.NewGateway(gdb, v, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			fbB, err := channel.NewFeishuBridge(gdb, v, nil)
+			gwB, err := channel.NewGateway(gdb, v, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			sec := "feishu_sec"
-			if _, err := fbA.SaveConfig(ctx, alice, channel.SaveFeishuConfigInput{AppID: "cli_pg", AppSecret: &sec}); err != nil {
+			adSec := "cluster-channel-secret-0123456789"
+			if _, err := gwA.SaveAdapterAdmin(ctx, channel.SaveAdapterInput{
+				ChannelID:   "chat",
+				Title:       "Cluster Chat",
+				EndpointURL: "http://channel-chat.internal:8796",
+				AuthSecret:  &adSec,
+			}); err != nil {
 				t.Fatal(err)
 			}
-			code := fbA.GenerateBindCode(alice)
+			if _, gotSec, err := gwB.AdapterSecret(ctx, "chat"); err != nil || gotSec != adSec {
+				t.Fatalf("expected podB to decrypt adapter secret saved on podA, got err=%v", err)
+			}
+			if _, err := gwA.SaveBindingFromAdapter(ctx, alice, "chat", true, "inst_pg", "", map[string]any{"app_id": "inst_pg"}); err != nil {
+				t.Fatal(err)
+			}
+			code := gwA.GenerateBindCode(ctx, alice, "chat")
 			var redeemWins atomic.Int32
 			var wg sync.WaitGroup
 			for i := 0; i < 4; i++ {
 				wg.Add(1)
 				go func(idx int) {
 					defer wg.Done()
-					br := fbA
+					gw := gwA
 					if idx%2 == 1 {
-						br = fbB
+						gw = gwB
 					}
-					if _, ok := br.RedeemBindCode(ctx, code, fmt.Sprintf("ou_%d", idx)); ok {
+					if _, ok := gw.RedeemBindCode(ctx, "chat", code, "inst_pg", fmt.Sprintf("ext_%d", idx)); ok {
 						redeemWins.Add(1)
 					}
 				}(i)
@@ -62,6 +75,48 @@ func TestClusterStateTablesAcrossSQLiteAndPostgres(t *testing.T) {
 			wg.Wait()
 			if redeemWins.Load() != 1 {
 				t.Fatalf("expected exactly 1 atomic bind-code redemption, got %d", redeemWins.Load())
+			}
+
+			// Composite inbound event dedup across replicas (retryable until delivered, deduplicated after).
+			if dup, err := gwA.BeginInboundEvent(ctx, "chat", "inst_pg", "ev_cluster_1"); err != nil || dup {
+				t.Fatalf("first BeginInboundEvent: dup=%v err=%v", dup, err)
+			}
+			if dup, err := gwB.BeginInboundEvent(ctx, "chat", "inst_pg", "ev_cluster_1"); err != nil || dup {
+				t.Fatalf("retry before delivery committed must not dedup: dup=%v err=%v", dup, err)
+			}
+			if err := gwB.MarkInboundEventDelivered(ctx, "chat", "inst_pg", "ev_cluster_1", alice.UserID, "sess_1"); err != nil {
+				t.Fatal(err)
+			}
+			if dup, err := gwA.BeginInboundEvent(ctx, "chat", "inst_pg", "ev_cluster_1"); err != nil || !dup {
+				t.Fatalf("retry after durable delivery must dedup across pods: dup=%v err=%v", dup, err)
+			}
+			if dup, err := gwA.BeginInboundEvent(ctx, "chat", "inst_other", "ev_cluster_1"); err != nil || dup {
+				t.Fatalf("different install_id must not collide: dup=%v err=%v", dup, err)
+			}
+
+			// Multi-replica Remote Task Engine registry (DB-backed + Vault encrypted).
+			rtA, err := remotetask.NewStore(gdb, v, nil, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rtB, err := remotetask.NewStore(gdb, v, nil, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rtTok := "remote-engine-service-token"
+			rtWH := strings.Repeat("w", 32)
+			if _, err := rtA.SaveEngineAdmin(ctx, remotetask.SaveEngineInput{
+				Slug:          "cluster-eng",
+				Title:         "Cluster Remote Engine",
+				BaseURL:       "http://engine.internal:8788",
+				ServiceToken:  &rtTok,
+				WebhookURL:    "https://office.example/webhooks/remote-task/cluster-eng",
+				WebhookSecret: &rtWH,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if cli, eng, err := rtB.ResolveClient(ctx, "cluster-eng"); err != nil || cli == nil || eng.Slug != "cluster-eng" {
+				t.Fatalf("expected podB to resolve live remote task engine from DB: eng=%+v err=%v", eng, err)
 			}
 
 			// 2. OAuth state ticket persisted on podA (encrypted), consumed once across replicas.

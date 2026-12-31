@@ -1,3 +1,4 @@
+import { useQueryClient } from '@tanstack/react-query'
 import { Download, RefreshCw, Save } from 'lucide-react'
 import { useEffect, useState, type FormEvent } from 'react'
 import {
@@ -10,9 +11,11 @@ import {
   useSettings,
 } from '../api/queries'
 import type { HubSettingsView, SaveSettingsInput } from '../api/types'
+import { ChannelAdaptersCard } from '../components/ChannelAdaptersCard'
 import { ErrorBanner } from '../components/ErrorBanner'
 import { Field, NumberInput } from '../components/Field'
 import { PageHeader } from '../components/PageHeader'
+import { RemoteTaskEnginesCard } from '../components/RemoteTaskEnginesCard'
 import { RuntimeGrid } from '../components/RuntimeGrid'
 import { KV } from '../components/KV'
 import { Badge, StatusDot } from '../components/ui/badge'
@@ -268,15 +271,20 @@ function HubCard() {
 }
 
 export function SettingsPage() {
+  const queryClient = useQueryClient()
   const { data, isPending, error, refetch, isFetching } = useSettings()
+
+  const refreshAll = () => {
+    void queryClient.invalidateQueries({ queryKey: ['admin'] })
+  }
 
   return (
     <div>
       <PageHeader
         title="平台配置与配额"
-        description="限流策略、Hub 同步与 controld 运行参数"
+        description="限流策略、消息通道、远程任务引擎、Hub 同步与 controld 运行参数"
         actions={
-          <Button onClick={() => void refetch()} disabled={isFetching}>
+          <Button onClick={refreshAll} disabled={isFetching}>
             <RefreshCw className={cn(isFetching && 'animate-spin')} />
             刷新
           </Button>
@@ -286,6 +294,8 @@ export function SettingsPage() {
       <div className="flex flex-col gap-6">
         {error && <ErrorBanner message={error instanceof Error ? error.message : '未知错误'} onRetry={() => void refetch()} />}
         <QuotasCard />
+        <ChannelAdaptersCard />
+        <RemoteTaskEnginesCard />
         <HubCard />
 
         <Card>

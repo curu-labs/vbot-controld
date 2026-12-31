@@ -15,7 +15,7 @@ import (
 
 // ProbeConnection validates connection fields and executes a live handshake against the remote MCP or HTTP endpoint.
 func (s *AppStore) ProbeConnection(ctx context.Context, in SaveConnectionInput, existingSecret string) (ProbeResult, error) {
-	kind := strings.ToLower(strings.TrimSpace(in.Kind))
+	kind := normalizeConnKind(in.Kind)
 	if !isSupportedConnKind(kind) {
 		return ProbeResult{}, ValidationError{Msg: fmt.Sprintf("不支持的连接类型 %q", in.Kind)}
 	}
@@ -33,7 +33,23 @@ func (s *AppStore) ProbeConnection(ctx context.Context, in SaveConnectionInput, 
 	}
 	validURL = strings.TrimRight(validURL, "/")
 
-	authHeader, authPrefix := resolveAuthHeaderAndPrefix(kind, in.AuthHeader, in.AuthPrefix)
+	rawHeader := strings.TrimSpace(in.AuthHeader)
+	rawPrefix := in.AuthPrefix
+	slug := normalizeSlug(in.Slug, in.Name)
+	var catMatch *CatalogApp
+	if slug != "" {
+		if cat, cerr := s.GetCatalogApp(ctx, slug); cerr == nil {
+			catMatch = &cat
+			if rawHeader == "" && strings.TrimSpace(cat.TokenHeader) != "" {
+				rawHeader = strings.TrimSpace(cat.TokenHeader)
+			}
+			if rawPrefix == nil {
+				p := cat.TokenPrefix
+				rawPrefix = &p
+			}
+		}
+	}
+	authHeader, authPrefix := resolveAuthHeaderAndPrefix(kind, rawHeader, rawPrefix)
 	if IsReservedHeader(authHeader) {
 		return ProbeResult{}, ValidationError{Msg: fmt.Sprintf("请求头 %q 为系统保留头，不可覆盖", authHeader)}
 	}
@@ -42,7 +58,7 @@ func (s *AppStore) ProbeConnection(ctx context.Context, in SaveConnectionInput, 
 	if in.Secret != nil && strings.TrimSpace(*in.Secret) != "" {
 		secret = strings.TrimSpace(*in.Secret)
 	}
-	if kind == ConnKindCoder && secret == "" {
+	if kind == ConnKindHTTPAPI && secret == "" && (catMatch == nil || catMatch.AuthType != "none") {
 		return ProbeResult{}, ValidationError{Msg: "请填写访问令牌 / API Key"}
 	}
 
@@ -79,12 +95,10 @@ func (s *AppStore) ProbeConnection(ctx context.Context, in SaveConnectionInput, 
 		return s.probeMCPConnection(probeCtx, validURL, tempConn.Slug, secret, headers)
 	}
 	probePath := strings.TrimSpace(in.ProbePath)
-	if probePath == "" && tempConn.Slug != "" {
-		if cat, cerr := s.GetCatalogApp(ctx, tempConn.Slug); cerr == nil && strings.TrimSpace(cat.ProbePath) != "" {
-			probePath = strings.TrimSpace(cat.ProbePath)
-		}
+	if probePath == "" && catMatch != nil && strings.TrimSpace(catMatch.ProbePath) != "" {
+		probePath = strings.TrimSpace(catMatch.ProbePath)
 	}
-	return s.probeHTTPAPI(probeCtx, kind, validURL, probePath, headers)
+	return s.probeHTTPAPI(probeCtx, validURL, probePath, headers)
 }
 
 func (s *AppStore) probeMCPConnection(ctx context.Context, validURL, slug, secret string, headers map[string]string) (ProbeResult, error) {
@@ -113,22 +127,15 @@ func (s *AppStore) probeMCPConnection(ctx context.Context, validURL, slug, secre
 	}, nil
 }
 
-func (s *AppStore) probeHTTPAPI(ctx context.Context, kind, validURL, probePath string, headers map[string]string) (ProbeResult, error) {
+func (s *AppStore) probeHTTPAPI(ctx context.Context, validURL, probePath string, headers map[string]string) (ProbeResult, error) {
 	probePath = strings.TrimSpace(probePath)
-	var probeURL string
-	if probePath != "" {
-		if !strings.HasPrefix(probePath, "/") {
-			probePath = "/" + probePath
-		}
-		probeURL = validURL + probePath
-	} else {
-		switch kind {
-		case ConnKindCoder:
-			probeURL = validURL + "/api/v2/users/me"
-		default:
-			return ProbeResult{}, ValidationError{Msg: "缺少探活路径（probe_path），无法校验服务连通性"}
-		}
+	if probePath == "" {
+		return ProbeResult{}, ValidationError{Msg: "缺少探活路径（probe_path），无法校验服务连通性"}
 	}
+	if !strings.HasPrefix(probePath, "/") {
+		probePath = "/" + probePath
+	}
+	probeURL := validURL + probePath
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
 	if err != nil {

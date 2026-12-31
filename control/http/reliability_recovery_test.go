@@ -15,6 +15,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/bot"
+	"github.com/curu-labs/vbot-controld/control/channel"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
@@ -195,7 +196,8 @@ func TestEmployeeRejectsDesktopPrimaryRunnerAndForgedCards(t *testing.T) {
 		t.Fatalf("expected sessions.runner_id to remain on runner-cloud, got %q (err=%v)", meta.RunnerID, err)
 	}
 
-	// Verify forged Feishu card callback without a `feishu_approval_cards` row is rejected with 403!
+	// Verify unconfigured channel webhook proxy fails closed (404), and forged Channel Gateway
+	// inbound approval callbacks (unsigned -> 401; signed from unbound external user -> 403) are rejected!
 	forgedBody, _ := json.Marshal(map[string]any{
 		"action": map[string]any{
 			"value": map[string]any{
@@ -208,8 +210,24 @@ func TestEmployeeRejectsDesktopPrimaryRunnerAndForgedCards(t *testing.T) {
 	forgedReq := httptest.NewRequest(http.MethodPost, "/webhooks/feishu/card", bytes.NewReader(forgedBody))
 	forgedRec := httptest.NewRecorder()
 	h.handler.ServeHTTP(forgedRec, forgedReq)
-	if forgedRec.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 Forbidden on forged Feishu card callback, got %d", forgedRec.Code)
+	if forgedRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 Not Found on unconfigured channel webhook proxy, got %d", forgedRec.Code)
+	}
+
+	adapter := newMockChannelAdapter("feishu", "飞书")
+	adapter.attach(t, h.cp)
+	forgedPayload := channel.InboundApprovalRequest{
+		InstallID:      "cli_forged",
+		ExternalUserID: "ou_forged_unbound",
+		ActionID:       "appr_forged",
+		SessionID:      swBot.SessionID,
+		Decision:       "allow_once",
+	}
+	if rec := adapter.postInboundSigned(h.handler, "approval", forgedPayload, "feishu", "", time.Now()); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 Unauthorized on unsigned channel gateway approval, got %d", rec.Code)
+	}
+	if rec := adapter.postInbound(h.handler, "approval", forgedPayload); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden on forged approval from unbound external user, got %d", rec.Code)
 	}
 
 	// Verify `admin_intern` or `admin@customer.com` does NOT gain platform super-admin!

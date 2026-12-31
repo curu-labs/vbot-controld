@@ -171,6 +171,11 @@ func findTool(tools []Tool, name string) (Tool, bool) {
 		if t.Spec.Name == name {
 			return t, true
 		}
+		for _, alias := range t.Aliases {
+			if alias == name {
+				return t, true
+			}
+		}
 	}
 	return Tool{}, false
 }
@@ -602,7 +607,7 @@ func (r *Runtime) CancelTask(ctx context.Context, t Task) bool {
 	if t.Status != taskRunning || t.foreground {
 		return false
 	}
-	if t.runnerID != "" || t.Kind == api.TaskVCoder {
+	if t.runnerID != "" || t.Kind == api.TaskRemote || t.Kind == api.TaskVCoder {
 		if !r.store.requestStop(ctx, t) {
 			return false
 		}

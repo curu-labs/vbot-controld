@@ -252,8 +252,8 @@ func (cp *Server) handleTurnSubmit(c *gin.Context) {
 		abortHTTPError(c, badRequestErr("missing prompt"))
 		return
 	}
-	if fb := cp.Feishu; fb != nil {
-		fb.ClearAwayIfActive(ctx, caller)
+	if gw := cp.Channels; gw != nil {
+		gw.RecordDesktopActivity(ctx, caller)
 	}
 	if bots := cp.Bots; bots != nil {
 		_ = bots.ClearFirstSkillBySession(ctx, s.SessionID)

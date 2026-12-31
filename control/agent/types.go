@@ -167,7 +167,7 @@ type Task struct {
 	foreground                       bool
 	Handle                           string `json:"handle"`
 	SessionID                        string `json:"session_id"`
-	Kind                             string `json:"kind"` // api.TaskRunnerTool | api.TaskVCoder
+	Kind                             string `json:"kind"` // api.TaskRunnerTool | api.TaskRemote | api.TaskVCoder
 	Title                            string `json:"title"`
 	RemoteID                         string `json:"remote_id,omitempty"`
 	Status                           string `json:"status"`
@@ -245,8 +245,10 @@ type Tool struct {
 	// Fingerprint reads the current file state on the same device as Run.
 	Fingerprint func(context.Context, Call) (string, error)
 	Spec        llm.ToolSpec
-	Prepare     func(ctx context.Context, c Call) (Preflight, error)
-	Run         func(ctx context.Context, c Call) (Result, error)
+	// Aliases lists deprecated tool names that still dispatch to this tool for rolling-upgrade compatibility.
+	Aliases []string
+	Prepare func(ctx context.Context, c Call) (Preflight, error)
+	Run     func(ctx context.Context, c Call) (Result, error)
 }
 
 // DeniedError makes a Prepare refuse a call outright.

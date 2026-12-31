@@ -201,6 +201,28 @@ func TestOnboarding_ActionPreviewPreservesSetupFields(t *testing.T) {
 		}
 	})
 
+	t.Run("channel_connect_and_pair", func(t *testing.T) {
+		connectRaw, _ := json.Marshal(map[string]any{"kind": "channel_connect", "channel_id": "feishu", "title": "飞书"})
+		cpv := (agent.Action{Preview: connectRaw}).PreviewView()
+		if cpv == nil || cpv.Kind != "channel_connect" || cpv.ChannelID != "feishu" || cpv.Title != "飞书" {
+			t.Fatalf("unexpected channel_connect preview: %+v", cpv)
+		}
+
+		pairRaw, _ := json.Marshal(map[string]any{
+			"kind":           "channel_pair",
+			"channel_id":     "feishu",
+			"title":          "飞书",
+			"code":           "a1b2c3",
+			"instruction":    "在「飞书」机器人私聊发送：绑定 a1b2c3",
+			"expires_in_min": 10,
+		})
+		ppv := (agent.Action{Preview: pairRaw}).PreviewView()
+		if ppv == nil || ppv.Kind != "channel_pair" || ppv.ChannelID != "feishu" || ppv.Code != "a1b2c3" ||
+			ppv.Instruction != "在「飞书」机器人私聊发送：绑定 a1b2c3" || ppv.ExpiresInMin != 10 {
+			t.Fatalf("unexpected channel_pair preview: %+v", ppv)
+		}
+	})
+
 	t.Run("feishu_connect_and_pair", func(t *testing.T) {
 		connectRaw, _ := json.Marshal(map[string]any{"kind": "feishu_connect"})
 		cpv := (agent.Action{Preview: connectRaw}).PreviewView()
@@ -312,6 +334,8 @@ func TestOnboarding_GrantAndFeishuAutoResolve(t *testing.T) {
 	}
 
 	// 3. Feishu bot: configure without app_secret must NOT prematurely resolve request_feishu_connect.
+	adapter := newMockChannelAdapter("feishu", "飞书")
+	adapter.attach(t, h.cp)
 	var fsBot bot.Bot
 	doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/bots", map[string]any{
 		"name": "飞书管家测试",

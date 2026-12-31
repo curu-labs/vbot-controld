@@ -91,12 +91,15 @@ func (cp *Server) Engine() *gin.Engine {
 	// C2 v3 Client HTTP REST + SSE API (`/api/v1/...`)
 	cp.registerV1Routes(engine, reqAuthJSON, reqAdminJSON)
 
-	// Webhooks
+	// Webhooks (generic remote task engine + transparent channel adapter webhook proxy + legacy aliases)
 	webhooks := engine.Group("/webhooks")
 	{
-		webhooks.POST("/vcoder", cp.serveVCoderWebhook)
-		webhooks.POST("/feishu/events", cp.serveFeishuEvents)
-		webhooks.POST("/feishu/card", cp.serveFeishuCardAction)
+		webhooks.POST("/remote-task/:engine", cp.serveRemoteTaskWebhook)
+		webhooks.POST("/vcoder", cp.serveRemoteTaskWebhook)
+		webhooks.POST("/channels/:channel/*subpath", cp.handleChannelWebhookRoute)
+		webhooks.POST("/feishu/*subpath", func(c *gin.Context) {
+			cp.serveChannelWebhookProxy(c, "feishu", c.Param("subpath"))
+		})
 	}
 
 	engine.NoMethod(func(c *gin.Context) {

@@ -30,7 +30,7 @@ type CatalogApp struct {
 	Title              string            `json:"title"`
 	Icon               string            `json:"icon,omitempty"` // 内嵌 SVG（data:image/svg+xml;base64,…）；为空时客户端回退显示首字母
 	Description        string            `json:"description"`
-	Kind               string            `json:"kind"`      // mcp_http | coder
+	Kind               string            `json:"kind"`      // mcp_http | http_api
 	AuthType           string            `json:"auth_type"` // token | oauth | none
 	Scope              string            `json:"scope"`     // user | platform
 	EndpointURL        string            `json:"endpoint_url"`
@@ -279,7 +279,7 @@ func fromDBAppCatalog(r controldb.AppCatalogRecord) CatalogApp {
 		Title:                   r.Title,
 		Icon:                    r.Icon,
 		Description:             r.Description,
-		Kind:                    r.Kind,
+		Kind:                    normalizeConnKind(r.Kind),
 		AuthType:                r.AuthType,
 		Scope:                   normalizeCatalogScope(r.Scope),
 		EndpointURL:             r.EndpointURL,
@@ -494,12 +494,12 @@ func (s *AppStore) SaveCatalogAppAdmin(ctx context.Context, in SaveCatalogAppInp
 	if _, err := ssrf.ValidateExternalEndpoint(endpoint, true); err != nil {
 		return CatalogApp{}, ValidationError{Msg: "应用服务端地址不合法：" + err.Error()}
 	}
-	kind := strings.TrimSpace(in.Kind)
+	kind := normalizeConnKind(in.Kind)
 	if kind == "" {
 		kind = ConnKindMCPHTTP
 	}
 	switch kind {
-	case ConnKindMCPHTTP, ConnKindCoder:
+	case ConnKindMCPHTTP, ConnKindHTTPAPI:
 	default:
 		return CatalogApp{}, ValidationError{Msg: fmt.Sprintf("不支持的应用类型 %q", kind)}
 	}

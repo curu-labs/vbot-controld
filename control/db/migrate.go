@@ -68,7 +68,15 @@ var schemaModels = []any{
 	&DeviceRuleRecord{},
 	&DesktopTakeoverRecord{},
 
-	// Feishu channel, durable jobs & token quotas
+	// Generic channel gateway & remote task engines (Expand-only; legacy feishu_* tables retained for rolling upgrades)
+	&ChannelAdapterRecord{},
+	&ChannelBindingRecord{},
+	&ChannelBindCodeRecord{},
+	&ChannelInboundEventRecord{},
+	&ChannelActionDeliveryRecord{},
+	&RemoteTaskEngineRecord{},
+
+	// Legacy channel tables (retained read-only for zero-downtime rolling upgrades), durable jobs & token quotas
 	&FeishuConfigRecord{},
 	&FeishuEventDedupRecord{},
 	&FeishuApprovalCardRecord{},

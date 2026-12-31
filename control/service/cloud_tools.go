@@ -41,17 +41,25 @@ func (cp *ControlPlane) ResolveBotCloudTools(ctx context.Context, caller auth.Pr
 		if len(mcpRes.Servers) > 0 {
 			out = append(out, office.BotMcpMetaToolSpecs()...)
 		}
-		if _, err := apps.LookupGrantedCoderConnection(ctx, caller, prof.BotID, ""); err == nil {
-			out = append(out, office.BotVCoderCloudToolSpecs()...)
+		if _, err := apps.LookupGrantedWorkspaceConnection(ctx, caller, prof.BotID, ecosystem.CapabilityWorkspaceHost, ""); err == nil {
+			out = append(out, office.BotRemoteTaskToolSpecs()...)
 		}
 	}
 	if providermodel.IsCloudSandboxID(runnerID) || cp.BrowserExecutor != nil {
 		out = append(out, office.BotBrowserToolSpecs()...)
 	}
-	if prof.Role == "feishu" || prof.Role == "chief" {
-		out = append(out, office.BotFeishuOnboardingToolSpecs()...)
+	if prof.Role == "channel" || prof.Role == "feishu" || prof.Role == "chief" || cp.hasEnabledChannelAdapter(ctx) {
+		out = append(out, office.BotChannelOnboardingToolSpecs()...)
 	}
 	return out
+}
+
+func (cp *ControlPlane) hasEnabledChannelAdapter(ctx context.Context) bool {
+	if cp.Channels == nil {
+		return false
+	}
+	ads, err := cp.Channels.ListAdapters(ctx, false)
+	return err == nil && len(ads) > 0
 }
 
 func (cp *ControlPlane) PrepareBotCloudTool(
@@ -66,8 +74,8 @@ func (cp *ControlPlane) PrepareBotCloudTool(
 		cp.prepareSkillsTool,
 		cp.prepareMarketShareTool,
 		cp.prepareAppCatalogTool,
-		cp.prepareFeishuTool,
-		cp.prepareVCoderCloudTool,
+		cp.prepareChannelTool,
+		cp.prepareRemoteTaskTool,
 	} {
 		if handled, verdict, reason, outboundPreview, err = prep(ctx, caller, prof, toolName, rawArgs); handled {
 			return handled, verdict, reason, outboundPreview, err
@@ -92,7 +100,7 @@ func (cp *ControlPlane) prepareOfficeCloudTool(
 	rawArgs json.RawMessage,
 ) (bool, policy.Verdict, string, any, error) {
 	switch toolName {
-	case office.ToolNotifyFeishu, office.ToolDeliverFile:
+	case office.ToolDeliverFile:
 		return true, policy.VerdictAllow, "", nil, nil
 	case office.ToolRequestTakeover:
 		var p struct {
@@ -206,13 +214,13 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 		cp.executeSkillsTool,
 		cp.executeMarketShareTool,
 		cp.executeAppCatalogTool,
-		cp.executeFeishuTool,
+		cp.executeChannelTool,
 	} {
 		if handled, out, isErr, taint, derr := exec(ctx, caller, sessionID, turnID, prof, toolName, rawArgs); handled {
 			return out, isErr, taint, derr
 		}
 	}
-	if handled, out, isErr, taint, err := cp.executeVCoderCloudTool(ctx, caller, sessionID, prof, toolName, rawArgs); handled {
+	if handled, out, isErr, taint, err := cp.executeRemoteTaskTool(ctx, caller, sessionID, prof, toolName, rawArgs); handled {
 		return out, isErr, taint, err
 	}
 	if handled, out, isErr, taint, err := cp.executeScheduleTool(ctx, caller, sessionID, prof, toolName, rawArgs); handled {
@@ -274,9 +282,6 @@ func (cp *ControlPlane) executeOfficeCloudTool(
 	case office.ToolDeliverFile:
 		out, err := cp.executeDeliverFile(ctx, caller, sessionID, turnID, runnerID, prof, rawArgs)
 		return true, out, err != nil, false, err
-	case office.ToolNotifyFeishu:
-		out, err := cp.executeNotifyFeishu(ctx, caller, prof, rawArgs)
-		return true, out, err != nil, false, err
 	}
 	if office.IsBrowserTool(toolName) {
 		if tk := cp.Takeovers; tk != nil && tk.IsTakenOver(ctx, prof.BotID, time.Now()) {
@@ -332,25 +337,4 @@ func (cp *ControlPlane) executeDeliverFile(
 		DeliverableID: deliv.DeliverableID, Kind: "file", Name: deliv.Name, TargetRef: deliv.TargetRef, Note: deliv.Note,
 	})
 	return fmt.Sprintf("已登记交付物 %s（ID: %s），用户可在抽屉「交付物」面板查看，无需在正文中重复粘贴全文。", deliv.TargetRef, deliv.DeliverableID), nil
-}
-
-func (cp *ControlPlane) executeNotifyFeishu(
-	ctx context.Context,
-	caller auth.Principal,
-	prof office.BotRuntimeProfile,
-	rawArgs json.RawMessage,
-) (string, error) {
-	var p struct {
-		Message string `json:"message"`
-	}
-	if err := json.Unmarshal(rawArgs, &p); err != nil || strings.TrimSpace(p.Message) == "" {
-		return "", errors.New("notify_feishu requires non-empty message")
-	}
-	if cp.Feishu == nil {
-		return "", errors.New("feishu bridge unavailable")
-	}
-	if err := cp.Feishu.SendPrivateText(ctx, caller, prof.Name, p.Message); err != nil {
-		return "", err
-	}
-	return "已将通知发送至用户的飞书私聊。", nil
 }

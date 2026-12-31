@@ -32,7 +32,7 @@ tags:
   - name: Infrastructure
     description: 云端办公电脑、沙箱实例、Runner、工作区文件、远程桌面接管与本机设备授权
   - name: Ecosystem
-    description: 连接器、应用目录、技能、飞书渠道、Cursor/Grok 导入与 VCoder/Coder 集成
+    description: 连接器、应用目录、技能、通用消息通道网关与远程任务引擎集成
   - name: Admin
     description: 平台管理后台（需管理员权限）
 
@@ -2982,45 +2982,84 @@ paths:
         default:
           $ref: "#/components/responses/Error"
 
-  /api/v1/channels/feishu:
+  /api/v1/channels:
     get:
       tags: [Ecosystem]
-      operationId: getFeishuChannelStatus
-      summary: 查询飞书渠道绑定与在线状态
+      operationId: listChannels
+      summary: 列出已启用的消息通道适配器与当前用户绑定状态
       responses:
         "200":
-          description: 飞书渠道配置与状态
+          description: 消息通道状态列表
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/FeishuConfig"
+                type: object
+                required: [channels]
+                properties:
+                  channels:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ChannelStatusView"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/channels/{channel}:
+    get:
+      tags: [Ecosystem]
+      operationId: getChannelStatus
+      summary: 查询指定消息通道的绑定与在线状态
+      parameters:
+        - name: channel
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 消息通道配置与状态
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChannelStatusView"
         default:
           $ref: "#/components/responses/Error"
     put:
       tags: [Ecosystem]
-      operationId: configureFeishuChannel
-      summary: 配置飞书渠道凭据
+      operationId: configureChannel
+      summary: 配置指定消息通道的凭据与参数（透传外部通道适配器）
+      parameters:
+        - name: channel
+          in: path
+          required: true
+          schema:
+            type: string
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/SaveFeishuConfigInput"
+              $ref: "#/components/schemas/ChannelConfigInput"
       responses:
         "200":
-          description: 保存后的飞书配置
+          description: 保存后的通道状态
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/FeishuConfig"
+                $ref: "#/components/schemas/ChannelStatusView"
         default:
           $ref: "#/components/responses/Error"
 
-  /api/v1/channels/feishu/bind-code:
+  /api/v1/channels/{channel}/bind-code:
     post:
       tags: [Ecosystem]
-      operationId: generateFeishuBindCode
-      summary: 生成飞书账号绑定码
+      operationId: generateChannelBindCode
+      summary: 生成指定消息通道的一次性账号绑定码
+      parameters:
+        - name: channel
+          in: path
+          required: true
+          schema:
+            type: string
       responses:
         "200":
           description: 绑定码与指引
@@ -3028,20 +3067,30 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [code, instruction]
+                required: [channel_id, code, instruction, expires_in_sec]
                 properties:
+                  channel_id:
+                    type: string
                   code:
                     type: string
                   instruction:
                     type: string
+                  expires_in_sec:
+                    type: integer
         default:
           $ref: "#/components/responses/Error"
 
-  /api/v1/channels/feishu/away:
+  /api/v1/channels/{channel}/away:
     put:
       tags: [Ecosystem]
-      operationId: setFeishuAwayMode
-      summary: 设置飞书离开/自动推送开关
+      operationId: setChannelAwayMode
+      summary: 设置指定消息通道的离开/自动推送开关
+      parameters:
+        - name: channel
+          in: path
+          required: true
+          schema:
+            type: string
       requestBody:
         required: true
         content:
@@ -3054,19 +3103,25 @@ paths:
                   type: boolean
       responses:
         "200":
-          description: 更新后的飞书配置
+          description: 更新后的通道状态
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/FeishuConfig"
+                $ref: "#/components/schemas/ChannelStatusView"
         default:
           $ref: "#/components/responses/Error"
 
-  /api/v1/channels/feishu/push-policy:
+  /api/v1/channels/{channel}/push-policy:
     put:
       tags: [Ecosystem]
-      operationId: setFeishuPushPolicy
-      summary: 设置飞书延迟推送策略
+      operationId: setChannelPushPolicy
+      summary: 设置指定消息通道的延迟推送策略
+      parameters:
+        - name: channel
+          in: path
+          required: true
+          schema:
+            type: string
       requestBody:
         required: true
         content:
@@ -3080,35 +3135,46 @@ paths:
                   type: integer
       responses:
         "200":
-          description: 更新后的飞书配置
+          description: 更新后的通道状态
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/FeishuConfig"
+                $ref: "#/components/schemas/ChannelStatusView"
         default:
           $ref: "#/components/responses/Error"
 
-  /api/v1/channels/feishu/scan:
+  /api/v1/channels/{channel}/scan:
     post:
       tags: [Ecosystem]
-      operationId: startFeishuScan
-      summary: 发起飞书扫码快速注册流程
+      operationId: startChannelScan
+      summary: 发起指定消息通道的扫码/快捷接入引导流程
+      parameters:
+        - name: channel
+          in: path
+          required: true
+          schema:
+            type: string
       responses:
         "200":
-          description: 扫码流程状态
+          description: 接入引导流程状态
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/FeishuQRScanStatus"
+                $ref: "#/components/schemas/ChannelOnboardingStatus"
         default:
           $ref: "#/components/responses/Error"
 
-  /api/v1/channels/feishu/scan/{flowID}:
+  /api/v1/channels/{channel}/scan/{flowID}:
     get:
       tags: [Ecosystem]
-      operationId: getFeishuScanStatus
-      summary: 查询飞书扫码注册进度
+      operationId: getChannelScanStatus
+      summary: 查询指定消息通道的扫码/快捷接入进度
       parameters:
+        - name: channel
+          in: path
+          required: true
+          schema:
+            type: string
         - name: flowID
           in: path
           required: true
@@ -3116,48 +3182,195 @@ paths:
             type: string
       responses:
         "200":
-          description: 扫码进度状态
+          description: 接入引导进度状态
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/FeishuQRScanStatus"
+                $ref: "#/components/schemas/ChannelOnboardingStatus"
         default:
           $ref: "#/components/responses/Error"
 
-  /api/v1/coder/workspaces:
+  /api/v1/channel-gateway/{channel}/inbound/message:
+    post:
+      tags: [Ecosystem]
+      operationId: channelGatewayInboundMessage
+      summary: 通道适配器上行私聊消息（HMAC-SHA256 签名鉴权）
+      security: []
+      parameters:
+        - name: channel
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChannelInboundMessageRequest"
+      responses:
+        "200":
+          description: 消息投递结果（含去重或未绑定提示）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JSONObject"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/channel-gateway/{channel}/inbound/approval:
+    post:
+      tags: [Ecosystem]
+      operationId: channelGatewayInboundApproval
+      summary: 通道适配器上行审批决定（HMAC-SHA256 签名鉴权，严格白名单）
+      security: []
+      parameters:
+        - name: channel
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChannelInboundApprovalRequest"
+      responses:
+        "200":
+          description: 审批处理结果
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JSONObject"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/channel-gateway/{channel}/inbound/question:
+    post:
+      tags: [Ecosystem]
+      operationId: channelGatewayInboundQuestion
+      summary: 通道适配器上行提问回答（HMAC-SHA256 签名鉴权）
+      security: []
+      parameters:
+        - name: channel
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChannelInboundQuestionRequest"
+      responses:
+        "200":
+          description: 提问回答处理结果
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JSONObject"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/channel-gateway/{channel}/inbound/redeem-bind-code:
+    post:
+      tags: [Ecosystem]
+      operationId: channelGatewayInboundRedeemBindCode
+      summary: 通道适配器上行核销一次性配对码（HMAC-SHA256 签名鉴权）
+      security: []
+      parameters:
+        - name: channel
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChannelInboundRedeemBindCodeRequest"
+      responses:
+        "200":
+          description: 配对核销结果
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JSONObject"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/channel-gateway/{channel}/inbound/onboarding-connected:
+    post:
+      tags: [Ecosystem]
+      operationId: channelGatewayInboundOnboardingConnected
+      summary: 通道适配器回调通知用户快捷接入已完成（HMAC-SHA256 签名鉴权）
+      security: []
+      parameters:
+        - name: channel
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChannelInboundOnboardingConnectedRequest"
+      responses:
+        "200":
+          description: 绑定同步结果
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JSONObject"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/remote-workspaces:
     get:
       tags: [Ecosystem]
-      operationId: listCoderWorkspaces
-      summary: 列出 Coder 开发工作区
+      operationId: listRemoteWorkspaces
+      summary: 列出远程开发工作区
       parameters:
         - name: bot_id
           in: query
           required: false
           schema:
             type: string
+        - name: engine
+          in: query
+          required: false
+          schema:
+            type: string
       responses:
         "200":
-          description: Coder 工作区列表
+          description: 远程工作区列表
           content:
             application/json:
               schema:
                 type: object
-                required: [workspaces, vcoder_cloud_ready]
+                required: [workspaces, engine_ready, vcoder_cloud_ready]
                 properties:
                   workspaces:
                     type: array
                     items:
                       $ref: "#/components/schemas/CoderWorkspaceSummary"
+                  engine_ready:
+                    type: boolean
                   vcoder_cloud_ready:
                     type: boolean
         default:
           $ref: "#/components/responses/Error"
 
-  /api/v1/coder/workspaces/{id}/wake:
+  /api/v1/remote-workspaces/{id}/wake:
     post:
       tags: [Ecosystem]
-      operationId: wakeCoderWorkspace
-      summary: 唤醒 Coder 开发工作区
+      operationId: wakeRemoteWorkspace
+      summary: 唤醒远程开发工作区
       parameters:
         - name: id
           in: path
@@ -3171,6 +3384,242 @@ paths:
             schema:
               type: object
               properties:
+                engine:
+                  type: string
+                bot_id:
+                  type: string
+                workspace_owner:
+                  type: string
+      responses:
+        "200":
+          description: 唤醒后的工作区状态
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WakeWorkspaceResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/remote-tasks:
+    get:
+      tags: [Ecosystem]
+      operationId: listRemoteTasks
+      summary: 列出远程异步任务
+      parameters:
+        - name: engine
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 远程任务列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [tasks, engine_ready, vcoder_cloud_ready]
+                properties:
+                  tasks:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/CloudTask"
+                  engine_ready:
+                    type: boolean
+                  vcoder_cloud_ready:
+                    type: boolean
+        default:
+          $ref: "#/components/responses/Error"
+    post:
+      tags: [Ecosystem]
+      operationId: dispatchRemoteTask
+      summary: 派发新的远程异步任务
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DispatchVCoderTaskRequest"
+      responses:
+        "200":
+          description: 已派发的任务详情
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VCoderTaskDetail"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/remote-tasks/{id}:
+    get:
+      tags: [Ecosystem]
+      operationId: getRemoteTask
+      summary: 查询单个远程异步任务详情
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: engine
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 任务详情与待审批门禁
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VCoderTaskDetail"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/remote-tasks/{id}/steer:
+    post:
+      tags: [Ecosystem]
+      operationId: steerRemoteTask
+      summary: 向运行中的远程任务追加引导指令
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [prompt]
+              properties:
+                engine:
+                  type: string
+                prompt:
+                  type: string
+                priority:
+                  type: string
+      responses:
+        "200":
+          description: 远程任务引擎透传响应
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JSONObject"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/remote-tasks/{id}/approve:
+    post:
+      tags: [Ecosystem]
+      operationId: approveRemoteTask
+      summary: 审批远程任务等待中的操作
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/JSONObject"
+      responses:
+        "200":
+          description: 远程任务引擎透传响应
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JSONObject"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/remote-tasks/{id}/cancel:
+    post:
+      tags: [Ecosystem]
+      operationId: cancelRemoteTask
+      summary: 取消远程任务
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: engine
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 远程任务引擎透传响应
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JSONObject"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/coder/workspaces:
+    get:
+      tags: [Ecosystem]
+      operationId: listCoderWorkspaces
+      summary: 列出远程开发工作区（兼容别名）
+      parameters:
+        - name: bot_id
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: engine
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 远程工作区列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [workspaces, vcoder_cloud_ready]
+                properties:
+                  workspaces:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/CoderWorkspaceSummary"
+                  engine_ready:
+                    type: boolean
+                  vcoder_cloud_ready:
+                    type: boolean
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/coder/workspaces/{id}/wake:
+    post:
+      tags: [Ecosystem]
+      operationId: wakeCoderWorkspace
+      summary: 唤醒远程开发工作区（兼容别名）
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                engine:
+                  type: string
                 bot_id:
                   type: string
                 workspace_owner:
@@ -3189,10 +3638,16 @@ paths:
     get:
       tags: [Ecosystem]
       operationId: listVCoderTasks
-      summary: 列出 VCoder 派单任务
+      summary: 列出远程任务（兼容别名）
+      parameters:
+        - name: engine
+          in: query
+          required: false
+          schema:
+            type: string
       responses:
         "200":
-          description: VCoder 任务列表
+          description: 远程任务列表
           content:
             application/json:
               schema:
@@ -3203,6 +3658,8 @@ paths:
                     type: array
                     items:
                       $ref: "#/components/schemas/CloudTask"
+                  engine_ready:
+                    type: boolean
                   vcoder_cloud_ready:
                     type: boolean
         default:
@@ -3210,7 +3667,7 @@ paths:
     post:
       tags: [Ecosystem]
       operationId: dispatchVCoderTask
-      summary: 派发新的 VCoder 研发任务
+      summary: 派发新的远程任务（兼容别名）
       requestBody:
         required: true
         content:
@@ -3231,11 +3688,16 @@ paths:
     get:
       tags: [Ecosystem]
       operationId: getVCoderTask
-      summary: 查询单个 VCoder 任务详情
+      summary: 查询单个远程任务详情（兼容别名）
       parameters:
         - name: id
           in: path
           required: true
+          schema:
+            type: string
+        - name: engine
+          in: query
+          required: false
           schema:
             type: string
       responses:
@@ -3252,7 +3714,7 @@ paths:
     post:
       tags: [Ecosystem]
       operationId: steerVCoderTask
-      summary: 向运行中的 VCoder 任务追加引导指令（透传 vcoder-cloud）
+      summary: 向运行中的远程任务追加引导指令（兼容别名）
       parameters:
         - name: id
           in: path
@@ -3267,13 +3729,15 @@ paths:
               type: object
               required: [prompt]
               properties:
+                engine:
+                  type: string
                 prompt:
                   type: string
                 priority:
                   type: string
       responses:
         "200":
-          description: vcoder-cloud 透传响应
+          description: 远程任务引擎透传响应
           content:
             application/json:
               schema:
@@ -3285,7 +3749,7 @@ paths:
     post:
       tags: [Ecosystem]
       operationId: approveVCoderTask
-      summary: 审批 VCoder 任务等待中的操作（透传 vcoder-cloud）
+      summary: 审批远程任务等待中的操作（兼容别名）
       parameters:
         - name: id
           in: path
@@ -3300,7 +3764,7 @@ paths:
               $ref: "#/components/schemas/JSONObject"
       responses:
         "200":
-          description: vcoder-cloud 透传响应
+          description: 远程任务引擎透传响应
           content:
             application/json:
               schema:
@@ -3312,16 +3776,21 @@ paths:
     post:
       tags: [Ecosystem]
       operationId: cancelVCoderTask
-      summary: 取消 VCoder 任务（透传 vcoder-cloud）
+      summary: 取消远程任务（兼容别名）
       parameters:
         - name: id
           in: path
           required: true
           schema:
             type: string
+        - name: engine
+          in: query
+          required: false
+          schema:
+            type: string
       responses:
         "200":
-          description: vcoder-cloud 透传响应
+          description: 远程任务引擎透传响应
           content:
             application/json:
               schema:
@@ -3937,6 +4406,182 @@ paths:
         default:
           $ref: "#/components/responses/Error"
 
+  /api/v1/admin/channels:
+    get:
+      tags: [Admin]
+      operationId: listAdminChannels
+      summary: 列出已注册的消息通道适配器
+      responses:
+        "200":
+          description: 消息通道适配器列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [channels]
+                properties:
+                  channels:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ChannelAdapter"
+        default:
+          $ref: "#/components/responses/Error"
+    put:
+      tags: [Admin]
+      operationId: saveAdminChannel
+      summary: 注册或更新消息通道适配器（热更新，无需重启 controld）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SaveChannelAdapterInput"
+      responses:
+        "200":
+          description: 保存后的通道适配器
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChannelAdapter"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/admin/channels/{channel}/toggle:
+    post:
+      tags: [Admin]
+      operationId: toggleAdminChannel
+      summary: 启用或停用消息通道适配器
+      parameters:
+        - name: channel
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ToggleEnabledRequest"
+      responses:
+        "200":
+          description: 更新后的通道适配器
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChannelAdapter"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/admin/channels/{channel}:
+    delete:
+      tags: [Admin]
+      operationId: deleteAdminChannel
+      summary: 删除消息通道适配器
+      parameters:
+        - name: channel
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 删除成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeletedResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/admin/remote-task-engines:
+    get:
+      tags: [Admin]
+      operationId: listAdminRemoteTaskEngines
+      summary: 列出已注册的远程任务引擎
+      responses:
+        "200":
+          description: 远程任务引擎列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [engines]
+                properties:
+                  engines:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/RemoteTaskEngine"
+        default:
+          $ref: "#/components/responses/Error"
+    put:
+      tags: [Admin]
+      operationId: saveAdminRemoteTaskEngine
+      summary: 注册或更新远程任务引擎（热更新，无需重启 controld）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SaveRemoteTaskEngineInput"
+      responses:
+        "200":
+          description: 保存后的远程任务引擎
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RemoteTaskEngine"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/admin/remote-task-engines/{engine}/toggle:
+    post:
+      tags: [Admin]
+      operationId: toggleAdminRemoteTaskEngine
+      summary: 启用或停用远程任务引擎
+      parameters:
+        - name: engine
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ToggleEnabledRequest"
+      responses:
+        "200":
+          description: 更新后的远程任务引擎
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RemoteTaskEngine"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /api/v1/admin/remote-task-engines/{engine}:
+    delete:
+      tags: [Admin]
+      operationId: deleteAdminRemoteTaskEngine
+      summary: 删除远程任务引擎
+      parameters:
+        - name: engine
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 删除成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeletedResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
 # -----------------------------------------------------------------------------
 # Components
 # -----------------------------------------------------------------------------
@@ -4514,6 +5159,8 @@ components:
             - mcp_call
             - app_connect
             - app_grant
+            - channel_connect
+            - channel_pair
             - feishu_connect
             - feishu_pair
             - schedule_create
@@ -4525,6 +5172,8 @@ components:
             - device_call
             - questions
             - takeover
+        channel_id:
+          type: string
         server_name:
           type: string
         tool_name:
@@ -4671,7 +5320,7 @@ components:
           type: string
         kind:
           type: string
-          enum: [runner_tool, vcoder]
+          enum: [runner_tool, remote_task, vcoder]
         title:
           type: string
         remote_id:
@@ -5833,7 +6482,7 @@ components:
           type: string
         kind:
           type: string
-          enum: [mcp_http, coder]
+          enum: [mcp_http, http_api, coder]
         endpoint_url:
           type: string
         auth_header:
@@ -5868,7 +6517,7 @@ components:
           type: string
         kind:
           type: string
-          enum: [mcp_http, coder]
+          enum: [mcp_http, http_api, coder]
         endpoint_url:
           type: string
         auth_header:
@@ -5941,7 +6590,7 @@ components:
           type: string
         kind:
           type: string
-          enum: [coder, mcp_http]
+          enum: [mcp_http, http_api, coder]
         auth_type:
           type: string
           enum: [token, oauth, none]
@@ -6032,7 +6681,7 @@ components:
           type: string
         kind:
           type: string
-          enum: [coder, mcp_http]
+          enum: [mcp_http, http_api, coder]
         auth_type:
           type: string
           enum: [token, oauth, none]
@@ -6162,21 +6811,74 @@ components:
         source:
           type: string
 
-    FeishuConfig:
+    ChannelAdapter:
       type: object
-      required: [user_id, app_id, has_secret, api_base_url, away, push_enabled, push_delay_sec, updated_at_ms]
+      required: [channel_id, title, endpoint_url, has_secret, enabled, updated_at_ms]
       properties:
-        user_id:
+        channel_id:
           type: string
-        app_id:
+        title:
+          type: string
+        description:
+          type: string
+        endpoint_url:
           type: string
         has_secret:
           type: boolean
         secret_mask:
           type: string
-        verification_token:
+        capabilities:
+          type: array
+          items:
+            type: string
+        enabled:
+          type: boolean
+        updated_at_ms:
+          type: integer
+          format: int64
+
+    SaveChannelAdapterInput:
+      type: object
+      required: [channel_id, endpoint_url]
+      properties:
+        channel_id:
           type: string
-        api_base_url:
+        title:
+          type: string
+        description:
+          type: string
+        endpoint_url:
+          type: string
+        auth_secret:
+          type: string
+        capabilities:
+          type: array
+          items:
+            type: string
+        enabled:
+          type: boolean
+
+    ChannelStatusView:
+      type: object
+      required: [channel_id, adapter_ready, configured, external_user_id, away, push_enabled, push_delay_sec, updated_at_ms]
+      properties:
+        channel_id:
+          type: string
+        adapter_ready:
+          type: boolean
+        title:
+          type: string
+        description:
+          type: string
+        capabilities:
+          type: array
+          items:
+            type: string
+        configured:
+          type: boolean
+        install_id:
+          type: string
+        external_user_id:
           type: string
         bound_open_id:
           type: string
@@ -6189,6 +6891,146 @@ components:
         updated_at_ms:
           type: integer
           format: int64
+        meta:
+          $ref: "#/components/schemas/JSONObject"
+        user_id:
+          type: string
+        app_id:
+          type: string
+        has_secret:
+          type: boolean
+        secret_mask:
+          type: string
+        verification_token:
+          type: string
+        api_base_url:
+          type: string
+      additionalProperties: true
+
+    ChannelConfigInput:
+      type: object
+      properties:
+        app_id:
+          type: string
+        app_secret:
+          type: string
+        verification_token:
+          type: string
+        api_base_url:
+          type: string
+      additionalProperties: true
+
+    ChannelOnboardingStatus:
+      type: object
+      required: [status]
+      properties:
+        flow_id:
+          type: string
+        status:
+          type: string
+        qr_url:
+          type: string
+        expires_in:
+          type: integer
+        expires_at_ms:
+          type: integer
+          format: int64
+        install_id:
+          type: string
+        app_id:
+          type: string
+        external_user_id:
+          type: string
+        bound_open_id:
+          type: string
+        error:
+          type: string
+      additionalProperties: true
+
+    ChannelInboundMessageRequest:
+      type: object
+      required: [install_id, external_event_id, external_user_id, text]
+      properties:
+        install_id:
+          type: string
+        external_event_id:
+          type: string
+        external_user_id:
+          type: string
+        text:
+          type: string
+        metadata:
+          $ref: "#/components/schemas/JSONObject"
+
+    ChannelInboundApprovalRequest:
+      type: object
+      required: [external_user_id, action_id, decision]
+      properties:
+        install_id:
+          type: string
+        external_event_id:
+          type: string
+        external_user_id:
+          type: string
+        action_id:
+          type: string
+        session_id:
+          type: string
+        decision:
+          type: string
+          enum: [allow_once, allow, deny]
+        feedback:
+          type: string
+
+    ChannelInboundQuestionRequest:
+      type: object
+      required: [external_user_id, action_id, answers]
+      properties:
+        install_id:
+          type: string
+        external_event_id:
+          type: string
+        external_user_id:
+          type: string
+        action_id:
+          type: string
+        session_id:
+          type: string
+        answers:
+          type: object
+          additionalProperties:
+            type: string
+        feedback:
+          type: string
+
+    ChannelInboundRedeemBindCodeRequest:
+      type: object
+      required: [external_user_id, code]
+      properties:
+        install_id:
+          type: string
+        external_user_id:
+          type: string
+        code:
+          type: string
+
+    ChannelInboundOnboardingConnectedRequest:
+      type: object
+      required: [user_id, configured]
+      properties:
+        user_id:
+          type: string
+        install_id:
+          type: string
+        external_user_id:
+          type: string
+        configured:
+          type: boolean
+        meta:
+          $ref: "#/components/schemas/JSONObject"
+
+    FeishuConfig:
+      $ref: "#/components/schemas/ChannelStatusView"
 
     SaveFeishuConfigInput:
       type: object
@@ -6204,21 +7046,80 @@ components:
           type: string
 
     FeishuQRScanStatus:
+      $ref: "#/components/schemas/ChannelOnboardingStatus"
+
+    RemoteTaskEngine:
       type: object
-      required: [status]
+      required: [engine_id, slug, title, base_url, service_token_header, has_service_token, workspaces_path, has_webhook_secret, webhook_sig_header, workspace_capability, code_host_capability, enabled, is_default, updated_at_ms]
       properties:
-        status:
+        engine_id:
           type: string
-        qr_url:
+        slug:
           type: string
-        expires_in:
+        title:
+          type: string
+        base_url:
+          type: string
+        service_token_header:
+          type: string
+        has_service_token:
+          type: boolean
+        service_token_mask:
+          type: string
+        workspaces_path:
+          type: string
+        webhook_url:
+          type: string
+        has_webhook_secret:
+          type: boolean
+        webhook_secret_mask:
+          type: string
+        webhook_sig_header:
+          type: string
+        workspace_capability:
+          type: string
+        code_host_capability:
+          type: string
+        enabled:
+          type: boolean
+        is_default:
+          type: boolean
+        updated_at_ms:
           type: integer
-        app_id:
+          format: int64
+
+    SaveRemoteTaskEngineInput:
+      type: object
+      required: [slug, base_url]
+      properties:
+        engine_id:
           type: string
-        bound_open_id:
+        slug:
           type: string
-        error:
+        title:
           type: string
+        base_url:
+          type: string
+        service_token_header:
+          type: string
+        service_token:
+          type: string
+        workspaces_path:
+          type: string
+        webhook_url:
+          type: string
+        webhook_secret:
+          type: string
+        webhook_sig_header:
+          type: string
+        workspace_capability:
+          type: string
+        code_host_capability:
+          type: string
+        enabled:
+          type: boolean
+        is_default:
+          type: boolean
 
     CoderWorkspaceSummary:
       type: object
@@ -6242,6 +7143,8 @@ components:
           type: string
         runner_online:
           type: boolean
+        web_ide_url:
+          type: string
         coder_web_ide_url:
           type: string
         vscode_remote_uri:
@@ -6270,6 +7173,8 @@ components:
           type: string
         session_id:
           type: string
+        workspace_id:
+          type: string
         workspace_owner:
           type: string
         workspace_name:
@@ -6292,6 +7197,8 @@ components:
           type: string
         status:
           type: string
+        web_ide_url:
+          type: string
         coder_web_ide_url:
           type: string
         vscode_remote_uri:
@@ -6302,10 +7209,15 @@ components:
           type: string
         last_error:
           type: string
+        error_text:
+          type: string
         created_at_ms:
           type: integer
           format: int64
         updated_at_ms:
+          type: integer
+          format: int64
+        completed_at_ms:
           type: integer
           format: int64
 
@@ -6314,6 +7226,8 @@ components:
       required: [gate_id, gate_kind, tool_name, created_at_ms]
       properties:
         gate_id:
+          type: string
+        task_id:
           type: string
         gate_kind:
           type: string
@@ -6327,6 +7241,8 @@ components:
           $ref: "#/components/schemas/JSONObject"
         outbound_preview:
           $ref: "#/components/schemas/JSONObject"
+        status:
+          type: string
         created_at_ms:
           type: integer
           format: int64
@@ -6344,7 +7260,11 @@ components:
       type: object
       required: [workspace_name, prompt]
       properties:
+        engine:
+          type: string
         bot_id:
+          type: string
+        workspace_id:
           type: string
         workspace_owner:
           type: string

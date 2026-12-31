@@ -7,7 +7,7 @@ type FeishuConfigRecord struct {
 	AppSecretCipher   string `gorm:"column:app_secret_cipher;type:text;not null;default:''"`
 	SecretMask        string `gorm:"column:secret_mask;type:text;not null;default:''"`
 	VerificationToken string `gorm:"column:verification_token;type:text;not null;default:''"`
-	APIBaseURL        string `gorm:"column:api_base_url;type:text;not null;default:'https://open.feishu.cn'"`
+	APIBaseURL        string `gorm:"column:api_base_url;type:text;not null;default:''"`
 	BoundOpenID       string `gorm:"column:bound_open_id;type:text;not null;default:''"`
 	AwayMode          int    `gorm:"column:away_mode;not null;default:0"`
 	PushEnabled       int    `gorm:"column:push_enabled;not null;default:1"`

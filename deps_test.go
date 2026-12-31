@@ -4,6 +4,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -103,6 +104,12 @@ func TestDependencyDirection(t *testing.T) {
 			if under(rel, "control/connectors/gitforge") {
 				t.Errorf("%s imports %s: GitHub/Gitea integrations must use declarative standard MCP servers in vbot-hub rather than hardcoded connectors in controld", path, rel)
 			}
+			if under(rel, "control/connectors/channel") {
+				t.Errorf("%s imports %s: messaging channels must use the vendor-agnostic control/channel gateway and external channel adapters rather than hardcoded connectors in controld", path, rel)
+			}
+			if under(rel, "control/vcoder") {
+				t.Errorf("%s imports %s: remote coding/task engines must use the vendor-agnostic control/remotetask SPI rather than hardcoded vcoder packages", path, rel)
+			}
 			if dir == "control/connectors/ssrf" && !under(rel, "telemetry") {
 				t.Errorf("%s imports %s: control/connectors/ssrf may only depend on telemetry", path, rel)
 			}
@@ -140,4 +147,89 @@ func TestDependencyDirection(t *testing.T) {
 
 func under(path, prefix string) bool {
 	return path == prefix || strings.HasPrefix(path, prefix+"/")
+}
+
+// TestNoVendorHardcodingInControlPlane permanently prevents vendor-specific
+// domains, endpoints, headers, or SaaS identifiers from creeping back into
+// control-plane production Go code.
+func TestNoVendorHardcodingInControlPlane(t *testing.T) {
+	forbiddenVendorStrings := []string{
+		"open.feishu.cn",
+		"open.larksuite.com",
+		"tenant_access_token",
+		"api.github.com",
+		"github.com/login/device",
+		"github.com/login/oauth",
+		"api.search.brave.com",
+		"X-Subscription-Token",
+		"Coder-Session-Token",
+		"/api/v2/users/me",
+		"cursor.sh",
+		"grok.com",
+		"vcoder-cloudd",
+	}
+	// Narrow exception: control/service/hub_fetch.go downloads the platform's own
+	// vbot-hub catalog archive tarball from GitHub (docs/design/hub-remote-sync.md),
+	// not a user app connector.
+	narrowAllowed := map[string]map[string]bool{
+		"control/service/hub_fetch.go": {"api.github.com": true},
+	}
+
+	spiVendorNames := []string{
+		"feishu",
+		"github",
+		"gitea",
+		"jira",
+		"rancher",
+		"brave",
+		"grok",
+		"cursor",
+		"vcoder",
+	}
+
+	err := filepath.WalkDir("control", func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if name := d.Name(); strings.HasPrefix(name, ".") || name == "testdata" || name == "data" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		raw, rerr := os.ReadFile(path)
+		if rerr != nil {
+			return rerr
+		}
+		slashPath := filepath.ToSlash(path)
+		content := string(raw)
+		lowerContent := strings.ToLower(content)
+
+		for _, needle := range forbiddenVendorStrings {
+			if narrowAllowed[slashPath][needle] {
+				continue
+			}
+			if strings.Contains(lowerContent, strings.ToLower(needle)) {
+				t.Errorf("%s contains forbidden hardcoded vendor string %q", slashPath, needle)
+			}
+		}
+
+		if under(slashPath, "control/channel") || under(slashPath, "control/remotetask") {
+			// Strip Go module import path lines ("github.com/curu-labs/vbot-controld/...")
+			// before checking for vendor names inside vendor-agnostic SPI packages.
+			cleaned := strings.ReplaceAll(lowerContent, strings.ToLower(module), "")
+			for _, vendor := range spiVendorNames {
+				if strings.Contains(cleaned, vendor) {
+					t.Errorf("%s (vendor-agnostic SPI) must not hardcode vendor name %q", slashPath, vendor)
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 }

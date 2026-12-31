@@ -18,8 +18,12 @@ import { cn } from '../lib/utils'
 
 const APP_KINDS = [
   { value: 'mcp_http', label: 'MCP (HTTP / SSE)' },
-  { value: 'coder', label: 'Coder' },
+  { value: 'http_api', label: 'HTTP API (REST / 令牌)' },
 ]
+
+function normalizeAppKind(kind?: string): 'mcp_http' | 'http_api' {
+  return kind === 'http_api' || kind === 'coder' ? 'http_api' : 'mcp_http'
+}
 const AUTH_TYPES = [
   { value: 'none', label: '无鉴权' },
   { value: 'token', label: '令牌' },
@@ -43,6 +47,7 @@ interface AppDraft {
   oauth_mode: 'auto' | 'manual'
   endpoint_url: string
   service_url: string
+  probe_path: string
   headers_text: string
   token_header: string
   token_prefix: string
@@ -77,6 +82,7 @@ function draftFrom(app?: CatalogApp): AppDraft {
       oauth_mode: 'auto',
       endpoint_url: '',
       service_url: '',
+      probe_path: '',
       headers_text: '{}',
       token_header: 'Authorization',
       token_prefix: 'Bearer ',
@@ -97,21 +103,23 @@ function draftFrom(app?: CatalogApp): AppDraft {
       enabled: true,
     }
   }
+  const normalizedKind = normalizeAppKind(app.kind)
   return {
     isNew: false,
     app_id: app.app_id,
     slug: app.slug,
     title: app.title,
     description: app.description,
-    kind: app.kind === 'coder' ? app.kind : 'mcp_http',
+    kind: normalizedKind,
     auth_type: app.auth_type === 'none' || app.auth_type === 'oauth' ? app.auth_type : 'token',
     scope: app.scope === 'platform' ? 'platform' : 'user',
     oauth_mode:
-      (app.kind === 'mcp_http' || !app.kind) && !app.oauth_authorize_url && !app.oauth_token_url && !app.oauth_authorize_path && !app.oauth_token_path
+      normalizedKind === 'mcp_http' && !app.oauth_authorize_url && !app.oauth_token_url && !app.oauth_authorize_path && !app.oauth_token_path
         ? 'auto'
         : 'manual',
     endpoint_url: app.endpoint_url,
     service_url: app.service_url || '',
+    probe_path: app.probe_path || '',
     headers_text: JSON.stringify(app.headers ?? {}, null, 2),
     token_header: app.token_header || 'Authorization',
     token_prefix: app.token_prefix ?? 'Bearer ',
@@ -148,7 +156,12 @@ function AppEditor({
 }) {
   const set = (patch: Partial<AppDraft>) => onChange({ ...draft, ...patch })
   const callbackUrl = `${window.location.origin}/auth/mcp/oauth/callback`
-  const valid = Boolean(draft.slug.trim()) && Boolean(draft.endpoint_url.trim())
+  const probePathTrimmed = draft.probe_path.trim()
+  const probePathError =
+    draft.kind === 'http_api' && probePathTrimmed && (!probePathTrimmed.startsWith('/') || /\s/.test(probePathTrimmed))
+      ? '探活路径必须是以 / 开头的相对路径，且不能包含空白字符'
+      : null
+  const valid = Boolean(draft.slug.trim()) && Boolean(draft.endpoint_url.trim()) && !probePathError
   const [headersError, setHeadersError] = useState<string | null>(null)
 
   const submit = (e: FormEvent) => {
@@ -182,6 +195,7 @@ function AppEditor({
       scope: draft.kind === 'mcp_http' ? draft.scope : 'user',
       endpoint_url: draft.endpoint_url.trim(),
       service_url: draft.service_url.trim(),
+      ...(draft.kind === 'http_api' && probePathTrimmed ? { probe_path: probePathTrimmed } : {}),
       headers,
       token_header: draft.token_header.trim() || 'Authorization',
       token_prefix: draft.token_prefix,
@@ -260,17 +274,63 @@ function AppEditor({
               </Field>
             )}
           </div>
-          <Field label="服务地址" htmlFor="app-endpoint" hint={draft.auth_type === 'oauth' ? undefined : 'MCP 服务 URL'}>
-            <Input id="app-endpoint" className="font-mono" placeholder="https://mcp.example.com/mcp" value={draft.endpoint_url} onChange={(e) => set({ endpoint_url: e.target.value })} />
+          <Field
+            label="服务地址"
+            htmlFor="app-endpoint"
+            hint={draft.auth_type === 'oauth' ? undefined : draft.kind === 'http_api' ? 'HTTP API 服务根地址（如 https://coder.example.com）' : 'MCP 服务 URL'}
+          >
+            <Input
+              id="app-endpoint"
+              className="font-mono"
+              placeholder={draft.kind === 'http_api' ? 'https://api.example.com' : 'https://mcp.example.com/mcp'}
+              value={draft.endpoint_url}
+              onChange={(e) => set({ endpoint_url: e.target.value })}
+            />
           </Field>
           {draft.kind === 'mcp_http' && (
             <Field label="上游基础地址（可选）" htmlFor="app-service-url" hint="当 MCP 服务与主站/Git API 域名不同时填写（如 GitHub 为 https://api.github.com，侧车 gitea-mcp-server 填 Gitea 实例根地址）">
               <Input id="app-service-url" className="font-mono" placeholder="https://git.corp.internal" value={draft.service_url} onChange={(e) => set({ service_url: e.target.value })} />
             </Field>
           )}
+          {draft.kind === 'http_api' && (
+            <Field
+              label="探活路径 (probe_path)"
+              htmlFor="app-probe-path"
+              hint={probePathError ?? '以 / 开头的相对路径，用于连接时校验服务地址与令牌连通性（如 /api/v2/users/me）'}
+              className={probePathError ? '[&_span]:text-danger' : undefined}
+            >
+              <Input
+                id="app-probe-path"
+                className={cn('font-mono', probePathError && 'border-danger')}
+                placeholder="/api/v2/users/me"
+                value={draft.probe_path}
+                onChange={(e) => set({ probe_path: e.target.value })}
+              />
+            </Field>
+          )}
           <Field label="说明" htmlFor="app-desc">
             <Textarea id="app-desc" rows={2} value={draft.description} onChange={(e) => set({ description: e.target.value })} />
           </Field>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <Field label="能力标签 (provides)" htmlFor="app-provides" hint="可选；逗号分隔（如 workspace_host, code_host, web_search）">
+              <Input
+                id="app-provides"
+                className="font-mono"
+                placeholder="workspace_host, code_host"
+                value={draft.provides_text}
+                onChange={(e) => set({ provides_text: e.target.value })}
+              />
+            </Field>
+            <Field label="强制确认工具 (always_confirm)" htmlFor="app-always-confirm" hint="可选；逗号分隔，每次调用必须人工审批的工具名">
+              <Input
+                id="app-always-confirm"
+                className="font-mono"
+                placeholder="delete_repo, force_push"
+                value={draft.always_confirm_text}
+                onChange={(e) => set({ always_confirm_text: e.target.value })}
+              />
+            </Field>
+          </div>
 
           {draft.auth_type === 'token' && (
             <div className="rounded-lg border border-border p-4">
@@ -446,7 +506,11 @@ export function AppsPage() {
     const all = data?.apps ?? []
     const kw = keyword.trim().toLowerCase()
     if (!kw) return all
-    return all.filter((a) => [a.slug, a.title, a.description, a.kind].some((v) => v.toLowerCase().includes(kw)))
+    return all.filter((a) =>
+      [a.slug, a.title, a.description, a.kind, normalizeAppKind(a.kind), ...(a.provides ?? [])].some((v) =>
+        v.toLowerCase().includes(kw),
+      ),
+    )
   }, [data, keyword])
 
   const submitDraft = (input: SaveCatalogAppInput) => save.mutate(input, { onSuccess: () => setDraft(null) })
@@ -463,7 +527,7 @@ export function AppsPage() {
           <div className="min-w-0">
             <div className="flex items-center gap-1.5">
               <span className="truncate font-medium text-foreground">{a.title || a.slug}</span>
-              <Badge>{a.kind}</Badge>
+              <Badge>{normalizeAppKind(a.kind) === 'http_api' ? 'HTTP API (http_api)' : 'mcp_http'}</Badge>
               {a.scope === 'platform' && <Badge tone="success">平台共享</Badge>}
               {a.source === 'hub' && <Badge tone="info">Hub</Badge>}
             </div>

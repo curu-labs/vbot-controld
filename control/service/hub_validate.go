@@ -23,7 +23,7 @@ var (
 	hubSlugRE    = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
 	hubIconRE    = regexp.MustCompile(`^icons/[a-z0-9]+(-[a-z0-9]+)*\.svg$`)
 	hubSecretRE  = regexp.MustCompile(`\b(sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|PMAK-[A-Za-z0-9-]{20,}|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,})\b`)
-	hubMCPKinds  = map[string]bool{"coder": true, "mcp_http": true}
+	hubMCPKinds  = map[string]bool{"http_api": true, "coder": true, "mcp_http": true}
 	hubAuthTypes = map[string]bool{"token": true, "oauth": true, "none": true}
 	hubScopes    = map[string]bool{"": true, "user": true, "platform": true}
 	hubCapTagRE  = regexp.MustCompile(`^[a-z0-9]+([_-][a-z0-9]+)*(:[a-z0-9]+([_-][a-z0-9]+)*)?$`)

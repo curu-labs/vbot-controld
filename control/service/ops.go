@@ -72,7 +72,7 @@ func (cp *ControlPlane) TickScheduler(ctx context.Context, now time.Time) int {
 	}
 	span.SetAttributes(attribute.Int("routines_fired", fired))
 	cp.Agent.Tick(ctx, now)
-	cp.dispatchDelayedFeishuPushes(ctx, now)
+	cp.dispatchDelayedChannelPushes(ctx, now)
 	cp.reapIdleTakeovers(ctx, now)
 	return fired
 }

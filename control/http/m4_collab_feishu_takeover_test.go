@@ -1,14 +1,11 @@
 package controlhttp
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -18,56 +15,13 @@ import (
 	"github.com/curu-labs/vbot-controld/control/agent/office"
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/bot"
+	"github.com/curu-labs/vbot-controld/control/channel"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/vault"
 )
 
 func TestM4_CrossBotDelegation_FeishuDualSync_AndDesktopTakeoverResume(t *testing.T) {
-	// 1. Mock Feishu OpenAPI Server (`tenant_access_token`, `POST /messages`, `PATCH /messages/{id}`)
-	var feishuCardPushed atomic.Int32
-	var feishuCardPatched atomic.Value
-	var feishuTextsMu sync.Mutex
-	var feishuTexts []string
-
-	feishuAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch {
-		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/tenant_access_token/internal"):
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"code":                0,
-				"tenant_access_token": "t_feishu_mock_token",
-				"expire":              7200,
-			})
-		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/im/v1/messages"):
-			var body map[string]string
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			if body["msg_type"] == "interactive" {
-				n := feishuCardPushed.Add(1)
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"code": 0,
-					"data": map[string]any{"message_id": "om_card_" + string(rune('0'+n))},
-				})
-				return
-			}
-			feishuTextsMu.Lock()
-			feishuTexts = append(feishuTexts, body["content"])
-			feishuTextsMu.Unlock()
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"code": 0,
-				"data": map[string]any{"message_id": "om_txt_1"},
-			})
-		case r.Method == http.MethodPatch && strings.Contains(r.URL.Path, "/im/v1/messages/"):
-			var body map[string]string
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			feishuCardPatched.Store(body["content"])
-			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0})
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer feishuAPI.Close()
-
 	var sweCompleted atomic.Bool
 	var chiefGotReviewerReply atomic.Bool
 	var chiefName, revName, sweName string // set before any message is delivered
@@ -129,14 +83,12 @@ func TestM4_CrossBotDelegation_FeishuDualSync_AndDesktopTakeoverResume(t *testin
 	authn := auth.NewAuthenticator("")
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, prov, hub, nil, authn)
-	cp.FeishuHTTPClient = feishuAPI.Client()
 	cp.SetVault(vault.New("m4-test-vault-key"))
 	useTestHub(t, cp, resolveTestHubDir(t))
+	adapter := newMockChannelAdapter("feishu", "飞书")
+	adapter.attach(t, cp)
 
 	handler := cp.Handler()
-	srv := httptest.NewServer(handler)
-	defer srv.Close()
-
 	apiCall := func(method, path string, body any) apiResponse {
 		t.Helper()
 		res := doAPI(t, handler, userToken(t, cp, "m4-user"), method, path, body)
@@ -167,52 +119,41 @@ func TestM4_CrossBotDelegation_FeishuDualSync_AndDesktopTakeoverResume(t *testin
 	apiCall(http.MethodPost, "/api/v1/bots", map[string]any{"template_id": "swe-engineer"}).Decode(t, &sweBot)
 	chiefName, revName, sweName = chiefBot.Name, revBot.Name, sweBot.Name
 
-	// 3. Configure Feishu & bind user via one-time bind code webhook
-	sec := "feishu_secret_xyz"
+	// 3. Configure channel & bind user via HMAC-authenticated Channel Gateway
 	apiCall(http.MethodPut, "/api/v1/channels/feishu", map[string]any{
-		"app_id":       "cli_vbot_test",
-		"app_secret":   sec,
-		"api_base_url": feishuAPI.URL,
+		"app_id":     "cli_vbot_test",
+		"app_secret": "feishu_secret_xyz",
 	})
 	var bindOut struct {
 		Code string `json:"code"`
 	}
 	apiCall(http.MethodPost, "/api/v1/channels/feishu/bind-code", nil).Decode(t, &bindOut)
 
-	postFeishuEvent := func(eventID, text string) {
-		contentJSON, _ := json.Marshal(map[string]string{"text": text})
-		evBody, _ := json.Marshal(map[string]any{
-			"header": map[string]any{
-				"event_id":   eventID,
-				"event_type": "im.message.receive_v1",
-				"app_id":     "cli_vbot_test",
-			},
-			"event": map[string]any{
-				"sender": map[string]any{
-					"sender_id": map[string]any{"open_id": "ou_alice_123"},
-				},
-				"message": map[string]any{
-					"chat_type":    "p2p",
-					"message_type": "text",
-					"content":      string(contentJSON),
-				},
-			},
-		})
-		resp, err := http.Post(srv.URL+"/webhooks/feishu/events", "application/json", bytes.NewReader(evBody))
-		if err != nil {
-			t.Fatalf("feishu webhook post: %v", err)
-		}
-		_ = resp.Body.Close()
+	if rec := adapter.postInbound(handler, "redeem-bind-code", channel.InboundRedeemBindCodeRequest{
+		InstallID:      "cli_vbot_test",
+		ExternalUserID: "ou_alice_123",
+		Code:           bindOut.Code,
+	}); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok":true`) {
+		t.Fatalf("redeem bind code failed: %d %s", rec.Code, rec.Body.String())
 	}
 
-	postFeishuEvent("ev_bind_1", "绑定 "+bindOut.Code)
-	// Real task FROM Feishu DM -> Chief inbox -> `send` to PR Reviewer -> reviewer `send`s back
+	// Real task FROM channel DM -> Chief inbox -> `send` to PR Reviewer -> reviewer `send`s back
 	// -> Chief `send`s the fix to SWE -> SWE asks for a desktop takeover (pending takeover action).
-	postFeishuEvent("ev_task_1", "请检查并修复 auth.go 的并发问题")
-	// Duplicate retry with same `event_id` MUST be ignored!
-	postFeishuEvent("ev_task_1", "请检查并修复 auth.go 的并发问题")
+	taskMsg := channel.InboundMessageRequest{
+		InstallID:       "cli_vbot_test",
+		ExternalEventID: "ev_task_1",
+		ExternalUserID:  "ou_alice_123",
+		Text:            "请检查并修复 auth.go 的并发问题",
+	}
+	if rec := adapter.postInbound(handler, "message", taskMsg); rec.Code != http.StatusOK {
+		t.Fatalf("first inbound message failed: %d %s", rec.Code, rec.Body.String())
+	}
+	// Duplicate retry with same `(channel_id, install_id, external_event_id)` MUST be ignored!
+	if rec := adapter.postInbound(handler, "message", taskMsg); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"duplicate":true`) {
+		t.Fatalf("expected duplicate retry to be deduplicated, got %d %s", rec.Code, rec.Body.String())
+	}
 
-	// 4. Wait until SWE's `request_takeover` is a pending takeover action (and a Feishu card is pushed!)
+	// 4. Wait until SWE's `request_takeover` is a pending takeover action
 	var takeoverGate api.PendingActionItem
 	waitFor(t, "SWE takeover action", func() bool {
 		var wrap struct {
@@ -236,21 +177,19 @@ func TestM4_CrossBotDelegation_FeishuDualSync_AndDesktopTakeoverResume(t *testin
 	if sess, _ := cp.Agent.Store().GetSession(context.Background(), sweBot.SessionID); sess.Status != agent.SessionWaiting {
 		t.Fatalf("expected SWE session waiting on the takeover, got %q", sess.Status)
 	}
-	// A takeover can only be completed from the desktop: Feishu gets a notice, not a card.
-	if n := feishuCardPushed.Load(); n != 0 {
-		t.Fatalf("expected no approval card on Feishu for a takeover, got %d", n)
+	// A takeover can only be completed from the desktop: channel gets a text notice, not an approval card.
+	if n := adapter.approvalCount(); n != 0 {
+		t.Fatalf("expected no approval card on channel for a takeover, got %d", n)
 	}
-	feishuTextsMu.Lock()
 	notified := false
-	for _, txt := range feishuTexts {
-		notified = notified || strings.Contains(txt, "接管")
+	for _, txt := range adapter.snapshotTexts() {
+		notified = notified || strings.Contains(txt.Text, "接管")
 	}
-	feishuTextsMu.Unlock()
 	if !notified {
-		t.Fatalf("expected a Feishu notice asking the user to take over the desktop, got %q", feishuTexts)
+		t.Fatalf("expected a channel notice asking the user to take over the desktop, got %+v", adapter.snapshotTexts())
 	}
 
-	// The duplicate Feishu event reached the chief once; colleague messages carry the sender bot.
+	// The duplicate channel event reached the chief once; colleague messages carry the sender bot.
 	ctx := context.Background()
 	if in := m4Inbound(t, cp, chiefBot.SessionID, agent.SenderUser); len(in) != 1 || !strings.Contains(in[0], "auth.go 的并发问题") {
 		t.Fatalf("expected exactly one user message on the chief (dedup by event_id), got %q", in)
@@ -270,13 +209,13 @@ func TestM4_CrossBotDelegation_FeishuDualSync_AndDesktopTakeoverResume(t *testin
 		"/api/v1/actions/" + takeoverGate.ActionID + "/approve": {"decision": "allow_once"},
 		"/api/v1/actions/" + takeoverGate.ActionID + "/answer":  {"answers": map[string]string{"default": "ok"}},
 	} {
-		resp := doAPI(t, srv.Config.Handler, userToken(t, cp, "m4-user"), http.MethodPost, path, params)
+		resp := doAPI(t, handler, userToken(t, cp, "m4-user"), http.MethodPost, path, params)
 		if resp.Status != http.StatusBadRequest {
 			t.Fatalf("expected POST %s on a takeover action to be 400, got status=%d body=%s", path, resp.Status, string(resp.Body))
 		}
 	}
 
-	// 5. Acquire Desktop Takeover -> verify `browser_*` is blocked while user controls screen -> Release Takeover -> verify auto-resume & Feishu card sync!
+	// 5. Acquire Desktop Takeover -> verify `browser_*` is blocked while user controls screen -> Release Takeover -> verify auto-resume!
 	apiCall(http.MethodPost, "/api/v1/bots/"+sweBot.BotID+"/takeover/acquire", map[string]any{
 		"conn_id":    "desk_win_1",
 		"target_url": "https://sso.example.com/login",
@@ -345,34 +284,22 @@ func TestM4_CrossBotDelegation_FeishuDualSync_AndDesktopTakeoverResume(t *testin
 		}
 	}
 
-	// 6. Verify late duplicate Feishu button callback on already-resolved action is a safe no-op!
-	dupCardBody, _ := json.Marshal(map[string]any{
-		"action": map[string]any{
-			"value": map[string]any{
-				"approval_id": takeoverGate.ActionID,
-				"session_id":  sweBot.SessionID,
-				"decision":    "allow_once",
-			},
-		},
+	// 6. Forged inbound approval callback on the takeover action MUST be refused (400)!
+	forgedRec := adapter.postInbound(handler, "approval", channel.InboundApprovalRequest{
+		InstallID:      "cli_vbot_test",
+		ExternalUserID: "ou_alice_123",
+		ActionID:       takeoverGate.ActionID,
+		SessionID:      sweBot.SessionID,
+		Decision:       "allow_once",
 	})
-	dupResp, err := http.Post(srv.URL+"/webhooks/feishu/card", "application/json", bytes.NewReader(dupCardBody))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var dupOut map[string]any
-	_ = json.NewDecoder(dupResp.Body).Decode(&dupOut)
-	_ = dupResp.Body.Close()
-	toastBytes, _ := json.Marshal(dupOut)
-	// A takeover is only completed by takeover.release (C2 §2.2 (2)) and has no
-	// Feishu card: a forged approval callback on it must not succeed.
-	if strings.Contains(string(toastBytes), `"success"`) {
-		t.Fatalf("expected a forged Feishu callback for the takeover to fail, got %s", string(toastBytes))
+	if forgedRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected forged channel approval on takeover to be 400, got %d %s", forgedRec.Code, forgedRec.Body.String())
 	}
 	if a, _ := cp.Agent.Store().GetAction(ctx, takeoverGate.ActionID); a.Status == "pending" || a.Status == "denied" {
 		t.Fatalf("expected the takeover action to stay resolved by the release, got %+v", a)
 	}
 	if sweCalls := m4Inbound(t, cp, sweBot.SessionID, "bot:"+chiefBot.BotID); len(sweCalls) != 1 {
-		t.Fatalf("duplicate callback must not re-deliver work, got %q", sweCalls)
+		t.Fatalf("forged callback must not re-deliver work, got %q", sweCalls)
 	}
 }
 

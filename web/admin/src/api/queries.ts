@@ -6,6 +6,7 @@ import type {
   AuthConfig,
   BotSpecPackage,
   CatalogApp,
+  ChannelAdapter,
   CreateUserBody,
   HubSettingsView,
   HubSyncStatus,
@@ -16,8 +17,11 @@ import type {
   Me,
   OperationsResponse,
   OverviewResponse,
+  RemoteTaskEngine,
   SaveCatalogAppInput,
+  SaveChannelAdapterInput,
   SaveHubSettingsInput,
+  SaveRemoteTaskEngineInput,
   SaveSettingsInput,
   SettingsResponse,
   Skill,
@@ -116,6 +120,26 @@ export const toggleSkill = (id: string, enabled: boolean) => toggled(id, '/skill
 
 export const deleteSkill = (id: string) => api(withId('/skills', id), { method: 'DELETE' })
 
+export const listChannelAdapters = () => api<{ channels: ChannelAdapter[] }>(adminPath('/channels'))
+
+export const saveChannelAdapter = (body: SaveChannelAdapterInput) =>
+  api<ChannelAdapter>(adminPath('/channels'), { method: 'PUT', body: JSON.stringify(body) })
+
+export const toggleChannelAdapter = (channelId: string, enabled: boolean) => toggled(channelId, '/channels', enabled)
+
+export const deleteChannelAdapter = (channelId: string) => api(withId('/channels', channelId), { method: 'DELETE' })
+
+export const listRemoteTaskEngines = () => api<{ engines: RemoteTaskEngine[] }>(adminPath('/remote-task-engines'))
+
+export const saveRemoteTaskEngine = (body: SaveRemoteTaskEngineInput) =>
+  api<RemoteTaskEngine>(adminPath('/remote-task-engines'), { method: 'PUT', body: JSON.stringify(body) })
+
+export const toggleRemoteTaskEngine = (engineId: string, enabled: boolean) =>
+  toggled(engineId, '/remote-task-engines', enabled)
+
+export const deleteRemoteTaskEngine = (engineId: string) =>
+  api(withId('/remote-task-engines', engineId), { method: 'DELETE' })
+
 // ---- 查询 hooks ----
 
 /** 所有管理接口的查询都挂在 ['admin'] 前缀下，任一写操作成功后统一失效重拉。 */
@@ -145,6 +169,12 @@ export const useMCPCatalog = () => useQuery({ queryKey: [...ADMIN_KEY, 'mcp-cata
 export const useMarket = () => useQuery({ queryKey: [...ADMIN_KEY, 'market'], queryFn: listMarket })
 
 export const useSkills = () => useQuery({ queryKey: [...ADMIN_KEY, 'skills'], queryFn: listSkills })
+
+export const useChannelAdapters = () =>
+  useQuery({ queryKey: [...ADMIN_KEY, 'channels'], queryFn: listChannelAdapters })
+
+export const useRemoteTaskEngines = () =>
+  useQuery({ queryKey: [...ADMIN_KEY, 'remote-task-engines'], queryFn: listRemoteTaskEngines })
 
 /**
  * 写操作通用封装：成功提示 + 刷新管理数据；失败提示后端返回的信息。

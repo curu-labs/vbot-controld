@@ -1,11 +1,9 @@
 package controlhttp
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -14,44 +12,17 @@ import (
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/bot"
+	"github.com/curu-labs/vbot-controld/control/channel"
 	"github.com/curu-labs/vbot-controld/control/llm"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"github.com/curu-labs/vbot-controld/control/vault"
 )
 
-// An AskUserQuestion reaches Feishu as a form card, a 2.0 form submission
-// answers it by question id, and the card closes; a second submission is a
-// no-op.
+// An AskUserQuestion reaches the registered channel adapter via HMAC-signed
+// /v1/outbound/push_question, an inbound /channel-gateway/:channel/inbound/question
+// submission answers it by question id, and controld closes the card via
+// /v1/outbound/resolve_card; a second submission is a safe no-op.
 func TestFeishuQuestionFormCard(t *testing.T) {
-	var mu sync.Mutex
-	var pushed, patched []string
-	feishuAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch {
-		case strings.HasSuffix(r.URL.Path, "/tenant_access_token/internal"):
-			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "tenant_access_token": "t", "expire": 7200})
-		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/im/v1/messages"):
-			var body map[string]string
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			mu.Lock()
-			if body["msg_type"] == "interactive" {
-				pushed = append(pushed, body["content"])
-			}
-			mu.Unlock()
-			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"message_id": "om_q_1"}})
-		case r.Method == http.MethodPatch:
-			var body map[string]string
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			mu.Lock()
-			patched = append(patched, body["content"])
-			mu.Unlock()
-			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0})
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer feishuAPI.Close()
-
 	var answeredMu sync.Mutex
 	var answered string
 	prov := scriptedBotProvider{fn: func(req llm.StreamRequest) llm.StreamResult {
@@ -72,13 +43,12 @@ func TestFeishuQuestionFormCard(t *testing.T) {
 	authn := auth.NewAuthenticator("")
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	cp := newTestCP(t, prov, hub, nil, authn)
-	cp.FeishuHTTPClient = feishuAPI.Client()
 	cp.SetVault(vault.New("feishu-question-key"))
 	useTestHub(t, cp, resolveTestHubDir(t))
-	handler := cp.Handler()
-	srv := httptest.NewServer(handler)
-	defer srv.Close()
+	adapter := newMockChannelAdapter("feishu", "飞书")
+	adapter.attach(t, cp)
 
+	handler := cp.Handler()
 	apiCall := func(method, path string, body any) []byte {
 		t.Helper()
 		res := doAPI(t, handler, userToken(t, cp, "fq-user"), method, path, body)
@@ -87,81 +57,74 @@ func TestFeishuQuestionFormCard(t *testing.T) {
 		}
 		return res.Body
 	}
-	post := func(path string, v any) map[string]any {
-		t.Helper()
-		raw, _ := json.Marshal(v)
-		resp, err := http.Post(srv.URL+path, "application/json", bytes.NewReader(raw))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer resp.Body.Close()
-		var out map[string]any
-		_ = json.NewDecoder(resp.Body).Decode(&out)
-		return out
-	}
 
 	var list struct {
 		Bots []bot.Bot `json:"bots"`
 	}
 	_ = json.Unmarshal(apiCall(http.MethodGet, "/api/v1/bots?auto_bootstrap=true", nil), &list)
 	chief := list.Bots[0]
-	apiCall(http.MethodPut, "/api/v1/channels/feishu", map[string]any{"app_id": "cli_fq", "app_secret": "s", "api_base_url": feishuAPI.URL})
+	apiCall(http.MethodPut, "/api/v1/channels/feishu", map[string]any{"app_id": "cli_fq", "app_secret": "s"})
 	var bind struct {
 		Code string `json:"code"`
 	}
 	_ = json.Unmarshal(apiCall(http.MethodPost, "/api/v1/channels/feishu/bind-code", nil), &bind)
-	feishuText := func(id, text string) {
-		content, _ := json.Marshal(map[string]string{"text": text})
-		post("/webhooks/feishu/events", map[string]any{
-			"header": map[string]any{"event_id": id, "event_type": "im.message.receive_v1", "app_id": "cli_fq"},
-			"event": map[string]any{
-				"sender":  map[string]any{"sender_id": map[string]any{"open_id": "ou_fq"}},
-				"message": map[string]any{"chat_type": "p2p", "message_type": "text", "content": string(content)},
-			},
-		})
+
+	if rec := adapter.postInbound(handler, "redeem-bind-code", channel.InboundRedeemBindCodeRequest{
+		InstallID:      "cli_fq",
+		ExternalUserID: "ou_fq",
+		Code:           bind.Code,
+	}); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok":true`) {
+		t.Fatalf("redeem bind code: %d %s", rec.Code, rec.Body.String())
 	}
-	feishuText("ev_bind", "绑定 "+bind.Code)
-	feishuText("ev_ask", "帮我定上线时间")
+	if rec := adapter.postInbound(handler, "message", channel.InboundMessageRequest{
+		InstallID:       "cli_fq",
+		ExternalEventID: "ev_ask",
+		ExternalUserID:  "ou_fq",
+		Text:            "帮我定上线时间",
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("inbound message: %d %s", rec.Code, rec.Body.String())
+	}
 
 	var actionID string
-	waitFor(t, "the question card", func() bool {
+	waitFor(t, "the question card pushed to adapter", func() bool {
 		acts, _ := cp.Agent.Store().PendingActions(context.Background(), chief.SessionID)
-		mu.Lock()
-		defer mu.Unlock()
-		if len(acts) == 1 && len(pushed) > 0 {
+		if len(acts) == 1 && adapter.questionCount() > 0 {
 			actionID = acts[0].ActionID
 			return true
 		}
 		return false
 	})
-	mu.Lock()
-	card := pushed[len(pushed)-1]
-	mu.Unlock()
-	if !strings.Contains(card, `"schema":"2.0"`) || !strings.Contains(card, `"date_picker"`) || !strings.Contains(card, `"select_static"`) {
-		t.Fatalf("question card %s", card)
+
+	qs := adapter.snapshotQuestions()
+	lastQ := qs[len(qs)-1]
+	if lastQ.ActionID != actionID || len(lastQ.Questions) != 2 ||
+		lastQ.Questions[0].InputType != api.InputSingleSelect ||
+		lastQ.Questions[1].InputType != api.InputDate {
+		t.Fatalf("unexpected pushed question payload: %+v", lastQ)
 	}
 
-	submit := func(form map[string]any) map[string]any {
-		return post("/webhooks/feishu/card", map[string]any{
-			"schema": "2.0",
-			"header": map[string]any{"event_type": "card.action.trigger"},
-			"event": map[string]any{"action": map[string]any{
-				"value":      map[string]any{"question_id": actionID, "session_id": chief.SessionID},
-				"form_value": form,
-			}},
-		})
+	// A required question left empty is refused (400) and the action stays pending.
+	if rec := adapter.postInbound(handler, "question", channel.InboundQuestionRequest{
+		InstallID:      "cli_fq",
+		ExternalUserID: "ou_fq",
+		ActionID:       actionID,
+		SessionID:      chief.SessionID,
+		Answers:        map[string]string{"env": "生产"},
+	}); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "day") {
+		t.Fatalf("incomplete answers = %d %s", rec.Code, rec.Body.String())
 	}
-	toast := func(out map[string]any) string {
-		raw, _ := json.Marshal(out["toast"])
-		return string(raw)
+
+	// Complete answers resolve the question and wake the employee.
+	if rec := adapter.postInbound(handler, "question", channel.InboundQuestionRequest{
+		InstallID:      "cli_fq",
+		ExternalUserID: "ou_fq",
+		ActionID:       actionID,
+		SessionID:      chief.SessionID,
+		Answers:        map[string]string{"env": "生产", "day": "2026-12-15"},
+	}); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"status":"answered"`) {
+		t.Fatalf("complete answers = %d %s", rec.Code, rec.Body.String())
 	}
-	// A required question left empty is refused and the action stays pending.
-	if got := toast(submit(map[string]any{"q0": "1"})); !strings.Contains(got, "warning") || !strings.Contains(got, "哪天上线") {
-		t.Fatalf("incomplete form: %s", got)
-	}
-	if got := toast(submit(map[string]any{"q0": "1", "q1": "2026-12-15 +0800"})); !strings.Contains(got, "success") {
-		t.Fatalf("submit: %s", got)
-	}
+
 	waitFor(t, "the employee to get the answers", func() bool {
 		answeredMu.Lock()
 		defer answeredMu.Unlock()
@@ -170,15 +133,23 @@ func TestFeishuQuestionFormCard(t *testing.T) {
 	if !strings.Contains(answered, "先上哪个环境？ → 生产") || !strings.Contains(answered, "哪天上线？ → 2026-12-15") {
 		t.Fatalf("answers %q", answered)
 	}
-	mu.Lock()
-	closed := len(patched) == 1 && strings.Contains(patched[0], `"schema":"2.0"`) && strings.Contains(patched[0], "已在飞书端处理（已回答）")
-	mu.Unlock()
-	if !closed {
-		t.Fatalf("card not closed: %v", patched)
+
+	resolved := adapter.snapshotResolved()
+	if len(resolved) != 1 || resolved[0].ActionID != actionID || !strings.Contains(resolved[0].Note, "已在飞书端处理（已回答）") {
+		t.Fatalf("card not closed via /v1/outbound/resolve_card: %+v", resolved)
 	}
-	if got := toast(submit(map[string]any{"q0": "0", "q1": "2026-12-16 +0800"})); !strings.Contains(got, "info") {
-		t.Fatalf("second submission: %s", got)
+
+	// Second submission is a safe no-op.
+	if rec := adapter.postInbound(handler, "question", channel.InboundQuestionRequest{
+		InstallID:      "cli_fq",
+		ExternalUserID: "ou_fq",
+		ActionID:       actionID,
+		SessionID:      chief.SessionID,
+		Answers:        map[string]string{"env": "预发", "day": "2026-12-16"},
+	}); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"already_handled":true`) {
+		t.Fatalf("second submission: %d %s", rec.Code, rec.Body.String())
 	}
+
 	var answeredEv api.QuestionAnswered
 	evs, _ := cp.Agent.Store().ListEventsSince(context.Background(), chief.SessionID, 0)
 	for _, e := range evs {

@@ -427,9 +427,16 @@ func main() {
 	cp.ProviderKind = strings.TrimSpace(*providerKind)
 	cp.LLMBaseURL = resolvedBaseURL
 	cp.OIDCProviderName = strings.TrimSpace(*oidcProviderName)
-	cp.VCoderCloudURL = strings.TrimSpace(*vcoderCloudURL)
-	cp.VCoderServiceToken = strings.TrimSpace(*vcoderServiceToken)
-	cp.TrustedCoderURL = strings.TrimSpace(*trustedCoderURL)
+	cp.DefaultRemoteTaskURL = strings.TrimSpace(*vcoderCloudURL)
+	cp.DefaultRemoteTaskToken = strings.TrimSpace(*vcoderServiceToken)
+	if cp.DefaultRemoteTaskURL != "" {
+		cp.DefaultRemoteTaskTokenHeader = "X-VCoder-Service-Token"
+		cp.DefaultRemoteTaskWorkspacesPath = "/v1/coder/workspaces"
+		cp.DefaultRemoteTaskWebhookSigHeader = "X-VCoder-Signature"
+	}
+	if u := strings.TrimSpace(*trustedCoderURL); u != "" {
+		cp.TrustedInternalURLs = []string{u}
+	}
 	cp.SetVault(vault.New(strings.TrimSpace(*vaultMasterKey)))
 	if err := cp.LoadPlatformSettings(appCtx); err != nil {
 		slog.Warn("load platform settings failed", "error", err)
@@ -440,8 +447,8 @@ func main() {
 	} else if created {
 		slog.Warn("created built-in initial admin account; change its password after first login", "username", localauth.InitialAdminUsername)
 	}
-	if err := cp.ConfigureVCoderWebhook(getenv("VBOT_VCODER_WEBHOOK_URL"), getenv("VBOT_VCODER_WEBHOOK_SECRET")); err != nil {
-		slog.Error("configure vcoder webhook failed", "error", err)
+	if err := cp.ConfigureLegacyRemoteTaskWebhook(getenv("VBOT_VCODER_WEBHOOK_URL"), getenv("VBOT_VCODER_WEBHOOK_SECRET")); err != nil {
+		slog.Error("configure remote task webhook failed", "error", err)
 		os.Exit(1)
 	}
 	// hub 仓库、分支、间隔都在管理后台配置（docs/design/hub-remote-sync.md）。
