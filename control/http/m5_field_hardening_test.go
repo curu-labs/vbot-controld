@@ -48,19 +48,44 @@ func m5Send(to, text string) llm.ToolCall {
 }
 
 func TestM5_ColleagueDeliverables_UsageAccounting_BotSpec_AndActionExpiry(t *testing.T) {
-	// Mock GitHub API for `repo_list` & `pr_list`
+	// Mock GitHub Streamable HTTP MCP server exposing read-only repo & PR listing tools.
 	ghAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     int64           `json:"id"`
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
 		w.Header().Set("Content-Type", "application/json")
-		switch {
-		case r.URL.Path == "/user":
-			_ = json.NewEncoder(w).Encode(map[string]any{"login": "alice", "id": 1})
-		case strings.HasPrefix(r.URL.Path, "/user/repos"):
-			_ = json.NewEncoder(w).Encode([]map[string]any{
-				{"full_name": "acme/vbot", "html_url": "https://github.example/acme/vbot", "default_branch": "main", "private": true},
+		switch req.Method {
+		case "initialize":
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"protocolVersion": "2025-03-26"}})
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"tools": []map[string]any{
+						{"name": "list_repos", "description": "List accessible repos", "annotations": map[string]any{"readOnlyHint": true}},
+						{"name": "list_pull_requests", "description": "List open PRs", "annotations": map[string]any{"readOnlyHint": true}},
+					},
+				},
 			})
-		case strings.HasPrefix(r.URL.Path, "/repos/acme/vbot/pulls"):
-			_ = json.NewEncoder(w).Encode([]map[string]any{
-				{"number": 18, "title": "feat: colleague messaging", "state": "open", "html_url": "https://github.example/acme/vbot/pull/18", "user": map[string]any{"login": "octocat"}},
+		case "tools/call":
+			var p struct {
+				Name string `json:"name"`
+			}
+			_ = json.Unmarshal(req.Params, &p)
+			text := `[{"full_name":"acme/vbot","default_branch":"main"}]`
+			if p.Name == "list_pull_requests" {
+				text = `[{"number":18,"title":"feat: colleague messaging","state":"open"}]`
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  map[string]any{"content": []map[string]any{{"type": "text", "text": text}}},
 			})
 		default:
 			http.NotFound(w, r)
@@ -81,8 +106,8 @@ func TestM5_ColleagueDeliverables_UsageAccounting_BotSpec_AndActionExpiry(t *tes
 				return llm.StreamResult{ToolCalls: []llm.ToolCall{m5Send(chiefName, "已查明 acme/vbot 当前有待审 PR #18（feat: colleague messaging）。")}, Usage: usage}
 			case !isToolResult && strings.Contains(inbox, "开放 PR"):
 				return llm.StreamResult{ToolCalls: []llm.ToolCall{
-					{ID: "c_rl", Name: "repo_list", Arguments: json.RawMessage(`{}`)},
-					{ID: "c_pl", Name: "pr_list", Arguments: json.RawMessage(`{"repo":"acme/vbot"}`)},
+					{ID: "c_rl", Name: "mcp_call_tool", Arguments: json.RawMessage(`{"server":"github","tool":"list_repos","arguments":{}}`)},
+					{ID: "c_pl", Name: "mcp_call_tool", Arguments: json.RawMessage(`{"server":"github","tool":"list_pull_requests","arguments":{"repo":"acme/vbot"}}`)},
 				}, Usage: usage}
 			}
 			return sleep
@@ -149,7 +174,8 @@ func TestM5_ColleagueDeliverables_UsageAccounting_BotSpec_AndActionExpiry(t *tes
 		ConnectionID string `json:"connection_id"`
 	}
 	mustAPI(http.MethodPut, "/api/v1/ecosystem/connections", map[string]any{
-		"kind":         "github",
+		"kind":         "mcp_http",
+		"slug":         "github",
 		"name":         "GitHub Enterprise",
 		"endpoint_url": ghAPI.URL,
 		"secret":       pat,
@@ -218,7 +244,7 @@ func TestM5_ColleagueDeliverables_UsageAccounting_BotSpec_AndActionExpiry(t *tes
 	stale, err := cp.Agent.Store().CreateAction(ctx, agent.Action{
 		SessionID: revBot.SessionID,
 		Kind:      agent.ActionApproval,
-		ToolName:  "pr_comment",
+		ToolName:  "mcp__github__create_review",
 		Arguments: json.RawMessage(`{"repo":"acme/vbot","pr_number":18,"body":"LGTM"}`),
 		Reason:    "comment on PR",
 	})

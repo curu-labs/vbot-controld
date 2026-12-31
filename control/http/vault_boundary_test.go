@@ -28,8 +28,8 @@ func TestVaultBoundary_NoExportedMasterKeyAndZeroDecryptMetadataLookup(t *testin
 		}
 	}
 
-	// 2. Verify metadata lookup (`LookupGrantedForgeConnection`) does not decrypt ciphertext,
-	// whereas outbound `WithGrantedForgeSecret` scopes decryption strictly to the execution callback.
+	// 2. Verify metadata lookup (`LookupGrantedConnectionByCapability`) does not decrypt ciphertext,
+	// whereas outbound `WithGrantedCapabilitySecret` scopes decryption strictly to the execution callback.
 	rt := newTestRuntime(t, nil)
 	cpA := NewControlPlane(rt, nil, nil)
 	cpA.AllowPrivateEndpoints = true
@@ -47,11 +47,19 @@ func TestVaultBoundary_NoExportedMasterKeyAndZeroDecryptMetadataLookup(t *testin
 	}
 
 	appsA := cpA.Apps
+	// Sync declarative MCP catalog from vbot-hub/mcp first so `github` carries `provides: ["code_host"]`.
+	hubMcpDir := filepath.Join(resolveTestHubDir(t), "mcp")
+	if n, serr := appsA.SyncCatalogFromDir(context.Background(), hubMcpDir); serr != nil {
+		t.Fatalf("SyncCatalogFromDir: %v", serr)
+	} else if n < 9 {
+		t.Fatalf("expected at least 9 declarative MCP entries from vbot-hub/mcp, got %d", n)
+	}
 	secret := "ghp_super_secret_pat_1234567890"
 	conn, err := appsA.SaveConnection(ctx, alice, ecosystem.SaveConnectionInput{
-		Kind:        ecosystem.ConnKindGitHub,
+		Kind:        ecosystem.ConnKindMCPHTTP,
+		Slug:        "github",
 		Name:        "Curu GitHub",
-		EndpointURL: "https://api.github.com",
+		EndpointURL: "https://api.githubcopilot.com/mcp/",
 		Secret:      &secret,
 	})
 	if err != nil {
@@ -72,34 +80,26 @@ func TestVaultBoundary_NoExportedMasterKeyAndZeroDecryptMetadataLookup(t *testin
 	cpB.SetVault(vault.New("master-key-beta-mismatch"))
 	appsB := cpB.Apps
 
-	meta, err := appsB.LookupGrantedForgeConnection(ctx, alice, b.BotID, "")
+	meta, err := appsB.LookupGrantedConnectionByCapability(ctx, alice, b.BotID, ecosystem.CapabilityCodeHost, "")
 	if err != nil {
-		t.Fatalf("expected metadata-only LookupGrantedForgeConnection to succeed without decrypting: %v", err)
+		t.Fatalf("expected metadata-only LookupGrantedConnectionByCapability to succeed without decrypting: %v", err)
 	}
 	if meta.ConnectionID != conn.ConnectionID || meta.Name != "Curu GitHub" {
 		t.Fatalf("unexpected connection metadata: %+v", meta)
 	}
 
-	if err := appsB.WithGrantedForgeSecret(ctx, alice, b.BotID, "", func(_ ecosystem.AppConnection, _ string) error {
+	if err := appsB.WithGrantedCapabilitySecret(ctx, alice, b.BotID, ecosystem.CapabilityCodeHost, "", func(_ ecosystem.AppConnection, _ string) error {
 		t.Fatal("callback must not execute when vault key mismatches")
 		return nil
 	}); err == nil {
-		t.Fatal("expected WithGrantedForgeSecret to fail under mismatched vault key")
+		t.Fatal("expected WithGrantedCapabilitySecret to fail under mismatched vault key")
 	}
 
 	var resolved string
-	if err := appsA.WithGrantedForgeSecret(ctx, alice, b.BotID, "", func(_ ecosystem.AppConnection, tok string) error {
+	if err := appsA.WithGrantedCapabilitySecret(ctx, alice, b.BotID, ecosystem.CapabilityCodeHost, "", func(_ ecosystem.AppConnection, tok string) error {
 		resolved = tok
 		return nil
 	}); err != nil || resolved != secret {
-		t.Fatalf("expected WithGrantedForgeSecret with matching vault to yield secret, got err=%v", err)
-	}
-
-	// 3. Verify declarative MCP catalog directory sync (`vbot-hub/mcp` JSON files)
-	hubMcpDir := filepath.Join(resolveTestHubDir(t), "mcp")
-	if n, serr := appsA.SyncCatalogFromDir(context.Background(), hubMcpDir); serr == nil {
-		if n < 9 {
-			t.Fatalf("expected at least 9 declarative MCP entries from vbot-hub/mcp, got %d", n)
-		}
+		t.Fatalf("expected WithGrantedCapabilitySecret with matching vault to yield secret, got err=%v", err)
 	}
 }

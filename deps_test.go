@@ -100,6 +100,9 @@ func TestDependencyDirection(t *testing.T) {
 			if under(rel, "control/agent/websearch") {
 				t.Errorf("%s imports %s: web search must be integrated via standard platform-shared MCP rather than hardcoded in controld", path, rel)
 			}
+			if under(rel, "control/connectors/gitforge") {
+				t.Errorf("%s imports %s: GitHub/Gitea integrations must use declarative standard MCP servers in vbot-hub rather than hardcoded connectors in controld", path, rel)
+			}
 			if dir == "control/connectors/ssrf" && !under(rel, "telemetry") {
 				t.Errorf("%s imports %s: control/connectors/ssrf may only depend on telemetry", path, rel)
 			}

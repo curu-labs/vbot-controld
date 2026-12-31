@@ -10,6 +10,7 @@ import (
 
 	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
+	"github.com/curu-labs/vbot-controld/control/agent/office"
 	"github.com/curu-labs/vbot-controld/control/api"
 	controldb "github.com/curu-labs/vbot-controld/control/db"
 	"github.com/curu-labs/vbot-controld/control/devices"
@@ -157,7 +158,7 @@ func (cp *ControlPlane) ResolveBotAuthScopes(ctx context.Context, caller auth.Pr
 	allowed := map[Authorization]bool{}
 	scopes := []AvailableScope{}
 	for _, rt := range routes {
-		if rt.Mode != ecosystem.PermModeAsk {
+		if rt.Mode != ecosystem.PermModeAsk || rt.AlwaysConfirm || rt.PlatformShared {
 			continue
 		}
 		a := McpScope(rt)
@@ -225,10 +226,20 @@ func (cp *ControlPlane) BuildRememberApproval(ctx context.Context, p auth.Princi
 		}
 		_, routes := cp.Apps.ResolveBotMcpTools(ctx, p, b.BotID)
 		rt, ok := routes[a.ToolName]
-		if !ok || rt.ConnectionID != frozen.ConnectionID || rt.RemoteTool != pv.ToolName || rt.Mode != ecosystem.PermModeAsk {
+		if !ok && a.ToolName == office.ToolMcpCallTool {
+			for _, cand := range routes {
+				if cand.ConnectionID == frozen.ConnectionID && cand.RemoteTool == pv.ToolName {
+					rt = cand
+					ok = true
+					break
+				}
+			}
+		}
+		if !ok || rt.AlwaysConfirm || rt.PlatformShared || rt.ConnectionID != frozen.ConnectionID || rt.RemoteTool != pv.ToolName || rt.Mode != ecosystem.PermModeAsk {
 			return nil, auth.ErrForbidden
 		}
-		if policy.Decide(policy.Call{Name: a.ToolName, Args: a.Arguments, Effect: protocol.EffectSandbox}, rules).Verdict != policy.VerdictAllow {
+		if policy.Decide(policy.Call{Name: a.ToolName, Args: a.Arguments, Effect: protocol.EffectSandbox}, rules).Verdict != policy.VerdictAllow ||
+			(rt.ExposedName != a.ToolName && policy.Decide(policy.Call{Name: rt.ExposedName, Args: a.Arguments, Effect: protocol.EffectSandbox}, rules).Verdict != policy.VerdictAllow) {
 			return nil, auth.ErrForbidden
 		}
 		return func(ctx context.Context, tx *gorm.DB) error {

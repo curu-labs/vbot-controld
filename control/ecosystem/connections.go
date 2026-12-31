@@ -25,8 +25,6 @@ import (
 
 const (
 	ConnKindMCPHTTP = "mcp_http"
-	ConnKindGitHub  = "github"
-	ConnKindGitea   = "gitea"
 	ConnKindCoder   = "coder"
 
 	ScopeUser     = "user"
@@ -40,6 +38,13 @@ const (
 	mcpProtocolVersion = "2025-03-26"
 	maxMcpBodyBytes    = 16 << 20
 	mcpToolCacheTTL    = 30 * time.Minute
+
+	// DirectMcpToolLimit and DirectMcpServerToolLimit bound how many MCP tools are
+	// exposed directly as `mcp__<slug>__<tool>` specs in LLM requests. Larger servers
+	// (e.g. GitHub MCP with 40-80+ tools) or overflow servers are resolved on demand
+	// via `mcp_discover_tools` / `mcp_call_tool` to keep context windows lean.
+	DirectMcpToolLimit       = 16
+	DirectMcpServerToolLimit = 12
 )
 
 var (
@@ -112,7 +117,7 @@ func isCatalogEndpointReady(endpoint, source string) bool {
 
 func isSupportedConnKind(kind string) bool {
 	switch kind {
-	case ConnKindMCPHTTP, ConnKindGitHub, ConnKindGitea, ConnKindCoder:
+	case ConnKindMCPHTTP, ConnKindCoder:
 		return true
 	default:
 		return false
@@ -131,8 +136,6 @@ func resolveAuthHeaderAndPrefix(kind, rawHeader string, rawPrefix *string) (head
 	prefix = "Bearer "
 	if rawPrefix != nil {
 		prefix = *rawPrefix
-	} else if kind == ConnKindGitea {
-		prefix = "token "
 	} else if kind == ConnKindCoder {
 		prefix = ""
 	}
@@ -147,13 +150,13 @@ type ProbeResult struct {
 }
 
 // AppConnection represents a user's encrypted credential & endpoint binding
-// (`mcp_http`, `github`, `gitea`, or `coder`) stored strictly inside the Control Plane.
+// (`mcp_http` or `coder`) stored strictly inside the Control Plane.
 type AppConnection struct {
 	ConnectionID            string            `json:"connection_id"`
 	UserID                  string            `json:"user_id"`
 	Name                    string            `json:"name"`
 	Slug                    string            `json:"slug"`
-	Kind                    string            `json:"kind"` // mcp_http | github | gitea | coder
+	Kind                    string            `json:"kind"` // mcp_http | coder
 	EndpointURL             string            `json:"endpoint_url"`
 	AuthHeader              string            `json:"auth_header"`
 	AuthPrefix              string            `json:"auth_prefix"`
@@ -194,15 +197,17 @@ type BotConnectionGrant struct {
 }
 
 type RemoteMcpTool struct {
-	Name         string          `json:"name"`
-	ExposedName  string          `json:"exposed_name"`
-	Description  string          `json:"description"`
-	InputSchema  json.RawMessage `json:"inputSchema,omitempty"`
-	ReadOnlyHint bool            `json:"read_only"`
-	Effective    string          `json:"effective_mode"` // allow | ask | deny
+	Name            string          `json:"name"`
+	ExposedName     string          `json:"exposed_name"`
+	Description     string          `json:"description"`
+	InputSchema     json.RawMessage `json:"inputSchema,omitempty"`
+	ReadOnlyHint    bool            `json:"read_only"`
+	DestructiveHint bool            `json:"destructive,omitempty"`
+	Effective       string          `json:"effective_mode"` // allow | ask | deny
 }
 
-// ResolvedMcpRoute maps an exposed LLM tool (`mcp__<slug>__<tool>`) back to the user's or platform's encrypted connection.
+// ResolvedMcpRoute maps an exposed LLM tool (`mcp__<slug>__<tool>`) or meta-tool target
+// (`mcp_call_tool`) back to the user's or platform's encrypted connection.
 type ResolvedMcpRoute struct {
 	ExposedName    string
 	ConnectionID   string
@@ -210,10 +215,25 @@ type ResolvedMcpRoute struct {
 	ServerName     string
 	RemoteTool     string
 	Description    string // the remote tool's own description, shown on the approval card
+	InputSchema    json.RawMessage
 	Write          bool
+	Destructive    bool   // remote tool explicitly declared annotations.destructiveHint=true
 	Mode           string // allow | ask
-	AlwaysConfirm  bool   // declared in catalog `always_confirm` — cannot be bypassed by standing allow
+	AlwaysConfirm  bool   // catalog `always_confirm` or `destructiveHint=true` — cannot be bypassed by standing allow
 	PlatformShared bool   // true when backed by an admin-configured platform-shared catalog MCP
+	Deferred       bool   // true when omitted from direct LLM tool specs and invoked via mcp_discover_tools / mcp_call_tool
+}
+
+// McpServerSummary describes one ready MCP server granted to a Bot (or platform-shared).
+type McpServerSummary struct {
+	ConnectionID   string
+	Slug           string
+	Name           string
+	PlatformShared bool
+	Provides       []string
+	ToolCount      int
+	Deferred       bool
+	Routes         []ResolvedMcpRoute
 }
 
 // AppStore manages multi-user encrypted connections, per-Bot grants, and Streamable HTTP MCP sessions.
@@ -338,27 +358,19 @@ func fromDBAppConnection(rec controldb.AppConnectionRecord) AppConnection {
 func (s *AppStore) SaveConnection(ctx context.Context, caller auth.Principal, in SaveConnectionInput) (AppConnection, error) {
 	kind := strings.ToLower(strings.TrimSpace(in.Kind))
 	if !isSupportedConnKind(kind) {
-		return AppConnection{}, fmt.Errorf("unsupported connection kind %q (expected mcp_http, github, gitea, or coder)", in.Kind)
+		return AppConnection{}, fmt.Errorf("unsupported connection kind %q (expected mcp_http or coder)", in.Kind)
 	}
 
 	name := strings.TrimSpace(in.Name)
 	if name == "" {
-		switch kind {
-		case ConnKindGitHub:
-			name = "GitHub"
-		case ConnKindGitea:
-			name = "Gitea"
-		case ConnKindCoder:
+		if kind == ConnKindCoder {
 			name = "K8s Coder"
-		default:
+		} else {
 			return AppConnection{}, errors.New("connection name is required")
 		}
 	}
 
 	endpoint := strings.TrimSpace(in.EndpointURL)
-	if endpoint == "" && kind == ConnKindGitHub {
-		endpoint = "https://api.github.com"
-	}
 	if endpoint == "" && kind == ConnKindCoder && s.trustedCoderURL != "" {
 		endpoint = s.trustedCoderURL
 	}

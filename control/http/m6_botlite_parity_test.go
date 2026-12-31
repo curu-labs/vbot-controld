@@ -578,75 +578,98 @@ func TestM6_FeishuQRScanAndAwayMode(t *testing.T) {
 	}
 }
 
-// 5. PR Review Follow-Up: `pr_fetch` Prior Unresolved Threads + approval-gated `pr_resolve_thread`
-func TestM6_PRReviewFollowUpThreads(t *testing.T) {
+// 5. Large MCP Server Meta-Tool Discovery (`mcp_discover_tools` / `mcp_call_tool`) + `destructiveHint` AlwaysConfirm Gate
+func TestM6_McpMetaToolDiscoveryAndDestructiveApproval(t *testing.T) {
+	var sawDirectDump atomic.Bool
 	h := newM6Harness(t,
-		toolCallStep(m6ToolCall("call_pr_fetch_1", office.ToolPRFetch, `{"repo":"acme/vbot","pr_number":42}`)),
-		toolCallStep(m6ToolCall("call_pr_resolve_1", office.ToolPRResolveThread, `{"repo":"acme/vbot","pr_number":42,"thread_id":"9001","note":"Fixed in abc1234"}`)),
-		sendStep("已提交标记线程 9001 的审批"),
+		func(req llm.StreamRequest) (llm.StreamResult, error) {
+			for _, spec := range req.Tools {
+				if strings.HasPrefix(spec.Name, "mcp__gitea__") {
+					sawDirectDump.Store(true)
+				}
+			}
+			return toolCallStep(m6ToolCall("call_disc_1", office.ToolMcpDiscoverTools, `{"server":"gitea","query":"pull"}`))(req)
+		},
+		toolCallStep(m6ToolCall("call_pr_read_1", office.ToolMcpCallTool, `{"server":"gitea","tool":"get_pull_request","arguments":{"repo":"acme/vbot","pr_number":42}}`)),
+		toolCallStep(m6ToolCall("call_pr_merge_1", office.ToolMcpCallTool, `{"server":"gitea","tool":"merge_pull_request","arguments":{"repo":"acme/vbot","pr_number":42}}`)),
+		sendStep("已提交合入 PR #42 的审批"),
 		sleepStep(),
 		// after the approval result arrives in the inbox
-		sendStep("已复查并标记线程 9001 已解决"),
+		sendStep("PR #42 已合入"),
 		sleepStep(),
 	)
 
-	var resolvedComment atomic.Bool
-	giteaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/acme/vbot/pulls/42":
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"number":   42,
-				"title":    "feat: integrate skills",
-				"body":     "Adds skill engine",
-				"state":    "open",
-				"html_url": "https://gitea.local/acme/vbot/pulls/42",
-				"head":     map[string]any{"ref": "feat/skills", "sha": "abc1234"},
-				"base":     map[string]any{"ref": "main"},
-			})
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/acme/vbot/pulls/42.diff":
-			w.Header().Set("Content-Type", "text/plain")
-			_, _ = w.Write([]byte("diff --git a/main.go b/main.go\n+func ok() {}\n"))
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/acme/vbot/pulls/42/reviews":
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode([]map[string]any{
-				{"id": 701, "state": "REQUEST_CHANGES", "body": "Please fix nil check"},
-			})
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/acme/vbot/pulls/42/reviews/701/comments":
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode([]map[string]any{
-				{
-					"id":       9001,
-					"path":     "main.go",
-					"position": 12,
-					"body":     "Possible nil deref here",
-					"resolver": nil,
-					"user":     map[string]any{"login": "reviewer_bot"},
-				},
-			})
-		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api/v1/repos/acme/vbot/issues/comments"):
-			resolvedComment.Store(true)
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"id": 9999})
-		default:
-			w.Header().Set("Content-Type", "application/json")
-			if r.Method == http.MethodPost || r.Method == http.MethodPatch {
-				resolvedComment.Store(true)
+	var mergedPR atomic.Bool
+	tools := make([]map[string]any, 0, 15)
+	for i := 1; i <= 13; i++ {
+		tools = append(tools, map[string]any{
+			"name":        fmt.Sprintf("list_repo_meta_%d", i),
+			"description": "Metadata helper",
+			"annotations": map[string]any{"readOnlyHint": true},
+		})
+	}
+	tools = append(tools,
+		map[string]any{
+			"name":        "get_pull_request",
+			"description": "Get pull request diff and review threads",
+			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"repo": map[string]any{"type": "string"}, "pr_number": map[string]any{"type": "integer"}}},
+			"annotations": map[string]any{"readOnlyHint": true},
+		},
+		map[string]any{
+			"name":        "merge_pull_request",
+			"description": "Merge pull request into target branch",
+			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"repo": map[string]any{"type": "string"}, "pr_number": map[string]any{"type": "integer"}}},
+			"annotations": map[string]any{"readOnlyHint": false, "destructiveHint": true},
+		},
+	)
+
+	giteaMCPSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     int64           `json:"id"`
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "initialize":
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"protocolVersion": "2025-03-26"}})
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"tools": tools}})
+		case "tools/call":
+			var p struct {
+				Name      string         `json:"name"`
+				Arguments map[string]any `json:"arguments"`
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+			_ = json.Unmarshal(req.Params, &p)
+			text := "ok"
+			switch p.Name {
+			case "get_pull_request":
+				text = "PR #42 diff: Possible nil deref here"
+			case "merge_pull_request":
+				mergedPR.Store(true)
+				text = "Merged PR #42 cleanly"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  map[string]any{"content": []map[string]any{{"type": "text", "text": text}}},
+			})
 		}
 	}))
-	defer giteaSrv.Close()
+	defer giteaMCPSrv.Close()
 
 	var revBot bot.Bot
-	doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/bots", map[string]any{"name": "PR Reviewer", "role": "code-reviewer"}).Decode(t, &revBot)
+	doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/bots", map[string]any{"name": "PR Reviewer", "role": "pr_review"}).Decode(t, &revBot)
 
 	var conn ecosystem.AppConnection
 	doAPI(t, h.handler, h.aliceTok, http.MethodPut, "/api/v1/ecosystem/connections", map[string]any{
 		"name":         "Local Gitea",
 		"slug":         "gitea",
-		"kind":         ecosystem.ConnKindGitea,
-		"endpoint_url": giteaSrv.URL,
+		"kind":         ecosystem.ConnKindMCPHTTP,
+		"endpoint_url": giteaMCPSrv.URL,
 		"secret":       "gitea_pat_secret",
 	}).Decode(t, &conn)
 	if grantResp := doAPI(t, h.handler, h.aliceTok, http.MethodPut, "/api/v1/bots/"+revBot.BotID+"/grants", map[string]any{
@@ -657,20 +680,35 @@ func TestM6_PRReviewFollowUpThreads(t *testing.T) {
 	}
 
 	_ = doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/sessions/"+revBot.SessionID+"/turns", map[string]any{
-		"prompt": "复查 PR #42",
+		"prompt": "复查并合入 PR #42",
 	})
 
-	// `pr_resolve_thread` is an outbound write: it becomes a pending action.
-	act := m6WaitPendingAction(t, h, revBot.SessionID, office.ToolPRResolveThread)
-	m6WaitSent(t, h, revBot.SessionID, "已提交标记线程 9001 的审批")
+	// `merge_pull_request` (destructiveHint=true) via `mcp_call_tool` becomes a pending approval.
+	act := m6WaitPendingAction(t, h, revBot.SessionID, office.ToolMcpCallTool)
+	m6WaitSent(t, h, revBot.SessionID, "已提交合入 PR #42 的审批")
 	waitSessionIdle(t, h.cp, revBot.SessionID)
-	if resolvedComment.Load() {
-		t.Fatalf("pr_resolve_thread must not reach Gitea before approval")
+	if sawDirectDump.Load() {
+		t.Fatalf("expected 15-tool MCP server to be deferred rather than dumped into LLM tool specs")
+	}
+	if mergedPR.Load() {
+		t.Fatalf("merge_pull_request must not reach Gitea MCP before approval")
+	}
+	pv := act.PreviewView()
+	if pv == nil || pv.Kind != "mcp_call" || pv.ToolName != "merge_pull_request" || pv.CanRemember == nil || *pv.CanRemember {
+		t.Fatalf("expected non-rememberable mcp_call preview for destructiveHint tool, got %+v", pv)
 	}
 
-	// `pr_fetch` output included the unresolved prior thread 9001.
+	// Read-only `mcp_discover_tools` and `mcp_call_tool(get_pull_request)` ran immediately without asking.
 	if !m6StreamContains(t, h, revBot.SessionID, "tool_result", "Possible nil deref here") {
-		t.Fatalf("expected pr_fetch tool_result to contain unresolved prior_threads comment")
+		t.Fatalf("expected read-only mcp_call_tool(get_pull_request) output in stream")
+	}
+
+	// Destructive / always_confirm tools MUST reject `allow_always`!
+	if alwaysRes := doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/actions/"+act.ActionID+"/approve", map[string]any{
+		"decision":       "allow_always",
+		"remember_scope": api.RememberBotAuthorization,
+	}); alwaysRes.Status != http.StatusForbidden {
+		t.Fatalf("expected allow_always on destructiveHint tool to return 403, got %d %s", alwaysRes.Status, string(alwaysRes.Body))
 	}
 
 	var r api.ActionRespondResult
@@ -680,10 +718,10 @@ func TestM6_PRReviewFollowUpThreads(t *testing.T) {
 	if !r.OK || r.ActionID != act.ActionID || r.Status != "approved" {
 		t.Fatalf("approval.respond = %+v", r)
 	}
-	m6WaitSent(t, h, revBot.SessionID, "已复查并标记线程 9001 已解决")
+	m6WaitSent(t, h, revBot.SessionID, "PR #42 已合入")
 	waitSessionIdle(t, h.cp, revBot.SessionID)
-	if !resolvedComment.Load() {
-		t.Fatalf("expected pr_resolve_thread to invoke Gitea resolution endpoint")
+	if !mergedPR.Load() {
+		t.Fatalf("expected merge_pull_request to execute against Gitea MCP after approval")
 	}
 }
 

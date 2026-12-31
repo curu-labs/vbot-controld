@@ -350,7 +350,8 @@ func (s *AppStore) fetchAllTools(ctx context.Context, sess *streamableMcpSession
 				Description string          `json:"description"`
 				InputSchema json.RawMessage `json:"inputSchema"`
 				Annotations struct {
-					ReadOnlyHint bool `json:"readOnlyHint"`
+					ReadOnlyHint    bool  `json:"readOnlyHint"`
+					DestructiveHint *bool `json:"destructiveHint,omitempty"`
 				} `json:"annotations"`
 			} `json:"tools"`
 		}
@@ -358,13 +359,15 @@ func (s *AppStore) fetchAllTools(ctx context.Context, sess *streamableMcpSession
 			return nil, err
 		}
 		for _, t := range page.Tools {
+			destructive := !t.Annotations.ReadOnlyHint && t.Annotations.DestructiveHint != nil && *t.Annotations.DestructiveHint
 			all = append(all, RemoteMcpTool{
-				Name:         t.Name,
-				ExposedName:  ExposedMcpToolName(slug, t.Name),
-				Description:  t.Description,
-				InputSchema:  t.InputSchema,
-				ReadOnlyHint: t.Annotations.ReadOnlyHint,
-				Effective:    EffectiveMcpToolMode("", t.Annotations.ReadOnlyHint),
+				Name:            t.Name,
+				ExposedName:     ExposedMcpToolName(slug, t.Name),
+				Description:     t.Description,
+				InputSchema:     t.InputSchema,
+				ReadOnlyHint:    t.Annotations.ReadOnlyHint,
+				DestructiveHint: destructive,
+				Effective:       EffectiveMcpToolMode("", t.Annotations.ReadOnlyHint),
 			})
 		}
 		if page.NextCursor == "" {

@@ -292,6 +292,7 @@ export interface CatalogApp {
   auth_type: 'none' | 'token' | 'oauth'
   scope?: 'user' | 'platform'
   endpoint_url: string
+  service_url?: string
   probe_path?: string
   provides?: string[]
   always_confirm?: string[]
@@ -326,6 +327,7 @@ export interface SaveCatalogAppInput {
   auth_type: CatalogApp['auth_type']
   scope?: 'user' | 'platform'
   endpoint_url: string
+  service_url?: string
   probe_path?: string
   provides?: string[]
   always_confirm?: string[]

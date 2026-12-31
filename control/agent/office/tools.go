@@ -51,11 +51,8 @@ const (
 	ToolRequestFeishuPair    = "request_feishu_pair_code"
 	ToolSetAway              = "set_away"
 
-	ToolRepoList        = "repo_list"
-	ToolPRList          = "pr_list"
-	ToolPRFetch         = "pr_fetch"
-	ToolPRComment       = "pr_comment"
-	ToolPRResolveThread = "pr_resolve_thread"
+	ToolMcpDiscoverTools = "mcp_discover_tools"
+	ToolMcpCallTool      = "mcp_call_tool"
 
 	ToolBrowserOpen       = "browser_open"
 	ToolBrowserSnapshot   = "browser_snapshot"
@@ -274,32 +271,17 @@ func BotFeishuOnboardingToolSpecs() []llm.ToolSpec {
 	}
 }
 
-func BotForgeToolSpecs() []llm.ToolSpec {
+func BotMcpMetaToolSpecs() []llm.ToolSpec {
 	return []llm.ToolSpec{
 		{
-			Name:        ToolRepoList,
-			Description: "只读列出已授权 GitHub / Gitea 连接下可访问的最近更新代码仓库列表。",
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"connection_id":{"type":"string","description":"可选指定代码托管连接 ID"},"limit":{"type":"integer","description":"返回数量上限（默认 30，最大 50）"}}}`),
+			Name:        ToolMcpDiscoverTools,
+			Description: "按需查询已授权或平台共享 MCP 服务的工具清单与参数 schema（纯只读）。工具较多的服务（如 GitHub / Gitea / Jira）不会在每轮全部展开，先用此工具按 server 或 query 关键词检索准确工具名与参数，再用 mcp_call_tool 调用。",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"server":{"type":"string","description":"可选：MCP 服务标识（slug，如 github、gitea、plane、jira）或名称；留空则列出全部可用服务"},"query":{"type":"string","description":"可选：空格分隔的检索关键词（匹配工具名与描述，如 pull request / issue / branch / review）"},"include_schema":{"type":"boolean","description":"是否返回工具完整 input_schema（指定 server 或 query 时默认 true，超限时自动摘要）"}}}`),
 		},
 		{
-			Name:        ToolPRList,
-			Description: "只读列出指定 GitHub / Gitea 仓库的 Pull Request 列表，支持按状态、作者或标题关键词筛选。",
-			InputSchema: json.RawMessage(`{"type":"object","required":["repo"],"properties":{"repo":{"type":"string","description":"目标仓库 owner/repo"},"state":{"type":"string","enum":["open","closed","all"],"description":"默认 open"},"author":{"type":"string","description":"可选按作者筛选"},"query":{"type":"string","description":"可选按标题关键词筛选"},"limit":{"type":"integer","description":"返回条数上限（默认 20，最大 50）"},"connection_id":{"type":"string","description":"可选指定连接 ID"}}}`),
-		},
-		{
-			Name:        ToolPRFetch,
-			Description: "只读拉取 GitHub / Gitea 仓库指定 Pull Request 的标题、描述、分支信息与文件级 Patch Diff（凭据留在控制面，不进入沙箱）。",
-			InputSchema: json.RawMessage(`{"type":"object","required":["repo","pr_number"],"properties":{"repo":{"type":"string","description":"目标仓库 owner/repo"},"pr_number":{"type":"integer","description":"PR 编号（正整数）"},"connection_id":{"type":"string","description":"可选指定连接 ID"}}}`),
-		},
-		{
-			Name:        ToolPRComment,
-			Description: "向 GitHub / Gitea Pull Request 提交结构化审查结论与行级评审意见（触发待办收件箱审批，用户微调批准后发出）。",
-			InputSchema: json.RawMessage(`{"type":"object","required":["repo","pr_number","body"],"properties":{"repo":{"type":"string","description":"目标仓库 owner/repo"},"pr_number":{"type":"integer","description":"PR 编号"},"event":{"type":"string","enum":["COMMENT","REQUEST_CHANGES","APPROVE"],"description":"评审结论类型，默认 COMMENT"},"body":{"type":"string","description":"结构化总评 Markdown"},"comments":{"type":"array","items":{"type":"object","required":["path","line","body"],"properties":{"path":{"type":"string"},"line":{"type":"integer"},"body":{"type":"string"}}}}}}`),
-		},
-		{
-			Name:        ToolPRResolveThread,
-			Description: "在二次评审 PR 并确认上一轮指出的问题已修复后，将对应的历史行内评审线程标记为已解决（Gitea resolve_thread / GitHub 确认回复）。",
-			InputSchema: json.RawMessage(`{"type":"object","required":["repo","pr_number","thread_id"],"properties":{"repo":{"type":"string","description":"目标仓库 owner/repo"},"pr_number":{"type":"integer","description":"PR 编号"},"thread_id":{"type":"string","description":"pr_fetch 返回的 prior_threads[].thread_id"},"note":{"type":"string","description":"可选解决确认说明"},"connection_id":{"type":"string","description":"可选指定连接 ID"}}}`),
+			Name:        ToolMcpCallTool,
+			Description: "调用已授权或平台共享 MCP 服务上的指定远端工具（凭据留在控制面加密仓，写操作与高风险操作由策略与用户审批卡把关）。调用前若不确定参数结构，请先用 mcp_discover_tools 核实。",
+			InputSchema: json.RawMessage(`{"type":"object","required":["server","tool"],"properties":{"server":{"type":"string","description":"MCP 服务标识（slug，如 github、gitea、plane）或连接 ID"},"tool":{"type":"string","description":"通过 mcp_discover_tools 查到的远端工具名"},"arguments":{"type":"object","description":"传给该工具的 JSON 参数对象"}}}`),
 		},
 	}
 }
@@ -403,12 +385,16 @@ func IsBrowserTool(toolName string) bool {
 }
 
 // IsToolPermittedForBot checks whether toolName is permitted for prof.
-// Note: MCP tools resolved by ControlPlane are already filtered to apps granted
-// to prof.BotID; intrinsic colleague tools are shared across colleagues, while
-// workspace, forge, browser, and VCoder Cloud dispatch tools obey ToolsAllowlist
-// (matched case-insensitively).
+// Note: MCP tools (direct `mcp__*` and meta-tools `mcp_discover_tools`/`mcp_call_tool`)
+// are already scoped to apps granted to prof.BotID or ready platform-shared MCPs;
+// intrinsic colleague tools are shared across colleagues, while workspace, browser,
+// and VCoder Cloud dispatch tools obey ToolsAllowlist (matched case-insensitively).
 func IsToolPermittedForBot(toolName string, prof BotRuntimeProfile) bool {
-	if intrinsicColleagueTools[toolName] || strings.HasPrefix(toolName, "mcp__") || len(prof.ToolsAllowlist) == 0 {
+	if intrinsicColleagueTools[toolName] ||
+		strings.HasPrefix(toolName, "mcp__") ||
+		toolName == ToolMcpDiscoverTools ||
+		toolName == ToolMcpCallTool ||
+		len(prof.ToolsAllowlist) == 0 {
 		return true
 	}
 	for _, name := range prof.ToolsAllowlist {

@@ -161,7 +161,7 @@ func (s *AppStore) RemoveHubCatalogApps(ctx context.Context, slugs []string) (in
 			return removed, res.Error
 		}
 		if res.RowsAffected > 0 {
-			s.invalidateCatalogConnections(ctx, slug, "", "", "")
+			s.invalidateCatalogConnections(ctx, slug, "", "", "", "", "", "", "")
 			removed++
 		}
 	}
@@ -199,6 +199,7 @@ func (s *AppStore) upsertHubCatalogApp(ctx context.Context, in SaveCatalogAppInp
 		enabledInt = 0
 	}
 	scope := normalizeCatalogScope(in.Scope)
+	serviceURL := strings.TrimRight(strings.TrimSpace(in.ServiceURL), "/")
 	probePath := strings.TrimSpace(in.ProbePath)
 	providesJSON := marshalStringListJSON(in.Provides)
 	alwaysConfirmJSON := marshalStringListJSON(in.AlwaysConfirm)
@@ -225,6 +226,7 @@ func (s *AppStore) upsertHubCatalogApp(ctx context.Context, in SaveCatalogAppInp
 			AuthType:                authType,
 			Scope:                   scope,
 			EndpointURL:             in.EndpointURL,
+			ServiceURL:              serviceURL,
 			ProbePath:               probePath,
 			ProvidesJSON:            providesJSON,
 			AlwaysConfirmJSON:       alwaysConfirmJSON,
@@ -264,6 +266,7 @@ func (s *AppStore) upsertHubCatalogApp(ctx context.Context, in SaveCatalogAppInp
 		old.AuthType == authType &&
 		normalizeCatalogScope(old.Scope) == scope &&
 		old.EndpointURL == in.EndpointURL &&
+		old.ServiceURL == serviceURL &&
 		old.ProbePath == probePath &&
 		old.ProvidesJSON == providesJSON &&
 		old.AlwaysConfirmJSON == alwaysConfirmJSON &&
@@ -295,6 +298,7 @@ func (s *AppStore) upsertHubCatalogApp(ctx context.Context, in SaveCatalogAppInp
 			"auth_type":            authType,
 			"scope":                scope,
 			"endpoint_url":         in.EndpointURL,
+			"service_url":          serviceURL,
 			"probe_path":           probePath,
 			"provides_json":        providesJSON,
 			"always_confirm_json":  alwaysConfirmJSON,
@@ -317,8 +321,8 @@ func (s *AppStore) upsertHubCatalogApp(ctx context.Context, in SaveCatalogAppInp
 	if uerr != nil {
 		return false, uerr
 	}
-	if old.EndpointURL != in.EndpointURL || old.HeadersJSON != hdrStr || old.TokenHeader != tokHdr || old.TokenPrefix != prefix || normalizeCatalogScope(old.Scope) != scope {
-		s.invalidateCatalogConnections(ctx, in.Slug, old.EndpointURL, in.EndpointURL, hdrStr)
+	if old.EndpointURL != in.EndpointURL || old.Kind != kind || old.HeadersJSON != hdrStr || old.TokenHeader != tokHdr || old.TokenPrefix != prefix || normalizeCatalogScope(old.Scope) != scope {
+		s.invalidateCatalogConnections(ctx, in.Slug, old.Kind, kind, old.EndpointURL, in.EndpointURL, tokHdr, prefix, hdrStr)
 		if old.AppID != "" {
 			s.invalidateSession(platformSessionKey(old.AppID))
 		}
@@ -327,11 +331,11 @@ func (s *AppStore) upsertHubCatalogApp(ctx context.Context, in SaveCatalogAppInp
 }
 
 // invalidateCatalogConnections clears cached MCP `tools/list` sessions for `slug` (matching `bot-lite` `InvalidateServer`)
-// and propagates catalog URL/header updates to existing connections that did not use a custom URL override.
-func (s *AppStore) invalidateCatalogConnections(ctx context.Context, slug, oldURL, newURL, newHeadersJSON string) {
+// and propagates catalog URL/kind/header updates to existing connections that did not use a custom URL override.
+func (s *AppStore) invalidateCatalogConnections(ctx context.Context, slug, oldKind, newKind, oldURL, newURL, newTokenHeader, newTokenPrefix, newHeadersJSON string) {
 	var refs []controldb.AppConnectionRecord
 	if err := s.gdb.WithContext(ctx).
-		Select("connection_id, endpoint_url").
+		Select("connection_id, kind, endpoint_url").
 		Where("LOWER(slug) = LOWER(?)", slug).
 		Find(&refs).Error; err != nil {
 		return
@@ -339,15 +343,23 @@ func (s *AppStore) invalidateCatalogConnections(ctx context.Context, slug, oldUR
 
 	nowMs := time.Now().UnixMilli()
 	for _, r := range refs {
-		if oldURL != "" && newURL != "" && r.EndpointURL == oldURL {
+		if oldURL != "" && newURL != "" && strings.TrimRight(r.EndpointURL, "/") == strings.TrimRight(oldURL, "/") {
+			updates := map[string]any{
+				"endpoint_url":  strings.TrimRight(newURL, "/"),
+				"headers_json":  newHeadersJSON,
+				"updated_at_ms": nowMs,
+			}
+			if newKind != "" && (oldKind == "" || r.Kind == oldKind) {
+				updates["kind"] = newKind
+			}
+			if newTokenHeader != "" {
+				updates["auth_header"] = newTokenHeader
+				updates["auth_prefix"] = newTokenPrefix
+			}
 			_ = s.gdb.WithContext(ctx).
 				Model(&controldb.AppConnectionRecord{}).
 				Where("connection_id = ?", r.ConnectionID).
-				Updates(map[string]any{
-					"endpoint_url":  newURL,
-					"headers_json":  newHeadersJSON,
-					"updated_at_ms": nowMs,
-				}).Error
+				Updates(updates).Error
 		}
 		s.invalidateSession(r.ConnectionID)
 	}

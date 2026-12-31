@@ -42,7 +42,7 @@ func TestOfficeTemplatesAndSilentPatrol(t *testing.T) {
 		t.Fatal("empty template catalog")
 	}
 	known := map[string]bool{agent.ToolSend: true, agent.ToolHistory: true, agent.ToolTasks: true, agent.ToolNotesUpdate: true, agent.ToolRemindMe: true, agent.ToolAskUserQuestion: true}
-	for _, specs := range [][]llm.ToolSpec{office.ComputerToolSpecs(), office.BotIntrinsicToolSpecs(), office.BotFeishuOnboardingToolSpecs(), office.BotForgeToolSpecs(), office.BotBrowserToolSpecs(), office.BotVCoderCloudToolSpecs()} {
+	for _, specs := range [][]llm.ToolSpec{office.ComputerToolSpecs(), office.BotIntrinsicToolSpecs(), office.BotFeishuOnboardingToolSpecs(), office.BotMcpMetaToolSpecs(), office.BotBrowserToolSpecs(), office.BotVCoderCloudToolSpecs()} {
 		for _, s := range specs {
 			known[s.Name] = true
 		}
@@ -53,7 +53,7 @@ func TestOfficeTemplatesAndSilentPatrol(t *testing.T) {
 				t.Errorf("%s: unknown tool %s", tpl.TemplateID, name)
 			}
 		}
-		for _, retired := range []string{"send_message", "handoff", "no_update", "EnterWorktree", "wait_for("} {
+		for _, retired := range []string{"send_message", "handoff", "no_update", "EnterWorktree", "wait_for(", "repo_list", "pr_list", "pr_fetch", "pr_comment", "pr_resolve_thread"} {
 			if strings.Contains(tpl.Instructions, retired) {
 				t.Errorf("%s references %s", tpl.TemplateID, retired)
 			}

@@ -200,10 +200,11 @@ func (cp *ControlPlane) BuildDispatchRequestWithVaultSecrets(
 		}
 	}
 	if apps := cp.Apps; apps != nil {
-		_ = apps.WithGrantedForgeSecret(ctx, caller, botID, "", func(fConn ecosystem.AppConnection, fSec string) error {
+		_ = apps.WithGrantedCapabilitySecret(ctx, caller, botID, ecosystem.CapabilityCodeHost, "", func(fConn ecosystem.AppConnection, fSec string) error {
 			if fSec != "" {
-				in.ForgeKind = fConn.Kind
-				in.ForgeURL = fConn.EndpointURL
+				provider, serviceURL := apps.ResolveCapabilityProviderAndURL(ctx, fConn, ecosystem.CapabilityCodeHost)
+				in.ForgeKind = provider
+				in.ForgeURL = serviceURL
 				in.ForgeToken = fSec
 			}
 			return nil

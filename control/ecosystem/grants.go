@@ -119,19 +119,26 @@ func (s *AppStore) catalogCapabilitiesBySlug(ctx context.Context) map[string][]s
 	return out
 }
 
+func capabilityMatchesTag(tag, capability string) bool {
+	clean := strings.ToLower(strings.TrimSpace(tag))
+	want := strings.ToLower(strings.TrimSpace(capability))
+	return clean == want || strings.HasPrefix(clean, want+":")
+}
+
 func connectionMatchesCapability(conn AppConnection, capability string, capsBySlug map[string][]string) bool {
 	if caps := capsBySlug[strings.ToLower(conn.Slug)]; len(caps) > 0 {
-		return toolInList(caps, capability)
-	}
-	// Legacy fallback for existing connections before hub catalog re-sync populates `provides`.
-	switch capability {
-	case CapabilityCodeHost:
-		return conn.Kind == ConnKindGitHub || conn.Kind == ConnKindGitea
-	case CapabilityWorkspaceHost:
-		return conn.Kind == ConnKindCoder
-	default:
+		for _, tag := range caps {
+			if capabilityMatchesTag(tag, capability) {
+				return true
+			}
+		}
 		return false
 	}
+	// Legacy fallback for workspace-host connections before hub catalog sync populates `provides`.
+	if capability == CapabilityWorkspaceHost {
+		return conn.Kind == ConnKindCoder
+	}
+	return false
 }
 
 // LookupGrantedConnectionByCapability returns non-secret connection metadata for an enabled
@@ -188,38 +195,47 @@ func (s *AppStore) WithGrantedCapabilitySecret(
 	return fn(conn, secret)
 }
 
-// LookupGrantedForgeConnection returns non-secret connection metadata for an enabled code-host
-// connection granted to `botID` WITHOUT decrypting the stored credential from the Vault.
-func (s *AppStore) LookupGrantedForgeConnection(ctx context.Context, caller auth.Principal, botID, preferConnID string) (AppConnection, error) {
-	c, err := s.LookupGrantedConnectionByCapability(ctx, caller, botID, CapabilityCodeHost, preferConnID)
-	if err != nil {
-		return AppConnection{}, errors.New("no authorized GitHub/Gitea connection granted to this Bot (configure & grant in Connections tab)")
+// ResolveCapabilityProviderAndURL derives a generic provider label and upstream service base URL
+// for a capability-matched connection (e.g. `provides: ["code_host"]`), preferring catalog `service_url`
+// and `provides` subtype (`code_host:<provider>`) before falling back to connection metadata.
+func (s *AppStore) ResolveCapabilityProviderAndURL(ctx context.Context, conn AppConnection, capability string) (provider, serviceURL string) {
+	var cat CatalogApp
+	hasCat := false
+	if s != nil && strings.TrimSpace(conn.Slug) != "" {
+		if c, err := s.GetCatalogApp(ctx, conn.Slug); err == nil {
+			cat = c
+			hasCat = true
+		}
 	}
-	return c, nil
-}
-
-// WithGrantedForgeSecret scopes decrypted code-host credentials strictly to the outbound `fn` callback.
-func (s *AppStore) WithGrantedForgeSecret(
-	ctx context.Context,
-	caller auth.Principal,
-	botID, preferConnID string,
-	fn func(conn AppConnection, token string) error,
-) error {
-	conn, secret, err := s.FindGrantedForgeConnection(ctx, caller, botID, preferConnID)
-	if err != nil {
-		return err
+	if hasCat {
+		prefix := strings.ToLower(strings.TrimSpace(capability)) + ":"
+		for _, tag := range cat.Provides {
+			clean := strings.ToLower(strings.TrimSpace(tag))
+			if after, ok := strings.CutPrefix(clean, prefix); ok && after != "" {
+				provider = after
+				break
+			}
+		}
+		if strings.TrimSpace(cat.ServiceURL) != "" {
+			serviceURL = strings.TrimRight(strings.TrimSpace(cat.ServiceURL), "/")
+		}
 	}
-	return fn(conn, secret)
-}
-
-// FindGrantedForgeConnection finds an enabled code-host connection granted to `botID`
-// and decrypts its credential for outbound execution.
-func (s *AppStore) FindGrantedForgeConnection(ctx context.Context, caller auth.Principal, botID, preferConnID string) (AppConnection, string, error) {
-	c, err := s.LookupGrantedForgeConnection(ctx, caller, botID, preferConnID)
-	if err != nil {
-		return AppConnection{}, "", err
+	if provider == "" {
+		if conn.Kind != "" && conn.Kind != ConnKindMCPHTTP {
+			provider = strings.ToLower(strings.TrimSpace(conn.Kind))
+		} else {
+			provider = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(conn.Slug)), "-mcp")
+		}
 	}
-	return s.DecryptConnectionSecret(ctx, caller, c.ConnectionID)
+	if serviceURL == "" {
+		if conn.Kind == ConnKindMCPHTTP {
+			serviceURL = deriveOAuthBaseURL(conn.EndpointURL)
+		}
+		if serviceURL == "" {
+			serviceURL = strings.TrimRight(strings.TrimSpace(conn.EndpointURL), "/")
+		}
+	}
+	return provider, serviceURL
 }
 
 // LookupGrantedCoderConnection returns non-secret metadata for an enabled workspace-host connection

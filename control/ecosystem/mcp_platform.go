@@ -10,8 +10,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-
-	"github.com/curu-labs/vbot-controld/control/llm"
 )
 
 const platformSessionPrefix = "platform:"
@@ -110,17 +108,16 @@ func (s *AppStore) DiscoverPlatformTools(ctx context.Context, app CatalogApp, fo
 	return tools, nil
 }
 
-func (s *AppStore) resolvePlatformMcpTools(
+func (s *AppStore) collectPlatformMcpServers(
 	ctx context.Context,
 	userGrantedSlugs map[string]bool,
 	usedNames map[string]bool,
-) ([]llm.ToolSpec, map[string]ResolvedMcpRoute) {
-	routes := make(map[string]ResolvedMcpRoute)
+) []McpServerSummary {
 	apps, err := s.ListCatalog(ctx, false)
 	if err != nil || len(apps) == 0 {
-		return nil, routes
+		return nil
 	}
-	var specs []llm.ToolSpec
+	var servers []McpServerSummary
 	for _, app := range apps {
 		if !isPlatformSharedMCPReady(app) {
 			continue
@@ -134,8 +131,9 @@ func (s *AppStore) resolvePlatformMcpTools(
 			continue
 		}
 		connID := platformSessionKey(app.AppID)
+		srvRoutes := make([]ResolvedMcpRoute, 0, len(tools))
 		for _, t := range tools {
-			alwaysConfirm := toolInList(app.AlwaysConfirm, t.Name)
+			alwaysConfirm := toolInList(app.AlwaysConfirm, t.Name) || t.DestructiveHint
 			mode := EffectiveMcpToolMode("", t.ReadOnlyHint)
 			if alwaysConfirm {
 				mode = PermModeAsk
@@ -146,26 +144,32 @@ func (s *AppStore) resolvePlatformMcpTools(
 			if len(schema) == 0 || string(schema) == "null" {
 				schema = json.RawMessage(`{"type":"object","properties":{}}`)
 			}
-			specs = append(specs, llm.ToolSpec{
-				Name:        exposed,
-				Description: fmt.Sprintf("[MCP:%s] %s", app.Title, t.Description),
-				InputSchema: schema,
-			})
-			routes[exposed] = ResolvedMcpRoute{
+			srvRoutes = append(srvRoutes, ResolvedMcpRoute{
 				ExposedName:    exposed,
 				ConnectionID:   connID,
 				ServerSlug:     app.Slug,
 				ServerName:     app.Title,
 				RemoteTool:     t.Name,
 				Description:    t.Description,
+				InputSchema:    schema,
 				Write:          !t.ReadOnlyHint,
+				Destructive:    t.DestructiveHint,
 				Mode:           mode,
 				AlwaysConfirm:  alwaysConfirm,
 				PlatformShared: true,
-			}
+			})
 		}
+		servers = append(servers, McpServerSummary{
+			ConnectionID:   connID,
+			Slug:           app.Slug,
+			Name:           app.Title,
+			PlatformShared: true,
+			Provides:       app.Provides,
+			ToolCount:      len(srvRoutes),
+			Routes:         srvRoutes,
+		})
 	}
-	return specs, routes
+	return servers
 }
 
 func (s *AppStore) callPlatformMcpTool(ctx context.Context, route ResolvedMcpRoute, rawArgs json.RawMessage) (string, bool, error) {
