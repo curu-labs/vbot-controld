@@ -24,7 +24,7 @@ import (
 type UserLLMConfig struct {
 	ContextWindow int    `json:"context_window"`
 	UserID        string `json:"user_id"`
-	ProviderKind  string `json:"provider_kind"` // "anthropic" | "openai"
+	ProviderKind  string `json:"provider_kind" enum:"anthropic,openai"` // "anthropic" | "openai"
 	BaseURL       string `json:"base_url"`
 	HasAPIKey     bool   `json:"has_api_key"`
 	KeyMask       string `json:"key_mask,omitempty"`
@@ -35,11 +35,11 @@ type UserLLMConfig struct {
 }
 
 type SaveUserLLMInput struct {
-	ContextWindow *int    `json:"context_window,omitempty"`
-	ProviderKind  string  `json:"provider_kind"`
-	BaseURL       string  `json:"base_url"`
+	ContextWindow *int    `json:"context_window,omitempty" minimum:"0"`
+	ProviderKind  string  `json:"provider_kind" enum:"anthropic,openai"`
+	BaseURL       string  `json:"base_url,omitempty"`
 	APIKey        *string `json:"api_key,omitempty"`
-	DefaultModel  string  `json:"default_model"`
+	DefaultModel  string  `json:"default_model,omitempty"`
 	Enabled       *bool   `json:"enabled,omitempty"`
 }
 

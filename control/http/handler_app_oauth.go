@@ -1,6 +1,7 @@
 package controlhttp
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -10,8 +11,244 @@ import (
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	"github.com/curu-labs/vbot-controld/control/http/response"
 	"github.com/curu-labs/vbot-controld/control/identity/sso"
+	"github.com/danielgtaylor/huma/v2"
+	"github.com/danielgtaylor/huma/v2/adapters/humagin"
 	"github.com/gin-gonic/gin"
 )
+
+// --- Huma Typed Request / Response Contracts for Apps & OAuth/Device Flows ---
+
+type AppsCatalogListBody struct {
+	Apps []ecosystem.CatalogApp `json:"apps"`
+}
+
+type appCatalogListOutput struct {
+	Body AppsCatalogListBody
+}
+
+type ConnectCatalogAppRequest struct {
+	Slug        string  `json:"slug,omitempty"`
+	Token       string  `json:"token,omitempty"`
+	EndpointURL *string `json:"endpoint_url,omitempty"`
+	BotID       string  `json:"bot_id,omitempty"`
+}
+
+type appCatalogConnectInput struct {
+	AppID string `path:"appID"`
+	Body  *ConnectCatalogAppRequest
+}
+
+type appCatalogConnectOutput struct {
+	Body ecosystem.AppConnection
+}
+
+type StartAppOAuthRequest struct {
+	Slug         string `json:"slug"`
+	ClientID     string `json:"client_id,omitempty"`
+	ClientSecret string `json:"client_secret,omitempty"`
+	RedirectURI  string `json:"redirect_uri,omitempty"`
+	ReturnOrigin string `json:"return_origin,omitempty"`
+	EndpointURL  string `json:"endpoint_url,omitempty"`
+	BotID        string `json:"bot_id,omitempty"`
+}
+
+type appOAuthStartInput struct {
+	Body          StartAppOAuthRequest
+	requestOrigin string
+}
+
+func (in *appOAuthStartInput) Resolve(ctx huma.Context) []error {
+	if c := humagin.Unwrap(ctx); c != nil && c.Request != nil {
+		in.requestOrigin = inferRequestOrigin(c.Request)
+	}
+	return nil
+}
+
+type StartAppOAuthResponse struct {
+	AuthorizeURL string `json:"authorize_url"`
+}
+
+type appOAuthStartOutput struct {
+	Body StartAppOAuthResponse
+}
+
+type StartAppDeviceFlowRequest struct {
+	Slug     string `json:"slug,omitempty"`
+	ClientID string `json:"client_id,omitempty"`
+}
+
+type appDeviceStartInput struct {
+	Body *StartAppDeviceFlowRequest
+}
+
+type appDeviceFlowPathInput struct {
+	FlowID string `path:"flowID"`
+}
+
+type appDeviceStatusOutput struct {
+	Body ecosystem.DeviceFlowStatus
+}
+
+func (cp *Server) registerAppOAuthHumaRoutes(authed huma.API) {
+	huma.Register(authed, huma.Operation{
+		OperationID: "listAppsCatalog",
+		Method:      http.MethodGet,
+		Path:        "/apps/catalog",
+		Summary:     "列出应用市场目录",
+		Tags:        []string{"Ecosystem"},
+	}, cp.humaAppsCatalogList)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "connectCatalogApp",
+		Method:      http.MethodPost,
+		Path:        "/apps/catalog/{appID}/connect",
+		Summary:     "连接应用目录中的指定应用",
+		Tags:        []string{"Ecosystem"},
+	}, cp.humaAppsCatalogConnect)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "startAppOAuth",
+		Method:      http.MethodPost,
+		Path:        "/apps/oauth/start",
+		Summary:     "发起应用 OAuth 授权流程",
+		Tags:        []string{"Ecosystem"},
+	}, cp.humaAppsOAuthStart)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "startAppDeviceFlow",
+		Method:      http.MethodPost,
+		Path:        "/apps/device/start",
+		Summary:     "发起应用 Device Code 授权流程",
+		Tags:        []string{"Ecosystem"},
+	}, cp.humaAppsDeviceStart)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "getAppDeviceFlowStatus",
+		Method:      http.MethodGet,
+		Path:        "/apps/device/{flowID}",
+		Summary:     "轮询应用 Device Code 授权状态",
+		Tags:        []string{"Ecosystem"},
+	}, cp.humaAppsDeviceStatus)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "cancelAppDeviceFlow",
+		Method:      http.MethodPost,
+		Path:        "/apps/device/{flowID}/cancel",
+		Summary:     "取消应用 Device Code 授权流程",
+		Tags:        []string{"Ecosystem"},
+	}, cp.humaAppsDeviceCancel)
+}
+
+func (cp *Server) humaAppsCatalogList(ctx context.Context, _ *struct{}) (*appCatalogListOutput, error) {
+	if cp.Apps == nil {
+		return &appCatalogListOutput{Body: AppsCatalogListBody{Apps: []ecosystem.CatalogApp{}}}, nil
+	}
+	list, err := cp.Apps.ListCatalogForUser(ctx, humaCaller(ctx))
+	if err != nil {
+		return nil, humaDomainError(ctx, err)
+	}
+	if list == nil {
+		list = []ecosystem.CatalogApp{}
+	}
+	return &appCatalogListOutput{Body: AppsCatalogListBody{Apps: list}}, nil
+}
+
+func (cp *Server) humaAppsCatalogConnect(ctx context.Context, in *appCatalogConnectInput) (*appCatalogConnectOutput, error) {
+	if cp.Apps == nil {
+		return nil, humaHTTPError(ctx, internalErr("ecosystem store unavailable"))
+	}
+	var p ConnectCatalogAppRequest
+	if in.Body != nil {
+		p = *in.Body
+	}
+	if appID := strings.TrimSpace(in.AppID); appID != "" {
+		p.Slug = appID
+	}
+	if strings.TrimSpace(p.Slug) == "" {
+		return nil, humaHTTPError(ctx, badRequestErr("请指定要连接的应用标识（slug）"))
+	}
+	endpointOverride := ""
+	if p.EndpointURL != nil {
+		endpointOverride = strings.TrimSpace(*p.EndpointURL)
+		if endpointOverride == "" {
+			return nil, humaHTTPError(ctx, badRequestErr("请填写连接服务地址"))
+		}
+	}
+	caller := humaCaller(ctx)
+	conn, err := cp.Apps.ConnectCatalogApp(ctx, caller, p.Slug, p.Token, endpointOverride)
+	if err != nil {
+		return nil, humaDomainError(ctx, err)
+	}
+	if botID := strings.TrimSpace(p.BotID); botID != "" {
+		if err := cp.Apps.SaveBotGrant(ctx, caller, ecosystem.BotConnectionGrant{
+			BotID:        botID,
+			ConnectionID: conn.ConnectionID,
+			Enabled:      true,
+		}); err == nil {
+			cp.AutoResolvePendingGrantGate(ctx, caller, botID, conn)
+		}
+	}
+	return &appCatalogConnectOutput{Body: conn}, nil
+}
+
+func (cp *Server) humaAppsOAuthStart(ctx context.Context, in *appOAuthStartInput) (*appOAuthStartOutput, error) {
+	if cp.Apps == nil {
+		return nil, humaHTTPError(ctx, internalErr("ecosystem store unavailable"))
+	}
+	p := in.Body
+	if strings.TrimSpace(p.Slug) == "" {
+		return nil, humaHTTPError(ctx, badRequestErr("slug is required"))
+	}
+	redirectURI := strings.TrimSpace(p.RedirectURI)
+	if redirectURI == "" && in.requestOrigin != "" {
+		redirectURI = in.requestOrigin + "/auth/mcp/oauth/callback"
+	}
+	authURL, err := cp.Apps.BeginOAuthFlowWithOptions(ctx, humaCaller(ctx), ecosystem.BeginOAuthOptions{
+		Slug:             p.Slug,
+		UserClientID:     p.ClientID,
+		UserClientSecret: p.ClientSecret,
+		RedirectURI:      redirectURI,
+		ReturnOrigin:     p.ReturnOrigin,
+		EndpointURL:      p.EndpointURL,
+		BotID:            p.BotID,
+	})
+	if err != nil {
+		return nil, humaDomainError(ctx, err)
+	}
+	return &appOAuthStartOutput{Body: StartAppOAuthResponse{AuthorizeURL: authURL}}, nil
+}
+
+func (cp *Server) humaAppsDeviceStart(ctx context.Context, in *appDeviceStartInput) (*appDeviceStatusOutput, error) {
+	if cp.Apps == nil {
+		return nil, humaHTTPError(ctx, internalErr("ecosystem store unavailable"))
+	}
+	var slug, clientID string
+	if in.Body != nil {
+		slug = in.Body.Slug
+		clientID = in.Body.ClientID
+	}
+	st, err := cp.Apps.StartDeviceFlow(ctx, humaCaller(ctx), slug, clientID)
+	if err != nil {
+		return nil, humaDomainError(ctx, err)
+	}
+	return &appDeviceStatusOutput{Body: st}, nil
+}
+
+func (cp *Server) humaAppsDeviceStatus(ctx context.Context, in *appDeviceFlowPathInput) (*appDeviceStatusOutput, error) {
+	if cp.Apps == nil {
+		return &appDeviceStatusOutput{Body: ecosystem.DeviceFlowStatus{State: "none"}}, nil
+	}
+	return &appDeviceStatusOutput{Body: cp.Apps.GetDeviceFlowStatus(humaCaller(ctx), strings.TrimSpace(in.FlowID))}, nil
+}
+
+func (cp *Server) humaAppsDeviceCancel(ctx context.Context, in *appDeviceFlowPathInput) (*cancelledOutput, error) {
+	if cp.Apps != nil {
+		cp.Apps.CancelDeviceFlow(humaCaller(ctx), strings.TrimSpace(in.FlowID))
+	}
+	return &cancelledOutput{Body: CancelledResponse{Cancelled: true}}, nil
+}
+
+// --- OAuth Browser Redirect Callback (plain Gin, non-JSON) ---
 
 func renderOAuthCallbackSuccessHTML(conn ecosystem.AppConnection) []byte {
 	escapedName := html.EscapeString(conn.Name)
@@ -104,152 +341,4 @@ func (cp *Server) serveMcpOAuthCallbackHTTP(c *gin.Context) {
 		}
 	}
 	c.Data(http.StatusOK, "text/html; charset=utf-8", renderOAuthCallbackSuccessHTML(res.Connection))
-}
-
-func (cp *Server) handleAppsCatalogList(c *gin.Context) {
-	ctx, caller := requestContext(c)
-	apps := cp.Apps
-	if apps == nil {
-		c.JSON(http.StatusOK, gin.H{"apps": []ecosystem.CatalogApp{}})
-		return
-	}
-	list, err := apps.ListCatalogForUser(ctx, caller)
-	if err != nil {
-		abortDomainError(c, err)
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{"apps": list})
-}
-
-func (cp *Server) handleAppsCatalogConnect(c *gin.Context) {
-	ctx, caller := requestContext(c)
-	apps := cp.Apps
-	if apps == nil {
-		abortHTTPError(c, internalErr("ecosystem store unavailable"))
-		return
-	}
-	var p struct {
-		Slug        string  `json:"slug"`
-		Token       string  `json:"token"`
-		EndpointURL *string `json:"endpoint_url"`
-		BotID       string  `json:"bot_id"`
-	}
-	if err := bindJSON(c, &p); err != nil {
-		abortHTTPError(c, badRequestErr("请指定要连接的应用标识（slug）"))
-		return
-	}
-	if appID := strings.TrimSpace(c.Param("appID")); appID != "" {
-		p.Slug = appID
-	}
-	if strings.TrimSpace(p.Slug) == "" {
-		abortHTTPError(c, badRequestErr("请指定要连接的应用标识（slug）"))
-		return
-	}
-	endpointOverride := ""
-	if p.EndpointURL != nil {
-		endpointOverride = strings.TrimSpace(*p.EndpointURL)
-		if endpointOverride == "" {
-			abortHTTPError(c, badRequestErr("请填写连接服务地址"))
-			return
-		}
-	}
-	conn, err := apps.ConnectCatalogApp(ctx, caller, p.Slug, p.Token, endpointOverride)
-	if err != nil {
-		abortDomainError(c, err)
-		return
-	}
-	if strings.TrimSpace(p.BotID) != "" {
-		botID := strings.TrimSpace(p.BotID)
-		if err := apps.SaveBotGrant(ctx, caller, ecosystem.BotConnectionGrant{
-			BotID:        botID,
-			ConnectionID: conn.ConnectionID,
-			Enabled:      true,
-		}); err == nil {
-			cp.AutoResolvePendingGrantGate(ctx, caller, botID, conn)
-		}
-	}
-	c.JSON(http.StatusOK, conn)
-}
-
-func (cp *Server) handleAppsOAuthStart(c *gin.Context) {
-	ctx, caller := requestContext(c)
-	apps := cp.Apps
-	if apps == nil {
-		abortHTTPError(c, internalErr("ecosystem store unavailable"))
-		return
-	}
-	var p struct {
-		Slug         string `json:"slug"`
-		ClientID     string `json:"client_id"`
-		ClientSecret string `json:"client_secret"`
-		RedirectURI  string `json:"redirect_uri"`
-		ReturnOrigin string `json:"return_origin"`
-		EndpointURL  string `json:"endpoint_url"`
-		BotID        string `json:"bot_id"`
-	}
-	if err := bindJSON(c, &p); err != nil || strings.TrimSpace(p.Slug) == "" {
-		abortHTTPError(c, badRequestErr("slug is required"))
-		return
-	}
-	redirectURI := strings.TrimSpace(p.RedirectURI)
-	if redirectURI == "" {
-		if origin := inferRequestOrigin(c.Request); origin != "" {
-			redirectURI = origin + "/auth/mcp/oauth/callback"
-		}
-	}
-	authURL, err := apps.BeginOAuthFlowWithOptions(ctx, caller, ecosystem.BeginOAuthOptions{
-		Slug:             p.Slug,
-		UserClientID:     p.ClientID,
-		UserClientSecret: p.ClientSecret,
-		RedirectURI:      redirectURI,
-		ReturnOrigin:     p.ReturnOrigin,
-		EndpointURL:      p.EndpointURL,
-		BotID:            p.BotID,
-	})
-	if err != nil {
-		abortDomainError(c, err)
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{"authorize_url": authURL})
-}
-
-func (cp *Server) handleAppsDeviceStart(c *gin.Context) {
-	ctx, caller := requestContext(c)
-	apps := cp.Apps
-	if apps == nil {
-		abortHTTPError(c, internalErr("ecosystem store unavailable"))
-		return
-	}
-	var p struct {
-		Slug     string `json:"slug"`
-		ClientID string `json:"client_id"`
-	}
-	if err := bindJSON(c, &p); err != nil {
-		abortHTTPError(c, badRequestErr(err.Error()))
-		return
-	}
-	st, err := apps.StartDeviceFlow(ctx, caller, p.Slug, p.ClientID)
-	if err != nil {
-		abortDomainError(c, err)
-		return
-	}
-	c.JSON(http.StatusOK, st)
-}
-
-func (cp *Server) handleAppsDeviceStatus(c *gin.Context) {
-	_, caller := requestContext(c)
-	apps := cp.Apps
-	if apps == nil {
-		c.JSON(http.StatusOK, ecosystem.DeviceFlowStatus{State: "none"})
-		return
-	}
-	c.JSON(http.StatusOK, apps.GetDeviceFlowStatus(caller, strings.TrimSpace(c.Param("flowID"))))
-}
-
-func (cp *Server) handleAppsDeviceCancel(c *gin.Context) {
-	_, caller := requestContext(c)
-	if apps := cp.Apps; apps != nil {
-		apps.CancelDeviceFlow(caller, strings.TrimSpace(c.Param("flowID")))
-	}
-	c.JSON(http.StatusOK, gin.H{"cancelled": true})
 }

@@ -14,8 +14,6 @@ import (
 	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/http/response"
 	"github.com/curu-labs/vbot-controld/control/runner"
-	providermodel "github.com/curu-labs/vbot-controld/sandbox-provider/model"
-	providersvc "github.com/curu-labs/vbot-controld/sandbox-provider/service"
 	"github.com/curu-labs/vbot-controld/telemetry"
 	"github.com/gin-gonic/gin"
 )
@@ -69,71 +67,6 @@ func isWebSocketUpgrade(r *http.Request) bool {
 		}
 	}
 	return false
-}
-
-// handleMachineDesktopSession handles `POST /api/v1/machine/desktop/session`.
-// It verifies that the caller's dedicated cloud machine is online and its reverse
-// desktop tunnel is connected, then issues a short-lived launch ticket URL.
-func (cp *Server) handleMachineDesktopSession(c *gin.Context) {
-	ctx, caller := requestContext(c)
-	if cp.Sandboxes == nil {
-		abortHTTPError(c, internalErr("cloud machine pool is not enabled on this server"))
-		return
-	}
-	if cp.Authn == nil || !cp.Authn.Enabled() {
-		abortHTTPError(c, internalErr("authenticator is not configured"))
-		return
-	}
-
-	machineID := providersvc.UserMachineID(caller)
-	var readyInst *providermodel.SandboxInstance
-	for _, inst := range cp.Sandboxes.ListForUser(caller) {
-		if inst.SandboxID == machineID || inst.Persistent {
-			copyInst := inst
-			readyInst = &copyInst
-			break
-		}
-	}
-	if readyInst == nil || readyInst.Status != providermodel.StatusReady {
-		status := ""
-		if readyInst != nil {
-			status = string(readyInst.Status)
-		}
-		slog.WarnContext(ctx, "desktop session rejected: machine not ready",
-			"sandbox_id", machineID,
-			"machine_status", status,
-		)
-		response.AbortCodeJSON(c, http.StatusConflict, codeMachineNotReady, "云电脑尚未就绪，请先唤醒云电脑")
-		return
-	}
-
-	ctx = telemetry.WithAttrs(ctx, telemetry.SandboxID(readyInst.SandboxID))
-	c.Request = c.Request.WithContext(ctx)
-
-	if cp.Runners == nil || !cp.Runners.WaitDesktopTunnelOnline(ctx, readyInst.SandboxID, desktopTunnelWaitTimeout) {
-		slog.WarnContext(ctx, "desktop session rejected: desktop tunnel offline")
-		response.AbortCodeJSON(c, http.StatusConflict, codeMachineNotReady, "云电脑桌面通道尚未就绪，请稍后重试")
-		return
-	}
-
-	ticket, err := cp.Authn.SignScopedToken(desktopTokenClaims{
-		Aud:       desktopTicketAud,
-		UserID:    caller.UserID,
-		SandboxID: readyInst.SandboxID,
-		ExpUnix:   time.Now().Add(desktopTicketTTL).Unix(),
-	})
-	if err != nil {
-		slog.ErrorContext(ctx, "desktop session ticket sign failed", "error", err)
-		abortHTTPError(c, internalErr("failed to sign desktop ticket: "+err.Error()))
-		return
-	}
-
-	slog.InfoContext(ctx, "desktop session issued",
-		"ticket_ttl_s", int(desktopTicketTTL.Seconds()),
-	)
-	c.JSON(http.StatusOK, gin.H{
-		"vnc_url": desktopLaunchPath + "?ticket=" + url.QueryEscape(ticket),
-	})
 }
 
 // handleMachineDesktopLaunch handles `GET /api/v1/machine/desktop/launch?ticket=...`.

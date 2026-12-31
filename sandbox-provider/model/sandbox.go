@@ -50,7 +50,7 @@ type SandboxInstance struct {
 	Username     string        `json:"username,omitempty"`
 	Driver       string        `json:"driver"`
 	Image        string        `json:"image,omitempty"`
-	Status       SandboxStatus `json:"status"`
+	Status       SandboxStatus `json:"status" enum:"provisioning,ready,stopped,terminated"`
 	Persistent   bool          `json:"persistent"`
 	RepoURL      string        `json:"repo_url,omitempty"`
 	GitBranch    string        `json:"git_branch,omitempty"`

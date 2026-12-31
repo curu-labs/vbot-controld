@@ -20,7 +20,7 @@ type Deliverable struct {
 	DeliverableID string `json:"deliverable_id"`
 	BotID         string `json:"bot_id"`
 	SessionID     string `json:"session_id"`
-	Kind          string `json:"kind"` // "file" | "pr" | "link"
+	Kind          string `json:"kind" enum:"file,pr,link"` // "file" | "pr" | "link"
 	Name          string `json:"name"`
 	TargetRef     string `json:"target_ref"` // workspace file path or external URL
 	Note          string `json:"note"`

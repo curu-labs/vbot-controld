@@ -10,6 +10,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/http/middleware"
 	"github.com/curu-labs/vbot-controld/control/http/response"
 	"github.com/curu-labs/vbot-controld/telemetry/ginmw"
+	"github.com/danielgtaylor/huma/v2"
 	"github.com/gin-gonic/gin"
 )
 
@@ -20,6 +21,20 @@ func init() {
 // Engine builds a configured Gin HTTP router with layered middleware (RequestID,
 // Recovery, CORS, and Bearer/Admin authentication) for the ControlPlane.
 func (cp *Server) Engine() *gin.Engine {
+	engine, _ := cp.buildEngine()
+	return engine
+}
+
+// HumaOpenAPI builds the HTTP router and returns the live Huma v2 OpenAPI 3.1 document
+// (including Go declarations for non-JSON SSE/binary/redirect routes).
+func (cp *Server) HumaOpenAPI() *huma.OpenAPI {
+	_, humaAPI := cp.buildEngine()
+	spec := humaAPI.OpenAPI()
+	registerNonJSONOpenAPIOperations(spec)
+	return spec
+}
+
+func (cp *Server) buildEngine() (*gin.Engine, huma.API) {
 	cp.BindSandboxStore()
 	cp.BindOIDCStore()
 
@@ -36,11 +51,7 @@ func (cp *Server) Engine() *gin.Engine {
 	)
 
 	reqAuthJSON := middleware.RequireAuthJSON(cp.AuthenticateRequest)
-	reqAdminJSON := middleware.RequireAdminJSON(cp.AuthenticateRequest, cp.verifyHTTPAdmin)
 
-	engine.GET("/healthz", func(c *gin.Context) {
-		c.Data(http.StatusOK, "application/json", []byte(`{"status":"ok"}`))
-	})
 	engine.GET("/readyz", func(c *gin.Context) {
 		pctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
 		defer cancel()
@@ -73,14 +84,9 @@ func (cp *Server) Engine() *gin.Engine {
 		internalCh.POST("/onboarding-connected", cp.handleChannelGatewayInboundOnboardingConnected)
 	}
 
-	// Authentication & Enterprise Identity endpoints (consolidated under /auth/*)
-	engine.GET("/auth/config", cp.serveAuthConfig)
+	// Browser-redirect OIDC / OAuth endpoints (JSON /auth/* & /healthz are registered via Huma v2)
 	engine.GET("/auth/login", cp.serveAuthLogin)
 	engine.GET("/auth/oidc/login", cp.serveAuthLogin)
-	engine.POST("/auth/local/login", cp.serveLocalLoginHTTP)
-	engine.POST("/auth/refresh", cp.serveAuthRefresh)
-	engine.POST("/auth/logout", cp.serveAuthLogout)
-	engine.POST("/auth/logout-all", reqAuthJSON, cp.serveAuthLogoutAll)
 
 	callbackPaths := map[string]bool{
 		"/auth/callback":      true,
@@ -95,11 +101,10 @@ func (cp *Server) Engine() *gin.Engine {
 		}
 	}
 
-	engine.POST("/auth/token/exchange", cp.serveAuthTokenExchange)
 	engine.GET("/auth/mcp/oauth/callback", cp.serveMcpOAuthCallbackHTTP)
 
 	// C2 v3 Client HTTP REST + SSE API (`/api/v1/...`)
-	cp.registerV1Routes(engine, reqAuthJSON, reqAdminJSON)
+	humaAPI := cp.registerV1Routes(engine, reqAuthJSON)
 
 	// Webhooks (signed remote task engine status callbacks)
 	engine.POST("/webhooks/remote-task/:engine", cp.serveRemoteTaskWebhook)
@@ -112,7 +117,7 @@ func (cp *Server) Engine() *gin.Engine {
 		response.AbortCodeJSON(c, http.StatusNotFound, response.CodeNotFound, "not found")
 	})
 
-	return engine
+	return engine, humaAPI
 }
 
 func (cp *Server) verifyHTTPAdmin(r *http.Request, caller auth.Principal) (int, string) {

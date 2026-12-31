@@ -48,7 +48,7 @@ type Engine struct {
 type SaveEngineInput struct {
 	EngineID            string  `json:"engine_id,omitempty"`
 	Slug                string  `json:"slug"`
-	Title               string  `json:"title"`
+	Title               string  `json:"title,omitempty"`
 	BaseURL             string  `json:"base_url"`
 	ServiceTokenHeader  string  `json:"service_token_header,omitempty"`
 	ServiceToken        *string `json:"service_token,omitempty"`
@@ -73,7 +73,7 @@ type Workspace struct {
 	RunnerID        string `json:"runner_id,omitempty"`
 	RunnerOnline    bool   `json:"runner_online"`
 	WebIDEURL       string `json:"web_ide_url,omitempty"`
-	LegacyIDEURL    string `json:"coder_web_ide_url,omitempty"`
+	LegacyIDEURL    string `json:"coder_web_ide_url,omitempty" hidden:"true"`
 	VSCodeRemoteURI string `json:"vscode_remote_uri,omitempty"`
 	LastUsedAt      string `json:"last_used_at,omitempty"`
 }
@@ -107,7 +107,7 @@ type Task struct {
 	Prompt          string `json:"prompt,omitempty"`
 	Status          string `json:"status"`
 	WebIDEURL       string `json:"web_ide_url,omitempty"`
-	LegacyIDEURL    string `json:"coder_web_ide_url,omitempty"`
+	LegacyIDEURL    string `json:"coder_web_ide_url,omitempty" hidden:"true"`
 	VSCodeRemoteURI string `json:"vscode_remote_uri,omitempty"`
 	PRURL           string `json:"pr_url,omitempty"`
 	Summary         string `json:"summary,omitempty"`

@@ -37,9 +37,33 @@ jobs:
         run: go vet ./...
 
       - name: Build binaries
-        run: go build ./cmd/controld ./cmd/provisionerd ./cmd/sandboxd
+        run: go build ./cmd/controld ./cmd/provisionerd ./cmd/sandboxd ./cmd/gen-openapi
+
+      - name: Verify api/openapi.yaml is up to date
+        run: go run ./cmd/gen-openapi -check
 
       - name: Run Go race test suite
         env:
           VBOT_TEST_POSTGRES_URL: postgres://postgres:vbot_ci@127.0.0.1:5432/postgres?sslmode=disable
         run: go test -count=1 -race ./...
+
+  openapi-breaking-check:
+    name: OpenAPI Breaking Change Gate (oasdiff)
+    if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'breaking-api-approved')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Checkout vbot-controld
+        uses: actions/checkout@v4
+
+      - name: Fetch base branch
+        run: git fetch --depth=1 origin "${{ github.base_ref }}"
+
+      - name: Check breaking changes against base OpenAPI spec
+        uses: oasdiff/oasdiff-action/breaking@v0
+        with:
+          base: 'origin/${{ github.base_ref }}:api/openapi.yaml'
+          revision: 'HEAD:api/openapi.yaml'
+          fail-on: ERR

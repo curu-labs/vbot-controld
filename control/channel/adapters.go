@@ -36,7 +36,7 @@ type Adapter struct {
 
 type SaveAdapterInput struct {
 	ChannelID    string   `json:"channel_id"`
-	Title        string   `json:"title"`
+	Title        string   `json:"title,omitempty"`
 	Description  string   `json:"description,omitempty"`
 	EndpointURL  string   `json:"endpoint_url"`
 	AuthSecret   *string  `json:"auth_secret,omitempty"`

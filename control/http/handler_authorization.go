@@ -8,63 +8,130 @@ import (
 	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/service"
-	"github.com/gin-gonic/gin"
+	"github.com/danielgtaylor/huma/v2"
 )
 
-func (cp *Server) handleBotAuthorizationsList(c *gin.Context) {
-	ctx, caller := requestContext(c)
-	botID := strings.TrimSpace(c.Param("botID"))
+// --- Huma Typed Request / Response Contracts for Bot Authorizations ---
+
+type botAuthPathInput struct {
+	BotID string `path:"botID" doc:"员工 ID"`
+}
+
+// BotAuthorizationItem represents a remembered per-bot authorization entry.
+type BotAuthorizationItem struct {
+	ActionKind string `json:"action_kind"`
+	Scope      string `json:"scope"`
+}
+
+// AvailableAuthorizationScope represents an authorization scope eligible for a bot.
+type AvailableAuthorizationScope struct {
+	ActionKind string `json:"action_kind"`
+	Scope      string `json:"scope"`
+	Label      string `json:"label"`
+}
+
+type BotAuthorizationListBody struct {
+	Authorizations  []BotAuthorizationItem        `json:"authorizations"`
+	AvailableScopes []AvailableAuthorizationScope `json:"available_scopes"`
+}
+
+type listBotAuthorizationsOutput struct {
+	Body BotAuthorizationListBody
+}
+
+type SaveBotAuthorizationsRequest struct {
+	Authorizations []BotAuthorizationItem `json:"authorizations"`
+}
+
+type saveBotAuthorizationsInput struct {
+	BotID string `path:"botID" doc:"员工 ID"`
+	Body  SaveBotAuthorizationsRequest
+}
+
+type BotAuthorizationsBody struct {
+	Authorizations []BotAuthorizationItem `json:"authorizations"`
+}
+
+type saveBotAuthorizationsOutput struct {
+	Body BotAuthorizationsBody
+}
+
+func (cp *Server) registerAuthorizationHumaRoutes(authed huma.API) {
+	huma.Register(authed, huma.Operation{
+		OperationID: "listBotAuthorizations",
+		Method:      http.MethodGet,
+		Path:        "/bots/{botID}/authorizations",
+		Summary:     "查询员工入职免审授权及可授权范围",
+		Tags:        []string{"Bots"},
+	}, cp.humaBotAuthorizationsList)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "saveBotAuthorizations",
+		Method:      http.MethodPut,
+		Path:        "/bots/{botID}/authorizations",
+		Summary:     "保存员工入职免审授权（全量替换）",
+		Tags:        []string{"Bots"},
+	}, cp.humaBotAuthorizationsSave)
+}
+
+func (cp *Server) humaBotAuthorizationsList(ctx context.Context, in *botAuthPathInput) (*listBotAuthorizationsOutput, error) {
+	caller := humaCaller(ctx)
+	botID := strings.TrimSpace(in.BotID)
 	if botID == "" {
-		abortHTTPError(c, badRequestErr("missing bot_id"))
-		return
+		return nil, humaHTTPError(ctx, badRequestErr("missing bot_id"))
 	}
 	items, scopes, err := cp.ListBotAuthorizations(ctx, caller, botID)
 	if err != nil {
-		abortDomainError(c, err)
-		return
+		return nil, humaDomainError(ctx, err)
 	}
-	c.JSON(http.StatusOK, gin.H{"authorizations": items, "available_scopes": scopes})
+	authItems := make([]BotAuthorizationItem, 0, len(items))
+	for _, it := range items {
+		authItems = append(authItems, BotAuthorizationItem{ActionKind: it.Kind, Scope: it.Scope})
+	}
+	availScopes := make([]AvailableAuthorizationScope, 0, len(scopes))
+	for _, sc := range scopes {
+		availScopes = append(availScopes, AvailableAuthorizationScope{
+			ActionKind: sc.Kind,
+			Scope:      sc.Scope,
+			Label:      sc.Label,
+		})
+	}
+	return &listBotAuthorizationsOutput{
+		Body: BotAuthorizationListBody{
+			Authorizations:  authItems,
+			AvailableScopes: availScopes,
+		},
+	}, nil
 }
 
-func (cp *Server) handleBotAuthorizationsSave(c *gin.Context) {
-	ctx, caller := requestContext(c)
-	botID := strings.TrimSpace(c.Param("botID"))
-	var p struct {
-		BotID string                  `json:"bot_id"`
-		Items []service.Authorization `json:"authorizations"`
+func (cp *Server) humaBotAuthorizationsSave(ctx context.Context, in *saveBotAuthorizationsInput) (*saveBotAuthorizationsOutput, error) {
+	caller := humaCaller(ctx)
+	botID := strings.TrimSpace(in.BotID)
+	if botID == "" {
+		return nil, humaHTTPError(ctx, badRequestErr("missing bot_id"))
 	}
-	if err := bindJSON(c, &p); err != nil {
-		abortHTTPError(c, badRequestErr("missing bot_id"))
-		return
-	}
-	if botID != "" {
-		p.BotID = botID
-	}
-	if p.BotID == "" {
-		abortHTTPError(c, badRequestErr("missing bot_id"))
-		return
-	}
-	allowed, _, err := cp.ResolveBotAuthScopes(ctx, caller, p.BotID)
+	allowed, _, err := cp.ResolveBotAuthScopes(ctx, caller, botID)
 	if err != nil {
-		abortDomainError(c, err)
-		return
+		return nil, humaDomainError(ctx, err)
 	}
-	if p.Items == nil {
-		abortHTTPError(c, badRequestErr("authorizations must be an array"))
-		return
+	if in.Body.Authorizations == nil {
+		return nil, humaHTTPError(ctx, badRequestErr("authorizations must be an array"))
 	}
-	for _, a := range p.Items {
+	svcItems := make([]service.Authorization, 0, len(in.Body.Authorizations))
+	for _, item := range in.Body.Authorizations {
+		a := service.Authorization{Kind: item.ActionKind, Scope: item.Scope}
 		if !allowed[a] {
-			abortHTTPError(c, badRequestErr("unavailable authorization scope"))
-			return
+			return nil, humaHTTPError(ctx, badRequestErr("unavailable authorization scope"))
 		}
 		delete(allowed, a)
+		svcItems = append(svcItems, a)
 	}
-	if err := cp.SaveAuthorizations(ctx, caller, p.BotID, p.Items); err != nil {
-		abortDomainError(c, err)
-		return
+	if err := cp.SaveAuthorizations(ctx, caller, botID, svcItems); err != nil {
+		return nil, humaDomainError(ctx, err)
 	}
-	c.JSON(http.StatusOK, gin.H{"authorizations": p.Items})
+	return &saveBotAuthorizationsOutput{
+		Body: BotAuthorizationsBody{Authorizations: in.Body.Authorizations},
+	}, nil
 }
 
 func (cp *Server) rememberApproval(ctx context.Context, p auth.Principal, a agent.Action, scope string) (agent.RememberApproval, *httpError) {
