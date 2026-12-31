@@ -87,7 +87,7 @@ type AdminUserSummary struct {
 	Username         string `json:"username,omitempty"`
 	DisplayName      string `json:"display_name,omitempty"`
 	Email            string `json:"email,omitempty"`
-	AuthSource       string `json:"auth_source,omitempty"`
+	AuthSource       string `json:"auth_source,omitempty" enum:"local,sso,hybrid"`
 	BotCount         int    `json:"bot_count"`
 	SessionCount     int    `json:"session_count"`
 	Disabled         bool   `json:"disabled"`

@@ -1,123 +1,206 @@
 package controlhttp
 
 import (
+	"context"
 	"net/http"
 	"strings"
 
 	"github.com/curu-labs/vbot-controld/control/bot"
-	"github.com/gin-gonic/gin"
+	"github.com/danielgtaylor/huma/v2"
 )
 
-func (cp *Server) handleSkillsList(c *gin.Context) {
-	ctx, caller := requestContext(c)
-	bots := cp.Bots
-	if bots == nil {
-		c.JSON(http.StatusOK, gin.H{"skills": []bot.Skill{}})
-		return
-	}
-	list, err := bots.ListVisibleSkills(ctx, caller, strings.TrimSpace(c.Query("bot_id")), queryBool(c, "include_body"))
-	if err != nil {
-		abortDomainError(c, err)
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{"skills": list})
+// --- Huma Typed Request / Response Contracts for Skills ---
+
+type SaveSkillInput struct {
+	SkillID     string `json:"skill_id,omitempty"`
+	Name        string `json:"name,omitempty"`
+	Description string `json:"description,omitempty"`
+	Body        string `json:"body,omitempty"`
+	Text        string `json:"text,omitempty"`
+	Enabled     *bool  `json:"enabled,omitempty"`
+	Source      string `json:"source,omitempty"`
 }
 
-func (cp *Server) handleSkillsGetByID(c *gin.Context) {
-	ctx, caller := requestContext(c)
-	bots := cp.Bots
-	if bots == nil {
-		abortHTTPError(c, internalErr("bot store unavailable"))
-		return
+func (in SaveSkillInput) toDomain() bot.SaveSkillInput {
+	return bot.SaveSkillInput{
+		SkillID:     in.SkillID,
+		Name:        in.Name,
+		Description: in.Description,
+		Body:        in.Body,
+		Text:        in.Text,
+		Enabled:     in.Enabled,
+		Source:      in.Source,
 	}
-	sk, err := bots.GetSkillByID(ctx, caller, strings.TrimSpace(c.Param("id")), false)
-	if err != nil {
-		abortDomainError(c, err)
-		return
-	}
-	c.JSON(http.StatusOK, sk)
 }
 
-func (cp *Server) handleSkillsGetByName(c *gin.Context) {
-	ctx, caller := requestContext(c)
-	bots := cp.Bots
-	if bots == nil {
-		abortHTTPError(c, internalErr("bot store unavailable"))
-		return
-	}
-	sk, err := bots.GetVisibleSkillByName(ctx, caller, strings.TrimSpace(c.Param("name")))
-	if err != nil {
-		abortDomainError(c, err)
-		return
-	}
-	c.JSON(http.StatusOK, sk)
+type SkillsListBody struct {
+	Skills []bot.Skill `json:"skills"`
 }
 
-func (cp *Server) handleSkillsSave(c *gin.Context) {
-	ctx, caller := requestContext(c)
-	bots := cp.Bots
-	if bots == nil {
-		abortHTTPError(c, internalErr("bot store unavailable"))
-		return
-	}
-	var in bot.SaveSkillInput
-	if err := bindJSON(c, &in); err != nil {
-		abortHTTPError(c, badRequestErr(err.Error()))
-		return
-	}
-	sk, err := bots.SaveUserSkill(ctx, caller, in)
-	if err != nil {
-		abortDomainError(c, err)
-		return
-	}
-	c.JSON(http.StatusOK, sk)
+type skillListInput struct {
+	BotID       string `query:"bot_id"`
+	IncludeBody bool   `query:"include_body"`
 }
 
-func (cp *Server) handleSkillsUndo(c *gin.Context) {
-	ctx, caller := requestContext(c)
-	bots := cp.Bots
-	if bots == nil {
-		abortHTTPError(c, internalErr("bot store unavailable"))
-		return
-	}
-	var p struct {
-		SkillID      string `json:"skill_id"`
-		ExpectSHA256 string `json:"expect_sha256"`
-	}
-	if err := bindJSON(c, &p); err != nil {
-		abortHTTPError(c, badRequestErr("missing skill_id"))
-		return
-	}
-	if id := strings.TrimSpace(c.Param("id")); id != "" {
-		p.SkillID = id
-	}
-	if p.SkillID == "" {
-		abortHTTPError(c, badRequestErr("missing skill_id"))
-		return
-	}
-	sk, err := bots.UndoUserSkill(ctx, caller, p.SkillID, p.ExpectSHA256)
-	if err != nil {
-		abortDomainError(c, err)
-		return
-	}
-	c.JSON(http.StatusOK, sk)
+type skillListOutput struct {
+	Body SkillsListBody
 }
 
-func (cp *Server) handleSkillsDelete(c *gin.Context) {
-	ctx, caller := requestContext(c)
-	bots := cp.Bots
-	if bots == nil {
-		abortHTTPError(c, internalErr("bot store unavailable"))
-		return
+type skillIDPathInput struct {
+	ID string `path:"id"`
+}
+
+type skillNamePathInput struct {
+	Name string `path:"name"`
+}
+
+type skillOutput struct {
+	Body bot.Skill
+}
+
+type skillSaveInput struct {
+	Body SaveSkillInput
+}
+
+type UndoSkillRequest struct {
+	SkillID      string `json:"skill_id,omitempty"`
+	ExpectSHA256 string `json:"expect_sha256,omitempty"`
+}
+
+type skillUndoInput struct {
+	ID   string `path:"id"`
+	Body *UndoSkillRequest
+}
+
+func (cp *Server) registerSkillsHumaRoutes(authed huma.API) {
+	huma.Register(authed, huma.Operation{
+		OperationID: "listSkills",
+		Method:      http.MethodGet,
+		Path:        "/skills",
+		Summary:     "列出技能清单",
+		Tags:        []string{"Ecosystem"},
+	}, cp.humaSkillsList)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "getSkillByName",
+		Method:      http.MethodGet,
+		Path:        "/skills/by-name/{name}",
+		Summary:     "按名称获取技能详情",
+		Tags:        []string{"Ecosystem"},
+	}, cp.humaSkillsGetByName)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "getSkill",
+		Method:      http.MethodGet,
+		Path:        "/skills/{id}",
+		Summary:     "按 ID 获取技能详情",
+		Tags:        []string{"Ecosystem"},
+	}, cp.humaSkillsGetByID)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "saveSkill",
+		Method:      http.MethodPut,
+		Path:        "/skills",
+		Summary:     "创建或更新技能",
+		Tags:        []string{"Ecosystem"},
+	}, cp.humaSkillsSave)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "undoSkill",
+		Method:      http.MethodPost,
+		Path:        "/skills/{id}/undo",
+		Summary:     "回滚技能至上一版本",
+		Tags:        []string{"Ecosystem"},
+	}, cp.humaSkillsUndo)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "deleteSkill",
+		Method:      http.MethodDelete,
+		Path:        "/skills/{id}",
+		Summary:     "删除技能",
+		Tags:        []string{"Ecosystem"},
+	}, cp.humaSkillsDelete)
+}
+
+func (cp *Server) humaSkillsList(ctx context.Context, in *skillListInput) (*skillListOutput, error) {
+	if cp.Bots == nil {
+		return &skillListOutput{Body: SkillsListBody{Skills: []bot.Skill{}}}, nil
 	}
-	skillID := strings.TrimSpace(c.Param("id"))
+	list, err := cp.Bots.ListVisibleSkills(ctx, humaCaller(ctx), strings.TrimSpace(in.BotID), in.IncludeBody)
+	if err != nil {
+		return nil, humaDomainError(ctx, err)
+	}
+	if list == nil {
+		list = []bot.Skill{}
+	}
+	return &skillListOutput{Body: SkillsListBody{Skills: list}}, nil
+}
+
+func (cp *Server) humaSkillsGetByID(ctx context.Context, in *skillIDPathInput) (*skillOutput, error) {
+	if cp.Bots == nil {
+		return nil, humaHTTPError(ctx, internalErr("bot store unavailable"))
+	}
+	sk, err := cp.Bots.GetSkillByID(ctx, humaCaller(ctx), strings.TrimSpace(in.ID), false)
+	if err != nil {
+		return nil, humaDomainError(ctx, err)
+	}
+	return &skillOutput{Body: sk}, nil
+}
+
+func (cp *Server) humaSkillsGetByName(ctx context.Context, in *skillNamePathInput) (*skillOutput, error) {
+	if cp.Bots == nil {
+		return nil, humaHTTPError(ctx, internalErr("bot store unavailable"))
+	}
+	sk, err := cp.Bots.GetVisibleSkillByName(ctx, humaCaller(ctx), strings.TrimSpace(in.Name))
+	if err != nil {
+		return nil, humaDomainError(ctx, err)
+	}
+	return &skillOutput{Body: sk}, nil
+}
+
+func (cp *Server) humaSkillsSave(ctx context.Context, in *skillSaveInput) (*skillOutput, error) {
+	if cp.Bots == nil {
+		return nil, humaHTTPError(ctx, internalErr("bot store unavailable"))
+	}
+	sk, err := cp.Bots.SaveUserSkill(ctx, humaCaller(ctx), in.Body.toDomain())
+	if err != nil {
+		return nil, humaDomainError(ctx, err)
+	}
+	return &skillOutput{Body: sk}, nil
+}
+
+func (cp *Server) humaSkillsUndo(ctx context.Context, in *skillUndoInput) (*skillOutput, error) {
+	if cp.Bots == nil {
+		return nil, humaHTTPError(ctx, internalErr("bot store unavailable"))
+	}
+	var skillID, expectSHA string
+	if in.Body != nil {
+		skillID = strings.TrimSpace(in.Body.SkillID)
+		expectSHA = in.Body.ExpectSHA256
+	}
+	if id := strings.TrimSpace(in.ID); id != "" {
+		skillID = id
+	}
 	if skillID == "" {
-		abortHTTPError(c, badRequestErr("missing skill_id"))
-		return
+		return nil, humaHTTPError(ctx, badRequestErr("missing skill_id"))
 	}
-	if err := bots.DeleteUserSkill(ctx, caller, skillID); err != nil {
-		abortDomainError(c, err)
-		return
+	sk, err := cp.Bots.UndoUserSkill(ctx, humaCaller(ctx), skillID, expectSHA)
+	if err != nil {
+		return nil, humaDomainError(ctx, err)
 	}
-	c.JSON(http.StatusOK, gin.H{"deleted": true})
+	return &skillOutput{Body: sk}, nil
+}
+
+func (cp *Server) humaSkillsDelete(ctx context.Context, in *skillIDPathInput) (*deletedOutput, error) {
+	if cp.Bots == nil {
+		return nil, humaHTTPError(ctx, internalErr("bot store unavailable"))
+	}
+	skillID := strings.TrimSpace(in.ID)
+	if skillID == "" {
+		return nil, humaHTTPError(ctx, badRequestErr("missing skill_id"))
+	}
+	if err := cp.Bots.DeleteUserSkill(ctx, humaCaller(ctx), skillID); err != nil {
+		return nil, humaDomainError(ctx, err)
+	}
+	return &deletedOutput{Body: DeletedResponse{Deleted: true}}, nil
 }

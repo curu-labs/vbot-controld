@@ -33,7 +33,7 @@ const (
 // RunnerSummary is an online runner as clients list it.
 type RunnerSummary struct {
 	RunnerID      string              `json:"runner_id"`
-	Mode          protocol.RunnerMode `json:"mode"`
+	Mode          protocol.RunnerMode `json:"mode" enum:"desktop_local,cloud_vm"`
 	Hostname      string              `json:"hostname"`
 	OS            string              `json:"os"`
 	Arch          string              `json:"arch"`

@@ -1,6 +1,7 @@
 package controlhttp
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,7 +12,9 @@ import (
 	"testing"
 
 	"github.com/curu-labs/vbot-controld/control/api"
+	"github.com/curu-labs/vbot-controld/control/channel"
 	"github.com/curu-labs/vbot-controld/control/http/response"
+	"github.com/curu-labs/vbot-controld/control/remotetask"
 	"github.com/curu-labs/vbot-controld/control/runner"
 	"gopkg.in/yaml.v3"
 )
@@ -472,6 +475,26 @@ func TestOpenAPISpecMatchesGinRoutes(t *testing.T) {
 		assertOpenAPISchemaMatchesGoStruct(t, root, schemas, "SessionStreamResult", reflect.TypeOf(api.SessionStreamResult{}))
 		assertOpenAPISchemaMatchesGoStruct(t, root, schemas, "TakeoverLeaseView", reflect.TypeOf(api.TakeoverLeaseView{}))
 		assertOpenAPISchemaMatchesGoStruct(t, root, schemas, "DeviceView", reflect.TypeOf(api.DeviceView{}))
+		assertOpenAPISchemaMatchesGoStruct(t, root, schemas, "ChannelAdapter", reflect.TypeOf(channel.Adapter{}))
+		assertOpenAPISchemaMatchesGoStruct(t, root, schemas, "RemoteTaskEngine", reflect.TypeOf(remotetask.Engine{}))
+	}
+}
+
+// TestOpenAPISpecUpToDate ensures api/openapi.yaml matches the live Huma v2
+// generated output byte-for-byte so Go contract changes cannot drift from the spec.
+func TestOpenAPISpecUpToDate(t *testing.T) {
+	specPath := filepath.Join("..", "..", "api", "openapi.yaml")
+
+	existing, err := os.ReadFile(specPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", specPath, err)
+	}
+	generated, err := GenerateOpenAPISpec()
+	if err != nil {
+		t.Fatalf("GenerateOpenAPISpec: %v", err)
+	}
+	if !bytes.Equal(existing, generated) {
+		t.Fatalf("api/openapi.yaml is out of date with live Huma v2 routes; run `go run ./cmd/gen-openapi`")
 	}
 }
 

@@ -21,12 +21,12 @@ var journalSeqCounter uint64
 type MemoryJournal struct {
 	JournalID   string     `json:"journal_id"`
 	UserID      string     `json:"-"`
-	Scope       string     `json:"scope"`
+	Scope       string     `json:"scope" enum:"bot,group,team"`
 	BotID       string     `json:"bot_id,omitempty"`
 	GroupID     string     `json:"group_id,omitempty"`
 	MemoryID    string     `json:"memory_id"`
-	Op          string     `json:"op"`    // add | replace | remove | undo
-	Actor       string     `json:"actor"` // user | bot:<name> | auto-tidy
+	Op          string     `json:"op" enum:"add,replace,remove,undo"` // add | replace | remove | undo
+	Actor       string     `json:"actor"`                             // user | bot:<name> | auto-tidy
 	Before      *BotMemory `json:"before,omitempty"`
 	After       *BotMemory `json:"after,omitempty"`
 	Undone      bool       `json:"undone"`

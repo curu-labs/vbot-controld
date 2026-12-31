@@ -30,9 +30,9 @@ type CatalogApp struct {
 	Title              string            `json:"title"`
 	Icon               string            `json:"icon,omitempty"` // 内嵌 SVG（data:image/svg+xml;base64,…）；为空时客户端回退显示首字母
 	Description        string            `json:"description"`
-	Kind               string            `json:"kind"`      // mcp_http | http_api
-	AuthType           string            `json:"auth_type"` // token | oauth | none
-	Scope              string            `json:"scope"`     // user | platform
+	Kind               string            `json:"kind" enum:"mcp_http,http_api"`     // mcp_http | http_api
+	AuthType           string            `json:"auth_type" enum:"token,oauth,none"` // token | oauth | none
+	Scope              string            `json:"scope" enum:"user,platform"`        // user | platform
 	EndpointURL        string            `json:"endpoint_url"`
 	ServiceURL         string            `json:"service_url,omitempty"`
 	ProbePath          string            `json:"probe_path,omitempty"`
@@ -74,9 +74,9 @@ type SaveCatalogAppInput struct {
 	Title              string            `json:"title"`
 	Icon               string            `json:"icon,omitempty"` // hub 来源：mcp/icons/ 下的相对路径；管理员来源：data:image/svg+xml;base64,…
 	Description        string            `json:"description"`
-	Kind               string            `json:"kind"`
-	AuthType           string            `json:"auth_type"`
-	Scope              string            `json:"scope,omitempty"` // user | platform
+	Kind               string            `json:"kind" enum:"mcp_http,http_api"`
+	AuthType           string            `json:"auth_type" enum:"token,oauth,none"`
+	Scope              string            `json:"scope,omitempty" enum:"user,platform"` // user | platform
 	EndpointURL        string            `json:"endpoint_url"`
 	ServiceURL         string            `json:"service_url,omitempty"`
 	ProbePath          string            `json:"probe_path,omitempty"`

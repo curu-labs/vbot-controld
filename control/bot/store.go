@@ -101,10 +101,10 @@ type UserFact struct {
 type BotMemory struct {
 	MemoryID    string `json:"memory_id"`
 	BotID       string `json:"bot_id,omitempty"`
-	Scope       string `json:"scope,omitempty"`
+	Scope       string `json:"scope,omitempty" enum:"bot,group,team"`
 	GroupID     string `json:"group_id,omitempty"`
 	Content     string `json:"content"`
-	Tier        string `json:"tier,omitempty"`
+	Tier        string `json:"tier,omitempty" enum:"hot,cold"`
 	Actor       string `json:"actor,omitempty"`
 	CreatedAtMs int64  `json:"created_at_ms"`
 	UpdatedAtMs int64  `json:"updated_at_ms,omitempty"`

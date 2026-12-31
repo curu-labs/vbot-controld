@@ -1,6 +1,7 @@
 package controlhttp
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,8 +12,551 @@ import (
 	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/channel"
+	"github.com/danielgtaylor/huma/v2"
 	"github.com/gin-gonic/gin"
 )
+
+// --- Huma Typed Request / Response Contracts for Channels ---
+
+// ChannelStatusView is the user-facing status view for a messaging channel,
+// preserving adapter-supplied metadata fields at the top level.
+type ChannelStatusView struct {
+	_              struct{}    `additionalProperties:"true"`
+	ChannelID      string      `json:"channel_id"`
+	AdapterReady   bool        `json:"adapter_ready"`
+	Title          string      `json:"title,omitempty"`
+	Description    string      `json:"description,omitempty"`
+	Capabilities   []string    `json:"capabilities,omitempty"`
+	Configured     bool        `json:"configured"`
+	InstallID      string      `json:"install_id,omitempty"`
+	ExternalUserID string      `json:"external_user_id"`
+	Away           bool        `json:"away"`
+	PushEnabled    bool        `json:"push_enabled"`
+	PushDelaySec   int         `json:"push_delay_sec"`
+	UpdatedAtMs    int64       `json:"updated_at_ms"`
+	Meta           *JSONObject `json:"meta,omitempty"`
+	extra          map[string]any
+}
+
+func (v ChannelStatusView) MarshalJSON() ([]byte, error) {
+	out := make(map[string]any, len(v.extra)+12)
+	for k, val := range v.extra {
+		out[k] = val
+	}
+	out["channel_id"] = v.ChannelID
+	out["adapter_ready"] = v.AdapterReady
+	if v.Title != "" {
+		out["title"] = v.Title
+	}
+	if v.Description != "" {
+		out["description"] = v.Description
+	}
+	if len(v.Capabilities) > 0 {
+		out["capabilities"] = v.Capabilities
+	}
+	out["configured"] = v.Configured
+	if v.InstallID != "" {
+		out["install_id"] = v.InstallID
+	}
+	out["external_user_id"] = v.ExternalUserID
+	out["away"] = v.Away
+	out["push_enabled"] = v.PushEnabled
+	out["push_delay_sec"] = v.PushDelaySec
+	out["updated_at_ms"] = v.UpdatedAtMs
+	if v.Meta != nil && len(v.Meta.data) > 0 {
+		out["meta"] = v.Meta.data
+	}
+	return json.Marshal(out)
+}
+
+func channelStatusViewFrom(b channel.UserBinding, ad *channel.Adapter) ChannelStatusView {
+	v := ChannelStatusView{
+		ChannelID:      b.ChannelID,
+		AdapterReady:   ad != nil && ad.Enabled && strings.TrimSpace(ad.EndpointURL) != "",
+		Configured:     b.Configured,
+		InstallID:      b.InstallID,
+		ExternalUserID: b.ExternalUserID,
+		Away:           b.Away,
+		PushEnabled:    b.PushEnabled,
+		PushDelaySec:   b.PushDelaySec,
+		UpdatedAtMs:    b.UpdatedAtMs,
+		extra:          b.Meta,
+	}
+	if ad != nil {
+		v.Title = ad.Title
+		v.Description = ad.Description
+		v.Capabilities = ad.Capabilities
+	}
+	if len(b.Meta) > 0 {
+		meta := newJSONObject(b.Meta)
+		v.Meta = &meta
+	}
+	return v
+}
+
+// ChannelConfigInput is a pass-through JSON object forwarded to the external channel adapter.
+type ChannelConfigInput struct {
+	_ struct{} `additionalProperties:"true"`
+}
+
+// ChannelOnboardingStatus represents an adapter-driven channel onboarding flow status.
+type ChannelOnboardingStatus struct {
+	_              struct{} `additionalProperties:"true"`
+	FlowID         string   `json:"flow_id,omitempty"`
+	Status         string   `json:"status"`
+	QRURL          string   `json:"qr_url,omitempty"`
+	ExpiresAtMs    int64    `json:"expires_at_ms,omitempty"`
+	InstallID      string   `json:"install_id,omitempty"`
+	ExternalUserID string   `json:"external_user_id,omitempty"`
+	Error          string   `json:"error,omitempty"`
+	extra          map[string]any
+}
+
+func (s ChannelOnboardingStatus) MarshalJSON() ([]byte, error) {
+	out := make(map[string]any, len(s.extra)+7)
+	for k, v := range s.extra {
+		out[k] = v
+	}
+	out["status"] = s.Status
+	if s.FlowID != "" {
+		out["flow_id"] = s.FlowID
+	}
+	if s.QRURL != "" {
+		out["qr_url"] = s.QRURL
+	}
+	if s.InstallID != "" {
+		out["install_id"] = s.InstallID
+	}
+	if s.ExternalUserID != "" {
+		out["external_user_id"] = s.ExternalUserID
+	}
+	if s.Error != "" {
+		out["error"] = s.Error
+	}
+	if s.ExpiresAtMs > 0 {
+		out["expires_at_ms"] = s.ExpiresAtMs
+	}
+	return json.Marshal(out)
+}
+
+func onboardingStatusFrom(resp channel.AdapterOnboardingResponse) ChannelOnboardingStatus {
+	return ChannelOnboardingStatus{
+		FlowID:         resp.FlowID,
+		Status:         resp.Status,
+		QRURL:          resp.QRURL,
+		ExpiresAtMs:    resp.ExpiresAtMs,
+		InstallID:      resp.InstallID,
+		ExternalUserID: resp.ExternalUserID,
+		Error:          resp.Error,
+		extra:          resp.Meta,
+	}
+}
+
+type ChannelListBody struct {
+	Channels []ChannelStatusView `json:"channels"`
+}
+
+type listChannelsOutput struct {
+	Body ChannelListBody
+}
+
+type channelPathInput struct {
+	Channel string `path:"channel" doc:"消息通道标识"`
+}
+
+type channelStatusOutput struct {
+	Body ChannelStatusView
+}
+
+type configureChannelInput struct {
+	Channel string `path:"channel" doc:"消息通道标识"`
+	RawBody []byte
+	Body    ChannelConfigInput
+}
+
+type ChannelBindCodeBody struct {
+	ChannelID    string `json:"channel_id"`
+	Code         string `json:"code"`
+	Instruction  string `json:"instruction"`
+	ExpiresInSec int    `json:"expires_in_sec"`
+}
+
+type generateChannelBindCodeOutput struct {
+	Body ChannelBindCodeBody
+}
+
+type ChannelAwayRequest struct {
+	Away bool `json:"away"`
+}
+
+type setChannelAwayInput struct {
+	Channel string `path:"channel" doc:"消息通道标识"`
+	Body    ChannelAwayRequest
+}
+
+type ChannelPushPolicyRequest struct {
+	PushEnabled  *bool `json:"push_enabled,omitempty"`
+	PushDelaySec *int  `json:"push_delay_sec,omitempty"`
+}
+
+type setChannelPushPolicyInput struct {
+	Channel string `path:"channel" doc:"消息通道标识"`
+	Body    ChannelPushPolicyRequest
+}
+
+type channelOnboardingStatusInput struct {
+	Channel string `path:"channel" doc:"消息通道标识"`
+	FlowID  string `path:"flowID"`
+}
+
+type channelOnboardingOutput struct {
+	Body ChannelOnboardingStatus
+}
+
+type AdminChannelListBody struct {
+	Channels []channel.Adapter `json:"channels"`
+}
+
+type listAdminChannelsOutput struct {
+	Body AdminChannelListBody
+}
+
+type saveAdminChannelInput struct {
+	Body channel.SaveAdapterInput
+}
+
+type channelAdapterOutput struct {
+	Body channel.Adapter
+}
+
+type toggleAdminChannelInput struct {
+	Channel string `path:"channel"`
+	Body    ToggleEnabledRequest
+}
+
+type adminChannelPathInput struct {
+	Channel string `path:"channel"`
+}
+
+func (cp *Server) registerChannelHumaRoutes(authed, admin huma.API) {
+	// User Channel Gateway routes (`/api/v1/channels*`)
+	huma.Register(authed, huma.Operation{
+		OperationID: "listChannels",
+		Method:      http.MethodGet,
+		Path:        "/channels",
+		Summary:     "列出已启用的消息通道适配器与当前用户绑定状态",
+		Tags:        []string{"Ecosystem"},
+	}, cp.humaChannelsList)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "getChannelStatus",
+		Method:      http.MethodGet,
+		Path:        "/channels/{channel}",
+		Summary:     "查询指定消息通道的绑定与在线状态",
+		Tags:        []string{"Ecosystem"},
+	}, cp.humaChannelStatus)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "configureChannel",
+		Method:      http.MethodPut,
+		Path:        "/channels/{channel}",
+		Summary:     "配置指定消息通道的凭据与参数（透传外部通道适配器）",
+		Tags:        []string{"Ecosystem"},
+	}, cp.humaChannelConfigure)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "generateChannelBindCode",
+		Method:      http.MethodPost,
+		Path:        "/channels/{channel}/bind-code",
+		Summary:     "生成指定消息通道的一次性账号绑定码",
+		Tags:        []string{"Ecosystem"},
+	}, cp.humaChannelBindCode)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "setChannelAwayMode",
+		Method:      http.MethodPut,
+		Path:        "/channels/{channel}/away",
+		Summary:     "设置指定消息通道的离开/自动推送开关",
+		Tags:        []string{"Ecosystem"},
+	}, cp.humaChannelSetAway)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "setChannelPushPolicy",
+		Method:      http.MethodPut,
+		Path:        "/channels/{channel}/push-policy",
+		Summary:     "设置指定消息通道的延迟推送策略",
+		Tags:        []string{"Ecosystem"},
+	}, cp.humaChannelPushPolicy)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "startChannelOnboarding",
+		Method:      http.MethodPost,
+		Path:        "/channels/{channel}/onboarding/start",
+		Summary:     "发起指定消息通道的快捷接入引导流程",
+		Tags:        []string{"Ecosystem"},
+	}, cp.humaChannelOnboardingStart)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "getChannelOnboardingStatus",
+		Method:      http.MethodGet,
+		Path:        "/channels/{channel}/onboarding/{flowID}",
+		Summary:     "查询指定消息通道的快捷接入进度",
+		Tags:        []string{"Ecosystem"},
+	}, cp.humaChannelOnboardingStatus)
+
+	// Admin Channel Adapter CRUD routes (`/api/v1/admin/channels*`)
+	huma.Register(admin, huma.Operation{
+		OperationID: "listAdminChannels",
+		Method:      http.MethodGet,
+		Path:        "/channels",
+		Summary:     "列出已注册的消息通道适配器",
+		Tags:        []string{"Admin"},
+	}, cp.humaAdminChannelsList)
+
+	huma.Register(admin, huma.Operation{
+		OperationID: "saveAdminChannel",
+		Method:      http.MethodPut,
+		Path:        "/channels",
+		Summary:     "注册或更新消息通道适配器（热更新，无需重启 controld）",
+		Tags:        []string{"Admin"},
+	}, cp.humaAdminChannelsSave)
+
+	huma.Register(admin, huma.Operation{
+		OperationID: "toggleAdminChannel",
+		Method:      http.MethodPost,
+		Path:        "/channels/{channel}/toggle",
+		Summary:     "启用或停用消息通道适配器",
+		Tags:        []string{"Admin"},
+	}, cp.humaAdminChannelsToggle)
+
+	huma.Register(admin, huma.Operation{
+		OperationID: "deleteAdminChannel",
+		Method:      http.MethodDelete,
+		Path:        "/channels/{channel}",
+		Summary:     "删除消息通道适配器",
+		Tags:        []string{"Admin"},
+	}, cp.humaAdminChannelsDelete)
+}
+
+func (cp *Server) requireChannelGatewayHuma(ctx context.Context) (*channel.Gateway, error) {
+	if cp.Channels == nil {
+		return nil, humaHTTPError(ctx, internalErr("channel gateway unavailable"))
+	}
+	return cp.Channels, nil
+}
+
+func (cp *Server) requireChannelParamHuma(ctx context.Context, rawChannel string) (*channel.Gateway, string, error) {
+	gw, err := cp.requireChannelGatewayHuma(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	ch := strings.ToLower(strings.TrimSpace(rawChannel))
+	if ch == "" {
+		return nil, "", humaHTTPError(ctx, badRequestErr("missing channel"))
+	}
+	return gw, ch, nil
+}
+
+func buildChannelStatusOutput(ctx context.Context, gw *channel.Gateway, b channel.UserBinding) *channelStatusOutput {
+	var adPtr *channel.Adapter
+	if ad, err := gw.GetAdapter(ctx, b.ChannelID); err == nil {
+		adPtr = &ad
+	}
+	return &channelStatusOutput{Body: channelStatusViewFrom(b, adPtr)}
+}
+
+func (cp *Server) humaChannelsList(ctx context.Context, _ *struct{}) (*listChannelsOutput, error) {
+	caller := humaCaller(ctx)
+	if cp.Channels == nil {
+		return &listChannelsOutput{Body: ChannelListBody{Channels: []ChannelStatusView{}}}, nil
+	}
+	adapters, err := cp.Channels.ListAdapters(ctx, false)
+	if err != nil {
+		return nil, humaDomainError(ctx, err)
+	}
+	bindings, _ := cp.Channels.ListUserBindings(ctx, caller)
+	byChannel := make(map[string]channel.UserBinding, len(bindings))
+	for _, b := range bindings {
+		byChannel[b.ChannelID] = b
+	}
+	items := make([]ChannelStatusView, 0, len(adapters))
+	for i := range adapters {
+		ad := adapters[i]
+		b, ok := byChannel[ad.ChannelID]
+		if !ok {
+			b, _ = cp.Channels.GetBinding(ctx, caller, ad.ChannelID)
+		}
+		items = append(items, channelStatusViewFrom(b, &ad))
+	}
+	return &listChannelsOutput{Body: ChannelListBody{Channels: items}}, nil
+}
+
+func (cp *Server) humaChannelStatus(ctx context.Context, in *channelPathInput) (*channelStatusOutput, error) {
+	gw, ch, err := cp.requireChannelParamHuma(ctx, in.Channel)
+	if err != nil {
+		return nil, err
+	}
+	caller := humaCaller(ctx)
+	b, err := gw.GetBinding(ctx, caller, ch)
+	if err != nil {
+		return nil, humaDomainError(ctx, err)
+	}
+	return buildChannelStatusOutput(ctx, gw, b), nil
+}
+
+func (cp *Server) humaChannelConfigure(ctx context.Context, in *configureChannelInput) (*channelStatusOutput, error) {
+	gw, ch, err := cp.requireChannelParamHuma(ctx, in.Channel)
+	if err != nil {
+		return nil, err
+	}
+	if len(strings.TrimSpace(string(in.RawBody))) == 0 || !json.Valid(in.RawBody) {
+		return nil, humaHTTPError(ctx, badRequestErr("configuration payload must be valid JSON"))
+	}
+	caller := humaCaller(ctx)
+	saved, err := gw.ConfigureUser(ctx, caller, ch, in.RawBody)
+	if err != nil {
+		if errors.Is(err, channel.ErrAdapterNotFound) || errors.Is(err, channel.ErrAdapterDisabled) {
+			return nil, humaHTTPError(ctx, badRequestErr(fmt.Sprintf("通道「%s」适配器尚未在管理后台配置或未启用", ch)))
+		}
+		return nil, humaHTTPError(ctx, badRequestErr(err.Error()))
+	}
+	return buildChannelStatusOutput(ctx, gw, saved), nil
+}
+
+func (cp *Server) humaChannelBindCode(ctx context.Context, in *channelPathInput) (*generateChannelBindCodeOutput, error) {
+	gw, ch, err := cp.requireChannelParamHuma(ctx, in.Channel)
+	if err != nil {
+		return nil, err
+	}
+	caller := humaCaller(ctx)
+	code := gw.GenerateBindCode(ctx, caller, ch)
+	label := ch
+	if ad, err := gw.GetAdapter(ctx, ch); err == nil && strings.TrimSpace(ad.Title) != "" {
+		label = ad.Title
+	}
+	return &generateChannelBindCodeOutput{
+		Body: ChannelBindCodeBody{
+			ChannelID:    ch,
+			Code:         code,
+			Instruction:  fmt.Sprintf("在「%s」机器人私聊发送：绑定 %s", label, code),
+			ExpiresInSec: 600,
+		},
+	}, nil
+}
+
+func (cp *Server) humaChannelSetAway(ctx context.Context, in *setChannelAwayInput) (*channelStatusOutput, error) {
+	gw, ch, err := cp.requireChannelParamHuma(ctx, in.Channel)
+	if err != nil {
+		return nil, err
+	}
+	caller := humaCaller(ctx)
+	saved, err := gw.SetAway(ctx, caller, ch, in.Body.Away)
+	if err != nil {
+		return nil, humaDomainError(ctx, err)
+	}
+	return buildChannelStatusOutput(ctx, gw, saved), nil
+}
+
+func (cp *Server) humaChannelPushPolicy(ctx context.Context, in *setChannelPushPolicyInput) (*channelStatusOutput, error) {
+	gw, ch, err := cp.requireChannelParamHuma(ctx, in.Channel)
+	if err != nil {
+		return nil, err
+	}
+	caller := humaCaller(ctx)
+	saved, err := gw.SetPushPolicy(ctx, caller, ch, in.Body.PushEnabled, in.Body.PushDelaySec)
+	if err != nil {
+		return nil, humaDomainError(ctx, err)
+	}
+	return buildChannelStatusOutput(ctx, gw, saved), nil
+}
+
+func (cp *Server) humaChannelOnboardingStart(ctx context.Context, in *channelPathInput) (*channelOnboardingOutput, error) {
+	gw, ch, err := cp.requireChannelParamHuma(ctx, in.Channel)
+	if err != nil {
+		return nil, err
+	}
+	caller := humaCaller(ctx)
+	resp, err := gw.StartOnboarding(ctx, caller, ch)
+	if err != nil {
+		return nil, humaHTTPError(ctx, badRequestErr(err.Error()))
+	}
+	return &channelOnboardingOutput{Body: onboardingStatusFrom(resp)}, nil
+}
+
+func (cp *Server) humaChannelOnboardingStatus(ctx context.Context, in *channelOnboardingStatusInput) (*channelOnboardingOutput, error) {
+	gw, ch, err := cp.requireChannelParamHuma(ctx, in.Channel)
+	if err != nil {
+		return nil, err
+	}
+	caller := humaCaller(ctx)
+	resp, err := gw.GetOnboardingStatus(ctx, caller, ch, strings.TrimSpace(in.FlowID))
+	if err != nil {
+		return nil, humaHTTPError(ctx, badRequestErr(err.Error()))
+	}
+	return &channelOnboardingOutput{Body: onboardingStatusFrom(resp)}, nil
+}
+
+// --- Admin Channel Adapter CRUD ---
+
+func (cp *Server) humaAdminChannelsList(ctx context.Context, _ *struct{}) (*listAdminChannelsOutput, error) {
+	if cp.Channels == nil {
+		return &listAdminChannelsOutput{Body: AdminChannelListBody{Channels: []channel.Adapter{}}}, nil
+	}
+	list, err := cp.Channels.ListAdapters(ctx, true)
+	if err != nil {
+		return nil, humaDomainError(ctx, err)
+	}
+	if list == nil {
+		list = []channel.Adapter{}
+	}
+	return &listAdminChannelsOutput{Body: AdminChannelListBody{Channels: list}}, nil
+}
+
+func (cp *Server) humaAdminChannelsSave(ctx context.Context, in *saveAdminChannelInput) (*channelAdapterOutput, error) {
+	gw, err := cp.requireChannelGatewayHuma(ctx)
+	if err != nil {
+		return nil, err
+	}
+	caller := humaCaller(ctx)
+	saved, err := gw.SaveAdapterAdmin(ctx, in.Body)
+	if err != nil {
+		return nil, humaHTTPError(ctx, badRequestErr(err.Error()))
+	}
+	cp.RecordAdminAudit(ctx, caller.UserID, "channel_adapter.save", "channel_adapter", saved.ChannelID, map[string]any{
+		"title": saved.Title, "endpoint_url": saved.EndpointURL, "enabled": saved.Enabled,
+	})
+	return &channelAdapterOutput{Body: saved}, nil
+}
+
+func (cp *Server) humaAdminChannelsToggle(ctx context.Context, in *toggleAdminChannelInput) (*channelAdapterOutput, error) {
+	gw, err := cp.requireChannelGatewayHuma(ctx)
+	if err != nil {
+		return nil, err
+	}
+	caller := humaCaller(ctx)
+	saved, err := gw.ToggleAdapterAdmin(ctx, strings.TrimSpace(in.Channel), in.Body.Enabled)
+	if err != nil {
+		return nil, humaDomainError(ctx, err)
+	}
+	cp.RecordAdminAudit(ctx, caller.UserID, "channel_adapter.toggle", "channel_adapter", saved.ChannelID, map[string]any{"enabled": saved.Enabled})
+	return &channelAdapterOutput{Body: saved}, nil
+}
+
+func (cp *Server) humaAdminChannelsDelete(ctx context.Context, in *adminChannelPathInput) (*deletedOutput, error) {
+	gw, err := cp.requireChannelGatewayHuma(ctx)
+	if err != nil {
+		return nil, err
+	}
+	caller := humaCaller(ctx)
+	ch := strings.TrimSpace(in.Channel)
+	if err := gw.DeleteAdapterAdmin(ctx, ch); err != nil {
+		return nil, humaDomainError(ctx, err)
+	}
+	cp.RecordAdminAudit(ctx, caller.UserID, "channel_adapter.delete", "channel_adapter", ch, nil)
+	return &deletedOutput{Body: DeletedResponse{Deleted: true}}, nil
+}
+
+// --- Internal S2S Channel Gateway Inbound (HMAC-SHA256 authenticated, plain Gin) ---
 
 func (cp *Server) requireChannelGateway(c *gin.Context) (*channel.Gateway, bool) {
 	if cp.Channels == nil {
@@ -21,211 +565,6 @@ func (cp *Server) requireChannelGateway(c *gin.Context) (*channel.Gateway, bool)
 	}
 	return cp.Channels, true
 }
-
-func (cp *Server) requireChannelParam(c *gin.Context) (*channel.Gateway, string, bool) {
-	gw, ok := cp.requireChannelGateway(c)
-	if !ok {
-		return nil, "", false
-	}
-	ch := strings.ToLower(strings.TrimSpace(c.Param("channel")))
-	if ch == "" {
-		abortHTTPError(c, badRequestErr("missing channel"))
-		return nil, "", false
-	}
-	return gw, ch, true
-}
-
-func writeChannelStatus(c *gin.Context, gw *channel.Gateway, b channel.UserBinding) {
-	var adPtr *channel.Adapter
-	if ad, err := gw.GetAdapter(c.Request.Context(), b.ChannelID); err == nil {
-		adPtr = &ad
-	}
-	c.JSON(http.StatusOK, b.StatusView(adPtr))
-}
-
-func (cp *Server) handleChannelsList(c *gin.Context) {
-	ctx, caller := requestContext(c)
-	if cp.Channels == nil {
-		c.JSON(http.StatusOK, gin.H{"channels": []any{}})
-		return
-	}
-	adapters, err := cp.Channels.ListAdapters(ctx, false)
-	if err != nil {
-		abortDomainError(c, err)
-		return
-	}
-	bindings, _ := cp.Channels.ListUserBindings(ctx, caller)
-	byChannel := make(map[string]channel.UserBinding, len(bindings))
-	for _, b := range bindings {
-		byChannel[b.ChannelID] = b
-	}
-	items := make([]map[string]any, 0, len(adapters))
-	for i := range adapters {
-		ad := adapters[i]
-		b, ok := byChannel[ad.ChannelID]
-		if !ok {
-			b, _ = cp.Channels.GetBinding(ctx, caller, ad.ChannelID)
-		}
-		items = append(items, b.StatusView(&ad))
-	}
-	c.JSON(http.StatusOK, gin.H{"channels": items})
-}
-
-func (cp *Server) handleChannelStatus(c *gin.Context) {
-	gw, ch, ok := cp.requireChannelParam(c)
-	if !ok {
-		return
-	}
-	ctx, caller := requestContext(c)
-	b, err := gw.GetBinding(ctx, caller, ch)
-	if err != nil {
-		abortDomainError(c, err)
-		return
-	}
-	writeChannelStatus(c, gw, b)
-}
-
-func (cp *Server) handleChannelConfigure(c *gin.Context) {
-	gw, ch, ok := cp.requireChannelParam(c)
-	if !ok {
-		return
-	}
-	raw, err := io.ReadAll(io.LimitReader(c.Request.Body, 1<<20))
-	if err != nil || len(strings.TrimSpace(string(raw))) == 0 || !json.Valid(raw) {
-		abortHTTPError(c, badRequestErr("configuration payload must be valid JSON"))
-		return
-	}
-	ctx, caller := requestContext(c)
-	saved, err := gw.ConfigureUser(ctx, caller, ch, raw)
-	if err != nil {
-		if errors.Is(err, channel.ErrAdapterNotFound) || errors.Is(err, channel.ErrAdapterDisabled) {
-			abortHTTPError(c, badRequestErr(fmt.Sprintf("通道「%s」适配器尚未在管理后台配置或未启用", ch)))
-			return
-		}
-		abortHTTPError(c, badRequestErr(err.Error()))
-		return
-	}
-	writeChannelStatus(c, gw, saved)
-}
-
-func (cp *Server) handleChannelBindCode(c *gin.Context) {
-	gw, ch, ok := cp.requireChannelParam(c)
-	if !ok {
-		return
-	}
-	ctx, caller := requestContext(c)
-	code := gw.GenerateBindCode(ctx, caller, ch)
-	label := ch
-	if ad, err := gw.GetAdapter(ctx, ch); err == nil && strings.TrimSpace(ad.Title) != "" {
-		label = ad.Title
-	}
-	c.JSON(http.StatusOK, gin.H{
-		"channel_id":     ch,
-		"code":           code,
-		"instruction":    fmt.Sprintf("在「%s」机器人私聊发送：绑定 %s", label, code),
-		"expires_in_sec": 600,
-	})
-}
-
-func (cp *Server) handleChannelSetAway(c *gin.Context) {
-	gw, ch, ok := cp.requireChannelParam(c)
-	if !ok {
-		return
-	}
-	var p struct {
-		Away bool `json:"away"`
-	}
-	if err := bindJSON(c, &p); err != nil {
-		abortHTTPError(c, badRequestErr(err.Error()))
-		return
-	}
-	ctx, caller := requestContext(c)
-	saved, err := gw.SetAway(ctx, caller, ch, p.Away)
-	if err != nil {
-		abortDomainError(c, err)
-		return
-	}
-	writeChannelStatus(c, gw, saved)
-}
-
-func (cp *Server) handleChannelPushPolicy(c *gin.Context) {
-	gw, ch, ok := cp.requireChannelParam(c)
-	if !ok {
-		return
-	}
-	var p struct {
-		PushEnabled  *bool `json:"push_enabled"`
-		PushDelaySec *int  `json:"push_delay_sec"`
-	}
-	if err := bindJSON(c, &p); err != nil {
-		abortHTTPError(c, badRequestErr(err.Error()))
-		return
-	}
-	ctx, caller := requestContext(c)
-	saved, err := gw.SetPushPolicy(ctx, caller, ch, p.PushEnabled, p.PushDelaySec)
-	if err != nil {
-		abortDomainError(c, err)
-		return
-	}
-	writeChannelStatus(c, gw, saved)
-}
-
-func flattenOnboardingResponse(resp channel.AdapterOnboardingResponse) map[string]any {
-	out := make(map[string]any, len(resp.Meta)+7)
-	for k, v := range resp.Meta {
-		out[k] = v
-	}
-	out["status"] = resp.Status
-	if resp.FlowID != "" {
-		out["flow_id"] = resp.FlowID
-	}
-	if resp.QRURL != "" {
-		out["qr_url"] = resp.QRURL
-	}
-	if resp.InstallID != "" {
-		out["install_id"] = resp.InstallID
-	}
-	if resp.ExternalUserID != "" {
-		out["external_user_id"] = resp.ExternalUserID
-	}
-	if resp.Error != "" {
-		out["error"] = resp.Error
-	}
-	if resp.ExpiresAtMs > 0 {
-		out["expires_at_ms"] = resp.ExpiresAtMs
-	}
-	return out
-}
-
-func (cp *Server) handleChannelOnboardingStart(c *gin.Context) {
-	gw, ch, ok := cp.requireChannelParam(c)
-	if !ok {
-		return
-	}
-	ctx, caller := requestContext(c)
-	resp, err := gw.StartOnboarding(ctx, caller, ch)
-	if err != nil {
-		abortHTTPError(c, badRequestErr(err.Error()))
-		return
-	}
-	c.JSON(http.StatusOK, flattenOnboardingResponse(resp))
-}
-
-func (cp *Server) handleChannelOnboardingStatus(c *gin.Context) {
-	gw, ch, ok := cp.requireChannelParam(c)
-	if !ok {
-		return
-	}
-	ctx, caller := requestContext(c)
-	resp, err := gw.GetOnboardingStatus(ctx, caller, ch, strings.TrimSpace(c.Param("flowID")))
-	if err != nil {
-		abortHTTPError(c, badRequestErr(err.Error()))
-		return
-	}
-	c.JSON(http.StatusOK, flattenOnboardingResponse(resp))
-}
-
-// --- Internal S2S Channel Gateway Inbound (HMAC-SHA256 authenticated) ---
 
 func (cp *Server) verifyChannelGatewayRequest(c *gin.Context, dst any) (channel.Adapter, bool) {
 	gw, ok := cp.requireChannelGateway(c)
@@ -441,78 +780,4 @@ func (cp *Server) handleChannelGatewayInboundOnboardingConnected(c *gin.Context)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "binding": saved})
-}
-
-// --- Admin Channel Adapter CRUD ---
-
-func (cp *Server) handleAdminChannelsList(c *gin.Context) {
-	if cp.Channels == nil {
-		c.JSON(http.StatusOK, gin.H{"channels": []channel.Adapter{}})
-		return
-	}
-	list, err := cp.Channels.ListAdapters(c.Request.Context(), true)
-	if err != nil {
-		abortDomainError(c, err)
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{"channels": list})
-}
-
-func (cp *Server) handleAdminChannelsSave(c *gin.Context) {
-	gw, ok := cp.requireChannelGateway(c)
-	if !ok {
-		return
-	}
-	var in channel.SaveAdapterInput
-	if err := bindJSON(c, &in); err != nil {
-		abortHTTPError(c, badRequestErr(err.Error()))
-		return
-	}
-	ctx, caller := requestContext(c)
-	saved, err := gw.SaveAdapterAdmin(ctx, in)
-	if err != nil {
-		abortHTTPError(c, badRequestErr(err.Error()))
-		return
-	}
-	cp.RecordAdminAudit(ctx, caller.UserID, "channel_adapter.save", "channel_adapter", saved.ChannelID, map[string]any{
-		"title": saved.Title, "endpoint_url": saved.EndpointURL, "enabled": saved.Enabled,
-	})
-	c.JSON(http.StatusOK, saved)
-}
-
-func (cp *Server) handleAdminChannelsToggle(c *gin.Context) {
-	gw, ok := cp.requireChannelGateway(c)
-	if !ok {
-		return
-	}
-	var p struct {
-		Enabled bool `json:"enabled"`
-	}
-	if err := bindJSON(c, &p); err != nil {
-		abortHTTPError(c, badRequestErr(err.Error()))
-		return
-	}
-	ctx, caller := requestContext(c)
-	saved, err := gw.ToggleAdapterAdmin(ctx, strings.TrimSpace(c.Param("channel")), p.Enabled)
-	if err != nil {
-		abortDomainError(c, err)
-		return
-	}
-	cp.RecordAdminAudit(ctx, caller.UserID, "channel_adapter.toggle", "channel_adapter", saved.ChannelID, map[string]any{"enabled": saved.Enabled})
-	c.JSON(http.StatusOK, saved)
-}
-
-func (cp *Server) handleAdminChannelsDelete(c *gin.Context) {
-	gw, ok := cp.requireChannelGateway(c)
-	if !ok {
-		return
-	}
-	ctx, caller := requestContext(c)
-	ch := strings.TrimSpace(c.Param("channel"))
-	if err := gw.DeleteAdapterAdmin(ctx, ch); err != nil {
-		abortDomainError(c, err)
-		return
-	}
-	cp.RecordAdminAudit(ctx, caller.UserID, "channel_adapter.delete", "channel_adapter", ch, nil)
-	c.JSON(http.StatusOK, gin.H{"deleted": true})
 }

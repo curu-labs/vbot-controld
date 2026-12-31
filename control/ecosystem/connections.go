@@ -154,7 +154,7 @@ type AppConnection struct {
 	UserID                  string            `json:"user_id"`
 	Name                    string            `json:"name"`
 	Slug                    string            `json:"slug"`
-	Kind                    string            `json:"kind"` // mcp_http | http_api
+	Kind                    string            `json:"kind" enum:"mcp_http,http_api"` // mcp_http | http_api
 	EndpointURL             string            `json:"endpoint_url"`
 	AuthHeader              string            `json:"auth_header"`
 	AuthPrefix              string            `json:"auth_prefix"`
@@ -177,7 +177,7 @@ type SaveConnectionInput struct {
 	ConnectionID string            `json:"connection_id,omitempty"`
 	Name         string            `json:"name"`
 	Slug         string            `json:"slug,omitempty"`
-	Kind         string            `json:"kind"`
+	Kind         string            `json:"kind" enum:"mcp_http,http_api"`
 	EndpointURL  string            `json:"endpoint_url"`
 	ProbePath    string            `json:"probe_path,omitempty"`
 	AuthHeader   string            `json:"auth_header,omitempty"`

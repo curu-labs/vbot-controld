@@ -1,39 +1,100 @@
 package controlhttp
 
 import (
-	"encoding/json"
-	"errors"
+	"context"
 	"net/http"
 
 	"github.com/curu-labs/vbot-controld/auth"
-	"github.com/curu-labs/vbot-controld/control/http/middleware"
-	"github.com/curu-labs/vbot-controld/control/http/response"
 	localauth "github.com/curu-labs/vbot-controld/control/identity/local"
-	"github.com/gin-gonic/gin"
+	"github.com/danielgtaylor/huma/v2"
 )
 
-// serveLocalLoginHTTP handles POST /auth/local/login.
-func (cp *Server) serveLocalLoginHTTP(c *gin.Context) {
-	r := c.Request
+type LocalLoginRequest struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+}
+
+type localLoginInput struct {
+	Body LocalLoginRequest
+}
+
+type LocalLoginResponse struct {
+	Token        string `json:"token"`
+	RefreshToken string `json:"refresh_token"`
+	ExpiresAt    int64  `json:"expires_at"`
+	UserID       string `json:"user_id"`
+	Username     string `json:"username"`
+	IsAdmin      bool   `json:"is_admin"`
+}
+
+type localLoginOutput struct {
+	Body LocalLoginResponse
+}
+
+type AuthMeResponse struct {
+	UserID           string `json:"user_id"`
+	Username         string `json:"username,omitempty"`
+	Email            string `json:"email"`
+	Name             string `json:"name"`
+	IsAdmin          bool   `json:"is_admin"`
+	HasLocalPassword bool   `json:"has_local_password"`
+	AuthEnabled      bool   `json:"auth_enabled"`
+	SandboxPoolReady bool   `json:"sandbox_pool_ready"`
+	AuthSource       string `json:"auth_source,omitempty"`
+}
+
+type authMeOutput struct {
+	Body AuthMeResponse
+}
+
+type ChangePasswordRequest struct {
+	Old string `json:"old"`
+	New string `json:"new"`
+}
+
+type changePasswordInput struct {
+	Body ChangePasswordRequest
+}
+
+func (cp *Server) registerLocalAuthHumaRoutes(root, authed huma.API) {
+	huma.Register(root, huma.Operation{
+		OperationID: "localLogin",
+		Method:      http.MethodPost,
+		Path:        "/auth/local/login",
+		Summary:     "本地用户名密码登录",
+		Tags:        []string{"Auth"},
+		Security:    []map[string][]string{},
+	}, cp.humaLocalLogin)
+
+	huma.Register(root, huma.Operation{
+		OperationID: "getAuthMe",
+		Method:      http.MethodGet,
+		Path:        "/api/v1/auth/me",
+		Summary:     "获取当前登录用户信息（账号被禁用时仍可查询状态）",
+		Tags:        []string{"User"},
+		Security:    []map[string][]string{{"bearerAuth": {}}},
+		Middlewares: huma.Middlewares{cp.humaRequireAuth(root)},
+	}, cp.humaAuthWhoami)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "changePassword",
+		Method:      http.MethodPost,
+		Path:        "/auth/password",
+		Summary:     "修改本地登录密码",
+		Tags:        []string{"User"},
+	}, cp.humaAuthPasswordChange)
+}
+
+func (cp *Server) humaLocalLogin(ctx context.Context, in *localLoginInput) (*localLoginOutput, error) {
 	local := cp.LocalAuth
 	if local == nil {
-		response.AbortErrorJSON(c, http.StatusInternalServerError, "认证存储不可用")
-		return
+		return nil, humaHTTPError(ctx, internalErr("认证存储不可用"))
 	}
-	var req struct {
-		Username string `json:"username"`
-		Password string `json:"password"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		response.AbortErrorJSON(c, http.StatusBadRequest, "请求格式不正确")
-		return
-	}
-	acc, err := local.AuthenticateLocalAccount(r.Context(), req.Username, req.Password)
+	acc, err := local.AuthenticateLocalAccount(ctx, in.Body.Username, in.Body.Password)
 	if err != nil {
-		response.AbortErrorJSON(c, http.StatusUnauthorized, localauth.ErrLocalAuthFailed.Error())
-		return
+		return nil, humaHTTPError(ctx, unauthorizedErr(localauth.ErrLocalAuthFailed.Error()))
 	}
-	_ = local.TouchLogin(r.Context(), acc.UserID)
+	_ = local.TouchLogin(ctx, acc.UserID)
 	displayName := acc.DisplayName
 	if displayName == "" {
 		displayName = acc.Username
@@ -44,76 +105,78 @@ func (cp *Server) serveLocalLoginHTTP(c *gin.Context) {
 		Email:       acc.Email,
 		DisplayName: displayName,
 	}
-	isAdmin := acc.IsAdmin || cp.IsAdminPrincipal(r.Context(), prin)
-	token, refreshTok, expiresAt, serr := cp.MintSessionTokens(r.Context(), prin, "local", r.UserAgent(), c.ClientIP())
+	isAdmin := acc.IsAdmin || cp.IsAdminPrincipal(ctx, prin)
+	var userAgent, clientIP string
+	if c := humaGinContext(ctx); c != nil {
+		userAgent = c.Request.UserAgent()
+		clientIP = c.ClientIP()
+	}
+	token, refreshTok, expiresAt, serr := cp.MintSessionTokens(ctx, prin, "local", userAgent, clientIP)
 	if serr != nil {
-		response.AbortErrorJSON(c, http.StatusInternalServerError, "签发登录凭证失败")
-		return
+		return nil, humaHTTPError(ctx, internalErr("签发登录凭证失败"))
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"token":         token,
-		"refresh_token": refreshTok,
-		"expires_at":    expiresAt.Unix(),
-		"user_id":       prin.UserID,
-		"username":      acc.Username,
-		"is_admin":      isAdmin,
-	})
+	return &localLoginOutput{
+		Body: LocalLoginResponse{
+			Token:        token,
+			RefreshToken: refreshTok,
+			ExpiresAt:    expiresAt.Unix(),
+			UserID:       prin.UserID,
+			Username:     acc.Username,
+			IsAdmin:      isAdmin,
+		},
+	}, nil
 }
 
-// serveAdminUsersHTTP handles POST /api/v1/admin/users.
-func (cp *Server) serveAdminUsersHTTP(c *gin.Context) {
-	caller, _ := middleware.Principal(c)
-	r := c.Request
-	local := cp.LocalAuth
-	var req struct {
-		Username string `json:"username"`
-		Password string `json:"password"`
-		IsAdmin  bool   `json:"is_admin"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		response.AbortErrorJSON(c, http.StatusBadRequest, "请求格式不正确")
-		return
-	}
-	created, err := local.CreateLocalAccount(r.Context(), req.Username, req.Password, req.IsAdmin)
-	if err != nil {
-		switch {
-		case errors.Is(err, localauth.ErrLocalUserExists):
-			response.AbortErrorJSON(c, http.StatusConflict, localauth.ErrLocalUserExists.Error())
-		case localauth.IsValidationError(err):
-			response.AbortErrorJSON(c, http.StatusBadRequest, err.Error())
-		default:
-			response.AbortErrorJSON(c, http.StatusInternalServerError, err.Error())
+func (cp *Server) humaAuthWhoami(ctx context.Context, _ *struct{}) (*authMeOutput, error) {
+	caller := humaCaller(ctx)
+	cp.BindSandboxStore()
+
+	hasLocalPass := false
+	email := caller.Email
+	name := caller.DisplayName
+	username := caller.Username
+	authSource := ""
+	if local := cp.LocalAuth; local != nil {
+		hasLocalPass = local.HasLocalPassword(ctx, caller)
+		authSource = local.AuthSourceOf(ctx, caller.UserID)
+		if rec, ok, err := local.GetUser(ctx, caller.UserID); err == nil && ok {
+			if rec.Email != "" {
+				email = rec.Email
+			}
+			if rec.DisplayName != "" {
+				name = rec.DisplayName
+			}
+			if rec.Username != "" {
+				username = rec.Username
+			}
 		}
-		return
 	}
-	cp.RecordAdminAudit(r.Context(), caller.UserID, "user.create", "user", created.UserID, map[string]any{
-		"username": created.Username,
-		"is_admin": req.IsAdmin,
-	})
-	c.JSON(http.StatusCreated, created)
+	return &authMeOutput{
+		Body: AuthMeResponse{
+			UserID:           caller.UserID,
+			Username:         username,
+			Email:            email,
+			Name:             name,
+			IsAdmin:          cp.IsAdminPrincipal(ctx, caller),
+			HasLocalPassword: hasLocalPass,
+			AuthEnabled:      cp.Authn != nil && cp.Authn.Enabled(),
+			SandboxPoolReady: cp.Sandboxes != nil,
+			AuthSource:       authSource,
+		},
+	}, nil
 }
 
-func (cp *Server) handleAuthPasswordChange(c *gin.Context) {
-	ctx, caller := requestContext(c)
+func (cp *Server) humaAuthPasswordChange(ctx context.Context, in *changePasswordInput) (*okOutput, error) {
+	caller := humaCaller(ctx)
 	local := cp.LocalAuth
 	if local == nil {
-		abortHTTPError(c, internalErr("localauth store unavailable"))
-		return
+		return nil, humaHTTPError(ctx, internalErr("localauth store unavailable"))
 	}
-	var p struct {
-		Old string `json:"old"`
-		New string `json:"new"`
-	}
-	if err := bindJSON(c, &p); err != nil {
-		abortHTTPError(c, badRequestErr("invalid params"))
-		return
-	}
-	if err := local.ChangeLocalPassword(ctx, caller, p.Old, p.New); err != nil {
-		abortDomainError(c, err)
-		return
+	if err := local.ChangeLocalPassword(ctx, caller, in.Body.Old, in.Body.New); err != nil {
+		return nil, humaDomainError(ctx, err)
 	}
 	if cp.Runners != nil {
 		cp.Runners.DisconnectUserRunners(caller.UserID)
 	}
-	c.JSON(http.StatusOK, gin.H{"ok": true})
+	return &okOutput{Body: OkResponse{OK: true}}, nil
 }

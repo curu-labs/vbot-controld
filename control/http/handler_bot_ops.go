@@ -1,6 +1,7 @@
 package controlhttp
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strings"
@@ -9,20 +10,135 @@ import (
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/bot"
-	"github.com/gin-gonic/gin"
+	"github.com/danielgtaylor/huma/v2"
 )
 
-func (cp *Server) handleBotSchedulesList(c *gin.Context) {
-	ctx, caller := requestContext(c)
-	botID := strings.TrimSpace(c.Param("botID"))
+// --- Huma Typed Request / Response Contracts for Bot Schedules & Deliverables ---
+
+type botOpsPathInput struct {
+	BotID string `path:"botID" doc:"员工 ID"`
+}
+
+type botSchedulePathInput struct {
+	BotID      string `path:"botID" doc:"员工 ID"`
+	ScheduleID string `path:"scheduleID"`
+}
+
+type BotScheduleListBody struct {
+	Schedules []bot.Schedule     `json:"schedules"`
+	Reminders []api.ReminderView `json:"reminders"`
+}
+
+type listBotSchedulesOutput struct {
+	Body BotScheduleListBody
+}
+
+// SaveScheduleInput is the HTTP request body for PUT /api/v1/bots/{botID}/schedules.
+type SaveScheduleInput struct {
+	ScheduleID      string `json:"schedule_id,omitempty"`
+	Name            string `json:"name,omitempty"`
+	CronExpr        string `json:"cron_expr,omitempty"`
+	IntervalMinutes int    `json:"interval_minutes,omitempty"`
+	OnceAtMs        int64  `json:"once_at_ms,omitempty"`
+	Prompt          string `json:"prompt"`
+	Enabled         *bool  `json:"enabled,omitempty"`
+}
+
+type saveBotScheduleInput struct {
+	BotID string `path:"botID" doc:"员工 ID"`
+	Body  SaveScheduleInput
+}
+
+type botScheduleOutput struct {
+	Body bot.Schedule
+}
+
+type BotScheduleRunBody struct {
+	TurnID    string `json:"turn_id"`
+	Queued    bool   `json:"queued"`
+	MessageID string `json:"message_id"`
+	SessionID string `json:"session_id"`
+}
+
+type runBotScheduleOutput struct {
+	Body BotScheduleRunBody
+}
+
+type BotDeliverableListBody struct {
+	Deliverables []bot.Deliverable `json:"deliverables"`
+}
+
+type listBotDeliverablesOutput struct {
+	Body BotDeliverableListBody
+}
+
+type deleteDeliverableInput struct {
+	ID    string `path:"id"`
+	BotID string `query:"bot_id"`
+}
+
+func (cp *Server) registerBotOpsHumaRoutes(authed huma.API) {
+	huma.Register(authed, huma.Operation{
+		OperationID: "listBotSchedules",
+		Method:      http.MethodGet,
+		Path:        "/bots/{botID}/schedules",
+		Summary:     "查询员工例行任务与未来提醒",
+		Tags:        []string{"Bots"},
+	}, cp.humaBotSchedulesList)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "saveBotSchedule",
+		Method:      http.MethodPut,
+		Path:        "/bots/{botID}/schedules",
+		Summary:     "创建或更新员工例行任务",
+		Tags:        []string{"Bots"},
+	}, cp.humaBotSchedulesSave)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "deleteBotSchedule",
+		Method:      http.MethodDelete,
+		Path:        "/bots/{botID}/schedules/{scheduleID}",
+		Summary:     "删除员工例行任务",
+		Tags:        []string{"Bots"},
+	}, cp.humaBotSchedulesDelete)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "runBotScheduleNow",
+		Method:      http.MethodPost,
+		Path:        "/bots/{botID}/schedules/{scheduleID}/run",
+		Summary:     "立即触发执行一次例行任务",
+		Tags:        []string{"Bots"},
+	}, cp.humaBotSchedulesRunNow)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "listBotDeliverables",
+		Method:      http.MethodGet,
+		Path:        "/bots/{botID}/deliverables",
+		Summary:     "列出员工交付物",
+		Tags:        []string{"Bots"},
+	}, cp.humaBotDeliverablesList)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "deleteDeliverable",
+		Method:      http.MethodDelete,
+		Path:        "/deliverables/{id}",
+		Summary:     "删除交付物",
+		Tags:        []string{"Bots"},
+	}, cp.humaBotDeliverablesDelete)
+}
+
+func (cp *Server) humaBotSchedulesList(ctx context.Context, in *botOpsPathInput) (*listBotSchedulesOutput, error) {
+	caller := humaCaller(ctx)
+	botID := strings.TrimSpace(in.BotID)
 	if botID == "" {
-		abortHTTPError(c, badRequestErr("missing bot_id"))
-		return
+		return nil, humaHTTPError(ctx, badRequestErr("missing bot_id"))
 	}
 	scheds, err := cp.Bots.ListSchedules(ctx, caller, botID)
 	if err != nil {
-		abortDomainError(c, err)
-		return
+		return nil, humaDomainError(ctx, err)
+	}
+	if scheds == nil {
+		scheds = []bot.Schedule{}
 	}
 	reminders := []api.ReminderView{}
 	if b, err := cp.Bots.GetBot(ctx, caller, botID); err == nil && b.SessionID != "" && cp.Agent != nil {
@@ -35,68 +151,64 @@ func (cp *Server) handleBotSchedulesList(c *gin.Context) {
 			}
 		}
 	}
-	c.JSON(http.StatusOK, gin.H{"schedules": scheds, "reminders": reminders})
+	return &listBotSchedulesOutput{
+		Body: BotScheduleListBody{Schedules: scheds, Reminders: reminders},
+	}, nil
 }
 
-func (cp *Server) handleBotSchedulesSave(c *gin.Context) {
-	ctx, caller := requestContext(c)
-	var in bot.SaveScheduleInput
-	if err := bindJSON(c, &in); err != nil {
-		abortHTTPError(c, badRequestErr("invalid bot.schedules.save"))
-		return
+func (cp *Server) humaBotSchedulesSave(ctx context.Context, in *saveBotScheduleInput) (*botScheduleOutput, error) {
+	caller := humaCaller(ctx)
+	botID := strings.TrimSpace(in.BotID)
+	if botID == "" {
+		return nil, humaHTTPError(ctx, badRequestErr("invalid bot.schedules.save"))
 	}
-	if botID := strings.TrimSpace(c.Param("botID")); botID != "" {
-		in.BotID = botID
-	}
-	if in.BotID == "" {
-		abortHTTPError(c, badRequestErr("invalid bot.schedules.save"))
-		return
-	}
-	sc, err := cp.Bots.SaveSchedule(ctx, caller, in, time.Now())
+	sc, err := cp.Bots.SaveSchedule(ctx, caller, bot.SaveScheduleInput{
+		ScheduleID:      in.Body.ScheduleID,
+		BotID:           botID,
+		Name:            in.Body.Name,
+		CronExpr:        in.Body.CronExpr,
+		IntervalMinutes: in.Body.IntervalMinutes,
+		OnceAtMs:        in.Body.OnceAtMs,
+		Prompt:          in.Body.Prompt,
+		Enabled:         in.Body.Enabled,
+	}, time.Now())
 	if err != nil {
-		abortDomainError(c, err)
-		return
+		return nil, humaDomainError(ctx, err)
 	}
-	c.JSON(http.StatusOK, sc)
+	return &botScheduleOutput{Body: sc}, nil
 }
 
-func (cp *Server) handleBotSchedulesDelete(c *gin.Context) {
-	ctx, caller := requestContext(c)
-	botID := strings.TrimSpace(c.Param("botID"))
-	scheduleID := strings.TrimSpace(c.Param("scheduleID"))
+func (cp *Server) humaBotSchedulesDelete(ctx context.Context, in *botSchedulePathInput) (*deletedOutput, error) {
+	caller := humaCaller(ctx)
+	botID := strings.TrimSpace(in.BotID)
+	scheduleID := strings.TrimSpace(in.ScheduleID)
 	if botID == "" || scheduleID == "" {
-		abortHTTPError(c, badRequestErr("invalid bot.schedules.delete"))
-		return
+		return nil, humaHTTPError(ctx, badRequestErr("invalid bot.schedules.delete"))
 	}
 	if err := cp.Bots.DeleteSchedule(ctx, caller, botID, scheduleID); err != nil {
-		abortDomainError(c, err)
-		return
+		return nil, humaDomainError(ctx, err)
 	}
-	c.JSON(http.StatusOK, gin.H{"deleted": true})
+	return &deletedOutput{Body: DeletedResponse{Deleted: true}}, nil
 }
 
-func (cp *Server) handleBotSchedulesRunNow(c *gin.Context) {
-	ctx, caller := requestContext(c)
+func (cp *Server) humaBotSchedulesRunNow(ctx context.Context, in *botSchedulePathInput) (*runBotScheduleOutput, error) {
+	caller := humaCaller(ctx)
 	st := cp.Bots
 	if st == nil {
-		abortHTTPError(c, internalErr("bot store unavailable"))
-		return
+		return nil, humaHTTPError(ctx, internalErr("bot store unavailable"))
 	}
-	botID := strings.TrimSpace(c.Param("botID"))
-	scheduleID := strings.TrimSpace(c.Param("scheduleID"))
+	botID := strings.TrimSpace(in.BotID)
+	scheduleID := strings.TrimSpace(in.ScheduleID)
 	if botID == "" || scheduleID == "" {
-		abortHTTPError(c, badRequestErr("bot_id and schedule_id are required"))
-		return
+		return nil, humaHTTPError(ctx, badRequestErr("bot_id and schedule_id are required"))
 	}
 	b, err := st.GetBot(ctx, caller, botID)
 	if err != nil {
-		abortDomainError(c, err)
-		return
+		return nil, humaDomainError(ctx, err)
 	}
 	sc, err := st.GetSchedule(ctx, caller, botID, scheduleID)
 	if err != nil {
-		abortDomainError(c, err)
-		return
+		return nil, humaDomainError(ctx, err)
 	}
 	it, err := cp.Agent.Deliver(ctx, agent.InboxItem{
 		SessionID: b.SessionID,
@@ -104,105 +216,51 @@ func (cp *Server) handleBotSchedulesRunNow(c *gin.Context) {
 		Text:      fmt.Sprintf("例行任务「%s」试跑（用户手动触发）：\n%s", sc.Name, sc.Prompt),
 	})
 	if err != nil {
-		abortDomainError(c, err)
-		return
+		return nil, humaDomainError(ctx, err)
 	}
-	c.JSON(http.StatusOK, gin.H{"turn_id": "", "queued": true, "message_id": it.ID, "session_id": b.SessionID})
+	return &runBotScheduleOutput{
+		Body: BotScheduleRunBody{
+			TurnID:    "",
+			Queued:    true,
+			MessageID: it.ID,
+			SessionID: b.SessionID,
+		},
+	}, nil
 }
 
-func (cp *Server) handleBotDeliverablesList(c *gin.Context) {
-	ctx, caller := requestContext(c)
+func (cp *Server) humaBotDeliverablesList(ctx context.Context, in *botOpsPathInput) (*listBotDeliverablesOutput, error) {
+	caller := humaCaller(ctx)
 	st := cp.Bots
 	if st == nil {
-		c.JSON(http.StatusOK, gin.H{"deliverables": []bot.Deliverable{}})
-		return
+		return &listBotDeliverablesOutput{Body: BotDeliverableListBody{Deliverables: []bot.Deliverable{}}}, nil
 	}
-	botID := strings.TrimSpace(c.Param("botID"))
+	botID := strings.TrimSpace(in.BotID)
 	if botID == "" {
-		abortHTTPError(c, badRequestErr("missing bot_id"))
-		return
+		return nil, humaHTTPError(ctx, badRequestErr("missing bot_id"))
 	}
 	list, err := st.ListDeliverables(ctx, caller, botID)
 	if err != nil {
-		abortDomainError(c, err)
-		return
+		return nil, humaDomainError(ctx, err)
 	}
-	c.JSON(http.StatusOK, gin.H{"deliverables": list})
+	if list == nil {
+		list = []bot.Deliverable{}
+	}
+	return &listBotDeliverablesOutput{Body: BotDeliverableListBody{Deliverables: list}}, nil
 }
 
-func (cp *Server) handleBotDeliverablesDelete(c *gin.Context) {
-	ctx, caller := requestContext(c)
+func (cp *Server) humaBotDeliverablesDelete(ctx context.Context, in *deleteDeliverableInput) (*deletedOutput, error) {
+	caller := humaCaller(ctx)
 	st := cp.Bots
 	if st == nil {
-		abortHTTPError(c, internalErr("bot store unavailable"))
-		return
+		return nil, humaHTTPError(ctx, internalErr("bot store unavailable"))
 	}
-	botID := strings.TrimSpace(c.Param("botID"))
-	if botID == "" {
-		botID = strings.TrimSpace(c.Query("bot_id"))
-	}
-	deliverableID := strings.TrimSpace(c.Param("id"))
+	botID := strings.TrimSpace(in.BotID)
+	deliverableID := strings.TrimSpace(in.ID)
 	if botID == "" || deliverableID == "" {
-		abortHTTPError(c, badRequestErr("bot_id and deliverable_id are required"))
-		return
+		return nil, humaHTTPError(ctx, badRequestErr("bot_id and deliverable_id are required"))
 	}
 	if err := st.DeleteDeliverable(ctx, caller, botID, deliverableID); err != nil {
-		abortDomainError(c, err)
-		return
+		return nil, humaDomainError(ctx, err)
 	}
-	c.JSON(http.StatusOK, gin.H{"deleted": true})
-}
-
-func (cp *Server) handleBotUsageGet(c *gin.Context) {
-	ctx, caller := requestContext(c)
-	st := cp.Bots
-	if st == nil {
-		c.JSON(http.StatusOK, bot.BotUsageSummary{})
-		return
-	}
-	botID := strings.TrimSpace(c.Param("botID"))
-	if botID == "" {
-		abortHTTPError(c, badRequestErr("missing bot_id"))
-		return
-	}
-	sum, err := st.GetBotUsageSummary(ctx, caller, botID, time.Now())
-	if err != nil {
-		abortDomainError(c, err)
-		return
-	}
-	c.JSON(http.StatusOK, sum)
-}
-
-func (cp *Server) handleBotUsageSetLimit(c *gin.Context) {
-	ctx, caller := requestContext(c)
-	st := cp.Bots
-	if st == nil {
-		abortHTTPError(c, internalErr("bot store unavailable"))
-		return
-	}
-	var p struct {
-		BotID           string `json:"bot_id"`
-		DailyTokenLimit int64  `json:"daily_token_limit"`
-	}
-	if err := bindJSON(c, &p); err != nil {
-		abortHTTPError(c, badRequestErr("missing bot_id"))
-		return
-	}
-	if botID := strings.TrimSpace(c.Param("botID")); botID != "" {
-		p.BotID = botID
-	}
-	if p.BotID == "" {
-		abortHTTPError(c, badRequestErr("missing bot_id"))
-		return
-	}
-	if err := st.SetDailyTokenLimit(ctx, caller, p.BotID, p.DailyTokenLimit); err != nil {
-		abortDomainError(c, err)
-		return
-	}
-	sum, err := st.GetBotUsageSummary(ctx, caller, p.BotID, time.Now())
-	if err != nil {
-		abortDomainError(c, err)
-		return
-	}
-	c.JSON(http.StatusOK, sum)
+	return &deletedOutput{Body: DeletedResponse{Deleted: true}}, nil
 }

@@ -11,8 +11,526 @@ import (
 	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/api"
-	"github.com/gin-gonic/gin"
+	"github.com/danielgtaylor/huma/v2"
 )
+
+// --- Huma Typed Request / Response Contracts for Sessions & Actions ---
+
+type listSessionsInput struct {
+	Limit int `query:"limit" minimum:"1"`
+}
+
+type SessionListBody struct {
+	Sessions []api.SessionView `json:"sessions"`
+}
+
+type listSessionsOutput struct {
+	Body SessionListBody
+}
+
+type sessionIDInput struct {
+	ID string `path:"id" doc:"常驻会话 ID"`
+}
+
+type sessionViewOutput struct {
+	Body api.SessionView
+}
+
+type sessionHistoryOutput struct {
+	Body api.SessionHistoryResult
+}
+
+type SessionNotesBody struct {
+	Notes        string `json:"notes"`
+	NotesVersion int64  `json:"notes_version"`
+}
+
+type sessionNotesOutput struct {
+	Body SessionNotesBody
+}
+
+type sessionStreamInput struct {
+	ID        string `path:"id" doc:"常驻会话 ID"`
+	BeforeSeq int64  `query:"before_seq"`
+	RunID     string `query:"run_id"`
+	Limit     int    `query:"limit" minimum:"1"`
+}
+
+type sessionStreamOutput struct {
+	Body api.SessionStreamResult
+}
+
+type TurnSubmitRequest struct {
+	Prompt          string                `json:"prompt"`
+	Attachments     []api.AttachmentInput `json:"attachments,omitempty"`
+	ClientMessageID string                `json:"client_message_id,omitempty"`
+}
+
+type submitTurnInput struct {
+	ID   string `path:"id" doc:"常驻会话 ID"`
+	Body TurnSubmitRequest
+}
+
+type TurnSubmitResponse struct {
+	InboxID   string `json:"inbox_id"`
+	MessageID string `json:"message_id"`
+	Queued    bool   `json:"queued"`
+}
+
+type submitTurnOutput struct {
+	Body TurnSubmitResponse
+}
+
+type UpdateQueuedMessageRequest struct {
+	Prompt string `json:"prompt"`
+}
+
+type updateQueuedMessageInput struct {
+	ID      string `path:"id" doc:"常驻会话 ID"`
+	InboxID string `path:"inboxID"`
+	Body    UpdateQueuedMessageRequest
+}
+
+type UpdateQueuedMessageBody struct {
+	Updated bool `json:"updated"`
+}
+
+type updateQueuedMessageOutput struct {
+	Body UpdateQueuedMessageBody
+}
+
+type sessionInboxIDInput struct {
+	ID      string `path:"id" doc:"常驻会话 ID"`
+	InboxID string `path:"inboxID"`
+}
+
+type RemoveQueuedMessageBody struct {
+	Removed bool `json:"removed"`
+}
+
+type removeQueuedMessageOutput struct {
+	Body RemoveQueuedMessageBody
+}
+
+type ClearSessionQueueBody struct {
+	RemovedIDs []string `json:"removed_ids"`
+}
+
+type clearSessionQueueOutput struct {
+	Body ClearSessionQueueBody
+}
+
+type SessionTaskListBody struct {
+	Tasks []api.BackgroundTaskView `json:"tasks"`
+}
+
+type listSessionTasksOutput struct {
+	Body SessionTaskListBody
+}
+
+type cancelSessionTaskInput struct {
+	ID     string `path:"id" doc:"常驻会话 ID"`
+	Handle string `path:"handle"`
+}
+
+type CancelSessionTaskBody struct {
+	Cancelled bool                   `json:"cancelled"`
+	Task      api.BackgroundTaskView `json:"task"`
+}
+
+type cancelSessionTaskOutput struct {
+	Body CancelSessionTaskBody
+}
+
+type ApprovalRespondRequest struct {
+	ActionID          string          `json:"action_id,omitempty"`
+	Decision          string          `json:"decision" enum:"allow_once,allow_with_patch,allow_always,deny"`
+	ModifiedArguments json.RawMessage `json:"modified_arguments,omitempty"`
+	Feedback          string          `json:"feedback,omitempty"`
+	RememberScope     string          `json:"remember_scope,omitempty" enum:"bot_authorization,device_rule"`
+}
+
+type approveActionInput struct {
+	ActionID string `path:"actionID" doc:"待办动作 ID"`
+	Body     ApprovalRespondRequest
+}
+
+type QuestionRespondRequest struct {
+	ActionID string            `json:"action_id,omitempty"`
+	Answers  map[string]string `json:"answers"`
+	Feedback string            `json:"feedback,omitempty"`
+}
+
+type answerQuestionActionInput struct {
+	ActionID string `path:"actionID" doc:"待办动作 ID"`
+	Body     QuestionRespondRequest
+}
+
+type actionRespondOutput struct {
+	Body api.ActionRespondResult
+}
+
+func (cp *Server) registerSessionHumaRoutes(authed huma.API) {
+	huma.Register(authed, huma.Operation{
+		OperationID: "listSessions",
+		Method:      http.MethodGet,
+		Path:        "/sessions",
+		Summary:     "列出当前用户所有员工常驻会话",
+		Tags:        []string{"Sessions"},
+	}, cp.humaSessionList)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "getSession",
+		Method:      http.MethodGet,
+		Path:        "/sessions/{id}",
+		Summary:     "获取单个常驻会话摘要",
+		Tags:        []string{"Sessions"},
+	}, cp.humaSessionGet)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "getSessionHistory",
+		Method:      http.MethodGet,
+		Path:        "/sessions/{id}/history",
+		Summary:     "获取主聊天视图初始化快照",
+		Tags:        []string{"Sessions"},
+	}, cp.humaSessionHistory)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "getSessionNotes",
+		Method:      http.MethodGet,
+		Path:        "/sessions/{id}/notes",
+		Summary:     "获取员工当前工作笔记",
+		Tags:        []string{"Sessions"},
+	}, cp.humaSessionNotes)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "getSessionStream",
+		Method:      http.MethodGet,
+		Path:        "/sessions/{id}/stream",
+		Summary:     "按需展开查看完整消息流（含模型思考、工具调用明细与后台任务）",
+		Tags:        []string{"Sessions"},
+	}, cp.humaSessionStream)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "submitTurn",
+		Method:      http.MethodPost,
+		Path:        "/sessions/{id}/turns",
+		Summary:     "投递用户消息至员工收件箱并唤醒 Loop",
+		Tags:        []string{"Sessions"},
+	}, cp.humaTurnSubmit)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "cancelTurn",
+		Method:      http.MethodPost,
+		Path:        "/sessions/{id}/turns/cancel",
+		Summary:     "取消当前运行步（跨 Pod 生效）",
+		Tags:        []string{"Sessions"},
+	}, cp.humaTurnCancel)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "updateQueuedMessage",
+		Method:      http.MethodPatch,
+		Path:        "/sessions/{id}/queue/{inboxID}",
+		Summary:     "修改未认领的排队消息文本",
+		Tags:        []string{"Sessions"},
+	}, cp.humaQueueUpdate)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "removeQueuedMessage",
+		Method:      http.MethodDelete,
+		Path:        "/sessions/{id}/queue/{inboxID}",
+		Summary:     "取消尚未认领的排队消息或未来提醒",
+		Tags:        []string{"Sessions"},
+	}, cp.humaQueueRemove)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "clearSessionQueue",
+		Method:      http.MethodDelete,
+		Path:        "/sessions/{id}/queue",
+		Summary:     "清空待消费的用户排队消息",
+		Tags:        []string{"Sessions"},
+	}, cp.humaQueueClear)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "listSessionTasks",
+		Method:      http.MethodGet,
+		Path:        "/sessions/{id}/tasks",
+		Summary:     "查询会话最近 50 条后台任务",
+		Tags:        []string{"Sessions"},
+	}, cp.humaTasksList)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "cancelSessionTask",
+		Method:      http.MethodPost,
+		Path:        "/sessions/{id}/tasks/{handle}/cancel",
+		Summary:     "取消指定后台任务",
+		Tags:        []string{"Sessions"},
+	}, cp.humaTasksCancel)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "approveAction",
+		Method:      http.MethodPost,
+		Path:        "/actions/{actionID}/approve",
+		Summary:     "审批 `approval` 类型待办动作",
+		Tags:        []string{"Sessions"},
+	}, cp.humaApprovalRespond)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "answerQuestionAction",
+		Method:      http.MethodPost,
+		Path:        "/actions/{actionID}/answer",
+		Summary:     "回答 `question` 类型结构化提问待办",
+		Tags:        []string{"Sessions"},
+	}, cp.humaQuestionRespond)
+}
+
+func (cp *Server) requireSessionHuma(ctx context.Context, rawID string) (auth.Principal, agent.Session, error) {
+	if cp.Agent == nil {
+		return auth.Principal{}, agent.Session{}, humaHTTPError(ctx, internalErr("agent runtime unavailable"))
+	}
+	caller := humaCaller(ctx)
+	sessionID := strings.TrimSpace(rawID)
+	if sessionID == "" {
+		return auth.Principal{}, agent.Session{}, humaHTTPError(ctx, badRequestErr("missing session_id"))
+	}
+	s, err := cp.AuthorizedSession(ctx, caller, sessionID)
+	if err != nil {
+		return auth.Principal{}, agent.Session{}, humaDomainError(ctx, err)
+	}
+	return caller, s, nil
+}
+
+func (cp *Server) humaSessionList(ctx context.Context, in *listSessionsInput) (*listSessionsOutput, error) {
+	if cp.Agent == nil {
+		return nil, humaHTTPError(ctx, internalErr("agent runtime unavailable"))
+	}
+	caller := humaCaller(ctx)
+	list, err := cp.Agent.Store().ListSessions(ctx, caller.UserID, in.Limit)
+	if err != nil {
+		return nil, humaDomainError(ctx, err)
+	}
+	out := make([]api.SessionView, 0, len(list))
+	for _, s := range list {
+		out = append(out, s.View())
+	}
+	return &listSessionsOutput{Body: SessionListBody{Sessions: out}}, nil
+}
+
+func (cp *Server) humaSessionGet(ctx context.Context, in *sessionIDInput) (*sessionViewOutput, error) {
+	_, s, err := cp.requireSessionHuma(ctx, in.ID)
+	if err != nil {
+		return nil, err
+	}
+	return &sessionViewOutput{Body: s.View()}, nil
+}
+
+func (cp *Server) humaSessionHistory(ctx context.Context, in *sessionIDInput) (*sessionHistoryOutput, error) {
+	_, s, err := cp.requireSessionHuma(ctx, in.ID)
+	if err != nil {
+		return nil, err
+	}
+	h, err := cp.sessionHistory(ctx, s)
+	if err != nil {
+		return nil, humaDomainError(ctx, err)
+	}
+	return &sessionHistoryOutput{Body: h}, nil
+}
+
+func (cp *Server) humaSessionNotes(ctx context.Context, in *sessionIDInput) (*sessionNotesOutput, error) {
+	_, s, err := cp.requireSessionHuma(ctx, in.ID)
+	if err != nil {
+		return nil, err
+	}
+	return &sessionNotesOutput{Body: SessionNotesBody{Notes: s.Notes, NotesVersion: s.NotesVersion}}, nil
+}
+
+func (cp *Server) humaSessionStream(ctx context.Context, in *sessionStreamInput) (*sessionStreamOutput, error) {
+	_, s, err := cp.requireSessionHuma(ctx, in.ID)
+	if err != nil {
+		return nil, err
+	}
+	res, err := cp.sessionStream(ctx, s, in.BeforeSeq, strings.TrimSpace(in.RunID), in.Limit)
+	if err != nil {
+		return nil, humaDomainError(ctx, err)
+	}
+	return &sessionStreamOutput{Body: res}, nil
+}
+
+func (cp *Server) humaTurnSubmit(ctx context.Context, in *submitTurnInput) (*submitTurnOutput, error) {
+	caller, s, err := cp.requireSessionHuma(ctx, in.ID)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(in.Body.Prompt) == "" {
+		return nil, humaHTTPError(ctx, badRequestErr("missing prompt"))
+	}
+	if gw := cp.Channels; gw != nil {
+		gw.RecordDesktopActivity(ctx, caller)
+	}
+	if bots := cp.Bots; bots != nil {
+		_ = bots.ClearFirstSkillBySession(ctx, s.SessionID)
+	}
+	it, err := cp.DeliverFromUser(ctx, caller, s.SessionID, in.Body.Prompt, in.Body.Attachments, in.Body.ClientMessageID)
+	if err != nil {
+		return nil, humaDomainError(ctx, err)
+	}
+	return &submitTurnOutput{
+		Body: TurnSubmitResponse{InboxID: it.ID, MessageID: agent.MessageIDOf(it.ID), Queued: true},
+	}, nil
+}
+
+func (cp *Server) humaTurnCancel(ctx context.Context, in *sessionIDInput) (*cancelledOutput, error) {
+	_, s, err := cp.requireSessionHuma(ctx, in.ID)
+	if err != nil {
+		return nil, err
+	}
+	return &cancelledOutput{Body: CancelledResponse{Cancelled: cp.Agent.Cancel(ctx, s.SessionID)}}, nil
+}
+
+func (cp *Server) humaQueueUpdate(ctx context.Context, in *updateQueuedMessageInput) (*updateQueuedMessageOutput, error) {
+	_, s, err := cp.requireSessionHuma(ctx, in.ID)
+	if err != nil {
+		return nil, err
+	}
+	inboxID := strings.TrimSpace(in.InboxID)
+	if inboxID == "" || strings.TrimSpace(in.Body.Prompt) == "" {
+		return nil, humaHTTPError(ctx, badRequestErr("missing inbox_id or prompt"))
+	}
+	updated, err := cp.Agent.Store().UpdateInboxText(ctx, s.SessionID, inboxID, in.Body.Prompt)
+	if err != nil {
+		return nil, humaDomainError(ctx, err)
+	}
+	if updated {
+		cp.EmitEvent(ctx, s.SessionID, "", api.EventInboxUpdated, api.InboxUpdated{InboxID: inboxID, Prompt: in.Body.Prompt})
+	}
+	return &updateQueuedMessageOutput{Body: UpdateQueuedMessageBody{Updated: updated}}, nil
+}
+
+func (cp *Server) humaQueueRemove(ctx context.Context, in *sessionInboxIDInput) (*removeQueuedMessageOutput, error) {
+	_, s, err := cp.requireSessionHuma(ctx, in.ID)
+	if err != nil {
+		return nil, err
+	}
+	inboxID := strings.TrimSpace(in.InboxID)
+	if inboxID == "" {
+		return nil, humaHTTPError(ctx, badRequestErr("missing inbox_id"))
+	}
+	removed, err := cp.Agent.Store().CancelInbox(ctx, s.SessionID, []string{inboxID})
+	if err != nil {
+		return nil, humaDomainError(ctx, err)
+	}
+	if len(removed) > 0 {
+		cp.EmitEvent(ctx, s.SessionID, "", api.EventMessagesCancelled, api.MessagesCancelled{InboxIDs: removed})
+	}
+	return &removeQueuedMessageOutput{Body: RemoveQueuedMessageBody{Removed: len(removed) > 0}}, nil
+}
+
+func (cp *Server) humaQueueClear(ctx context.Context, in *sessionIDInput) (*clearSessionQueueOutput, error) {
+	_, s, err := cp.requireSessionHuma(ctx, in.ID)
+	if err != nil {
+		return nil, err
+	}
+	removed, err := cp.Agent.Store().CancelInbox(ctx, s.SessionID, nil)
+	if err != nil {
+		return nil, humaDomainError(ctx, err)
+	}
+	if len(removed) > 0 {
+		cp.EmitEvent(ctx, s.SessionID, "", api.EventMessagesCancelled, api.MessagesCancelled{InboxIDs: removed})
+	}
+	if removed == nil {
+		removed = []string{}
+	}
+	return &clearSessionQueueOutput{Body: ClearSessionQueueBody{RemovedIDs: removed}}, nil
+}
+
+func (cp *Server) humaTasksList(ctx context.Context, in *sessionIDInput) (*listSessionTasksOutput, error) {
+	_, s, err := cp.requireSessionHuma(ctx, in.ID)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := cp.Agent.Store().ListTasks(ctx, s.SessionID, 50)
+	if err != nil {
+		return nil, humaDomainError(ctx, err)
+	}
+	tasks := make([]api.BackgroundTaskView, 0, len(rows))
+	for _, t := range rows {
+		tasks = append(tasks, t.View())
+	}
+	return &listSessionTasksOutput{Body: SessionTaskListBody{Tasks: tasks}}, nil
+}
+
+func (cp *Server) humaTasksCancel(ctx context.Context, in *cancelSessionTaskInput) (*cancelSessionTaskOutput, error) {
+	_, s, err := cp.requireSessionHuma(ctx, in.ID)
+	if err != nil {
+		return nil, err
+	}
+	handle := strings.TrimSpace(in.Handle)
+	if handle == "" {
+		return nil, humaHTTPError(ctx, badRequestErr("missing handle"))
+	}
+	st := cp.Agent.Store()
+	t, err := st.GetTask(ctx, handle)
+	if err != nil {
+		return nil, humaDomainError(ctx, err)
+	}
+	if t.SessionID != s.SessionID {
+		return nil, humaDomainError(ctx, agent.ErrTaskNotFound)
+	}
+	cancelled := cp.Agent.CancelTask(ctx, t)
+	current, err := st.GetTask(ctx, t.Handle)
+	if err != nil {
+		return nil, humaDomainError(ctx, err)
+	}
+	return &cancelSessionTaskOutput{Body: CancelSessionTaskBody{Cancelled: cancelled, Task: current.View()}}, nil
+}
+
+func (cp *Server) humaApprovalRespond(ctx context.Context, in *approveActionInput) (*actionRespondOutput, error) {
+	if cp.Agent == nil {
+		return nil, humaHTTPError(ctx, internalErr("agent runtime unavailable"))
+	}
+	caller := humaCaller(ctx)
+	p := api.ApprovalRespondParams{
+		ActionID:          in.Body.ActionID,
+		Decision:          in.Body.Decision,
+		ModifiedArguments: in.Body.ModifiedArguments,
+		Feedback:          in.Body.Feedback,
+		RememberScope:     in.Body.RememberScope,
+	}
+	if actionID := strings.TrimSpace(in.ActionID); actionID != "" {
+		p.ActionID = actionID
+	}
+	res, herr := cp.respondApproval(ctx, caller, p)
+	if herr != nil {
+		return nil, humaHTTPError(ctx, herr)
+	}
+	return &actionRespondOutput{Body: res}, nil
+}
+
+func (cp *Server) humaQuestionRespond(ctx context.Context, in *answerQuestionActionInput) (*actionRespondOutput, error) {
+	if cp.Agent == nil {
+		return nil, humaHTTPError(ctx, internalErr("agent runtime unavailable"))
+	}
+	caller := humaCaller(ctx)
+	actionID := strings.TrimSpace(in.ActionID)
+	if actionID == "" {
+		actionID = strings.TrimSpace(in.Body.ActionID)
+	}
+	if actionID == "" {
+		return nil, humaHTTPError(ctx, badRequestErr("missing action_id"))
+	}
+	a, herr := cp.ownedAction(ctx, caller, actionID, api.ActionQuestion)
+	if herr != nil {
+		return nil, humaHTTPError(ctx, herr)
+	}
+	if err := agent.CheckAnswers(agent.QuestionsOf(a), in.Body.Answers); err != nil {
+		return nil, humaHTTPError(ctx, badRequestErr(err.Error()))
+	}
+	d := agent.Decision{Via: api.ViaDesktop, Allow: true, Answers: in.Body.Answers, Feedback: in.Body.Feedback}
+	if herr := cp.respondAction(ctx, actionID, d); herr != nil {
+		return nil, humaHTTPError(ctx, herr)
+	}
+	return &actionRespondOutput{Body: api.ActionRespondResult{OK: true, ActionID: actionID, Status: "answered"}}, nil
+}
 
 // historyLimit bounds the chat messages returned by session history.
 const historyLimit = 300
@@ -139,312 +657,6 @@ func (cp *Server) sessionStream(ctx context.Context, s agent.Session, beforeSeq 
 	return out, nil
 }
 
-func (cp *Server) requireSession(c *gin.Context) (context.Context, auth.Principal, agent.Session, bool) {
-	if cp.Agent == nil {
-		abortHTTPError(c, internalErr("agent runtime unavailable"))
-		return nil, auth.Principal{}, agent.Session{}, false
-	}
-	ctx, caller := requestContext(c)
-	sessionID := strings.TrimSpace(c.Param("id"))
-	if sessionID == "" {
-		abortHTTPError(c, badRequestErr("missing session_id"))
-		return nil, auth.Principal{}, agent.Session{}, false
-	}
-	s, err := cp.AuthorizedSession(ctx, caller, sessionID)
-	if err != nil {
-		abortDomainError(c, err)
-		return nil, auth.Principal{}, agent.Session{}, false
-	}
-	return ctx, caller, s, true
-}
-
-func (cp *Server) handleSessionList(c *gin.Context) {
-	if cp.Agent == nil {
-		abortHTTPError(c, internalErr("agent runtime unavailable"))
-		return
-	}
-	ctx, caller := requestContext(c)
-	limit, _, err := queryInt(c, "limit")
-	if err != nil {
-		abortHTTPError(c, badRequestErr(err.Error()))
-		return
-	}
-	list, err := cp.Agent.Store().ListSessions(ctx, caller.UserID, limit)
-	if err != nil {
-		abortDomainError(c, err)
-		return
-	}
-	out := make([]api.SessionView, 0, len(list))
-	for _, s := range list {
-		out = append(out, s.View())
-	}
-	c.JSON(http.StatusOK, gin.H{"sessions": out})
-}
-
-func (cp *Server) handleSessionGet(c *gin.Context) {
-	_, _, s, ok := cp.requireSession(c)
-	if !ok {
-		return
-	}
-	c.JSON(http.StatusOK, s.View())
-}
-
-func (cp *Server) handleSessionHistory(c *gin.Context) {
-	ctx, _, s, ok := cp.requireSession(c)
-	if !ok {
-		return
-	}
-	h, err := cp.sessionHistory(ctx, s)
-	if err != nil {
-		abortDomainError(c, err)
-		return
-	}
-	c.JSON(http.StatusOK, h)
-}
-
-func (cp *Server) handleSessionNotes(c *gin.Context) {
-	_, _, s, ok := cp.requireSession(c)
-	if !ok {
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{"notes": s.Notes, "notes_version": s.NotesVersion})
-}
-
-func (cp *Server) handleSessionStream(c *gin.Context) {
-	ctx, _, s, ok := cp.requireSession(c)
-	if !ok {
-		return
-	}
-	beforeSeq, _, err := queryInt64(c, "before_seq")
-	if err != nil {
-		abortHTTPError(c, badRequestErr(err.Error()))
-		return
-	}
-	limit, _, err := queryInt(c, "limit")
-	if err != nil {
-		abortHTTPError(c, badRequestErr(err.Error()))
-		return
-	}
-	runID := strings.TrimSpace(c.Query("run_id"))
-	res, err := cp.sessionStream(ctx, s, beforeSeq, runID, limit)
-	if err != nil {
-		abortDomainError(c, err)
-		return
-	}
-	c.JSON(http.StatusOK, res)
-}
-
-func (cp *Server) handleTurnSubmit(c *gin.Context) {
-	ctx, caller, s, ok := cp.requireSession(c)
-	if !ok {
-		return
-	}
-	var p struct {
-		Prompt          string                `json:"prompt"`
-		Attachments     []api.AttachmentInput `json:"attachments"`
-		ClientMessageID string                `json:"client_message_id"`
-	}
-	if err := bindJSON(c, &p); err != nil {
-		abortHTTPError(c, badRequestErr(err.Error()))
-		return
-	}
-	if strings.TrimSpace(p.Prompt) == "" {
-		abortHTTPError(c, badRequestErr("missing prompt"))
-		return
-	}
-	if gw := cp.Channels; gw != nil {
-		gw.RecordDesktopActivity(ctx, caller)
-	}
-	if bots := cp.Bots; bots != nil {
-		_ = bots.ClearFirstSkillBySession(ctx, s.SessionID)
-	}
-	it, err := cp.DeliverFromUser(ctx, caller, s.SessionID, p.Prompt, p.Attachments, p.ClientMessageID)
-	if err != nil {
-		abortDomainError(c, err)
-		return
-	}
-	c.JSON(http.StatusOK, api.TurnSubmitResult{InboxID: it.ID, MessageID: agent.MessageIDOf(it.ID), Queued: true})
-}
-
-func (cp *Server) handleTurnCancel(c *gin.Context) {
-	ctx, _, s, ok := cp.requireSession(c)
-	if !ok {
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{"cancelled": cp.Agent.Cancel(ctx, s.SessionID)})
-}
-
-func (cp *Server) handleQueueUpdate(c *gin.Context) {
-	ctx, _, s, ok := cp.requireSession(c)
-	if !ok {
-		return
-	}
-	inboxID := strings.TrimSpace(c.Param("inboxID"))
-	var p struct {
-		Prompt string `json:"prompt"`
-	}
-	if err := bindJSON(c, &p); err != nil {
-		abortHTTPError(c, badRequestErr(err.Error()))
-		return
-	}
-	if inboxID == "" || strings.TrimSpace(p.Prompt) == "" {
-		abortHTTPError(c, badRequestErr("missing inbox_id or prompt"))
-		return
-	}
-	updated, err := cp.Agent.Store().UpdateInboxText(ctx, s.SessionID, inboxID, p.Prompt)
-	if err != nil {
-		abortDomainError(c, err)
-		return
-	}
-	if updated {
-		cp.EmitEvent(ctx, s.SessionID, "", api.EventInboxUpdated, api.InboxUpdated{InboxID: inboxID, Prompt: p.Prompt})
-	}
-	c.JSON(http.StatusOK, gin.H{"updated": updated})
-}
-
-func (cp *Server) handleQueueRemove(c *gin.Context) {
-	ctx, _, s, ok := cp.requireSession(c)
-	if !ok {
-		return
-	}
-	inboxID := strings.TrimSpace(c.Param("inboxID"))
-	if inboxID == "" {
-		abortHTTPError(c, badRequestErr("missing inbox_id"))
-		return
-	}
-	removed, err := cp.Agent.Store().CancelInbox(ctx, s.SessionID, []string{inboxID})
-	if err != nil {
-		abortDomainError(c, err)
-		return
-	}
-	if len(removed) > 0 {
-		cp.EmitEvent(ctx, s.SessionID, "", api.EventMessagesCancelled, api.MessagesCancelled{InboxIDs: removed})
-	}
-	c.JSON(http.StatusOK, gin.H{"removed": len(removed) > 0})
-}
-
-func (cp *Server) handleQueueClear(c *gin.Context) {
-	ctx, _, s, ok := cp.requireSession(c)
-	if !ok {
-		return
-	}
-	removed, err := cp.Agent.Store().CancelInbox(ctx, s.SessionID, nil)
-	if err != nil {
-		abortDomainError(c, err)
-		return
-	}
-	if len(removed) > 0 {
-		cp.EmitEvent(ctx, s.SessionID, "", api.EventMessagesCancelled, api.MessagesCancelled{InboxIDs: removed})
-	}
-	if removed == nil {
-		removed = []string{}
-	}
-	c.JSON(http.StatusOK, gin.H{"removed_ids": removed})
-}
-
-func (cp *Server) handleTasksList(c *gin.Context) {
-	ctx, _, s, ok := cp.requireSession(c)
-	if !ok {
-		return
-	}
-	rows, err := cp.Agent.Store().ListTasks(ctx, s.SessionID, 50)
-	if err != nil {
-		abortDomainError(c, err)
-		return
-	}
-	tasks := make([]api.BackgroundTaskView, 0, len(rows))
-	for _, t := range rows {
-		tasks = append(tasks, t.View())
-	}
-	c.JSON(http.StatusOK, gin.H{"tasks": tasks})
-}
-
-func (cp *Server) handleTasksCancel(c *gin.Context) {
-	ctx, _, s, ok := cp.requireSession(c)
-	if !ok {
-		return
-	}
-	handle := strings.TrimSpace(c.Param("handle"))
-	if handle == "" {
-		abortHTTPError(c, badRequestErr("missing handle"))
-		return
-	}
-	st := cp.Agent.Store()
-	t, err := st.GetTask(ctx, handle)
-	if err != nil {
-		abortDomainError(c, err)
-		return
-	}
-	if t.SessionID != s.SessionID {
-		abortDomainError(c, agent.ErrTaskNotFound)
-		return
-	}
-	cancelled := cp.Agent.CancelTask(ctx, t)
-	current, err := st.GetTask(ctx, t.Handle)
-	if err != nil {
-		abortDomainError(c, err)
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{"cancelled": cancelled, "task": current.View()})
-}
-
-func (cp *Server) handleApprovalRespond(c *gin.Context) {
-	if cp.Agent == nil {
-		abortHTTPError(c, internalErr("agent runtime unavailable"))
-		return
-	}
-	ctx, caller := requestContext(c)
-	var p api.ApprovalRespondParams
-	if err := bindJSON(c, &p); err != nil {
-		abortHTTPError(c, badRequestErr(err.Error()))
-		return
-	}
-	if actionID := strings.TrimSpace(c.Param("actionID")); actionID != "" {
-		p.ActionID = actionID
-	}
-	res, herr := cp.respondApproval(ctx, caller, p)
-	if herr != nil {
-		abortHTTPError(c, herr)
-		return
-	}
-	c.JSON(http.StatusOK, res)
-}
-
-func (cp *Server) handleQuestionRespond(c *gin.Context) {
-	if cp.Agent == nil {
-		abortHTTPError(c, internalErr("agent runtime unavailable"))
-		return
-	}
-	ctx, caller := requestContext(c)
-	var p api.QuestionRespondParams
-	if err := bindJSON(c, &p); err != nil {
-		abortHTTPError(c, badRequestErr(err.Error()))
-		return
-	}
-	if actionID := strings.TrimSpace(c.Param("actionID")); actionID != "" {
-		p.ActionID = actionID
-	}
-	if p.ActionID == "" {
-		abortHTTPError(c, badRequestErr("missing action_id"))
-		return
-	}
-	a, herr := cp.ownedAction(ctx, caller, p.ActionID, api.ActionQuestion)
-	if herr != nil {
-		abortHTTPError(c, herr)
-		return
-	}
-	if err := agent.CheckAnswers(agent.QuestionsOf(a), p.Answers); err != nil {
-		abortHTTPError(c, badRequestErr(err.Error()))
-		return
-	}
-	d := agent.Decision{Via: api.ViaDesktop, Allow: true, Answers: p.Answers, Feedback: p.Feedback}
-	if herr := cp.respondAction(ctx, p.ActionID, d); herr != nil {
-		abortHTTPError(c, herr)
-		return
-	}
-	c.JSON(http.StatusOK, api.ActionRespondResult{OK: true, ActionID: p.ActionID, Status: "answered"})
-}
-
 func (cp *Server) ownedAction(ctx context.Context, caller auth.Principal, actionID, kind string) (agent.Action, *httpError) {
 	a, err := cp.Agent.Store().GetAction(ctx, actionID)
 	if err != nil {
@@ -459,40 +671,40 @@ func (cp *Server) ownedAction(ctx context.Context, caller auth.Principal, action
 	return a, nil
 }
 
-func (cp *Server) respondApproval(ctx context.Context, caller auth.Principal, p api.ApprovalRespondParams) (any, *httpError) {
+func (cp *Server) respondApproval(ctx context.Context, caller auth.Principal, p api.ApprovalRespondParams) (api.ActionRespondResult, *httpError) {
 	if p.ActionID == "" {
-		return nil, badRequestErr("missing action_id")
+		return api.ActionRespondResult{}, badRequestErr("missing action_id")
 	}
 	switch p.Decision {
 	case api.DecisionAllowOnce, api.DecisionAllowAlways, api.DecisionDeny:
 	case api.DecisionAllowWithPatch:
 		if len(p.ModifiedArguments) == 0 {
-			return nil, badRequestErr("allow_with_patch needs modified_arguments")
+			return api.ActionRespondResult{}, badRequestErr("allow_with_patch needs modified_arguments")
 		}
 	default:
-		return nil, badRequestErr("unknown decision " + p.Decision)
+		return api.ActionRespondResult{}, badRequestErr("unknown decision " + p.Decision)
 	}
 	switch p.RememberScope {
 	case "", api.RememberBotAuthorization, api.RememberDeviceRule:
 	default:
-		return nil, badRequestErr("unknown remember_scope " + p.RememberScope)
+		return api.ActionRespondResult{}, badRequestErr("unknown remember_scope " + p.RememberScope)
 	}
 	a, herr := cp.ownedAction(ctx, caller, p.ActionID, api.ActionApproval)
 	if herr != nil {
-		return nil, herr
+		return api.ActionRespondResult{}, herr
 	}
 	if a.Tainted && (p.Decision == api.DecisionAllowAlways || p.RememberScope != "") {
-		return nil, forbiddenErr("an action on untrusted content cannot be allowed permanently")
+		return api.ActionRespondResult{}, forbiddenErr("an action on untrusted content cannot be allowed permanently")
 	}
 	d := agent.Decision{Via: api.ViaDesktop, Allow: p.Decision != api.DecisionDeny, Decision: p.Decision, Feedback: p.Feedback}
 	if pv := a.PreviewView(); d.Allow && pv != nil && pv.Kind == "device_call" && a.Status == "pending" {
 		records, err := cp.DesktopRecords(ctx, caller)
 		if err != nil {
-			return nil, domainHTTPError(err)
+			return api.ActionRespondResult{}, domainHTTPError(err)
 		}
 		for _, device := range records {
 			if device.RunnerID == pv.DeviceRunnerID && device.Revision == pv.DeviceRevision && !device.Online {
-				return nil, conflictErr("电脑已离线。待办仍保留，请连接设备后再批准。")
+				return api.ActionRespondResult{}, conflictErr("电脑已离线。待办仍保留，请连接设备后再批准。")
 			}
 		}
 	}
@@ -500,16 +712,16 @@ func (cp *Server) respondApproval(ctx context.Context, caller auth.Principal, p 
 		d.Args = p.ModifiedArguments
 	}
 	if p.RememberScope != "" && p.Decision != api.DecisionAllowAlways {
-		return nil, badRequestErr("remember_scope requires allow_always")
+		return api.ActionRespondResult{}, badRequestErr("remember_scope requires allow_always")
 	}
 	if p.Decision == api.DecisionAllowAlways {
 		d.Remember, herr = cp.rememberApproval(ctx, caller, a, p.RememberScope)
 		if herr != nil {
-			return nil, herr
+			return api.ActionRespondResult{}, herr
 		}
 	}
 	if herr := cp.respondAction(ctx, a.ActionID, d); herr != nil {
-		return nil, herr
+		return api.ActionRespondResult{}, herr
 	}
 	status := "approved"
 	if !d.Allow {

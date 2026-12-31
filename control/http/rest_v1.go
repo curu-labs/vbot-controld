@@ -2,21 +2,20 @@ package controlhttp
 
 import (
 	"errors"
-	"fmt"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/curu-labs/vbot-controld/auth"
 	"github.com/curu-labs/vbot-controld/control/http/middleware"
 	"github.com/curu-labs/vbot-controld/control/http/response"
+	"github.com/danielgtaylor/huma/v2"
 	"github.com/gin-gonic/gin"
 )
 
 // requireActiveUser ensures authenticated requests come from non-disabled accounts
-// (except GET /api/v1/auth/me which disabled users may still call to inspect status).
+// (used by remaining non-JSON / SSE plain-Gin routes under /api/v1).
 func (cp *Server) requireActiveUser() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		caller, ok := middleware.Principal(c)
@@ -35,77 +34,12 @@ func (cp *Server) requireActiveUser() gin.HandlerFunc {
 	}
 }
 
-func queryInt(c *gin.Context, key string) (int, bool, error) {
-	raw := strings.TrimSpace(c.Query(key))
-	if raw == "" {
-		return 0, false, nil
-	}
-	v, err := strconv.Atoi(raw)
-	if err != nil {
-		return 0, false, fmt.Errorf("invalid %s: %w", key, err)
-	}
-	return v, true, nil
-}
-
-func queryInt64(c *gin.Context, key string) (int64, bool, error) {
-	raw := strings.TrimSpace(c.Query(key))
-	if raw == "" {
-		return 0, false, nil
-	}
-	v, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil {
-		return 0, false, fmt.Errorf("invalid %s: %w", key, err)
-	}
-	return v, true, nil
-}
-
 func queryBool(c *gin.Context, key string) bool {
 	v := strings.ToLower(strings.TrimSpace(c.Query(key)))
 	return v == "1" || v == "true" || v == "yes"
 }
 
-func (cp *Server) restAuthWhoami(c *gin.Context) {
-	caller, _ := middleware.Principal(c)
-	ctx := auth.WithPrincipal(c.Request.Context(), caller)
-	cp.BindSandboxStore()
-
-	hasLocalPass := false
-	email := caller.Email
-	name := caller.DisplayName
-	username := caller.Username
-	authSource := ""
-	if local := cp.LocalAuth; local != nil {
-		hasLocalPass = local.HasLocalPassword(ctx, caller)
-		authSource = local.AuthSourceOf(ctx, caller.UserID)
-		if rec, ok, err := local.GetUser(ctx, caller.UserID); err == nil && ok {
-			if rec.Email != "" {
-				email = rec.Email
-			}
-			if rec.DisplayName != "" {
-				name = rec.DisplayName
-			}
-			if rec.Username != "" {
-				username = rec.Username
-			}
-		}
-	}
-	res := map[string]any{
-		"user_id":            caller.UserID,
-		"username":           username,
-		"email":              email,
-		"name":               name,
-		"is_admin":           cp.IsAdminPrincipal(ctx, caller),
-		"has_local_password": hasLocalPass,
-		"auth_enabled":       cp.Authn != nil && cp.Authn.Enabled(),
-		"sandbox_pool_ready": cp.Sandboxes != nil,
-	}
-	if authSource != "" {
-		res["auth_source"] = authSource
-	}
-	c.JSON(http.StatusOK, res)
-}
-
-// --- Session Export & Deliverable Content (supports both JSON and binary/markdown) ---
+// --- Session Export, Upload & Deliverable Content (supports both JSON and binary/markdown) ---
 
 func (cp *Server) restSessionExport(c *gin.Context) {
 	format := strings.ToLower(strings.TrimSpace(c.Query("format")))
@@ -148,200 +82,61 @@ func (cp *Server) restDeliverableContent(c *gin.Context) {
 	cp.serveDeliverableContentHTTP(c)
 }
 
-// registerV1Routes mounts all C2 v3 `/api/v1/...` REST and SSE endpoints on the Gin engine.
-func (cp *Server) registerV1Routes(engine *gin.Engine, reqAuthJSON, reqAdminJSON gin.HandlerFunc) {
+// registerV1Routes mounts all C2 v3 `/api/v1/...` typed Huma v2 JSON endpoints
+// and remaining streaming/binary/redirect plain-Gin endpoints on the Gin engine.
+func (cp *Server) registerV1Routes(engine *gin.Engine, reqAuthJSON gin.HandlerFunc) huma.API {
+	humaAPI := cp.newHumaAPI(engine)
+
+	authedHuma := huma.NewGroup(humaAPI, "/api/v1")
+	authedHuma.UseMiddleware(cp.humaRequireActiveUser(humaAPI))
+	authedHuma.UseSimpleModifier(humaBearerSecurityModifier)
+
+	adminHuma := huma.NewGroup(humaAPI, "/api/v1/admin")
+	adminHuma.UseMiddleware(cp.humaRequireAdmin(humaAPI))
+	adminHuma.UseSimpleModifier(humaBearerSecurityModifier)
+
+	// Public / auth-only JSON routes (`/healthz`, `/auth/*`, `/api/v1/auth/me`)
+	cp.registerHealthAndAuthHumaRoutes(humaAPI)
+	cp.registerLocalAuthHumaRoutes(humaAPI, authedHuma)
+
+	// Authenticated active-user typed Huma v2 domains (`/api/v1/*`)
+	cp.registerUserLLMHumaRoutes(authedHuma)
+	cp.registerUserUsageAndFactsHumaRoutes(authedHuma)
+	cp.registerSessionHumaRoutes(authedHuma)
+	cp.registerTakeoverHumaRoutes(authedHuma)
+	cp.registerInfraHumaRoutes(authedHuma)
+	cp.registerWorkspaceFilesHumaRoutes(authedHuma)
+	cp.registerBotHumaRoutes(authedHuma)
+	cp.registerBotOpsHumaRoutes(authedHuma)
+	cp.registerAuthorizationHumaRoutes(authedHuma)
+	cp.registerMarketShareHumaRoutes(authedHuma)
+	cp.registerMemoryHumaRoutes(authedHuma)
+	cp.registerDeviceHumaRoutes(authedHuma)
+	cp.registerEcosystemHumaRoutes(authedHuma)
+	cp.registerAppOAuthHumaRoutes(authedHuma)
+	cp.registerSkillsHumaRoutes(authedHuma)
+	cp.registerChannelHumaRoutes(authedHuma, adminHuma)
+	cp.registerRemoteTaskHumaRoutes(authedHuma, adminHuma)
+
+	// Platform Admin typed Huma v2 domains (`/api/v1/admin/*`)
+	cp.registerAdminCatalogHumaRoutes(adminHuma)
+	cp.registerAdminConsoleHumaRoutes(adminHuma)
+	cp.registerAdminHubHumaRoutes(adminHuma)
+	cp.registerAdminUsersHumaRoutes(adminHuma)
+
+	// Non-JSON / SSE / binary / iframe-proxy plain-Gin routes under `/api/v1`
 	v1 := engine.Group("/api/v1")
-
-	// 3.1 Auth whoami (accessible even when account is disabled)
-	v1.GET("/auth/me", reqAuthJSON, cp.restAuthWhoami)
-
-	// 3.5 Cloud desktop noVNC iframe launch & authenticated reverse proxy
 	v1.GET("/machine/desktop/launch", cp.handleMachineDesktopLaunch)
 	v1.GET("/machine/desktop/proxy/*filepath", cp.handleMachineDesktopProxy)
 	v1.HEAD("/machine/desktop/proxy/*filepath", cp.handleMachineDesktopProxy)
 
-	// Authenticated active-user routes
 	authed := v1.Group("", reqAuthJSON, cp.requireActiveUser())
 	{
-		// 3.1 Auth, user profile, LLM & usage
-		authed.POST("/auth/password", cp.handleAuthPasswordChange)
-		authed.GET("/user/facts", cp.handleUserFactsList)
-		authed.PUT("/user/facts", cp.handleUserFactsSet)
-		authed.GET("/user/usage", cp.serveUserUsageHTTP)
-		authed.GET("/user/llm", cp.handleUserLLMGet)
-		authed.PUT("/user/llm", cp.handleUserLLMSave)
-		authed.POST("/user/llm/probe", cp.handleUserLLMProbe)
-		authed.GET("/llm/models", cp.handleLLMModels)
-		authed.GET("/pending", cp.handlePendingList)
-
-		// 3.2 Sessions, SSE events, turns, queue, tasks & gates
-		authed.GET("/sessions", cp.handleSessionList)
-		authed.GET("/sessions/:id", cp.handleSessionGet)
 		authed.GET("/sessions/:id/events", cp.serveSessionEventsSSE)
-		authed.GET("/sessions/:id/history", cp.handleSessionHistory)
-		authed.GET("/sessions/:id/notes", cp.handleSessionNotes)
-		authed.GET("/sessions/:id/stream", cp.handleSessionStream)
 		authed.GET("/sessions/:id/export", cp.restSessionExport)
-		authed.POST("/sessions/:id/turns", cp.handleTurnSubmit)
-		authed.POST("/sessions/:id/turns/cancel", cp.handleTurnCancel)
-		authed.PATCH("/sessions/:id/queue/:inboxID", cp.handleQueueUpdate)
-		authed.DELETE("/sessions/:id/queue/:inboxID", cp.handleQueueRemove)
-		authed.DELETE("/sessions/:id/queue", cp.handleQueueClear)
-		authed.GET("/sessions/:id/tasks", cp.handleTasksList)
-		authed.POST("/sessions/:id/tasks/:handle/cancel", cp.handleTasksCancel)
-		authed.POST("/actions/:actionID/approve", cp.handleApprovalRespond)
-		authed.POST("/actions/:actionID/answer", cp.handleQuestionRespond)
-
-		// 3.3 Bots, schedules, deliverables, authorizations, grants, sharing & market
-		authed.GET("/bots/templates", cp.handleBotTemplates)
-		authed.POST("/bots/import-spec", cp.handleBotSpecImport)
-		authed.GET("/bots", cp.handleBotList)
-		authed.POST("/bots", cp.handleBotCreate)
-		authed.PATCH("/bots/:botID", cp.handleBotUpdate)
-		authed.DELETE("/bots/:botID", cp.handleBotDelete)
-		authed.POST("/bots/:botID/onboarding", cp.handleBotOnboardingStart)
-		authed.GET("/bots/:botID/chats", cp.handleBotChatsList)
-		authed.GET("/bots/:botID/spec", cp.handleBotSpecExport)
-		authed.GET("/bots/:botID/authorizations", cp.handleBotAuthorizationsList)
-		authed.PUT("/bots/:botID/authorizations", cp.handleBotAuthorizationsSave)
-		authed.GET("/bots/:botID/grants", cp.handleBotGrantsList)
-		authed.PUT("/bots/:botID/grants", cp.handleBotGrantsSave)
-		authed.GET("/bots/:botID/usage", cp.handleBotUsageGet)
-		authed.PUT("/bots/:botID/usage/limit", cp.handleBotUsageSetLimit)
-		authed.GET("/bots/:botID/schedules", cp.handleBotSchedulesList)
-		authed.PUT("/bots/:botID/schedules", cp.handleBotSchedulesSave)
-		authed.DELETE("/bots/:botID/schedules/:scheduleID", cp.handleBotSchedulesDelete)
-		authed.POST("/bots/:botID/schedules/:scheduleID/run", cp.handleBotSchedulesRunNow)
-		authed.GET("/bots/:botID/deliverables", cp.handleBotDeliverablesList)
 		authed.GET("/deliverables/:id/content", cp.restDeliverableContent)
-		authed.DELETE("/deliverables/:id", cp.handleBotDeliverablesDelete)
-		authed.POST("/bots/:botID/export-draft", cp.handleBotExportDraftCreate)
-		authed.GET("/bots/:botID/export-draft", cp.handleBotExportDraftGet)
-		authed.GET("/bots/:botID/share", cp.handleBotShareGet)
-		authed.POST("/bots/:botID/share", cp.handleBotSharePublish)
-		authed.DELETE("/bots/:botID/share", cp.handleBotShareRevoke)
-		authed.GET("/shares/:token", cp.handleBotSharePreview)
-		authed.POST("/shares/:token/import", cp.handleBotShareImport)
-		authed.GET("/market/templates", cp.handleMarketTemplatesList)
-		authed.POST("/market/templates/:id/import", cp.handleMarketTemplatesImport)
-
-		// 3.4 Memory governance (bot + team)
-		authed.GET("/bots/:botID/memories", cp.serveListBotMemoriesHTTP)
-		authed.POST("/bots/:botID/memories", cp.serveCreateBotMemoryHTTP)
-		authed.GET("/bots/:botID/memories/journal", cp.serveListBotMemoryJournalHTTP)
-		authed.POST("/bots/:botID/memories/tidy", cp.serveTidyBotMemoriesHTTP)
-		authed.PATCH("/bots/:botID/memories/:memoryID", cp.servePatchBotMemoryHTTP)
-		authed.DELETE("/bots/:botID/memories/:memoryID", cp.serveDeleteBotMemoryHTTP)
-
-		authed.GET("/team-memories", cp.serveListTeamMemoriesHTTP)
-		authed.POST("/team-memories", cp.serveCreateTeamMemoryHTTP)
-		authed.GET("/team-memories/journal", cp.serveListTeamMemoryJournalHTTP)
-		authed.PATCH("/team-memories/:memoryID", cp.servePatchTeamMemoryHTTP)
-		authed.DELETE("/team-memories/:memoryID", cp.serveDeleteTeamMemoryHTTP)
-		authed.POST("/memory-journal/:id/undo", cp.serveMemoryJournalHTTP)
-
-		// 3.5 Cloud machine, sandboxes, runners, workspaces, takeover & devices
-		authed.GET("/machine", cp.handleMachineStatus)
-		authed.POST("/machine/wake", cp.handleMachineWake)
-		authed.POST("/machine/desktop/session", cp.handleMachineDesktopSession)
-		authed.POST("/sandboxes", cp.restSandboxProvision)
-		authed.GET("/sandboxes", cp.restSandboxList)
-		authed.DELETE("/sandboxes/:sandboxID", cp.restSandboxRelease)
-		authed.GET("/runners", cp.restRunnerList)
-		authed.GET("/workspaces/files", cp.restWorkspaceFiles)
-		authed.GET("/workspaces/file", cp.restWorkspaceReadFile)
 		authed.POST("/bots/:botID/upload", cp.restBotUpload)
-		authed.GET("/bots/:botID/takeover", cp.handleTakeoverStatus)
-		authed.POST("/bots/:botID/takeover/acquire", cp.handleTakeoverAcquire)
-		authed.POST("/bots/:botID/takeover/touch", cp.handleTakeoverTouch)
-		authed.POST("/bots/:botID/takeover/release", cp.handleTakeoverRelease)
-		authed.GET("/devices", cp.handleDeviceList)
-		authed.PUT("/devices/:runnerID/grant", cp.handleDeviceSetGrant)
-		authed.DELETE("/devices/:runnerID", cp.handleDeviceDelete)
-		authed.DELETE("/devices/:runnerID/rules", cp.handleDeviceRulesDelete)
-
-		// 3.6 Ecosystem connections, apps catalog, skills, Channel Gateway & Remote Tasks
-		authed.GET("/ecosystem/connections", cp.handleEcosystemConnectionsList)
-		authed.PUT("/ecosystem/connections", cp.handleEcosystemConnectionsSave)
-		authed.POST("/ecosystem/connections/:id/test", cp.handleEcosystemConnectionsTest)
-		authed.POST("/ecosystem/connections/test", cp.handleEcosystemConnectionsTest)
-		authed.DELETE("/ecosystem/connections/:id", cp.handleEcosystemConnectionsDelete)
-		authed.GET("/ecosystem/connections/:id/tools", cp.handleEcosystemConnectionsTools)
-
-		authed.GET("/apps/catalog", cp.handleAppsCatalogList)
-		authed.POST("/apps/catalog/:appID/connect", cp.handleAppsCatalogConnect)
-		authed.POST("/apps/oauth/start", cp.handleAppsOAuthStart)
-		authed.POST("/apps/device/start", cp.handleAppsDeviceStart)
-		authed.GET("/apps/device/:flowID", cp.handleAppsDeviceStatus)
-		authed.POST("/apps/device/:flowID/cancel", cp.handleAppsDeviceCancel)
-
-		authed.GET("/skills", cp.handleSkillsList)
-		authed.GET("/skills/by-name/:name", cp.handleSkillsGetByName)
-		authed.GET("/skills/:id", cp.handleSkillsGetByID)
-		authed.PUT("/skills", cp.handleSkillsSave)
-		authed.POST("/skills/:id/undo", cp.handleSkillsUndo)
-		authed.DELETE("/skills/:id", cp.handleSkillsDelete)
-
-		// Generic Channel Gateway user routes
-		authed.GET("/channels", cp.handleChannelsList)
-		authed.GET("/channels/:channel", cp.handleChannelStatus)
-		authed.PUT("/channels/:channel", cp.handleChannelConfigure)
-		authed.POST("/channels/:channel/bind-code", cp.handleChannelBindCode)
-		authed.PUT("/channels/:channel/away", cp.handleChannelSetAway)
-		authed.PUT("/channels/:channel/push-policy", cp.handleChannelPushPolicy)
-		authed.POST("/channels/:channel/onboarding/start", cp.handleChannelOnboardingStart)
-		authed.GET("/channels/:channel/onboarding/:flowID", cp.handleChannelOnboardingStatus)
-
-		// Generic Remote Task Engine & Workspace routes
-		authed.GET("/remote-workspaces", cp.handleRemoteWorkspacesList)
-		authed.POST("/remote-workspaces/:id/wake", cp.handleRemoteWorkspacesWake)
-		authed.GET("/remote-tasks", cp.handleRemoteTasksList)
-		authed.GET("/remote-tasks/:id", cp.handleRemoteTasksGet)
-		authed.POST("/remote-tasks", cp.handleRemoteTasksDispatch)
-		authed.POST("/remote-tasks/:id/steer", cp.handleRemoteTasksSteer)
-		authed.POST("/remote-tasks/:id/approve", cp.handleRemoteTasksApprove)
-		authed.POST("/remote-tasks/:id/cancel", cp.handleRemoteTasksCancel)
 	}
 
-	// 3.7 Platform Admin [Admin]
-	admin := v1.Group("/admin", reqAdminJSON, cp.requireActiveUser())
-	{
-		admin.GET("/overview", cp.handleAdminOverview)
-		admin.GET("/system/status", cp.handleAdminSystemStatus)
-		admin.GET("/machines", cp.handleAdminMachinesList)
-		admin.GET("/settings", cp.handleAdminSettingsGet)
-		admin.PUT("/settings", cp.handleAdminSettingsSave)
-		admin.GET("/operations", cp.handleAdminOperationsList)
-		admin.GET("/audit-logs", cp.handleAdminAuditLogsList)
-		admin.GET("/hub", cp.handleAdminHubStatus)
-		admin.POST("/hub/sync", cp.handleAdminHubSync)
-		admin.GET("/hub/settings", cp.handleAdminHubSettingsGet)
-		admin.PUT("/hub/settings", cp.handleAdminHubSettingsSave)
-		admin.POST("/users", cp.serveAdminUsersHTTP)
-		admin.PATCH("/users/:userID", cp.handleAdminUsersUpdate)
-		admin.DELETE("/users/:userID", cp.handleAdminUsersDelete)
-		admin.POST("/users/:userID/revoke-sessions", cp.handleAdminUsersRevokeSessions)
-		admin.POST("/machines/:id/control", cp.handleAdminMachinesControl)
-		admin.GET("/skills", cp.handleAdminSkillsList)
-		admin.PUT("/skills", cp.handleAdminSkillsSave)
-		admin.POST("/skills/:id/toggle", cp.handleAdminSkillsToggle)
-		admin.DELETE("/skills/:id", cp.handleAdminSkillsDelete)
-		admin.GET("/mcp-catalog", cp.handleAdminMCPCatalogList)
-		admin.PUT("/mcp-catalog", cp.handleAdminMCPCatalogSave)
-		admin.POST("/mcp-catalog/:id/toggle", cp.handleAdminMCPCatalogToggle)
-		admin.DELETE("/mcp-catalog/:id", cp.handleAdminMCPCatalogDelete)
-		admin.GET("/market", cp.handleAdminMarketList)
-		admin.PUT("/market", cp.handleAdminMarketSave)
-		admin.POST("/market/:id/toggle", cp.handleAdminMarketToggle)
-		admin.POST("/market/import-batch", cp.handleAdminMarketImportBatch)
-		admin.DELETE("/market/:id", cp.handleAdminMarketDelete)
-		admin.GET("/channels", cp.handleAdminChannelsList)
-		admin.PUT("/channels", cp.handleAdminChannelsSave)
-		admin.POST("/channels/:channel/toggle", cp.handleAdminChannelsToggle)
-		admin.DELETE("/channels/:channel", cp.handleAdminChannelsDelete)
-		admin.GET("/remote-task-engines", cp.handleAdminRemoteTaskEnginesList)
-		admin.PUT("/remote-task-engines", cp.handleAdminRemoteTaskEnginesSave)
-		admin.POST("/remote-task-engines/:engine/toggle", cp.handleAdminRemoteTaskEnginesToggle)
-		admin.DELETE("/remote-task-engines/:engine", cp.handleAdminRemoteTaskEnginesDelete)
-	}
+	return humaAPI
 }

@@ -1,92 +1,152 @@
 package controlhttp
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
 
 	"github.com/curu-labs/vbot-controld/control/api"
 	"github.com/curu-labs/vbot-controld/control/service"
-	"github.com/gin-gonic/gin"
+	"github.com/danielgtaylor/huma/v2"
 )
 
-func (cp *Server) handleDeviceList(c *gin.Context) {
-	ctx, caller := requestContext(c)
+type DeviceListBody struct {
+	Devices []api.DeviceView `json:"devices"`
+}
+
+type listDevicesOutput struct {
+	Body DeviceListBody
+}
+
+type DeviceSetGrantRequest struct {
+	Grant api.DeviceGrant `json:"grant"`
+	Name  string          `json:"name,omitempty"`
+}
+
+type setDeviceGrantInput struct {
+	RunnerID string `path:"runnerID" doc:"Runner / 设备 ID"`
+	Body     DeviceSetGrantRequest
+}
+
+type setDeviceGrantOutput struct {
+	Body api.DeviceSetGrantResult
+}
+
+type devicePathInput struct {
+	RunnerID string `path:"runnerID" doc:"Runner / 设备 ID"`
+}
+
+type deleteDeviceRuleInput struct {
+	RunnerID string `path:"runnerID" doc:"Runner / 设备 ID"`
+	Rule     string `query:"rule" required:"true"`
+}
+
+type DeviceRuleDeleteBody struct {
+	RunnerID   string   `json:"runner_id"`
+	AllowRules []string `json:"allow_rules"`
+}
+
+type deleteDeviceRuleOutput struct {
+	Body DeviceRuleDeleteBody
+}
+
+func (cp *Server) registerDeviceHumaRoutes(authed huma.API) {
+	huma.Register(authed, huma.Operation{
+		OperationID: "listDevices",
+		Method:      http.MethodGet,
+		Path:        "/devices",
+		Summary:     "列出用户名下的桌面端 `desktop_local` 设备及授权档位",
+		Tags:        []string{"Infrastructure"},
+	}, cp.humaDeviceList)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "setDeviceGrant",
+		Method:      http.MethodPut,
+		Path:        "/devices/{runnerID}/grant",
+		Summary:     "修改本机设备 4 档授权档位或显示名",
+		Tags:        []string{"Infrastructure"},
+	}, cp.humaDeviceSetGrant)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "deleteDevice",
+		Method:      http.MethodDelete,
+		Path:        "/devices/{runnerID}",
+		Summary:     "解绑离线旧设备记录",
+		Tags:        []string{"Infrastructure"},
+	}, cp.humaDeviceDelete)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "deleteDeviceRule",
+		Method:      http.MethodDelete,
+		Path:        "/devices/{runnerID}/rules",
+		Summary:     "删除设备级单条“始终允许”放行规则",
+		Tags:        []string{"Infrastructure"},
+	}, cp.humaDeviceRulesDelete)
+}
+
+func (cp *Server) humaDeviceList(ctx context.Context, _ *struct{}) (*listDevicesOutput, error) {
+	caller := humaCaller(ctx)
 	records, err := cp.DesktopRecords(ctx, caller)
 	if err != nil {
-		abortDomainError(c, err)
-		return
+		return nil, humaDomainError(ctx, err)
 	}
 	out := make([]api.DeviceView, 0, len(records))
 	for _, d := range records {
 		out = append(out, d.DeviceView)
 	}
-	c.JSON(http.StatusOK, gin.H{"devices": out})
+	return &listDevicesOutput{Body: DeviceListBody{Devices: out}}, nil
 }
 
-func (cp *Server) handleDeviceSetGrant(c *gin.Context) {
-	ctx, caller := requestContext(c)
-	runnerID := strings.TrimSpace(c.Param("runnerID"))
-	var p api.DeviceSetGrantParams
-	if err := bindJSON(c, &p); err != nil {
-		abortHTTPError(c, badRequestErr("invalid device parameters"))
-		return
+func (cp *Server) humaDeviceSetGrant(ctx context.Context, in *setDeviceGrantInput) (*setDeviceGrantOutput, error) {
+	caller := humaCaller(ctx)
+	runnerID := strings.TrimSpace(in.RunnerID)
+	if runnerID == "" {
+		return nil, humaHTTPError(ctx, badRequestErr("missing runner_id"))
 	}
-	if runnerID != "" {
-		p.RunnerID = runnerID
-	}
-	if p.RunnerID == "" {
-		abortHTTPError(c, badRequestErr("missing runner_id"))
-		return
-	}
-	switch p.Grant {
+	switch in.Body.Grant {
 	case api.GrantNever, api.GrantAsk, api.GrantEdit, api.GrantAll:
 	default:
-		abortHTTPError(c, badRequestErr("invalid device grant"))
-		return
+		return nil, humaHTTPError(ctx, badRequestErr("invalid device grant"))
 	}
-	dev, err := cp.UpdateDeviceGrant(ctx, caller, p.RunnerID, p.Grant, p.Name)
+	dev, err := cp.UpdateDeviceGrant(ctx, caller, runnerID, in.Body.Grant, in.Body.Name)
 	if err != nil {
-		abortDomainError(c, err)
-		return
+		return nil, humaDomainError(ctx, err)
 	}
-	c.JSON(http.StatusOK, api.DeviceSetGrantResult{Device: dev})
+	return &setDeviceGrantOutput{Body: api.DeviceSetGrantResult{Device: dev}}, nil
 }
 
-func (cp *Server) handleDeviceDelete(c *gin.Context) {
-	ctx, caller := requestContext(c)
-	runnerID := strings.TrimSpace(c.Param("runnerID"))
+func (cp *Server) humaDeviceDelete(ctx context.Context, in *devicePathInput) (*deletedOutput, error) {
+	caller := humaCaller(ctx)
+	runnerID := strings.TrimSpace(in.RunnerID)
 	if runnerID == "" {
-		abortHTTPError(c, badRequestErr("missing runner_id"))
-		return
+		return nil, humaHTTPError(ctx, badRequestErr("missing runner_id"))
 	}
 	if err := cp.DeleteDevice(ctx, caller, runnerID); err != nil {
 		if errors.Is(err, service.ErrDeviceOnline) {
-			abortHTTPError(c, badRequestErr(err.Error()))
-			return
+			return nil, humaHTTPError(ctx, badRequestErr(err.Error()))
 		}
-		abortDomainError(c, err)
-		return
+		return nil, humaDomainError(ctx, err)
 	}
-	c.JSON(http.StatusOK, gin.H{"deleted": true})
+	return &deletedOutput{Body: DeletedResponse{Deleted: true}}, nil
 }
 
-func (cp *Server) handleDeviceRulesDelete(c *gin.Context) {
-	ctx, caller := requestContext(c)
-	runnerID := strings.TrimSpace(c.Param("runnerID"))
-	rule := strings.TrimSpace(c.Query("rule"))
+func (cp *Server) humaDeviceRulesDelete(ctx context.Context, in *deleteDeviceRuleInput) (*deleteDeviceRuleOutput, error) {
+	caller := humaCaller(ctx)
+	runnerID := strings.TrimSpace(in.RunnerID)
+	rule := strings.TrimSpace(in.Rule)
 	if runnerID == "" {
-		abortHTTPError(c, badRequestErr("missing runner_id"))
-		return
+		return nil, humaHTTPError(ctx, badRequestErr("missing runner_id"))
 	}
 	if rule == "" {
-		abortHTTPError(c, badRequestErr("missing rule"))
-		return
+		return nil, humaHTTPError(ctx, badRequestErr("missing rule"))
 	}
 	rules, err := cp.DeleteDeviceRule(ctx, caller, runnerID, rule)
 	if err != nil {
-		abortDomainError(c, err)
-		return
+		return nil, humaDomainError(ctx, err)
 	}
-	c.JSON(http.StatusOK, gin.H{"runner_id": runnerID, "allow_rules": rules})
+	if rules == nil {
+		rules = []string{}
+	}
+	return &deleteDeviceRuleOutput{Body: DeviceRuleDeleteBody{RunnerID: runnerID, AllowRules: rules}}, nil
 }

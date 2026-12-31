@@ -47,7 +47,7 @@ var (
 
 type Skill struct {
 	SkillID     string `json:"skill_id"`
-	Scope       string `json:"scope"` // "public" | "user"
+	Scope       string `json:"scope" enum:"public,user"` // "public" | "user"
 	UserID      string `json:"user_id"`
 	Name        string `json:"name"`
 	Description string `json:"description"`

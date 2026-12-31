@@ -284,7 +284,7 @@ type SessionView struct {
 }
 
 type AttachmentView struct {
-	Kind          string `json:"kind"` // file | deliverable | link
+	Kind          string `json:"kind" enum:"file,deliverable,link"` // file | deliverable | link
 	Name          string `json:"name"`
 	Path          string `json:"path,omitempty"`
 	DeliverableID string `json:"deliverable_id,omitempty"`
@@ -296,7 +296,7 @@ type AttachmentView struct {
 type ChatMessageView struct {
 	ID          string           `json:"id"`
 	SessionID   string           `json:"session_id"`
-	Direction   string           `json:"direction"`
+	Direction   string           `json:"direction" enum:"in,out"`
 	Peer        string           `json:"peer"`
 	PeerName    string           `json:"peer_name,omitempty"`
 	Text        string           `json:"text"`
@@ -313,7 +313,7 @@ const (
 
 type PendingActionView struct {
 	ActionID    string          `json:"action_id"`
-	Kind        string          `json:"kind"`
+	Kind        string          `json:"kind" enum:"approval,question,takeover"`
 	SessionID   string          `json:"session_id"`
 	TurnID      string          `json:"turn_id,omitempty"`
 	ToolCallID  string          `json:"tool_call_id"`
@@ -351,14 +351,14 @@ const (
 type QuestionSpec struct {
 	ID          string               `json:"id"`
 	Question    string               `json:"question"`
-	InputType   string               `json:"input_type,omitempty"`
+	InputType   string               `json:"input_type,omitempty" enum:"single_select,multi_select,text,date,datetime"`
 	Options     []QuestionOptionSpec `json:"options,omitempty"`
 	Placeholder string               `json:"placeholder,omitempty"`
 	Required    bool                 `json:"required,omitempty"`
 }
 
 type ActionPreview struct {
-	Kind               string         `json:"kind,omitempty"` // mcp_call | app_connect | app_grant | channel_connect | channel_pair | schedule_create | schedule_update | schedule_delete | skill_save | skill_delete | web_search | device_call | questions | takeover
+	Kind               string         `json:"kind,omitempty" enum:"mcp_call,app_connect,app_grant,channel_connect,channel_pair,schedule_create,schedule_update,schedule_delete,skill_save,skill_delete,web_search,device_call,questions,takeover"` // mcp_call | app_connect | app_grant | channel_connect | channel_pair | schedule_create | schedule_update | schedule_delete | skill_save | skill_delete | web_search | device_call | questions | takeover
 	ChannelID          string         `json:"channel_id,omitempty"`
 	ServerName         string         `json:"server_name,omitempty"`
 	ToolName           string         `json:"tool_name,omitempty"`
@@ -404,10 +404,10 @@ type BackgroundTaskView struct {
 	CancelRequested bool   `json:"cancel_requested,omitempty"`
 	Handle          string `json:"handle"`
 	SessionID       string `json:"session_id"`
-	Kind            string `json:"kind"`
+	Kind            string `json:"kind" enum:"runner_tool,remote_task"`
 	Title           string `json:"title"`
 	RemoteID        string `json:"remote_id,omitempty"`
-	Status          string `json:"status"`
+	Status          string `json:"status" enum:"running,done,failed,unknown,cancelled"`
 	Result          string `json:"result,omitempty"`
 	StartedAtMs     int64  `json:"started_at_ms"`
 	EndedAtMs       int64  `json:"ended_at_ms,omitempty"`
@@ -447,7 +447,7 @@ type SessionHistoryResult struct {
 // (tool_call_id, tool_name, input) or a tool_result (tool_call_id, content,
 // is_error).
 type ContentBlockView struct {
-	Type       string          `json:"type"` // text | tool_use | tool_result
+	Type       string          `json:"type" enum:"text,tool_use,tool_result"` // text | tool_use | tool_result
 	Text       string          `json:"text,omitempty"`
 	ToolCallID string          `json:"tool_call_id,omitempty"`
 	ToolName   string          `json:"tool_name,omitempty"`
@@ -461,8 +461,8 @@ type ContentBlockView struct {
 type StreamEntryView struct {
 	Seq         int64              `json:"seq"`
 	TurnID      string             `json:"turn_id,omitempty"`
-	Role        string             `json:"role"` // user | assistant | system
-	Kind        string             `json:"kind"` // inbox | assistant | tool_result | system
+	Role        string             `json:"role" enum:"user,assistant,system"`              // user | assistant | system
+	Kind        string             `json:"kind" enum:"inbox,assistant,tool_result,system"` // inbox | assistant | tool_result | system
 	Blocks      []ContentBlockView `json:"blocks"`
 	Thinking    string             `json:"thinking,omitempty"`
 	CreatedAtMs int64              `json:"created_at_ms"`
@@ -497,7 +497,7 @@ const (
 type ActionRespondResult struct {
 	OK       bool   `json:"ok"`
 	ActionID string `json:"action_id"`
-	Status   string `json:"status"` // approved | denied | answered
+	Status   string `json:"status" enum:"approved,denied,answered"` // approved | denied | answered
 }
 
 type DeviceGrant string

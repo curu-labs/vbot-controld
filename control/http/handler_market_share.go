@@ -1,275 +1,417 @@
 package controlhttp
 
 import (
+	"context"
 	"net/http"
 	"strings"
 
 	"github.com/curu-labs/vbot-controld/control/bot"
-	"github.com/gin-gonic/gin"
+	"github.com/danielgtaylor/huma/v2"
 )
 
-func (cp *Server) handleBotExportDraftCreate(c *gin.Context) {
-	ctx, caller := requestContext(c)
-	bots := cp.Bots
-	if bots == nil {
-		abortHTTPError(c, internalErr("bot store unavailable"))
-		return
-	}
-	var p struct {
-		BotID          string   `json:"bot_id"`
-		Memories       []string `json:"memories"`
-		Skills         []string `json:"skills"`
-		GettingStarted string   `json:"getting_started"`
-	}
-	if err := bindJSON(c, &p); err != nil {
-		abortHTTPError(c, badRequestErr("missing bot_id"))
-		return
-	}
-	if botID := strings.TrimSpace(c.Param("botID")); botID != "" {
-		p.BotID = botID
-	}
-	if p.BotID == "" {
-		abortHTTPError(c, badRequestErr("missing bot_id"))
-		return
-	}
-	draft, err := bots.CreateExportDraft(ctx, caller, p.BotID, p.Memories, p.Skills, p.GettingStarted)
-	if err != nil {
-		abortDomainError(c, err)
-		return
-	}
-	c.JSON(http.StatusOK, draft)
+// --- Huma Typed Request / Response Contracts for Bot Export, Sharing & Market ---
+
+type botSharePathInput struct {
+	BotID string `path:"botID" doc:"员工 ID"`
 }
 
-func (cp *Server) handleBotExportDraftGet(c *gin.Context) {
-	ctx, caller := requestContext(c)
+type CreateBotExportDraftRequest struct {
+	Memories       []string `json:"memories,omitempty"`
+	Skills         []string `json:"skills,omitempty"`
+	GettingStarted string   `json:"getting_started,omitempty"`
+}
+
+type createBotExportDraftInput struct {
+	BotID string `path:"botID" doc:"员工 ID"`
+	Body  *CreateBotExportDraftRequest
+}
+
+type getBotExportDraftInput struct {
+	BotID   string `path:"botID" doc:"员工 ID"`
+	DraftID string `query:"draft_id" required:"true"`
+}
+
+type exportDraftOutput struct {
+	Body bot.ExportDraft
+}
+
+type BotShareStatus struct {
+	Code         string `json:"code"`
+	Published    bool   `json:"published"`
+	ChatSessions int    `json:"chat_sessions"`
+	ChatMessages int    `json:"chat_messages"`
+}
+
+type getBotShareOutput struct {
+	Body BotShareStatus
+}
+
+type PublishBotShareRequest struct {
+	DraftID      string   `json:"draft_id,omitempty"`
+	IncludeChats bool     `json:"include_chats,omitempty"`
+	MessageIDs   []string `json:"message_ids,omitempty"`
+}
+
+type publishBotShareInput struct {
+	BotID string `path:"botID" doc:"员工 ID"`
+	Body  *PublishBotShareRequest
+}
+
+type BotSharePublishResponse struct {
+	Code         string             `json:"code"`
+	Published    bool               `json:"published"`
+	Package      bot.BotSpecPackage `json:"package"`
+	ChatSessions int                `json:"chat_sessions"`
+	ChatMessages int                `json:"chat_messages"`
+}
+
+type publishBotShareOutput struct {
+	Body BotSharePublishResponse
+}
+
+type BotShareRevokeBody struct {
+	Revoked bool `json:"revoked"`
+}
+
+type revokeBotShareOutput struct {
+	Body BotShareRevokeBody
+}
+
+type shareTokenPathInput struct {
+	Token string `path:"token"`
+}
+
+type BotSharePreviewResponse struct {
+	Code         string             `json:"code"`
+	Package      bot.BotSpecPackage `json:"package"`
+	ChatSessions int                `json:"chat_sessions"`
+	ChatMessages int                `json:"chat_messages"`
+}
+
+type previewBotShareOutput struct {
+	Body BotSharePreviewResponse
+}
+
+type ImportBotShareRequest struct {
+	RunnerID     string `json:"runner_id,omitempty"`
+	IncludeChats *bool  `json:"include_chats,omitempty"`
+}
+
+type importBotShareInput struct {
+	Token string `path:"token"`
+	Body  *ImportBotShareRequest
+}
+
+type MarketTemplateListBody struct {
+	Templates []bot.MarketTemplate `json:"templates"`
+}
+
+type listMarketTemplatesOutput struct {
+	Body MarketTemplateListBody
+}
+
+type ImportMarketTemplateRequest struct {
+	RunnerID string `json:"runner_id,omitempty"`
+}
+
+type importMarketTemplateInput struct {
+	ID   string `path:"id"`
+	Body *ImportMarketTemplateRequest
+}
+
+func (cp *Server) registerMarketShareHumaRoutes(authed huma.API) {
+	huma.Register(authed, huma.Operation{
+		OperationID: "createBotExportDraft",
+		Method:      http.MethodPost,
+		Path:        "/bots/{botID}/export-draft",
+		Summary:     "创建员工导出/分享草稿",
+		Tags:        []string{"Bots"},
+	}, cp.humaBotExportDraftCreate)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "getBotExportDraft",
+		Method:      http.MethodGet,
+		Path:        "/bots/{botID}/export-draft",
+		Summary:     "查询员工导出草稿",
+		Tags:        []string{"Bots"},
+	}, cp.humaBotExportDraftGet)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "getBotShare",
+		Method:      http.MethodGet,
+		Path:        "/bots/{botID}/share",
+		Summary:     "查询员工当前分享状态",
+		Tags:        []string{"Bots"},
+	}, cp.humaBotShareGet)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "publishBotShare",
+		Method:      http.MethodPost,
+		Path:        "/bots/{botID}/share",
+		Summary:     "发布员工分享链接/卡片",
+		Tags:        []string{"Bots"},
+	}, cp.humaBotSharePublish)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "revokeBotShare",
+		Method:      http.MethodDelete,
+		Path:        "/bots/{botID}/share",
+		Summary:     "撤销员工分享",
+		Tags:        []string{"Bots"},
+	}, cp.humaBotShareRevoke)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "previewBotShare",
+		Method:      http.MethodGet,
+		Path:        "/shares/{token}",
+		Summary:     "预览员工分享内容",
+		Tags:        []string{"Bots"},
+	}, cp.humaBotSharePreview)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "importBotShare",
+		Method:      http.MethodPost,
+		Path:        "/shares/{token}/import",
+		Summary:     "从分享码导入创建员工",
+		Tags:        []string{"Bots"},
+	}, cp.humaBotShareImport)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "listMarketTemplates",
+		Method:      http.MethodGet,
+		Path:        "/market/templates",
+		Summary:     "列出集市员工模板",
+		Tags:        []string{"Bots"},
+	}, cp.humaMarketTemplatesList)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "importMarketTemplate",
+		Method:      http.MethodPost,
+		Path:        "/market/templates/{id}/import",
+		Summary:     "从集市模板导入创建员工",
+		Tags:        []string{"Bots"},
+	}, cp.humaMarketTemplatesImport)
+}
+
+func (cp *Server) humaBotExportDraftCreate(ctx context.Context, in *createBotExportDraftInput) (*exportDraftOutput, error) {
+	caller := humaCaller(ctx)
 	bots := cp.Bots
 	if bots == nil {
-		abortHTTPError(c, internalErr("bot store unavailable"))
-		return
+		return nil, humaHTTPError(ctx, internalErr("bot store unavailable"))
 	}
-	draftID := strings.TrimSpace(c.Query("draft_id"))
+	botID := strings.TrimSpace(in.BotID)
+	if botID == "" {
+		return nil, humaHTTPError(ctx, badRequestErr("missing bot_id"))
+	}
+	var memories, skills []string
+	var gettingStarted string
+	if in.Body != nil {
+		memories = in.Body.Memories
+		skills = in.Body.Skills
+		gettingStarted = in.Body.GettingStarted
+	}
+	draft, err := bots.CreateExportDraft(ctx, caller, botID, memories, skills, gettingStarted)
+	if err != nil {
+		return nil, humaDomainError(ctx, err)
+	}
+	return &exportDraftOutput{Body: draft}, nil
+}
+
+func (cp *Server) humaBotExportDraftGet(ctx context.Context, in *getBotExportDraftInput) (*exportDraftOutput, error) {
+	caller := humaCaller(ctx)
+	bots := cp.Bots
+	if bots == nil {
+		return nil, humaHTTPError(ctx, internalErr("bot store unavailable"))
+	}
+	draftID := strings.TrimSpace(in.DraftID)
 	if draftID == "" {
-		abortHTTPError(c, badRequestErr("missing draft_id"))
-		return
+		return nil, humaHTTPError(ctx, badRequestErr("missing draft_id"))
 	}
 	draft, err := bots.GetExportDraft(ctx, caller, draftID)
 	if err != nil {
-		abortDomainError(c, err)
-		return
+		return nil, humaDomainError(ctx, err)
 	}
-	c.JSON(http.StatusOK, draft)
+	return &exportDraftOutput{Body: draft}, nil
 }
 
-func (cp *Server) handleBotShareGet(c *gin.Context) {
-	ctx, caller := requestContext(c)
+func (cp *Server) humaBotShareGet(ctx context.Context, in *botSharePathInput) (*getBotShareOutput, error) {
+	caller := humaCaller(ctx)
 	bots := cp.Bots
 	if bots == nil {
-		c.JSON(http.StatusOK, gin.H{"code": "", "published": false, "chat_sessions": 0, "chat_messages": 0})
-		return
+		return &getBotShareOutput{Body: BotShareStatus{}}, nil
 	}
-	botID := strings.TrimSpace(c.Param("botID"))
+	botID := strings.TrimSpace(in.BotID)
 	if botID == "" {
-		abortHTTPError(c, badRequestErr("missing bot_id"))
-		return
+		return nil, humaHTTPError(ctx, badRequestErr("missing bot_id"))
 	}
 	code, chatSess, chatMsgs, err := bots.GetBotShareStatus(ctx, caller, botID)
 	if err != nil {
-		abortDomainError(c, err)
-		return
+		return nil, humaDomainError(ctx, err)
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"code":          code,
-		"published":     code != "",
-		"chat_sessions": chatSess,
-		"chat_messages": chatMsgs,
-	})
+	return &getBotShareOutput{
+		Body: BotShareStatus{
+			Code:         code,
+			Published:    code != "",
+			ChatSessions: chatSess,
+			ChatMessages: chatMsgs,
+		},
+	}, nil
 }
 
-func (cp *Server) handleBotSharePublish(c *gin.Context) {
-	ctx, caller := requestContext(c)
+func (cp *Server) humaBotSharePublish(ctx context.Context, in *publishBotShareInput) (*publishBotShareOutput, error) {
+	caller := humaCaller(ctx)
 	bots := cp.Bots
 	if bots == nil {
-		abortHTTPError(c, internalErr("bot store unavailable"))
-		return
+		return nil, humaHTTPError(ctx, internalErr("bot store unavailable"))
 	}
-	var p struct {
-		BotID        string   `json:"bot_id"`
-		DraftID      string   `json:"draft_id"`
-		IncludeChats bool     `json:"include_chats"`
-		MessageIDs   []string `json:"message_ids"`
+	botID := strings.TrimSpace(in.BotID)
+	var draftID string
+	var includeChats bool
+	var messageIDs []string
+	if in.Body != nil {
+		draftID = in.Body.DraftID
+		includeChats = in.Body.IncludeChats
+		messageIDs = in.Body.MessageIDs
 	}
-	if err := bindJSON(c, &p); err != nil {
-		abortHTTPError(c, badRequestErr("bot_id or draft_id is required"))
-		return
-	}
-	if botID := strings.TrimSpace(c.Param("botID")); botID != "" {
-		p.BotID = botID
-	}
-	if p.BotID == "" && p.DraftID == "" {
-		abortHTTPError(c, badRequestErr("bot_id or draft_id is required"))
-		return
+	if botID == "" && draftID == "" {
+		return nil, humaHTTPError(ctx, badRequestErr("bot_id or draft_id is required"))
 	}
 	var sharedChats []bot.BotSharedChatSession
-	if p.IncludeChats || len(p.MessageIDs) > 0 {
-		targetBotID := strings.TrimSpace(p.BotID)
-		if targetBotID != "" {
-			chats, cerr := cp.collectRedactedBotChats(ctx, caller, targetBotID, p.MessageIDs)
+	if includeChats || len(messageIDs) > 0 {
+		if botID != "" {
+			chats, cerr := cp.collectRedactedBotChats(ctx, caller, botID, messageIDs)
 			if cerr != nil {
-				abortDomainError(c, cerr)
-				return
+				return nil, humaDomainError(ctx, cerr)
 			}
-			if len(p.MessageIDs) > 0 && len(chats) == 0 {
-				abortHTTPError(c, badRequestErr("勾选的聊天记录已不存在，请重新勾选"))
-				return
+			if len(messageIDs) > 0 && len(chats) == 0 {
+				return nil, humaHTTPError(ctx, badRequestErr("勾选的聊天记录已不存在，请重新勾选"))
 			}
 			sharedChats = chats
 		}
 	}
-	code, pkg, chatSess, chatMsgs, err := bots.PublishBotShareWithChats(ctx, caller, p.BotID, p.DraftID, sharedChats)
+	code, pkg, chatSess, chatMsgs, err := bots.PublishBotShareWithChats(ctx, caller, botID, draftID, sharedChats)
 	if err != nil {
-		abortDomainError(c, err)
-		return
+		return nil, humaDomainError(ctx, err)
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"code":          code,
-		"published":     true,
-		"package":       pkg,
-		"chat_sessions": chatSess,
-		"chat_messages": chatMsgs,
-	})
+	return &publishBotShareOutput{
+		Body: BotSharePublishResponse{
+			Code:         code,
+			Published:    true,
+			Package:      pkg,
+			ChatSessions: chatSess,
+			ChatMessages: chatMsgs,
+		},
+	}, nil
 }
 
-func (cp *Server) handleBotShareRevoke(c *gin.Context) {
-	ctx, caller := requestContext(c)
+func (cp *Server) humaBotShareRevoke(ctx context.Context, in *botSharePathInput) (*revokeBotShareOutput, error) {
+	caller := humaCaller(ctx)
 	bots := cp.Bots
 	if bots == nil {
-		abortHTTPError(c, internalErr("bot store unavailable"))
-		return
+		return nil, humaHTTPError(ctx, internalErr("bot store unavailable"))
 	}
-	botID := strings.TrimSpace(c.Param("botID"))
+	botID := strings.TrimSpace(in.BotID)
 	if botID == "" {
-		abortHTTPError(c, badRequestErr("missing bot_id"))
-		return
+		return nil, humaHTTPError(ctx, badRequestErr("missing bot_id"))
 	}
 	if err := bots.RevokeBotShare(ctx, caller, botID); err != nil {
-		abortDomainError(c, err)
-		return
+		return nil, humaDomainError(ctx, err)
 	}
-	c.JSON(http.StatusOK, gin.H{"revoked": true})
+	return &revokeBotShareOutput{Body: BotShareRevokeBody{Revoked: true}}, nil
 }
 
-func (cp *Server) handleBotSharePreview(c *gin.Context) {
-	ctx, _ := requestContext(c)
+func (cp *Server) humaBotSharePreview(ctx context.Context, in *shareTokenPathInput) (*previewBotShareOutput, error) {
 	bots := cp.Bots
 	if bots == nil {
-		abortHTTPError(c, internalErr("bot store unavailable"))
-		return
+		return nil, humaHTTPError(ctx, internalErr("bot store unavailable"))
 	}
-	code := strings.TrimSpace(c.Param("token"))
+	code := strings.TrimSpace(in.Token)
 	if code == "" {
-		abortHTTPError(c, badRequestErr("code is required"))
-		return
+		return nil, humaHTTPError(ctx, badRequestErr("code is required"))
 	}
 	pkg, err := bots.ResolveSharePackage(ctx, code)
 	if err != nil {
-		abortDomainError(c, err)
-		return
+		return nil, humaDomainError(ctx, err)
 	}
 	chatMsgs := 0
 	for _, cs := range pkg.Chats {
 		chatMsgs += len(cs.Messages)
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"code":          bot.FormatShareCode(code),
-		"package":       pkg,
-		"chat_sessions": len(pkg.Chats),
-		"chat_messages": chatMsgs,
-	})
+	return &previewBotShareOutput{
+		Body: BotSharePreviewResponse{
+			Code:         bot.FormatShareCode(code),
+			Package:      pkg,
+			ChatSessions: len(pkg.Chats),
+			ChatMessages: chatMsgs,
+		},
+	}, nil
 }
 
-func (cp *Server) handleBotShareImport(c *gin.Context) {
-	ctx, caller := requestContext(c)
+func (cp *Server) humaBotShareImport(ctx context.Context, in *importBotShareInput) (*botResultOutput, error) {
+	caller := humaCaller(ctx)
 	bots := cp.Bots
 	if bots == nil {
-		abortHTTPError(c, internalErr("bot store unavailable"))
-		return
+		return nil, humaHTTPError(ctx, internalErr("bot store unavailable"))
 	}
-	var p struct {
-		Code         string `json:"code"`
-		RunnerID     string `json:"runner_id"`
-		IncludeChats *bool  `json:"include_chats"`
+	code := strings.TrimSpace(in.Token)
+	if code == "" {
+		return nil, humaHTTPError(ctx, badRequestErr("code is required"))
 	}
-	if err := bindJSON(c, &p); err != nil {
-		abortHTTPError(c, badRequestErr("code is required"))
-		return
-	}
-	if token := strings.TrimSpace(c.Param("token")); token != "" {
-		p.Code = token
-	}
-	if strings.TrimSpace(p.Code) == "" {
-		abortHTTPError(c, badRequestErr("code is required"))
-		return
-	}
-	pkg, err := bots.ResolveSharePackage(ctx, p.Code)
+	pkg, err := bots.ResolveSharePackage(ctx, code)
 	if err != nil {
-		abortDomainError(c, err)
-		return
+		return nil, humaDomainError(ctx, err)
 	}
-	includeChats := p.IncludeChats == nil || *p.IncludeChats
-	created, err := cp.ImportBotPackage(ctx, caller, pkg, p.RunnerID, includeChats)
+	var runnerID string
+	includeChats := true
+	if in.Body != nil {
+		runnerID = in.Body.RunnerID
+		if in.Body.IncludeChats != nil {
+			includeChats = *in.Body.IncludeChats
+		}
+	}
+	created, err := cp.ImportBotPackage(ctx, caller, pkg, runnerID, includeChats)
 	if err != nil {
-		abortDomainError(c, err)
-		return
+		return nil, humaDomainError(ctx, err)
 	}
-	c.JSON(http.StatusOK, created)
+	return &botResultOutput{Body: created}, nil
 }
 
-func (cp *Server) handleMarketTemplatesList(c *gin.Context) {
-	ctx, _ := requestContext(c)
+func (cp *Server) humaMarketTemplatesList(ctx context.Context, _ *struct{}) (*listMarketTemplatesOutput, error) {
 	bots := cp.Bots
 	if bots == nil {
-		c.JSON(http.StatusOK, gin.H{"templates": []bot.MarketTemplate{}})
-		return
+		return &listMarketTemplatesOutput{Body: MarketTemplateListBody{Templates: []bot.MarketTemplate{}}}, nil
 	}
 	list, err := bots.ListMarketTemplates(ctx, false)
 	if err != nil {
-		abortDomainError(c, err)
-		return
+		return nil, humaDomainError(ctx, err)
 	}
-	c.JSON(http.StatusOK, gin.H{"templates": list})
+	if list == nil {
+		list = []bot.MarketTemplate{}
+	}
+	return &listMarketTemplatesOutput{Body: MarketTemplateListBody{Templates: list}}, nil
 }
 
-func (cp *Server) handleMarketTemplatesImport(c *gin.Context) {
-	ctx, caller := requestContext(c)
+func (cp *Server) humaMarketTemplatesImport(ctx context.Context, in *importMarketTemplateInput) (*botResultOutput, error) {
+	caller := humaCaller(ctx)
 	bots := cp.Bots
 	if bots == nil {
-		abortHTTPError(c, internalErr("bot store unavailable"))
-		return
+		return nil, humaHTTPError(ctx, internalErr("bot store unavailable"))
 	}
-	var p struct {
-		TemplateID string `json:"template_id"`
-		RunnerID   string `json:"runner_id"`
+	templateID := strings.TrimSpace(in.ID)
+	if templateID == "" {
+		return nil, humaHTTPError(ctx, badRequestErr("template_id is required"))
 	}
-	if err := bindJSON(c, &p); err != nil {
-		abortHTTPError(c, badRequestErr("template_id is required"))
-		return
-	}
-	if id := strings.TrimSpace(c.Param("id")); id != "" {
-		p.TemplateID = id
-	}
-	if strings.TrimSpace(p.TemplateID) == "" {
-		abortHTTPError(c, badRequestErr("template_id is required"))
-		return
-	}
-	tpl, err := bots.GetMarketTemplate(ctx, p.TemplateID)
+	tpl, err := bots.GetMarketTemplate(ctx, templateID)
 	if err != nil || !tpl.Enabled {
-		abortHTTPError(c, badRequestErr("market template not found"))
-		return
+		return nil, humaHTTPError(ctx, badRequestErr("market template not found"))
 	}
-	created, err := cp.ImportBotPackage(ctx, caller, tpl.Package, p.RunnerID, false)
+	var runnerID string
+	if in.Body != nil {
+		runnerID = in.Body.RunnerID
+	}
+	created, err := cp.ImportBotPackage(ctx, caller, tpl.Package, runnerID, false)
 	if err != nil {
-		abortDomainError(c, err)
-		return
+		return nil, humaDomainError(ctx, err)
 	}
-	c.JSON(http.StatusOK, created)
+	return &botResultOutput{Body: created}, nil
 }

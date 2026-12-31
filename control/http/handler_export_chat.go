@@ -149,21 +149,6 @@ func (cp *Server) collectRedactedBotChats(ctx context.Context, caller auth.Princ
 	}}, nil
 }
 
-func (cp *Server) handleBotChatsList(c *gin.Context) {
-	ctx, caller := requestContext(c)
-	botID := strings.TrimSpace(c.Param("botID"))
-	if botID == "" {
-		abortHTTPError(c, badRequestErr("missing bot_id"))
-		return
-	}
-	sessions, err := cp.collectRedactedBotChats(ctx, caller, botID, nil)
-	if err != nil {
-		abortDomainError(c, err)
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{"sessions": sessions})
-}
-
 func safeExportFileName(s string) string {
 	s = strings.TrimSpace(s)
 	if s == "" {

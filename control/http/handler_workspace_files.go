@@ -17,8 +17,115 @@ import (
 	"github.com/curu-labs/vbot-controld/control/http/middleware"
 	"github.com/curu-labs/vbot-controld/control/http/response"
 	"github.com/curu-labs/vbot-controld/control/runner/protocol"
+	"github.com/danielgtaylor/huma/v2"
 	"github.com/gin-gonic/gin"
 )
+
+// --- Huma Typed Request / Response Contracts for Workspace Files ---
+
+type listWorkspaceFilesInput struct {
+	RunnerID string `query:"runner_id" required:"true"`
+	MaxFiles int    `query:"max_files" minimum:"1" maximum:"1000"`
+}
+
+type listWorkspaceFilesOutput struct {
+	Body protocol.WorkspaceSnapshotResult
+}
+
+type readWorkspaceFileInput struct {
+	RunnerID string `query:"runner_id" required:"true"`
+	Path     string `query:"path" required:"true"`
+}
+
+type WorkspaceFileBody struct {
+	Path    string `json:"path"`
+	Content string `json:"content"`
+}
+
+type readWorkspaceFileOutput struct {
+	Body WorkspaceFileBody
+}
+
+func (cp *Server) registerWorkspaceFilesHumaRoutes(authed huma.API) {
+	huma.Register(authed, huma.Operation{
+		OperationID: "listWorkspaceFiles",
+		Method:      http.MethodGet,
+		Path:        "/workspaces/files",
+		Summary:     "获取指定 Runner 的工作区文件树快照",
+		Tags:        []string{"Infrastructure"},
+	}, cp.humaWorkspaceFiles)
+
+	huma.Register(authed, huma.Operation{
+		OperationID: "readWorkspaceFile",
+		Method:      http.MethodGet,
+		Path:        "/workspaces/file",
+		Summary:     "读取指定 Runner 工作区内的文件内容",
+		Tags:        []string{"Infrastructure"},
+	}, cp.humaWorkspaceReadFile)
+}
+
+func (cp *Server) humaWorkspaceFiles(ctx context.Context, in *listWorkspaceFilesInput) (*listWorkspaceFilesOutput, error) {
+	runnerID := strings.TrimSpace(in.RunnerID)
+	if runnerID == "" {
+		return nil, humaHTTPError(ctx, badRequestErr("missing runner_id"))
+	}
+	maxFiles := 300
+	if in.MaxFiles > 0 && in.MaxFiles <= 1000 {
+		maxFiles = in.MaxFiles
+	}
+	if err := cp.AuthorizeRunner(ctx, humaCaller(ctx), runnerID); err != nil {
+		return nil, humaDomainError(ctx, err)
+	}
+	if cp.Runners == nil {
+		return nil, humaHTTPError(ctx, internalErr("runner hub unavailable"))
+	}
+	snap, err := cp.Runners.WorkspaceSnapshot(ctx, runnerID, protocol.WorkspaceSnapshotParams{
+		MaxFiles:      maxFiles,
+		IncludeGit:    true,
+		IncludeSkills: true,
+	})
+	if err != nil {
+		return nil, humaDomainError(ctx, err)
+	}
+	if snap.TopFiles == nil {
+		snap.TopFiles = []string{}
+	}
+	if snap.Skills == nil {
+		snap.Skills = []struct {
+			Name         string `json:"name"`
+			Description  string `json:"description"`
+			RelativePath string `json:"relative_path"`
+		}{}
+	}
+	return &listWorkspaceFilesOutput{Body: snap}, nil
+}
+
+func (cp *Server) humaWorkspaceReadFile(ctx context.Context, in *readWorkspaceFileInput) (*readWorkspaceFileOutput, error) {
+	runnerID := strings.TrimSpace(in.RunnerID)
+	filePath := strings.TrimSpace(in.Path)
+	if runnerID == "" || filePath == "" {
+		return nil, humaHTTPError(ctx, badRequestErr("missing runner_id or path"))
+	}
+	if err := cp.AuthorizeRunner(ctx, humaCaller(ctx), runnerID); err != nil {
+		return nil, humaDomainError(ctx, err)
+	}
+	if cp.Runners == nil {
+		return nil, humaHTTPError(ctx, internalErr("runner hub unavailable"))
+	}
+	rawArgs, _ := json.Marshal(map[string]any{"file_path": filePath})
+	res, err := cp.Runners.ExecuteTool(ctx, runnerID, protocol.ToolExecuteParams{
+		ToolName:  "fs.read",
+		Arguments: rawArgs,
+		TimeoutMs: 15_000,
+	}, nil)
+	if err != nil {
+		return nil, humaDomainError(ctx, err)
+	}
+	if res.Status != protocol.ToolStatusOk {
+		return nil, humaHTTPError(ctx, internalErr(res.Output))
+	}
+	return &readWorkspaceFileOutput{Body: WorkspaceFileBody{Path: filePath, Content: res.Output}}, nil
+}
 
 const (
 	MaxWorkspaceUploadBytes     = 10 << 20 // 10 MiB
