@@ -1,6 +1,6 @@
 // Package channel implements the vendor-agnostic VBot Channel Gateway protocol.
-// External messaging channel services (IM apps, mobile companions, etc.) run out-of-process
-// and exchange HMAC-SHA256 authenticated HTTP payloads with controld.
+// External messaging channel services run out-of-process and exchange
+// HMAC-SHA256 authenticated HTTP payloads with controld.
 package channel
 
 import (
@@ -23,17 +23,15 @@ const (
 	HeaderTimestamp = "X-VBot-Timestamp"
 	HeaderSignature = "X-VBot-Signature"
 
-	MaxSignatureSkew = 5 * time.Minute
-
+	MaxSignatureSkew    = 5 * time.Minute
 	DefaultPushDelaySec = 180
 	MinPushDelaySec     = 0
 	MaxPushDelaySec     = 3600
 
 	InboundEventStatusReceived  = "received"
 	InboundEventStatusDelivered = "delivered"
-
-	DeliveryStatusClaiming = "claiming"
-	DeliveryStatusPending  = "pending"
+	DeliveryStatusClaiming      = "claiming"
+	DeliveryStatusPending       = "pending"
 )
 
 var (
@@ -41,12 +39,10 @@ var (
 	ErrAdapterDisabled  = errors.New("channel adapter is disabled")
 	ErrInvalidSignature = errors.New("invalid channel gateway signature")
 	ErrMissingEventID   = errors.New("external_event_id is required")
-	ErrInvalidDecision  = errors.New("invalid approval decision")
 )
 
-// ComputeSignature signs an HTTP request using HMAC-SHA256 over canonical fields:
-//
-//	<unix_timestamp>\n<METHOD>\n<path>\n<sha256_hex(body)>
+// ComputeSignature signs an HTTP request using HMAC-SHA256 over
+// `<unix_ts>\n<METHOD>\n<path>\n<sha256_hex(body)>`.
 func ComputeSignature(secret, timestamp, method, reqPath string, body []byte) string {
 	bodyHash := sha256.Sum256(body)
 	canonical := timestamp + "\n" + strings.ToUpper(strings.TrimSpace(method)) + "\n" + reqPath + "\n" + hex.EncodeToString(bodyHash[:])
@@ -55,47 +51,35 @@ func ComputeSignature(secret, timestamp, method, reqPath string, body []byte) st
 	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
 }
 
-// SignRequest attaches X-VBot-Channel-Id, X-VBot-Timestamp, and X-VBot-Signature to an outbound request.
+// SignRequest attaches X-VBot-Channel-Id, X-VBot-Timestamp, and X-VBot-Signature.
 func SignRequest(req *http.Request, channelID, secret string, body []byte, now time.Time) {
 	ts := strconv.FormatInt(now.Unix(), 10)
-	sig := ComputeSignature(secret, ts, req.Method, req.URL.Path, body)
 	req.Header.Set(HeaderChannelID, channelID)
 	req.Header.Set(HeaderTimestamp, ts)
-	req.Header.Set(HeaderSignature, sig)
+	req.Header.Set(HeaderSignature, ComputeSignature(secret, ts, req.Method, req.URL.Path, body))
 }
 
-// VerifySignature validates an inbound Channel Gateway request against the adapter's shared secret.
-// Always fails closed when secret, timestamp, or signature is missing or stale.
+// VerifySignature validates an HMAC-SHA256 request; always fails closed.
 func VerifySignature(secret, timestamp, signature, method, reqPath string, body []byte, now time.Time) error {
-	if strings.TrimSpace(secret) == "" {
-		return ErrInvalidSignature
-	}
-	tsStr := strings.TrimSpace(timestamp)
-	sig := strings.TrimSpace(signature)
-	if tsStr == "" || sig == "" {
+	tsStr, sig := strings.TrimSpace(timestamp), strings.TrimSpace(signature)
+	if strings.TrimSpace(secret) == "" || tsStr == "" || sig == "" {
 		return ErrInvalidSignature
 	}
 	ts, err := strconv.ParseInt(tsStr, 10, 64)
 	if err != nil {
 		return ErrInvalidSignature
 	}
-	skew := now.Sub(time.Unix(ts, 0))
-	if skew < 0 {
-		skew = -skew
-	}
-	if skew > MaxSignatureSkew {
+	if skew := now.Sub(time.Unix(ts, 0)); skew > MaxSignatureSkew || skew < -MaxSignatureSkew {
 		return ErrInvalidSignature
 	}
-	expected := ComputeSignature(secret, tsStr, method, reqPath, body)
-	if !hmac.Equal([]byte(expected), []byte(sig)) {
+	if !hmac.Equal([]byte(ComputeSignature(secret, tsStr, method, reqPath, body)), []byte(sig)) {
 		return ErrInvalidSignature
 	}
 	return nil
 }
 
-// ParseApprovalDecision strictly validates an inbound channel approval decision.
-// Only explicit allow_once / allow / deny values are accepted; unknown or empty values fail closed.
-func ParseApprovalDecision(raw string) (decision string, allow bool, ok bool) {
+// ParseApprovalDecision strictly validates an inbound approval decision (fail closed).
+func ParseApprovalDecision(raw string) (decision string, allow, ok bool) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case api.DecisionAllowOnce, "allow":
 		return api.DecisionAllowOnce, true, true
@@ -106,22 +90,21 @@ func ParseApprovalDecision(raw string) (decision string, allow bool, ok bool) {
 	}
 }
 
-// FormatResolvedNote formats a channel-neutral status summary shown on closed interactive cards.
+// FormatResolvedNote formats a channel-neutral status summary for closed cards.
 func FormatResolvedNote(channelTitle, via, decision string) string {
 	if decision == "expired" {
 		return "已过期，未处理"
 	}
 	where := "桌面端"
-	switch strings.TrimSpace(via) {
+	switch v := strings.TrimSpace(via); v {
 	case "", api.ViaDesktop:
-		where = "桌面端"
 	case api.ViaSystem:
 		where = "系统"
 	default:
 		if strings.TrimSpace(channelTitle) != "" {
 			where = channelTitle + "端"
 		} else {
-			where = via + "端"
+			where = v + "端"
 		}
 	}
 	what := map[string]string{
@@ -137,8 +120,6 @@ func FormatResolvedNote(channelTitle, via, decision string) string {
 	}
 	return fmt.Sprintf("✓ 已在%s处理（%s）", where, what)
 }
-
-// --- Outbound protocol (controld -> adapter) ---
 
 type OutboundSendTextRequest struct {
 	UserID         string `json:"user_id"`
@@ -195,7 +176,7 @@ type AdapterUserConfigResponse struct {
 
 type AdapterOnboardingResponse struct {
 	FlowID         string         `json:"flow_id,omitempty"`
-	Status         string         `json:"status"` // idle | pending | connected | error | expired
+	Status         string         `json:"status"`
 	QRURL          string         `json:"qr_url,omitempty"`
 	InstallID      string         `json:"install_id,omitempty"`
 	ExternalUserID string         `json:"external_user_id,omitempty"`
@@ -203,8 +184,6 @@ type AdapterOnboardingResponse struct {
 	ExpiresAtMs    int64          `json:"expires_at_ms,omitempty"`
 	Meta           map[string]any `json:"meta,omitempty"`
 }
-
-// --- Inbound protocol (adapter -> controld) ---
 
 type InboundMessageRequest struct {
 	InstallID       string         `json:"install_id"`

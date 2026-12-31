@@ -26,8 +26,6 @@ import (
 const (
 	ConnKindMCPHTTP = "mcp_http"
 	ConnKindHTTPAPI = "http_api"
-	// legacyConnKindWorkspaceAPI is normalized to ConnKindHTTPAPI on read/write for rolling upgrades.
-	legacyConnKindWorkspaceAPI = "coder"
 
 	ScopeUser     = "user"
 	ScopePlatform = "platform"
@@ -118,14 +116,7 @@ func isCatalogEndpointReady(endpoint, source string) bool {
 }
 
 func normalizeConnKind(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case ConnKindMCPHTTP:
-		return ConnKindMCPHTTP
-	case ConnKindHTTPAPI, legacyConnKindWorkspaceAPI:
-		return ConnKindHTTPAPI
-	default:
-		return strings.ToLower(strings.TrimSpace(raw))
-	}
+	return strings.ToLower(strings.TrimSpace(raw))
 }
 
 func isSupportedConnKind(kind string) bool {
@@ -245,32 +236,14 @@ type McpServerSummary struct {
 
 // AppStore manages multi-user encrypted connections, per-Bot grants, and Streamable HTTP MCP sessions.
 type AppStore struct {
-	gdb                 *gorm.DB
-	vault               *vault.Vault
-	allowPrivate        bool
-	trustedInternalURLs []string
-	httpClient          *http.Client
+	gdb          *gorm.DB
+	vault        *vault.Vault
+	allowPrivate bool
+	httpClient   *http.Client
 
 	mu           sync.Mutex
 	nextMcpReqID atomic.Int64
 	oauth        oauthRuntimeState
-}
-
-// SetTrustedInternalURLs registers cluster-internal endpoint base URLs explicitly trusted by
-// the operator even when global private-network MCP access is disabled.
-func (s *AppStore) SetTrustedInternalURLs(urls ...string) {
-	if s == nil {
-		return
-	}
-	var clean []string
-	for _, raw := range urls {
-		if u := strings.TrimRight(strings.TrimSpace(raw), "/"); u != "" {
-			clean = append(clean, u)
-		}
-	}
-	s.mu.Lock()
-	s.trustedInternalURLs = clean
-	s.mu.Unlock()
 }
 
 // SetAllowPrivate updates the private-network MCP endpoint policy at runtime.
@@ -287,21 +260,10 @@ func (s *AppStore) SetAllowPrivate(allow bool) {
 	s.httpClient = ssrf.NewSafeHTTPClient(45*time.Second, allow)
 }
 
-func (s *AppStore) allowPrivateForEndpoint(_ string, endpoint string) bool {
+func (s *AppStore) isPrivateAllowed() bool {
 	s.mu.Lock()
-	allow := s.allowPrivate
-	trusted := s.trustedInternalURLs
-	s.mu.Unlock()
-	if allow {
-		return true
-	}
-	clean := strings.TrimRight(strings.TrimSpace(endpoint), "/")
-	for _, t := range trusted {
-		if strings.EqualFold(clean, t) {
-			return true
-		}
-	}
-	return false
+	defer s.mu.Unlock()
+	return s.allowPrivate
 }
 
 type streamableMcpSession struct {
@@ -315,12 +277,11 @@ type streamableMcpSession struct {
 // WithTx returns a view of the store whose queries all run inside tx (see bot.SQLStore.WithTx).
 func (s *AppStore) WithTx(tx *gorm.DB) *AppStore {
 	s.mu.Lock()
-	trusted := append([]string(nil), s.trustedInternalURLs...)
 	allow := s.allowPrivate
 	hc := s.httpClient
 	s.mu.Unlock()
 	return &AppStore{
-		gdb: tx, vault: s.vault, allowPrivate: allow, trustedInternalURLs: trusted,
+		gdb: tx, vault: s.vault, allowPrivate: allow,
 		httpClient: hc,
 	}
 }
@@ -404,7 +365,7 @@ func (s *AppStore) SaveConnection(ctx context.Context, caller auth.Principal, in
 	}
 
 	endpoint := strings.TrimSpace(in.EndpointURL)
-	validURL, err := ssrf.ValidateExternalEndpoint(endpoint, s.allowPrivateForEndpoint(kind, endpoint))
+	validURL, err := ssrf.ValidateExternalEndpoint(endpoint, s.isPrivateAllowed())
 	if err != nil {
 		return AppConnection{}, err
 	}

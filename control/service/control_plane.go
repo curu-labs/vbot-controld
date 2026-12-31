@@ -49,42 +49,34 @@ type ControlPlane struct {
 	TokenLimits quota.Limits
 	Authn       *auth.Authenticator
 	// VerifyBearer replaces Authn's token check; only tests set it.
-	VerifyBearer                      func(token string) (auth.Principal, error)
-	Catalog                           *llm.ModelCatalog
-	DefaultModel                      string
-	CompactModel                      string
-	MemoryModel                       string
-	OIDC                              *sso.OIDCProvider
-	SSO                               sso.SSOProvider
-	Sandboxes                         *providersvc.Manager
-	Bots                              *bot.SQLStore
-	Apps                              *ecosystem.AppStore
-	Models                            *models.Store
-	LocalAuth                         *localauth.Store
-	Channels                          *channel.Gateway
-	RemoteTasks                       *remotetask.Store
-	Takeovers                         *devices.Coordinator
-	DefaultRemoteTaskURL              string
-	DefaultRemoteTaskToken            string
-	DefaultRemoteTaskTokenHeader      string
-	DefaultRemoteTaskWorkspacesPath   string
-	DefaultRemoteTaskWebhookSigHeader string
-	defaultRemoteWebhookURL           string
-	defaultRemoteWebhookSecret        string
-	TrustedInternalURLs               []string
-	HubTransport                      http.RoundTripper // vbot-hub 下载用；nil 时克隆 http.DefaultTransport，测试注入假 GitHub
-	hubCheck                          hubCheckState
-	ChannelHTTPClient                 *http.Client
-	BrowserExecutor                   func(ctx context.Context, runnerID, op string, rawArgs json.RawMessage) (string, error)
-	RunnerExec                        RunnerToolExecutor
-	AllowPrivateEndpoints             bool
-	EnableAutoOnboarding              bool
-	vault                             *vault.Vault
-	autoTidy                          atomic.Pointer[autoTidySetting]
-	AccessTokenTTL                    time.Duration
-	RefreshTokenTTL                   time.Duration
-	AdminUsers                        []string
-	AllowedOrigins                    []string
+	VerifyBearer          func(token string) (auth.Principal, error)
+	Catalog               *llm.ModelCatalog
+	DefaultModel          string
+	CompactModel          string
+	MemoryModel           string
+	OIDC                  *sso.OIDCProvider
+	SSO                   sso.SSOProvider
+	Sandboxes             *providersvc.Manager
+	Bots                  *bot.SQLStore
+	Apps                  *ecosystem.AppStore
+	Models                *models.Store
+	LocalAuth             *localauth.Store
+	Channels              *channel.Gateway
+	RemoteTasks           *remotetask.Store
+	Takeovers             *devices.Coordinator
+	HubTransport          http.RoundTripper // vbot-hub 下载用；nil 时克隆 http.DefaultTransport，测试注入假 GitHub
+	hubCheck              hubCheckState
+	ChannelHTTPClient     *http.Client
+	BrowserExecutor       func(ctx context.Context, runnerID, op string, rawArgs json.RawMessage) (string, error)
+	RunnerExec            RunnerToolExecutor
+	AllowPrivateEndpoints bool
+	EnableAutoOnboarding  bool
+	vault                 *vault.Vault
+	autoTidy              atomic.Pointer[autoTidySetting]
+	AccessTokenTTL        time.Duration
+	RefreshTokenTTL       time.Duration
+	AdminUsers            []string
+	AllowedOrigins        []string
 
 	// MinClientContract is the lowest client contract version accepted (env VBOT_MIN_CLIENT_CONTRACT);
 	// empty means the HTTP layer default. MaxClientContract is an emergency cap used while the
@@ -168,7 +160,6 @@ func (cp *ControlPlane) initSubsystems() {
 		}
 	}
 	if apps, err := ecosystem.NewAppStore(gdb, cp.vault, cp.AllowPrivateEndpoints); err == nil {
-		apps.SetTrustedInternalURLs(cp.TrustedInternalURLs...)
 		apps.SetOnAppConnected(func(ctx context.Context, caller auth.Principal, slug, _ string) {
 			cp.AutoResolvePendingToolGate(ctx, caller, office.ToolAppConnect, slug)
 		})
@@ -178,21 +169,18 @@ func (cp *ControlPlane) initSubsystems() {
 		cp.Models = ms
 	}
 	if gw, err := channel.NewGateway(gdb, cp.vault, cp.ChannelHTTPClient); err == nil {
-		gw.SetOnConfigured(func(ctx context.Context, caller auth.Principal, channelID string, configured bool, externalUserID string) {
+		gw.SetOnConfigured(func(ctx context.Context, caller auth.Principal, _ string, configured bool, externalUserID string) {
 			if configured {
 				cp.AutoResolvePendingToolGate(ctx, caller, office.ToolChannelConnect, "")
-				cp.AutoResolvePendingToolGate(ctx, caller, office.ToolRequestFeishuConnect, "")
 			}
 			if externalUserID != "" {
 				cp.AutoResolvePendingToolGate(ctx, caller, office.ToolChannelPair, "")
-				cp.AutoResolvePendingToolGate(ctx, caller, office.ToolRequestFeishuPair, "")
 			}
 		})
 		cp.Channels = gw
 	}
-	if rtStore, err := remotetask.NewStore(gdb, cp.vault, cp.Authn, cp.AllowPrivateEndpoints); err == nil {
+	if rtStore, err := remotetask.NewStore(gdb, cp.vault, cp.Authn); err == nil {
 		cp.RemoteTasks = rtStore
-		cp.syncRemoteTaskFallback()
 	}
 	cp.BindSandboxStore()
 	cp.BindOIDCStore()

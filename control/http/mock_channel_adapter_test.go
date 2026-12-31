@@ -45,7 +45,7 @@ type mockProxiedWebhook struct {
 
 // mockChannelAdapter is an in-process HTTP Channel Adapter implementing the full
 // VBot Channel Gateway HMAC-SHA256 protocol (/v1/outbound/*, /v1/users/*, /webhooks/*
-// <-> /api/v1/channel-gateway/:channel/inbound/*).
+// <-> /internal/channel-gateway/:channel/inbound/*).
 type mockChannelAdapter struct {
 	channelID string
 	title     string
@@ -111,6 +111,29 @@ func (m *mockChannelAdapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "read error", http.StatusBadRequest)
 		return
 	}
+	// Direct vendor webhook ingress (adapter receives webhooks directly and calls controld /internal/channel-gateway/*).
+	if strings.HasPrefix(r.URL.Path, "/webhooks/") {
+		m.mu.Lock()
+		m.proxiedWebhooks = append(m.proxiedWebhooks, mockProxiedWebhook{
+			Method: r.Method,
+			Path:   r.URL.Path,
+			Body:   append([]byte(nil), body...),
+			Header: r.Header.Clone(),
+		})
+		h := m.controldHandler
+		m.mu.Unlock()
+		var ev channel.InboundMessageRequest
+		if h != nil && json.Unmarshal(body, &ev) == nil && ev.ExternalEventID != "" && ev.ExternalUserID != "" && ev.Text != "" {
+			rec := m.postInbound(h, "message", ev)
+			w.WriteHeader(rec.Code)
+			_, _ = w.Write(rec.Body.Bytes())
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"received": true, "path": r.URL.Path})
+		return
+	}
+
 	// Verify every controld -> adapter request with HMAC-SHA256 (fail closed).
 	if err := channel.VerifySignature(
 		m.secret,
@@ -250,17 +273,6 @@ func (m *mockChannelAdapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		m.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 
-	case strings.HasPrefix(r.URL.Path, "/webhooks/"):
-		m.mu.Lock()
-		m.proxiedWebhooks = append(m.proxiedWebhooks, mockProxiedWebhook{
-			Method: r.Method,
-			Path:   r.URL.Path,
-			Body:   append([]byte(nil), body...),
-			Header: r.Header.Clone(),
-		})
-		m.mu.Unlock()
-		_ = json.NewEncoder(w).Encode(map[string]any{"proxied": true, "path": r.URL.Path})
-
 	default:
 		http.NotFound(w, r)
 	}
@@ -277,7 +289,7 @@ func (m *mockChannelAdapter) postInboundSigned(h http.Handler, endpoint string, 
 		m.mu.Unlock()
 	}
 	raw, _ := json.Marshal(payload)
-	path := "/api/v1/channel-gateway/" + m.channelID + "/inbound/" + strings.TrimPrefix(endpoint, "/")
+	path := "/internal/channel-gateway/" + m.channelID + "/inbound/" + strings.TrimPrefix(endpoint, "/")
 	req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(raw))
 	req.Header.Set("Content-Type", "application/json")
 	if secret != "" {

@@ -222,26 +222,6 @@ func TestOnboarding_ActionPreviewPreservesSetupFields(t *testing.T) {
 			t.Fatalf("unexpected channel_pair preview: %+v", ppv)
 		}
 	})
-
-	t.Run("feishu_connect_and_pair", func(t *testing.T) {
-		connectRaw, _ := json.Marshal(map[string]any{"kind": "feishu_connect"})
-		cpv := (agent.Action{Preview: connectRaw}).PreviewView()
-		if cpv == nil || cpv.Kind != "feishu_connect" {
-			t.Fatalf("unexpected feishu_connect preview: %+v", cpv)
-		}
-
-		pairRaw, _ := json.Marshal(map[string]any{
-			"kind":           "feishu_pair",
-			"code":           "a1b2c3",
-			"instruction":    "向飞书机器人私聊发送：绑定 a1b2c3",
-			"expires_in_min": 10,
-		})
-		ppv := (agent.Action{Preview: pairRaw}).PreviewView()
-		if ppv == nil || ppv.Kind != "feishu_pair" || ppv.Code != "a1b2c3" ||
-			ppv.Instruction != "向飞书机器人私聊发送：绑定 a1b2c3" || ppv.ExpiresInMin != 10 {
-			t.Fatalf("unexpected feishu_pair preview: %+v", ppv)
-		}
-	})
 }
 
 func TestOnboarding_GrantAndFeishuAutoResolve(t *testing.T) {
@@ -258,8 +238,8 @@ func TestOnboarding_GrantAndFeishuAutoResolve(t *testing.T) {
 		// Turn 3 (plane bot): after out-of-band bot.grants.save auto-resolves grant
 		sendStep("Plane 授权已完成"),
 		sleepStep(),
-		// Turn 4 (feishu bot): request_feishu_connect
-		toolCallStep(m6ToolCall("call_fs_conn", office.ToolRequestFeishuConnect, `{}`)),
+		// Turn 4 (channel bot): channel_connect
+		toolCallStep(m6ToolCall("call_fs_conn", office.ToolChannelConnect, `{"channel":"feishu"}`)),
 		sendStep("请先在下方卡片连接飞书"),
 		sleepStep(),
 		// Turn 5 (feishu bot): after channel.feishu.configure with secret
@@ -333,20 +313,20 @@ func TestOnboarding_GrantAndFeishuAutoResolve(t *testing.T) {
 		t.Fatalf("expected already-granted app_grant to allow immediately, got handled=%v verdict=%q err=%v", handled, verdict, err)
 	}
 
-	// 3. Feishu bot: configure without app_secret must NOT prematurely resolve request_feishu_connect.
+	// 3. Channel bot: configure without app_secret must NOT prematurely resolve channel_connect.
 	adapter := newMockChannelAdapter("feishu", "飞书")
 	adapter.attach(t, h.cp)
 	var fsBot bot.Bot
 	doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/bots", map[string]any{
-		"name": "飞书管家测试",
-		"role": "feishu",
+		"name": "通道管家测试",
+		"role": "channel",
 	}).Decode(t, &fsBot)
 	_ = doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/sessions/"+fsBot.SessionID+"/turns", map[string]any{
 		"prompt": "连接飞书",
 	})
-	fsAct := m6WaitPendingAction(t, h, fsBot.SessionID, office.ToolRequestFeishuConnect)
-	if pv := fsAct.PreviewView(); pv == nil || pv.Kind != "feishu_connect" {
-		t.Fatalf("expected feishu_connect preview, got %+v", pv)
+	fsAct := m6WaitPendingAction(t, h, fsBot.SessionID, office.ToolChannelConnect)
+	if pv := fsAct.PreviewView(); pv == nil || pv.Kind != "channel_connect" || pv.ChannelID != "feishu" {
+		t.Fatalf("expected channel_connect preview, got %+v", pv)
 	}
 	waitSessionIdle(t, h.cp, fsBot.SessionID)
 
@@ -356,7 +336,7 @@ func TestOnboarding_GrantAndFeishuAutoResolve(t *testing.T) {
 		t.Fatalf("partial PUT /api/v1/channels/feishu failed: status=%d body=%s", partialCfg.Status, string(partialCfg.Body))
 	}
 	if stillPending, _ := h.cp.Agent.Store().PendingActions(ctx, fsBot.SessionID); len(stillPending) != 1 {
-		t.Fatalf("expected request_feishu_connect to stay pending without app_secret, got %+v", stillPending)
+		t.Fatalf("expected channel_connect to stay pending without app_secret, got %+v", stillPending)
 	}
 
 	if fullCfg := doAPI(t, h.handler, h.aliceTok, http.MethodPut, "/api/v1/channels/feishu", map[string]any{

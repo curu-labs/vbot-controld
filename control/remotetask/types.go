@@ -1,7 +1,4 @@
-// Package remotetask implements the vendor-agnostic VBot Remote Task Engine SPI
-// (asynchronous remote workspace listing/waking, isolated task dispatch, steering,
-// gate approval, cancellation, and signed webhook verification).
-//
+// Package remotetask implements the vendor-agnostic VBot Remote Task Engine SPI.
 // Engines are registered live in the database via /admin without restarting controld.
 package remotetask
 
@@ -26,7 +23,6 @@ var (
 	ErrEngineDisabled    = errors.New("remote task engine is disabled")
 )
 
-// Engine represents an administrator-registered remote task execution engine.
 type Engine struct {
 	EngineID            string `json:"engine_id"`
 	Slug                string `json:"slug"`
@@ -45,22 +41,20 @@ type Engine struct {
 	Enabled             bool   `json:"enabled"`
 	IsDefault           bool   `json:"is_default"`
 	UpdatedAtMs         int64  `json:"updated_at_ms"`
-
 	serviceTokenCipher  string
 	webhookSecretCipher string
 }
 
-// SaveEngineInput is the admin payload for creating or updating a remote task engine.
 type SaveEngineInput struct {
 	EngineID            string  `json:"engine_id,omitempty"`
 	Slug                string  `json:"slug"`
 	Title               string  `json:"title"`
 	BaseURL             string  `json:"base_url"`
 	ServiceTokenHeader  string  `json:"service_token_header,omitempty"`
-	ServiceToken        *string `json:"service_token,omitempty"` // nil = preserve existing
+	ServiceToken        *string `json:"service_token,omitempty"`
 	WorkspacesPath      string  `json:"workspaces_path,omitempty"`
 	WebhookURL          string  `json:"webhook_url,omitempty"`
-	WebhookSecret       *string `json:"webhook_secret,omitempty"` // nil = preserve existing
+	WebhookSecret       *string `json:"webhook_secret,omitempty"`
 	WebhookSigHeader    string  `json:"webhook_sig_header,omitempty"`
 	WorkspaceCapability string  `json:"workspace_capability,omitempty"`
 	CodeHostCapability  string  `json:"code_host_capability,omitempty"`
@@ -68,7 +62,6 @@ type SaveEngineInput struct {
 	IsDefault           *bool   `json:"is_default,omitempty"`
 }
 
-// Workspace represents a remote development workspace exposed by a remote task engine.
 type Workspace struct {
 	ID              string `json:"id"`
 	Name            string `json:"name"`
@@ -85,13 +78,7 @@ type Workspace struct {
 	LastUsedAt      string `json:"last_used_at,omitempty"`
 }
 
-// EffectiveWebIDEURL returns the primary browser IDE deep link for this workspace.
-func (w Workspace) EffectiveWebIDEURL() string {
-	if strings.TrimSpace(w.WebIDEURL) != "" {
-		return strings.TrimSpace(w.WebIDEURL)
-	}
-	return strings.TrimSpace(w.LegacyIDEURL)
-}
+func (w Workspace) EffectiveWebIDEURL() string { return firstNonEmpty(w.WebIDEURL, w.LegacyIDEURL) }
 
 type WakeWorkspaceResponse struct {
 	Workspace      Workspace `json:"workspace"`
@@ -131,21 +118,8 @@ type Task struct {
 	CompletedAtMs   int64  `json:"completed_at_ms,omitempty"`
 }
 
-// EffectiveWebIDEURL returns the browser IDE deep link for this task.
-func (t Task) EffectiveWebIDEURL() string {
-	if strings.TrimSpace(t.WebIDEURL) != "" {
-		return strings.TrimSpace(t.WebIDEURL)
-	}
-	return strings.TrimSpace(t.LegacyIDEURL)
-}
-
-// EffectiveError returns the failure description from either error field.
-func (t Task) EffectiveError() string {
-	if strings.TrimSpace(t.LastError) != "" {
-		return strings.TrimSpace(t.LastError)
-	}
-	return strings.TrimSpace(t.ErrorText)
-}
+func (t Task) EffectiveWebIDEURL() string { return firstNonEmpty(t.WebIDEURL, t.LegacyIDEURL) }
+func (t Task) EffectiveError() string     { return firstNonEmpty(t.LastError, t.ErrorText) }
 
 type PendingGate struct {
 	GateID          string          `json:"gate_id"`
@@ -165,36 +139,30 @@ type TaskDetail struct {
 	PendingGate *PendingGate `json:"pending_gate,omitempty"`
 }
 
-// DispatchTaskRequest carries task inputs and per-request ephemeral credentials
-// decrypted inside controld strictly for the outbound engine call.
 type DispatchTaskRequest struct {
-	EngineSlug     string `json:"engine,omitempty"`
-	WorkspaceID    string `json:"workspace_id,omitempty"`
-	WorkspaceOwner string `json:"workspace_owner,omitempty"`
-	WorkspaceName  string `json:"workspace_name"`
-	RepoPath       string `json:"repo_path"`
-	BaseBranch     string `json:"base_branch,omitempty"`
-	Title          string `json:"title,omitempty"`
-	Prompt         string `json:"prompt"`
-	Model          string `json:"model,omitempty"`
-
-	WorkspaceHostURL   string `json:"workspace_host_url,omitempty"`
-	WorkspaceHostToken string `json:"workspace_host_token,omitempty"`
-	// Wire-compatible v1 fields (injected only from Vault by controld, never from LLM arguments).
+	EngineSlug           string `json:"engine,omitempty"`
+	WorkspaceID          string `json:"workspace_id,omitempty"`
+	WorkspaceOwner       string `json:"workspace_owner,omitempty"`
+	WorkspaceName        string `json:"workspace_name"`
+	RepoPath             string `json:"repo_path"`
+	BaseBranch           string `json:"base_branch,omitempty"`
+	Title                string `json:"title,omitempty"`
+	Prompt               string `json:"prompt"`
+	Model                string `json:"model,omitempty"`
+	WorkspaceHostURL     string `json:"workspace_host_url,omitempty"`
+	WorkspaceHostToken   string `json:"workspace_host_token,omitempty"`
 	LegacyWorkspaceURL   string `json:"coder_url,omitempty"`
 	LegacyWorkspaceToken string `json:"coder_token,omitempty"`
-
-	CodeHostKind  string `json:"forge_kind,omitempty"`
-	CodeHostURL   string `json:"forge_url,omitempty"`
-	CodeHostToken string `json:"forge_token,omitempty"`
-	CodeHostRepo  string `json:"forge_repo,omitempty"`
-
-	LLMProvider   string `json:"llm_provider,omitempty"`
-	LLMBaseURL    string `json:"llm_base_url,omitempty"`
-	LLMAPIKey     string `json:"llm_api_key,omitempty"`
-	LLMUseBearer  bool   `json:"llm_use_bearer,omitempty"`
-	WebhookURL    string `json:"webhook_url,omitempty"`
-	WebhookSecret string `json:"webhook_secret,omitempty"`
+	CodeHostKind         string `json:"forge_kind,omitempty"`
+	CodeHostURL          string `json:"forge_url,omitempty"`
+	CodeHostToken        string `json:"forge_token,omitempty"`
+	CodeHostRepo         string `json:"forge_repo,omitempty"`
+	LLMProvider          string `json:"llm_provider,omitempty"`
+	LLMBaseURL           string `json:"llm_base_url,omitempty"`
+	LLMAPIKey            string `json:"llm_api_key,omitempty"`
+	LLMUseBearer         bool   `json:"llm_use_bearer,omitempty"`
+	WebhookURL           string `json:"webhook_url,omitempty"`
+	WebhookSecret        string `json:"webhook_secret,omitempty"`
 }
 
 type SteerTaskRequest struct {
@@ -206,4 +174,13 @@ type WebhookPayload struct {
 	Event       string `json:"event"`
 	TimestampMs int64  `json:"timestamp_ms"`
 	Task        Task   `json:"task"`
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
 }

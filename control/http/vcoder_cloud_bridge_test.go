@@ -43,13 +43,10 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	mockModel := &noopOfficeLLM{}
 	cp := newTestCP(t, mockModel, hub, nil, authn)
-	cp.TrustedInternalURLs = []string{"http://coder.coder.svc.cluster.local"}
+	cp.AllowPrivateEndpoints = true
 	cp.SetVault(vault.New("vault-master-32-byte-seed"))
 
 	const key = "0123456789abcdef0123456789abcdef"
-	if cp.ConfigureLegacyRemoteTaskWebhook("", "one") == nil {
-		t.Fatal("partial config must fail")
-	}
 	const hook = "https://office.example/webhooks/remote-task/swe-cloud"
 
 	var taskDone atomic.Bool
@@ -211,18 +208,16 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *
 		t.Fatalf("SaveBotGrant workspace_host: %v", err)
 	}
 
-	// 2. Both new `/api/v1/remote-workspaces` and legacy `/api/v1/coder/workspaces` list Alice's persistent workspace.
-	for _, wsPath := range []string{
-		"/api/v1/remote-workspaces?bot_id=" + chief.BotID,
-		"/api/v1/coder/workspaces?bot_id=" + chief.BotID,
-	} {
-		wsRes := cp.doAPIAs(t, alice, http.MethodGet, wsPath, nil)
-		if !wsRes.OK() {
-			t.Fatalf("GET %s failed: status=%d body=%s", wsPath, wsRes.Status, string(wsRes.Body))
-		}
-		if !strings.Contains(string(wsRes.Body), "dev-main") || !strings.Contains(string(wsRes.Body), `"engine_ready":true`) {
-			t.Fatalf("expected dev-main workspace from %s, got %s", wsPath, string(wsRes.Body))
-		}
+	// 2. `/api/v1/remote-workspaces` lists Alice's persistent workspace; legacy `/api/v1/coder/workspaces` is gone (404).
+	wsRes := cp.doAPIAs(t, alice, http.MethodGet, "/api/v1/remote-workspaces?bot_id="+chief.BotID, nil)
+	if !wsRes.OK() {
+		t.Fatalf("GET /api/v1/remote-workspaces failed: status=%d body=%s", wsRes.Status, string(wsRes.Body))
+	}
+	if !strings.Contains(string(wsRes.Body), "dev-main") || !strings.Contains(string(wsRes.Body), `"engine_ready":true`) || strings.Contains(string(wsRes.Body), `"vcoder_cloud_ready"`) {
+		t.Fatalf("unexpected /api/v1/remote-workspaces body: %s", string(wsRes.Body))
+	}
+	if oldRes := cp.doAPIAs(t, alice, http.MethodGet, "/api/v1/coder/workspaces?bot_id="+chief.BotID, nil); oldRes.Status != http.StatusNotFound {
+		t.Fatalf("expected removed legacy /api/v1/coder/workspaces to return 404, got %d", oldRes.Status)
 	}
 
 	// 3. Dispatch a remote task via generic `remote_task_dispatch` tool: tracked as
@@ -275,7 +270,7 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *
 		t.Fatalf("expected the employee to stay asleep while the task runs, model called %d times", n)
 	}
 
-	// Signed webhook callbacks on BOTH `/webhooks/remote-task/swe-cloud` and legacy `/webhooks/vcoder`.
+	// Signed webhook callbacks on `/webhooks/remote-task/swe-cloud` (legacy `/webhooks/vcoder` returns 404).
 	handler := cp.Handler()
 	callbackAt := func(webhookPath, sigHeader, evHeader, user, secret string, ts time.Time, want int) {
 		t.Helper()
@@ -293,19 +288,16 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *
 	}
 	first := time.Now()
 	before := reads.Load()
+	callbackAt("/webhooks/vcoder", "X-VBot-Signature", "X-VBot-Event", "alice", key, first, 404)
 	callbackAt("/webhooks/remote-task/swe-cloud", "X-VBot-Signature", "X-VBot-Event", "alice", "wrong", first, 401)
-	callbackAt("/webhooks/vcoder", "X-VCoder-Signature", "X-VCoder-Event", "alice", key, first.Add(-6*time.Minute), 401)
+	callbackAt("/webhooks/remote-task/swe-cloud", "X-VCoder-Signature", "X-VBot-Event", "alice", key, first.Add(-6*time.Minute), 401)
 	callbackAt("/webhooks/remote-task/swe-cloud", "X-VBot-Signature", "X-VBot-Event", "bob", key, first, 204)
 	if reads.Load() != before {
 		t.Fatal("wrong user or untrusted callback triggered GET")
 	}
 	for i, label := range []string{"回答", "审批"} {
 		stage.Store(int32(i + 1))
-		if i == 0 {
-			callbackAt("/webhooks/remote-task/swe-cloud", "X-VBot-Signature", "X-VBot-Event", "alice", key, time.Now(), 204)
-		} else {
-			callbackAt("/webhooks/vcoder", "X-VCoder-Signature", "X-VCoder-Event", "alice", key, time.Now(), 204)
-		}
+		callbackAt("/webhooks/remote-task/swe-cloud", "X-VBot-Signature", "X-VBot-Event", "alice", key, time.Now(), 204)
 		callbackAt("/webhooks/remote-task/swe-cloud", "X-VBot-Signature", "X-VBot-Event", "alice", key, first, 204)
 		before := reads.Load()
 		cp.Agent.Tick(ctx, time.Now().Add(5*time.Second))
@@ -318,7 +310,7 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *
 		}
 	}
 	stage.Store(0)
-	callbackAt("/webhooks/vcoder", "X-VCoder-Signature", "X-VCoder-Event", "alice", key, first, 204)
+	callbackAt("/webhooks/remote-task/swe-cloud", "X-VCoder-Signature", "X-VBot-Event", "alice", key, first, 204)
 	if tk := remoteTask(); tk.Status != "running" || tk.Result != "" {
 		t.Fatal("outdated gate after resume")
 	}
@@ -361,8 +353,8 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *
 		t.Fatalf("final reports %+v", messages)
 	}
 
-	// Legacy "vcoder" background task kind continues to poll & cancel cleanly during rolling upgrades.
-	stop, err := cp.Agent.TrackRemoteTask(ctx, chief.SessionID, api.TaskVCoder, "to-stop", "cancel", time.Hour)
+	// Background remote_task cancel confirmation.
+	stop, err := cp.Agent.TrackRemoteTask(ctx, chief.SessionID, api.TaskRemote, "to-stop", "cancel", time.Hour)
 	if err != nil || cp.Agent.CancelTask(ctx, stop) || stops.Load() != 1 {
 		t.Fatal("stop request incorrectly finalized")
 	}

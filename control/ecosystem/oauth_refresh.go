@@ -224,7 +224,7 @@ func (s *AppStore) refreshConnectionToken(ctx context.Context, caller auth.Princ
 		clientSecret = strings.TrimSpace(sec)
 	}
 
-	tokenURL, err := ssrf.ValidateExternalEndpoint(latest.oauthTokenURL, s.allowPrivateForEndpoint(latest.Kind, latest.oauthTokenURL))
+	tokenURL, err := ssrf.ValidateExternalEndpoint(latest.oauthTokenURL, s.isPrivateAllowed())
 	if err != nil {
 		return AppConnection{}, "", err
 	}

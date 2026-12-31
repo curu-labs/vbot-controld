@@ -34,7 +34,7 @@ type Options struct {
 	Password string
 	DB       int
 	// KeyPrefix namespaces runner routes, sequence counters, and event streams so
-	// independent products (e.g. "vbot:" vs "vcoder_cloud:") can safely share a
+	// independent services (e.g. "vbot:" vs "other:") can safely share a
 	// Redis deployment without colliding. Defaults to DefaultKeyPrefix ("agent:").
 	KeyPrefix string
 }

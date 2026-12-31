@@ -45,9 +45,6 @@ func TestOfficeTemplatesAndSilentPatrol(t *testing.T) {
 	for _, specs := range [][]llm.ToolSpec{office.ComputerToolSpecs(), office.BotIntrinsicToolSpecs(), office.BotChannelOnboardingToolSpecs(), office.BotMcpMetaToolSpecs(), office.BotBrowserToolSpecs(), office.BotRemoteTaskToolSpecs()} {
 		for _, s := range specs {
 			known[s.Name] = true
-			for _, alias := range office.ToolAliases(s.Name) {
-				known[alias] = true
-			}
 		}
 	}
 	for _, tpl := range catalog.Templates {

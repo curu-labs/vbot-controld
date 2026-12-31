@@ -14,19 +14,47 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func (cp *Server) requireChannelGateway(c *gin.Context) (*channel.Gateway, bool) {
+	if cp.Channels == nil {
+		abortHTTPError(c, internalErr("channel gateway unavailable"))
+		return nil, false
+	}
+	return cp.Channels, true
+}
+
+func (cp *Server) requireChannelParam(c *gin.Context) (*channel.Gateway, string, bool) {
+	gw, ok := cp.requireChannelGateway(c)
+	if !ok {
+		return nil, "", false
+	}
+	ch := strings.ToLower(strings.TrimSpace(c.Param("channel")))
+	if ch == "" {
+		abortHTTPError(c, badRequestErr("missing channel"))
+		return nil, "", false
+	}
+	return gw, ch, true
+}
+
+func writeChannelStatus(c *gin.Context, gw *channel.Gateway, b channel.UserBinding) {
+	var adPtr *channel.Adapter
+	if ad, err := gw.GetAdapter(c.Request.Context(), b.ChannelID); err == nil {
+		adPtr = &ad
+	}
+	c.JSON(http.StatusOK, b.StatusView(adPtr))
+}
+
 func (cp *Server) handleChannelsList(c *gin.Context) {
 	ctx, caller := requestContext(c)
-	gw := cp.Channels
-	if gw == nil {
+	if cp.Channels == nil {
 		c.JSON(http.StatusOK, gin.H{"channels": []any{}})
 		return
 	}
-	adapters, err := gw.ListAdapters(ctx, false)
+	adapters, err := cp.Channels.ListAdapters(ctx, false)
 	if err != nil {
 		abortDomainError(c, err)
 		return
 	}
-	bindings, _ := gw.ListUserBindings(ctx, caller)
+	bindings, _ := cp.Channels.ListUserBindings(ctx, caller)
 	byChannel := make(map[string]channel.UserBinding, len(bindings))
 	for _, b := range bindings {
 		byChannel[b.ChannelID] = b
@@ -36,7 +64,7 @@ func (cp *Server) handleChannelsList(c *gin.Context) {
 		ad := adapters[i]
 		b, ok := byChannel[ad.ChannelID]
 		if !ok {
-			b, _ = gw.GetBinding(ctx, caller, ad.ChannelID)
+			b, _ = cp.Channels.GetBinding(ctx, caller, ad.ChannelID)
 		}
 		items = append(items, b.StatusView(&ad))
 	}
@@ -44,50 +72,30 @@ func (cp *Server) handleChannelsList(c *gin.Context) {
 }
 
 func (cp *Server) handleChannelStatus(c *gin.Context) {
+	gw, ch, ok := cp.requireChannelParam(c)
+	if !ok {
+		return
+	}
 	ctx, caller := requestContext(c)
-	gw := cp.Channels
-	if gw == nil {
-		abortHTTPError(c, internalErr("channel gateway unavailable"))
-		return
-	}
-	ch := strings.ToLower(strings.TrimSpace(c.Param("channel")))
-	if ch == "" {
-		abortHTTPError(c, badRequestErr("missing channel"))
-		return
-	}
 	b, err := gw.GetBinding(ctx, caller, ch)
 	if err != nil {
 		abortDomainError(c, err)
 		return
 	}
-	var adPtr *channel.Adapter
-	if ad, aerr := gw.GetAdapter(ctx, ch); aerr == nil {
-		adPtr = &ad
-	}
-	c.JSON(http.StatusOK, b.StatusView(adPtr))
+	writeChannelStatus(c, gw, b)
 }
 
 func (cp *Server) handleChannelConfigure(c *gin.Context) {
-	ctx, caller := requestContext(c)
-	gw := cp.Channels
-	if gw == nil {
-		abortHTTPError(c, internalErr("channel gateway unavailable"))
-		return
-	}
-	ch := strings.ToLower(strings.TrimSpace(c.Param("channel")))
-	if ch == "" {
-		abortHTTPError(c, badRequestErr("missing channel"))
+	gw, ch, ok := cp.requireChannelParam(c)
+	if !ok {
 		return
 	}
 	raw, err := io.ReadAll(io.LimitReader(c.Request.Body, 1<<20))
-	if err != nil || len(strings.TrimSpace(string(raw))) == 0 {
-		abortHTTPError(c, badRequestErr("invalid channel configuration payload"))
-		return
-	}
-	if !json.Valid(raw) {
+	if err != nil || len(strings.TrimSpace(string(raw))) == 0 || !json.Valid(raw) {
 		abortHTTPError(c, badRequestErr("configuration payload must be valid JSON"))
 		return
 	}
+	ctx, caller := requestContext(c)
 	saved, err := gw.ConfigureUser(ctx, caller, ch, raw)
 	if err != nil {
 		if errors.Is(err, channel.ErrAdapterNotFound) || errors.Is(err, channel.ErrAdapterDisabled) {
@@ -97,28 +105,18 @@ func (cp *Server) handleChannelConfigure(c *gin.Context) {
 		abortHTTPError(c, badRequestErr(err.Error()))
 		return
 	}
-	var adPtr *channel.Adapter
-	if ad, aerr := gw.GetAdapter(ctx, ch); aerr == nil {
-		adPtr = &ad
-	}
-	c.JSON(http.StatusOK, saved.StatusView(adPtr))
+	writeChannelStatus(c, gw, saved)
 }
 
 func (cp *Server) handleChannelBindCode(c *gin.Context) {
+	gw, ch, ok := cp.requireChannelParam(c)
+	if !ok {
+		return
+	}
 	ctx, caller := requestContext(c)
-	gw := cp.Channels
-	if gw == nil {
-		abortHTTPError(c, internalErr("channel gateway unavailable"))
-		return
-	}
-	ch := strings.ToLower(strings.TrimSpace(c.Param("channel")))
-	if ch == "" {
-		abortHTTPError(c, badRequestErr("missing channel"))
-		return
-	}
 	code := gw.GenerateBindCode(ctx, caller, ch)
 	label := ch
-	if ad, aerr := gw.GetAdapter(ctx, ch); aerr == nil && strings.TrimSpace(ad.Title) != "" {
+	if ad, err := gw.GetAdapter(ctx, ch); err == nil && strings.TrimSpace(ad.Title) != "" {
 		label = ad.Title
 	}
 	c.JSON(http.StatusOK, gin.H{
@@ -130,13 +128,10 @@ func (cp *Server) handleChannelBindCode(c *gin.Context) {
 }
 
 func (cp *Server) handleChannelSetAway(c *gin.Context) {
-	ctx, caller := requestContext(c)
-	gw := cp.Channels
-	if gw == nil {
-		abortHTTPError(c, internalErr("channel gateway unavailable"))
+	gw, ch, ok := cp.requireChannelParam(c)
+	if !ok {
 		return
 	}
-	ch := strings.ToLower(strings.TrimSpace(c.Param("channel")))
 	var p struct {
 		Away bool `json:"away"`
 	}
@@ -144,26 +139,20 @@ func (cp *Server) handleChannelSetAway(c *gin.Context) {
 		abortHTTPError(c, badRequestErr(err.Error()))
 		return
 	}
+	ctx, caller := requestContext(c)
 	saved, err := gw.SetAway(ctx, caller, ch, p.Away)
 	if err != nil {
 		abortDomainError(c, err)
 		return
 	}
-	var adPtr *channel.Adapter
-	if ad, aerr := gw.GetAdapter(ctx, ch); aerr == nil {
-		adPtr = &ad
-	}
-	c.JSON(http.StatusOK, saved.StatusView(adPtr))
+	writeChannelStatus(c, gw, saved)
 }
 
 func (cp *Server) handleChannelPushPolicy(c *gin.Context) {
-	ctx, caller := requestContext(c)
-	gw := cp.Channels
-	if gw == nil {
-		abortHTTPError(c, internalErr("channel gateway unavailable"))
+	gw, ch, ok := cp.requireChannelParam(c)
+	if !ok {
 		return
 	}
-	ch := strings.ToLower(strings.TrimSpace(c.Param("channel")))
 	var p struct {
 		PushEnabled  *bool `json:"push_enabled"`
 		PushDelaySec *int  `json:"push_delay_sec"`
@@ -172,27 +161,24 @@ func (cp *Server) handleChannelPushPolicy(c *gin.Context) {
 		abortHTTPError(c, badRequestErr(err.Error()))
 		return
 	}
+	ctx, caller := requestContext(c)
 	saved, err := gw.SetPushPolicy(ctx, caller, ch, p.PushEnabled, p.PushDelaySec)
 	if err != nil {
 		abortDomainError(c, err)
 		return
 	}
-	var adPtr *channel.Adapter
-	if ad, aerr := gw.GetAdapter(ctx, ch); aerr == nil {
-		adPtr = &ad
-	}
-	c.JSON(http.StatusOK, saved.StatusView(adPtr))
+	writeChannelStatus(c, gw, saved)
 }
 
 func flattenOnboardingResponse(resp channel.AdapterOnboardingResponse) map[string]any {
-	out := make(map[string]any, len(resp.Meta)+8)
+	out := make(map[string]any, len(resp.Meta)+7)
 	for k, v := range resp.Meta {
 		out[k] = v
 	}
+	out["status"] = resp.Status
 	if resp.FlowID != "" {
 		out["flow_id"] = resp.FlowID
 	}
-	out["status"] = resp.Status
 	if resp.QRURL != "" {
 		out["qr_url"] = resp.QRURL
 	}
@@ -201,9 +187,6 @@ func flattenOnboardingResponse(resp channel.AdapterOnboardingResponse) map[strin
 	}
 	if resp.ExternalUserID != "" {
 		out["external_user_id"] = resp.ExternalUserID
-		if _, exists := out["bound_open_id"]; !exists {
-			out["bound_open_id"] = resp.ExternalUserID
-		}
 	}
 	if resp.Error != "" {
 		out["error"] = resp.Error
@@ -215,13 +198,11 @@ func flattenOnboardingResponse(resp channel.AdapterOnboardingResponse) map[strin
 }
 
 func (cp *Server) handleChannelOnboardingStart(c *gin.Context) {
-	ctx, caller := requestContext(c)
-	gw := cp.Channels
-	if gw == nil {
-		abortHTTPError(c, internalErr("channel gateway unavailable"))
+	gw, ch, ok := cp.requireChannelParam(c)
+	if !ok {
 		return
 	}
-	ch := strings.ToLower(strings.TrimSpace(c.Param("channel")))
+	ctx, caller := requestContext(c)
 	resp, err := gw.StartOnboarding(ctx, caller, ch)
 	if err != nil {
 		abortHTTPError(c, badRequestErr(err.Error()))
@@ -231,15 +212,12 @@ func (cp *Server) handleChannelOnboardingStart(c *gin.Context) {
 }
 
 func (cp *Server) handleChannelOnboardingStatus(c *gin.Context) {
-	ctx, caller := requestContext(c)
-	gw := cp.Channels
-	if gw == nil {
-		abortHTTPError(c, internalErr("channel gateway unavailable"))
+	gw, ch, ok := cp.requireChannelParam(c)
+	if !ok {
 		return
 	}
-	ch := strings.ToLower(strings.TrimSpace(c.Param("channel")))
-	flowID := strings.TrimSpace(c.Param("flowID"))
-	resp, err := gw.GetOnboardingStatus(ctx, caller, ch, flowID)
+	ctx, caller := requestContext(c)
+	resp, err := gw.GetOnboardingStatus(ctx, caller, ch, strings.TrimSpace(c.Param("flowID")))
 	if err != nil {
 		abortHTTPError(c, badRequestErr(err.Error()))
 		return
@@ -247,54 +225,73 @@ func (cp *Server) handleChannelOnboardingStatus(c *gin.Context) {
 	c.JSON(http.StatusOK, flattenOnboardingResponse(resp))
 }
 
-// --- Channel Gateway Inbound (Adapter -> controld, HMAC-SHA256 authenticated) ---
+// --- Internal S2S Channel Gateway Inbound (HMAC-SHA256 authenticated) ---
 
-func (cp *Server) verifyChannelGatewayRequest(c *gin.Context) (channel.Adapter, []byte, bool) {
-	gw := cp.Channels
-	if gw == nil {
-		abortHTTPError(c, internalErr("channel gateway unavailable"))
-		return channel.Adapter{}, nil, false
+func (cp *Server) verifyChannelGatewayRequest(c *gin.Context, dst any) (channel.Adapter, bool) {
+	gw, ok := cp.requireChannelGateway(c)
+	if !ok {
+		return channel.Adapter{}, false
 	}
-	ch := strings.ToLower(strings.TrimSpace(c.Param("channel")))
 	body, err := io.ReadAll(io.LimitReader(c.Request.Body, 2<<20))
 	if err != nil {
 		abortHTTPError(c, badRequestErr("failed to read request body"))
-		return channel.Adapter{}, nil, false
+		return channel.Adapter{}, false
 	}
-	ad, err := gw.VerifyInboundRequest(c.Request.Context(), ch, c.Request, body)
+	ad, err := gw.VerifyInboundRequest(c.Request.Context(), c.Param("channel"), c.Request, body)
 	if err != nil {
 		if errors.Is(err, channel.ErrAdapterNotFound) || errors.Is(err, channel.ErrAdapterDisabled) {
 			abortHTTPError(c, notFoundErr("channel adapter unavailable"))
-			return channel.Adapter{}, nil, false
+		} else {
+			abortHTTPError(c, unauthorizedErr("invalid channel gateway signature"))
 		}
-		abortHTTPError(c, unauthorizedErr("invalid channel gateway signature"))
-		return channel.Adapter{}, nil, false
+		return channel.Adapter{}, false
 	}
-	return ad, body, true
+	if err := json.Unmarshal(body, dst); err != nil {
+		abortHTTPError(c, badRequestErr("invalid inbound gateway payload"))
+		return channel.Adapter{}, false
+	}
+	return ad, true
+}
+
+func (cp *Server) loadInboundOwnedAction(c *gin.Context, ad channel.Adapter, installID, extUserID, actionID, wantKind string) (agent.Action, bool) {
+	if strings.TrimSpace(actionID) == "" || strings.TrimSpace(extUserID) == "" {
+		abortHTTPError(c, badRequestErr("action_id and external_user_id are required"))
+		return agent.Action{}, false
+	}
+	ctx := c.Request.Context()
+	binding, bound := cp.Channels.FindBindingByExternalUser(ctx, ad.ChannelID, installID, extUserID)
+	if !bound {
+		abortHTTPError(c, forbiddenErr("external user is not bound"))
+		return agent.Action{}, false
+	}
+	act, err := cp.Agent.Store().GetAction(ctx, actionID)
+	if err != nil {
+		abortHTTPError(c, notFoundErr("action not found"))
+		return agent.Action{}, false
+	}
+	if sess, err := cp.Agent.Store().GetSession(ctx, act.SessionID); err != nil || sess.UserID != binding.UserID {
+		abortHTTPError(c, forbiddenErr("action does not belong to bound user"))
+		return agent.Action{}, false
+	}
+	if act.Kind != wantKind {
+		abortHTTPError(c, badRequestErr("action kind mismatch"))
+		return agent.Action{}, false
+	}
+	return act, true
 }
 
 func (cp *Server) handleChannelGatewayInboundMessage(c *gin.Context) {
-	ad, body, ok := cp.verifyChannelGatewayRequest(c)
+	var req channel.InboundMessageRequest
+	ad, ok := cp.verifyChannelGatewayRequest(c, &req)
 	if !ok {
 		return
 	}
-	var req channel.InboundMessageRequest
-	if err := json.Unmarshal(body, &req); err != nil {
-		abortHTTPError(c, badRequestErr("invalid inbound message payload"))
+	if strings.TrimSpace(req.ExternalEventID) == "" || strings.TrimSpace(req.ExternalUserID) == "" || strings.TrimSpace(req.Text) == "" {
+		abortHTTPError(c, badRequestErr("external_event_id, external_user_id, and text are required"))
 		return
 	}
-	if strings.TrimSpace(req.ExternalEventID) == "" {
-		abortHTTPError(c, badRequestErr("external_event_id is required"))
-		return
-	}
-	if strings.TrimSpace(req.ExternalUserID) == "" || strings.TrimSpace(req.Text) == "" {
-		abortHTTPError(c, badRequestErr("external_user_id and text are required"))
-		return
-	}
-
 	ctx := c.Request.Context()
-	gw := cp.Channels
-	alreadyDelivered, err := gw.BeginInboundEvent(ctx, ad.ChannelID, req.InstallID, req.ExternalEventID)
+	alreadyDelivered, err := cp.Channels.BeginInboundEvent(ctx, ad.ChannelID, req.InstallID, req.ExternalEventID)
 	if err != nil {
 		abortHTTPError(c, badRequestErr(err.Error()))
 		return
@@ -303,140 +300,84 @@ func (cp *Server) handleChannelGatewayInboundMessage(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"ok": true, "duplicate": true})
 		return
 	}
-
-	binding, bound := gw.FindBindingByExternalUser(ctx, ad.ChannelID, req.InstallID, req.ExternalUserID)
+	binding, bound := cp.Channels.FindBindingByExternalUser(ctx, ad.ChannelID, req.InstallID, req.ExternalUserID)
 	if !bound {
-		c.JSON(http.StatusOK, gin.H{
-			"ok":      false,
-			"unbound": true,
-			"reply":   "当前账号尚未绑定 VBot，请先在桌面端生成配对码并发送「绑定 <配对码>」。",
-		})
+		c.JSON(http.StatusOK, gin.H{"ok": false, "unbound": true, "reply": "当前账号尚未绑定 VBot，请先在桌面端生成配对码并发送「绑定 <配对码>」。"})
 		return
 	}
-
 	caller := auth.Principal{UserID: binding.UserID}
-	bots := cp.Bots
-	if bots == nil {
+	if cp.Bots == nil {
 		abortHTTPError(c, internalErr("bot store unavailable"))
 		return
 	}
-	list, err := bots.ListBots(ctx, caller)
+	list, err := cp.Bots.ListBots(ctx, caller)
 	if err != nil || len(list) == 0 {
 		abortHTTPError(c, internalErr("no bot available for user"))
 		return
 	}
-	targetSession := ""
+	targetSession := list[0].SessionID
 	for _, b := range list {
+		if b.IsPrimary {
+			targetSession = b.SessionID
+		}
 		if b.Role == ad.ChannelID || b.Role == "channel" {
 			targetSession = b.SessionID
 			break
 		}
 	}
-	if targetSession == "" {
-		for _, b := range list {
-			if b.IsPrimary {
-				targetSession = b.SessionID
-				break
-			}
-		}
-	}
-	if targetSession == "" {
-		targetSession = list[0].SessionID
-	}
-
 	inst := strings.TrimSpace(req.InstallID)
 	if inst == "" {
 		inst = "default"
 	}
-	dedupeKey := fmt.Sprintf("ch:%s:%s:%s", ad.ChannelID, inst, strings.TrimSpace(req.ExternalEventID))
-	label := ad.Title
-	if strings.TrimSpace(label) == "" {
+	label := strings.TrimSpace(ad.Title)
+	if label == "" {
 		label = ad.ChannelID
 	}
+	dedupeKey := fmt.Sprintf("ch:%s:%s:%s", ad.ChannelID, inst, strings.TrimSpace(req.ExternalEventID))
 	prompt := fmt.Sprintf("【来自用户%s私聊】%s", label, strings.TrimSpace(req.Text))
 	if _, err := cp.DeliverFromUser(ctx, caller, targetSession, prompt, nil, dedupeKey); err != nil {
-		// Delivery failed transiently: do NOT mark event delivered so the adapter may safely retry.
 		abortHTTPError(c, internalErr("deliver inbound channel message failed: "+err.Error()))
 		return
 	}
-	if err := gw.MarkInboundEventDelivered(ctx, ad.ChannelID, inst, req.ExternalEventID, binding.UserID, targetSession); err != nil {
+	if err := cp.Channels.MarkInboundEventDelivered(ctx, ad.ChannelID, inst, req.ExternalEventID, binding.UserID, targetSession); err != nil {
 		abortHTTPError(c, internalErr("commit inbound event failed: "+err.Error()))
 		return
 	}
-	gw.RecordInboundActivity(ctx, binding.UserID, ad.ChannelID)
+	cp.Channels.RecordInboundActivity(ctx, binding.UserID, ad.ChannelID)
 	c.JSON(http.StatusOK, gin.H{"ok": true, "user_id": binding.UserID, "session_id": targetSession})
 }
 
 func (cp *Server) handleChannelGatewayInboundRedeemBindCode(c *gin.Context) {
-	ad, body, ok := cp.verifyChannelGatewayRequest(c)
-	if !ok {
-		return
-	}
 	var req channel.InboundRedeemBindCodeRequest
-	if err := json.Unmarshal(body, &req); err != nil {
-		abortHTTPError(c, badRequestErr("invalid redeem payload"))
+	ad, ok := cp.verifyChannelGatewayRequest(c, &req)
+	if !ok {
 		return
 	}
 	prin, redeemed := cp.Channels.RedeemBindCode(c.Request.Context(), ad.ChannelID, req.Code, req.InstallID, req.ExternalUserID)
 	if !redeemed {
-		c.JSON(http.StatusOK, gin.H{
-			"ok":    false,
-			"reply": "配对码无效或已过期，请在 VBot 重新生成后重试。",
-		})
+		c.JSON(http.StatusOK, gin.H{"ok": false, "reply": "配对码无效或已过期，请在 VBot 重新生成后重试。"})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"ok":      true,
-		"user_id": prin.UserID,
-		"reply":   "绑定成功！现在你可以直接在这里发消息给你的 AI 同事，离开电脑时待办审批也会自动推送到这里。",
-	})
+	c.JSON(http.StatusOK, gin.H{"ok": true, "user_id": prin.UserID, "reply": "绑定成功！现在你可以直接在这里发消息给你的 AI 同事，离开电脑时待办审批也会自动推送到这里。"})
 }
 
 func (cp *Server) handleChannelGatewayInboundApproval(c *gin.Context) {
-	ad, body, ok := cp.verifyChannelGatewayRequest(c)
+	var req channel.InboundApprovalRequest
+	ad, ok := cp.verifyChannelGatewayRequest(c, &req)
 	if !ok {
 		return
 	}
-	var req channel.InboundApprovalRequest
-	if err := json.Unmarshal(body, &req); err != nil {
-		abortHTTPError(c, badRequestErr("invalid inbound approval payload"))
-		return
-	}
-	if strings.TrimSpace(req.ActionID) == "" || strings.TrimSpace(req.ExternalUserID) == "" {
-		abortHTTPError(c, badRequestErr("action_id and external_user_id are required"))
-		return
-	}
-	// Strict decision whitelist: unknown or empty strings fail closed!
 	canonical, allow, valid := channel.ParseApprovalDecision(req.Decision)
 	if !valid {
 		abortHTTPError(c, badRequestErr(fmt.Sprintf("unsupported approval decision %q (expected allow_once, allow, or deny)", req.Decision)))
 		return
 	}
-	ctx := c.Request.Context()
-	binding, bound := cp.Channels.FindBindingByExternalUser(ctx, ad.ChannelID, req.InstallID, req.ExternalUserID)
-	if !bound {
-		abortHTTPError(c, forbiddenErr("external user is not bound"))
+	act, ok := cp.loadInboundOwnedAction(c, ad, req.InstallID, req.ExternalUserID, req.ActionID, agent.ActionApproval)
+	if !ok {
 		return
 	}
-	act, err := cp.Agent.Store().GetAction(ctx, req.ActionID)
-	if err != nil {
-		abortHTTPError(c, notFoundErr("action not found"))
-		return
-	}
-	sess, err := cp.Agent.Store().GetSession(ctx, act.SessionID)
-	if err != nil || sess.UserID != binding.UserID {
-		abortHTTPError(c, forbiddenErr("action does not belong to bound user"))
-		return
-	}
-	if act.Kind != agent.ActionApproval {
-		abortHTTPError(c, badRequestErr("only approval actions can be decided via approval endpoint"))
-		return
-	}
-	_, err = cp.Agent.RespondAction(ctx, act.ActionID, agent.Decision{
-		Via:      ad.ChannelID,
-		Allow:    allow,
-		Decision: canonical,
-		Feedback: req.Feedback,
+	_, err := cp.Agent.RespondAction(c.Request.Context(), act.ActionID, agent.Decision{
+		Via: ad.ChannelID, Allow: allow, Decision: canonical, Feedback: req.Feedback,
 	})
 	if errors.Is(err, agent.ErrActionDecided) {
 		c.JSON(http.StatusOK, gin.H{"ok": false, "already_handled": true, "message": "该待办已在其他端处理完毕"})
@@ -454,48 +395,21 @@ func (cp *Server) handleChannelGatewayInboundApproval(c *gin.Context) {
 }
 
 func (cp *Server) handleChannelGatewayInboundQuestion(c *gin.Context) {
-	ad, body, ok := cp.verifyChannelGatewayRequest(c)
+	var req channel.InboundQuestionRequest
+	ad, ok := cp.verifyChannelGatewayRequest(c, &req)
 	if !ok {
 		return
 	}
-	var req channel.InboundQuestionRequest
-	if err := json.Unmarshal(body, &req); err != nil {
-		abortHTTPError(c, badRequestErr("invalid inbound question payload"))
-		return
-	}
-	if strings.TrimSpace(req.ActionID) == "" || strings.TrimSpace(req.ExternalUserID) == "" {
-		abortHTTPError(c, badRequestErr("action_id and external_user_id are required"))
-		return
-	}
-	ctx := c.Request.Context()
-	binding, bound := cp.Channels.FindBindingByExternalUser(ctx, ad.ChannelID, req.InstallID, req.ExternalUserID)
-	if !bound {
-		abortHTTPError(c, forbiddenErr("external user is not bound"))
-		return
-	}
-	act, err := cp.Agent.Store().GetAction(ctx, req.ActionID)
-	if err != nil {
-		abortHTTPError(c, notFoundErr("action not found"))
-		return
-	}
-	sess, err := cp.Agent.Store().GetSession(ctx, act.SessionID)
-	if err != nil || sess.UserID != binding.UserID {
-		abortHTTPError(c, forbiddenErr("action does not belong to bound user"))
-		return
-	}
-	if act.Kind != agent.ActionQuestion {
-		abortHTTPError(c, badRequestErr("action is not a question"))
+	act, ok := cp.loadInboundOwnedAction(c, ad, req.InstallID, req.ExternalUserID, req.ActionID, agent.ActionQuestion)
+	if !ok {
 		return
 	}
 	if err := agent.CheckAnswers(agent.QuestionsOf(act), req.Answers); err != nil {
 		abortHTTPError(c, badRequestErr(err.Error()))
 		return
 	}
-	_, err = cp.Agent.RespondAction(ctx, act.ActionID, agent.Decision{
-		Via:      ad.ChannelID,
-		Allow:    true,
-		Answers:  req.Answers,
-		Feedback: req.Feedback,
+	_, err := cp.Agent.RespondAction(c.Request.Context(), act.ActionID, agent.Decision{
+		Via: ad.ChannelID, Allow: true, Answers: req.Answers, Feedback: req.Feedback,
 	})
 	if errors.Is(err, agent.ErrActionDecided) {
 		c.JSON(http.StatusOK, gin.H{"ok": false, "already_handled": true, "message": "该提问已在其他端处理完毕"})
@@ -509,23 +423,18 @@ func (cp *Server) handleChannelGatewayInboundQuestion(c *gin.Context) {
 }
 
 func (cp *Server) handleChannelGatewayInboundOnboardingConnected(c *gin.Context) {
-	ad, body, ok := cp.verifyChannelGatewayRequest(c)
+	var req channel.InboundOnboardingConnectedRequest
+	ad, ok := cp.verifyChannelGatewayRequest(c, &req)
 	if !ok {
 		return
 	}
-	var req channel.InboundOnboardingConnectedRequest
-	if err := json.Unmarshal(body, &req); err != nil || strings.TrimSpace(req.UserID) == "" {
+	if strings.TrimSpace(req.UserID) == "" {
 		abortHTTPError(c, badRequestErr("user_id is required"))
 		return
 	}
 	saved, err := cp.Channels.SaveBindingFromAdapter(
-		c.Request.Context(),
-		auth.Principal{UserID: strings.TrimSpace(req.UserID)},
-		ad.ChannelID,
-		req.Configured,
-		req.InstallID,
-		req.ExternalUserID,
-		req.Meta,
+		c.Request.Context(), auth.Principal{UserID: strings.TrimSpace(req.UserID)},
+		ad.ChannelID, req.Configured, req.InstallID, req.ExternalUserID, req.Meta,
 	)
 	if err != nil {
 		abortDomainError(c, err)
@@ -534,49 +443,14 @@ func (cp *Server) handleChannelGatewayInboundOnboardingConnected(c *gin.Context)
 	c.JSON(http.StatusOK, gin.H{"ok": true, "binding": saved})
 }
 
-// --- Transparent Webhook Proxy to External Channel Adapter ---
-
-func (cp *Server) serveChannelWebhookProxy(c *gin.Context, channelID, subpath string) {
-	gw := cp.Channels
-	if gw == nil {
-		abortHTTPError(c, notFoundErr("channel gateway unavailable"))
-		return
-	}
-	body, err := io.ReadAll(io.LimitReader(c.Request.Body, 2<<20))
-	if err != nil {
-		abortHTTPError(c, badRequestErr("failed to read webhook body"))
-		return
-	}
-	status, hdr, respBody, err := gw.ProxyWebhook(c.Request.Context(), channelID, subpath, c.Request, body)
-	if err != nil {
-		if errors.Is(err, channel.ErrAdapterNotFound) || errors.Is(err, channel.ErrAdapterDisabled) {
-			abortHTTPError(c, notFoundErr("channel adapter not configured"))
-			return
-		}
-		abortHTTPError(c, internalErr("channel webhook proxy failed: "+err.Error()))
-		return
-	}
-	ct := hdr.Get("Content-Type")
-	if ct == "" {
-		ct = "application/json"
-	}
-	c.Data(status, ct, respBody)
-}
-
-func (cp *Server) handleChannelWebhookRoute(c *gin.Context) {
-	cp.serveChannelWebhookProxy(c, c.Param("channel"), c.Param("subpath"))
-}
-
 // --- Admin Channel Adapter CRUD ---
 
 func (cp *Server) handleAdminChannelsList(c *gin.Context) {
-	ctx, _ := requestContext(c)
-	gw := cp.Channels
-	if gw == nil {
+	if cp.Channels == nil {
 		c.JSON(http.StatusOK, gin.H{"channels": []channel.Adapter{}})
 		return
 	}
-	list, err := gw.ListAdapters(ctx, true)
+	list, err := cp.Channels.ListAdapters(c.Request.Context(), true)
 	if err != nil {
 		abortDomainError(c, err)
 		return
@@ -585,10 +459,8 @@ func (cp *Server) handleAdminChannelsList(c *gin.Context) {
 }
 
 func (cp *Server) handleAdminChannelsSave(c *gin.Context) {
-	ctx, caller := requestContext(c)
-	gw := cp.Channels
-	if gw == nil {
-		abortHTTPError(c, internalErr("channel gateway unavailable"))
+	gw, ok := cp.requireChannelGateway(c)
+	if !ok {
 		return
 	}
 	var in channel.SaveAdapterInput
@@ -596,27 +468,23 @@ func (cp *Server) handleAdminChannelsSave(c *gin.Context) {
 		abortHTTPError(c, badRequestErr(err.Error()))
 		return
 	}
+	ctx, caller := requestContext(c)
 	saved, err := gw.SaveAdapterAdmin(ctx, in)
 	if err != nil {
 		abortHTTPError(c, badRequestErr(err.Error()))
 		return
 	}
 	cp.RecordAdminAudit(ctx, caller.UserID, "channel_adapter.save", "channel_adapter", saved.ChannelID, map[string]any{
-		"title":        saved.Title,
-		"endpoint_url": saved.EndpointURL,
-		"enabled":      saved.Enabled,
+		"title": saved.Title, "endpoint_url": saved.EndpointURL, "enabled": saved.Enabled,
 	})
 	c.JSON(http.StatusOK, saved)
 }
 
 func (cp *Server) handleAdminChannelsToggle(c *gin.Context) {
-	ctx, caller := requestContext(c)
-	gw := cp.Channels
-	if gw == nil {
-		abortHTTPError(c, internalErr("channel gateway unavailable"))
+	gw, ok := cp.requireChannelGateway(c)
+	if !ok {
 		return
 	}
-	ch := strings.TrimSpace(c.Param("channel"))
 	var p struct {
 		Enabled bool `json:"enabled"`
 	}
@@ -624,7 +492,8 @@ func (cp *Server) handleAdminChannelsToggle(c *gin.Context) {
 		abortHTTPError(c, badRequestErr(err.Error()))
 		return
 	}
-	saved, err := gw.ToggleAdapterAdmin(ctx, ch, p.Enabled)
+	ctx, caller := requestContext(c)
+	saved, err := gw.ToggleAdapterAdmin(ctx, strings.TrimSpace(c.Param("channel")), p.Enabled)
 	if err != nil {
 		abortDomainError(c, err)
 		return
@@ -634,12 +503,11 @@ func (cp *Server) handleAdminChannelsToggle(c *gin.Context) {
 }
 
 func (cp *Server) handleAdminChannelsDelete(c *gin.Context) {
-	ctx, caller := requestContext(c)
-	gw := cp.Channels
-	if gw == nil {
-		abortHTTPError(c, internalErr("channel gateway unavailable"))
+	gw, ok := cp.requireChannelGateway(c)
+	if !ok {
 		return
 	}
+	ctx, caller := requestContext(c)
 	ch := strings.TrimSpace(c.Param("channel"))
 	if err := gw.DeleteAdapterAdmin(ctx, ch); err != nil {
 		abortDomainError(c, err)

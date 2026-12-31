@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"strings"
 	"time"
 
@@ -20,62 +19,9 @@ import (
 )
 
 const (
-	TaskKindRemote = api.TaskRemote
-	// TaskKindVCoder is retained as a legacy alias for rolling upgrades of in-flight tasks.
-	TaskKindVCoder = api.TaskVCoder
-
+	TaskKindRemote    = api.TaskRemote
 	remoteTaskTimeout = 24 * time.Hour
 )
-
-// ConfigureLegacyRemoteTaskWebhook validates and applies optional boot-flag webhook settings
-// onto the fallback remote task engine config (DB-backed engines configured in /admin take precedence).
-func (cp *ControlPlane) ConfigureLegacyRemoteTaskWebhook(endpoint, secret string) error {
-	endpoint, secret = strings.TrimSpace(endpoint), strings.TrimSpace(secret)
-	if endpoint != "" || secret != "" {
-		u, err := url.Parse(endpoint)
-		if err != nil || u.Hostname() == "" || u.User != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Path == "" || u.RawQuery != "" || u.Fragment != "" || len(secret) < 32 || (cp.DefaultRemoteTaskToken != "" && secret == cp.DefaultRemoteTaskToken) {
-			return errors.New("configure remote task webhook URL with absolute http/https URL and separate webhook secret of at least 32 bytes")
-		}
-	}
-	cp.defaultRemoteWebhookURL = endpoint
-	cp.defaultRemoteWebhookSecret = secret
-	cp.syncRemoteTaskFallback()
-	return nil
-}
-
-func (cp *ControlPlane) syncRemoteTaskFallback() {
-	if cp.RemoteTasks == nil {
-		return
-	}
-	baseURL := strings.TrimSpace(cp.DefaultRemoteTaskURL)
-	if baseURL == "" {
-		cp.RemoteTasks.SetFallback(remotetask.FallbackConfig{})
-		return
-	}
-	hdr := strings.TrimSpace(cp.DefaultRemoteTaskTokenHeader)
-	if hdr == "" {
-		hdr = remotetask.DefaultServiceTokenHeader
-	}
-	wsPath := strings.TrimSpace(cp.DefaultRemoteTaskWorkspacesPath)
-	if wsPath == "" {
-		wsPath = remotetask.DefaultWorkspacesPath
-	}
-	sigHdr := strings.TrimSpace(cp.DefaultRemoteTaskWebhookSigHeader)
-	if sigHdr == "" {
-		sigHdr = remotetask.DefaultWebhookSigHeader
-	}
-	cp.RemoteTasks.SetFallback(remotetask.FallbackConfig{
-		Slug:               "default",
-		Title:              "Remote Task Engine",
-		BaseURL:            baseURL,
-		ServiceTokenHeader: hdr,
-		ServiceToken:       cp.DefaultRemoteTaskToken,
-		WorkspacesPath:     wsPath,
-		WebhookURL:         cp.defaultRemoteWebhookURL,
-		WebhookSecret:      cp.defaultRemoteWebhookSecret,
-		WebhookSigHeader:   sigHdr,
-	})
-}
 
 func (cp *ControlPlane) ResolveRemoteTaskClient(ctx context.Context, engineSlug string) (*remotetask.Client, remotetask.Engine, error) {
 	if cp.RemoteTasks == nil {
@@ -84,26 +30,13 @@ func (cp *ControlPlane) ResolveRemoteTaskClient(ctx context.Context, engineSlug 
 	return cp.RemoteTasks.ResolveClient(ctx, engineSlug)
 }
 
-func (cp *ControlPlane) withWorkspaceHostCredentials(
-	ctx context.Context,
-	caller auth.Principal,
-	botID, capability string,
-	fn func(endpoint, token string) error,
-) error {
-	apps := cp.Apps
-	if apps == nil {
-		return errors.New("app store unavailable")
-	}
-	return apps.WithGrantedWorkspaceSecret(ctx, caller, botID, capability, "", func(conn ecosystem.AppConnection, secret string) error {
-		return fn(strings.TrimSpace(conn.EndpointURL), secret)
-	})
-}
-
 func (cp *ControlPlane) ResolveWorkspaceHostCredentials(ctx context.Context, caller auth.Principal, botID, capability string) (string, string, error) {
+	if cp.Apps == nil {
+		return "", "", errors.New("app store unavailable")
+	}
 	var endpoint, secret string
-	err := cp.withWorkspaceHostCredentials(ctx, caller, botID, capability, func(ep, tok string) error {
-		endpoint = ep
-		secret = tok
+	err := cp.Apps.WithGrantedWorkspaceSecret(ctx, caller, botID, capability, "", func(conn ecosystem.AppConnection, tok string) error {
+		endpoint, secret = strings.TrimSpace(conn.EndpointURL), tok
 		return nil
 	})
 	return endpoint, secret, err
@@ -113,7 +46,7 @@ func (cp *ControlPlane) ResolveWorkspaceHostCredentials(ctx context.Context, cal
 // request. Acceptance of a request alone does not confirm execution stopped.
 func (cp *ControlPlane) PollTask(ctx context.Context, s agent.Session, job agent.Task) (agent.RemoteSnapshot, error) {
 	var snap agent.RemoteSnapshot
-	if job.Kind != TaskKindRemote && job.Kind != TaskKindVCoder {
+	if job.Kind != TaskKindRemote {
 		return snap, errors.New("unsupported remote task")
 	}
 	cli, eng, err := cp.ResolveRemoteTaskClient(ctx, "")
@@ -129,8 +62,8 @@ func (cp *ControlPlane) PollTask(ctx context.Context, s agent.Session, job agent
 	}
 	t := d.Task
 	snap.Status = t.Status
-	engineLabel := eng.Title
-	if strings.TrimSpace(engineLabel) == "" {
+	engineLabel := strings.TrimSpace(eng.Title)
+	if engineLabel == "" {
 		engineLabel = "Remote Task Engine"
 	}
 	switch t.Status {
@@ -138,11 +71,10 @@ func (cp *ControlPlane) PollTask(ctx context.Context, s agent.Session, job agent
 		snap.Summary = fmt.Sprintf("编程任务 %s 已完成。%s", t.TaskID, t.Summary)
 		if t.PRURL != "" {
 			snap.Summary += "\nPR：" + t.PRURL
-			if bots := cp.Bots; bots != nil {
-				_, err = bots.UpsertDeliverable(ctx, s.Principal(), bot.UpsertDeliverableInput{
+			if cp.Bots != nil {
+				if _, err := cp.Bots.UpsertDeliverable(ctx, s.Principal(), bot.UpsertDeliverableInput{
 					BotID: s.BotID, SessionID: s.SessionID, Kind: "pr", Name: t.Title, TargetRef: t.PRURL, Note: engineLabel + " " + t.TaskID,
-				})
-				if err != nil {
+				}); err != nil {
 					return snap, err
 				}
 			}
@@ -175,43 +107,33 @@ func (cp *ControlPlane) prepareRemoteTaskTool(
 	prof office.BotRuntimeProfile,
 	toolName string,
 	rawArgs json.RawMessage,
-) (handled bool, verdict policy.Verdict, reason string, outboundPreview any, err error) {
+) (bool, policy.Verdict, string, any, error) {
 	if !office.IsRemoteTaskTool(toolName) {
 		return false, "", "", nil, nil
 	}
-	canon := office.CanonicalToolName(toolName)
-	var engReq struct {
+	var req struct {
 		Engine        string `json:"engine"`
 		WorkspaceName string `json:"workspace_name"`
-		RepoPath      string `json:"repo_path"`
 		Prompt        string `json:"prompt"`
 	}
-	_ = json.Unmarshal(rawArgs, &engReq)
-	cli, eng, rerr := cp.ResolveRemoteTaskClient(ctx, engReq.Engine)
-	if rerr != nil || cli == nil || !cli.Enabled() {
-		if rerr == nil {
-			rerr = remotetask.ErrNotConfigured
+	_ = json.Unmarshal(rawArgs, &req)
+	cli, eng, err := cp.ResolveRemoteTaskClient(ctx, req.Engine)
+	if err != nil || cli == nil || !cli.Enabled() {
+		if err == nil {
+			err = remotetask.ErrNotConfigured
 		}
-		return true, "", "", nil, rerr
+		return true, "", "", nil, err
 	}
-
-	switch canon {
-	case office.ToolRemoteWorkspacesList, office.ToolRemoteWorkspaceWake:
-		if _, cerr := cp.Apps.LookupGrantedWorkspaceConnection(ctx, caller, prof.BotID, eng.WorkspaceCapability, ""); cerr != nil {
-			return true, "", "", nil, cerr
+	switch toolName {
+	case office.ToolRemoteWorkspacesList, office.ToolRemoteWorkspaceWake, office.ToolRemoteTaskDispatch:
+		if _, err := cp.Apps.LookupGrantedWorkspaceConnection(ctx, caller, prof.BotID, eng.WorkspaceCapability, ""); err != nil {
+			return true, "", "", nil, err
 		}
-		return true, policy.VerdictAllow, "", nil, nil
-
-	case office.ToolRemoteTaskStatus, office.ToolRemoteTaskSteer, office.ToolRemoteTaskCancel:
-		return true, policy.VerdictAllow, "", nil, nil
-
-	case office.ToolRemoteTaskDispatch:
-		if _, cerr := cp.Apps.LookupGrantedWorkspaceConnection(ctx, caller, prof.BotID, eng.WorkspaceCapability, ""); cerr != nil {
-			return true, "", "", nil, cerr
-		}
-		if strings.TrimSpace(engReq.WorkspaceName) == "" || strings.TrimSpace(engReq.Prompt) == "" {
+		if toolName == office.ToolRemoteTaskDispatch && (strings.TrimSpace(req.WorkspaceName) == "" || strings.TrimSpace(req.Prompt) == "") {
 			return true, "", "", nil, errors.New("workspace_name and prompt are required for remote_task_dispatch")
 		}
+		return true, policy.VerdictAllow, "", nil, nil
+	case office.ToolRemoteTaskStatus, office.ToolRemoteTaskSteer, office.ToolRemoteTaskCancel:
 		return true, policy.VerdictAllow, "", nil, nil
 	}
 	return false, "", "", nil, nil
@@ -231,35 +153,28 @@ func (cp *ControlPlane) BuildDispatchRequestWithVaultSecrets(
 	if err != nil {
 		return nil, eng, in, err
 	}
-	whURL, whSecret := cli.WebhookConfig()
-	in.WebhookURL, in.WebhookSecret = whURL, whSecret
+	in.WebhookURL, in.WebhookSecret = cli.WebhookConfig()
 	in.LLMProvider, in.LLMBaseURL, in.LLMAPIKey = "", "", ""
 	in.CodeHostKind, in.CodeHostURL, in.CodeHostToken = "", "", ""
-	in.WorkspaceHostURL = wsURL
-	in.WorkspaceHostToken = wsTok
-	in.LegacyWorkspaceURL = wsURL
-	in.LegacyWorkspaceToken = wsTok
+	in.WorkspaceHostURL, in.WorkspaceHostToken = wsURL, wsTok
+	in.LegacyWorkspaceURL, in.LegacyWorkspaceToken = wsURL, wsTok
 
-	if ms := cp.Models; ms != nil {
-		if cfg, apiKey, found, lerr := ms.ResolveUserLLMSecret(ctx, caller); lerr == nil && found && cfg.Enabled && apiKey != "" {
-			in.LLMProvider = cfg.ProviderKind
-			in.LLMBaseURL = cfg.BaseURL
-			in.LLMAPIKey = apiKey
+	if cp.Models != nil {
+		if cfg, apiKey, found, err := cp.Models.ResolveUserLLMSecret(ctx, caller); err == nil && found && cfg.Enabled && apiKey != "" {
+			in.LLMProvider, in.LLMBaseURL, in.LLMAPIKey = cfg.ProviderKind, cfg.BaseURL, apiKey
 			if strings.TrimSpace(in.Model) == "" {
 				in.Model = cfg.DefaultModel
 			}
 		}
 	}
-	if apps := cp.Apps; apps != nil {
-		capTag := eng.CodeHostCapability
-		if strings.TrimSpace(capTag) == "" {
+	if cp.Apps != nil {
+		capTag := strings.TrimSpace(eng.CodeHostCapability)
+		if capTag == "" {
 			capTag = ecosystem.CapabilityCodeHost
 		}
-		_ = apps.WithGrantedCapabilitySecret(ctx, caller, botID, capTag, "", func(fConn ecosystem.AppConnection, fSec string) error {
+		_ = cp.Apps.WithGrantedCapabilitySecret(ctx, caller, botID, capTag, "", func(fConn ecosystem.AppConnection, fSec string) error {
 			if fSec != "" {
-				provider, serviceURL := apps.ResolveCapabilityProviderAndURL(ctx, fConn, capTag)
-				in.CodeHostKind = provider
-				in.CodeHostURL = serviceURL
+				in.CodeHostKind, in.CodeHostURL = cp.Apps.ResolveCapabilityProviderAndURL(ctx, fConn, capTag)
 				in.CodeHostToken = fSec
 			}
 			return nil
@@ -268,18 +183,15 @@ func (cp *ControlPlane) BuildDispatchRequestWithVaultSecrets(
 	return cli, eng, in, nil
 }
 
-func (cp *ControlPlane) TrackRemoteTask(ctx context.Context, sessionID, kind string, t remotetask.Task) error {
+func (cp *ControlPlane) TrackRemoteTask(ctx context.Context, sessionID string, t remotetask.Task) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if strings.TrimSpace(kind) == "" {
-		kind = TaskKindRemote
-	}
 	if cp.Agent != nil {
 		title := strings.TrimSpace(t.Title)
 		if title == "" {
 			title = t.TaskID
 		}
-		if _, err := cp.Agent.TrackRemoteTask(ctx, sessionID, kind, t.TaskID, title, remoteTaskTimeout); err == nil {
+		if _, err := cp.Agent.TrackRemoteTask(ctx, sessionID, TaskKindRemote, t.TaskID, title, remoteTaskTimeout); err == nil {
 			return nil
 		}
 	}
@@ -293,112 +205,98 @@ func (cp *ControlPlane) executeRemoteTaskTool(
 	prof office.BotRuntimeProfile,
 	toolName string,
 	rawArgs json.RawMessage,
-) (handled bool, output string, isError bool, taintTurn bool, err error) {
+) (bool, string, bool, bool, error) {
 	if !office.IsRemoteTaskTool(toolName) {
 		return false, "", false, false, nil
 	}
-	canon := office.CanonicalToolName(toolName)
 	var engHint struct {
 		Engine string `json:"engine"`
 	}
 	_ = json.Unmarshal(rawArgs, &engHint)
-	cli, eng, rerr := cp.ResolveRemoteTaskClient(ctx, engHint.Engine)
-	if rerr != nil {
-		return true, "", true, false, rerr
+	cli, eng, err := cp.ResolveRemoteTaskClient(ctx, engHint.Engine)
+	if err != nil {
+		return true, "", true, false, err
+	}
+	marshalJSON := func(v any, suffix string) (bool, string, bool, bool, error) {
+		raw, _ := json.MarshalIndent(v, "", "  ")
+		return true, string(raw) + suffix, false, false, nil
 	}
 
-	switch canon {
+	switch toolName {
 	case office.ToolRemoteWorkspacesList:
-		wsURL, wsTok, cerr := cp.ResolveWorkspaceHostCredentials(ctx, caller, prof.BotID, eng.WorkspaceCapability)
-		if cerr != nil {
-			return true, "", true, false, cerr
+		wsURL, wsTok, err := cp.ResolveWorkspaceHostCredentials(ctx, caller, prof.BotID, eng.WorkspaceCapability)
+		if err != nil {
+			return true, "", true, false, err
 		}
-		list, lerr := cli.ListWorkspaces(ctx, caller, wsURL, wsTok)
-		if lerr != nil {
-			return true, "", true, false, lerr
+		list, err := cli.ListWorkspaces(ctx, caller, wsURL, wsTok)
+		if err != nil {
+			return true, "", true, false, err
 		}
-		raw, _ := json.MarshalIndent(list, "", "  ")
-		return true, string(raw), false, false, nil
+		return marshalJSON(list, "")
 
 	case office.ToolRemoteWorkspaceWake:
 		var p struct {
 			WorkspaceOwner string `json:"workspace_owner"`
 			WorkspaceName  string `json:"workspace_name"`
 		}
-		if jerr := json.Unmarshal(rawArgs, &p); jerr != nil {
-			return true, "", true, false, jerr
+		if err := json.Unmarshal(rawArgs, &p); err != nil {
+			return true, "", true, false, err
 		}
-		wsURL, wsTok, cerr := cp.ResolveWorkspaceHostCredentials(ctx, caller, prof.BotID, eng.WorkspaceCapability)
-		if cerr != nil {
-			return true, "", true, false, cerr
+		wsURL, wsTok, err := cp.ResolveWorkspaceHostCredentials(ctx, caller, prof.BotID, eng.WorkspaceCapability)
+		if err != nil {
+			return true, "", true, false, err
 		}
-		res, werr := cli.WakeWorkspace(ctx, caller, wsURL, wsTok, p.WorkspaceOwner, p.WorkspaceName)
-		if werr != nil {
-			return true, "", true, false, werr
+		res, err := cli.WakeWorkspace(ctx, caller, wsURL, wsTok, p.WorkspaceOwner, p.WorkspaceName)
+		if err != nil {
+			return true, "", true, false, err
 		}
-		raw, _ := json.MarshalIndent(res, "", "  ")
-		return true, string(raw), false, false, nil
+		return marshalJSON(res, "")
 
 	case office.ToolRemoteTaskDispatch:
 		var p remotetask.DispatchTaskRequest
-		if jerr := json.Unmarshal(rawArgs, &p); jerr != nil {
-			return true, "", true, false, jerr
-		}
-		dcli, deng, req, berr := cp.BuildDispatchRequestWithVaultSecrets(ctx, caller, prof.BotID, p)
-		if berr != nil {
-			return true, "", true, false, berr
-		}
-		detail, derr := dcli.DispatchTask(ctx, caller, req)
-		if derr != nil {
-			return true, "", true, false, derr
-		}
-		if ideURL := detail.Task.EffectiveWebIDEURL(); ideURL != "" {
-			if bots := cp.Bots; bots != nil {
-				_, _ = bots.UpsertDeliverable(ctx, caller, bot.UpsertDeliverableInput{
-					BotID:     prof.BotID,
-					SessionID: sessionID,
-					Kind:      "link",
-					Name:      "Worktree: " + detail.Task.Title,
-					TargetRef: ideURL,
-					Note:      fmt.Sprintf("%s 任务 %s 独立工作树 (%s)", deng.Title, detail.Task.TaskID, detail.Task.BranchName),
-				})
-			}
-		}
-		taskKind := TaskKindRemote
-		if toolName == office.ToolVCoderTaskDispatch {
-			taskKind = TaskKindVCoder
-		}
-		if err := cp.TrackRemoteTask(ctx, sessionID, taskKind, detail.Task); err != nil {
+		if err := json.Unmarshal(rawArgs, &p); err != nil {
 			return true, "", true, false, err
 		}
-		raw, _ := json.MarshalIndent(detail, "", "  ")
-		return true, string(raw) + "\n\n任务在后台执行，完成、失败或需要用户审批时会有消息进你的收件箱。", false, false, nil
+		dcli, deng, req, err := cp.BuildDispatchRequestWithVaultSecrets(ctx, caller, prof.BotID, p)
+		if err != nil {
+			return true, "", true, false, err
+		}
+		detail, err := dcli.DispatchTask(ctx, caller, req)
+		if err != nil {
+			return true, "", true, false, err
+		}
+		if ideURL := detail.Task.EffectiveWebIDEURL(); ideURL != "" && cp.Bots != nil {
+			_, _ = cp.Bots.UpsertDeliverable(ctx, caller, bot.UpsertDeliverableInput{
+				BotID: prof.BotID, SessionID: sessionID, Kind: "link",
+				Name:      "Worktree: " + detail.Task.Title,
+				TargetRef: ideURL,
+				Note:      fmt.Sprintf("%s 任务 %s 独立工作树 (%s)", deng.Title, detail.Task.TaskID, detail.Task.BranchName),
+			})
+		}
+		if err := cp.TrackRemoteTask(ctx, sessionID, detail.Task); err != nil {
+			return true, "", true, false, err
+		}
+		return marshalJSON(detail, "\n\n任务在后台执行，完成、失败或需要用户审批时会有消息进你的收件箱。")
 
 	case office.ToolRemoteTaskStatus:
 		var p struct {
 			TaskID string `json:"task_id"`
 		}
-		if jerr := json.Unmarshal(rawArgs, &p); jerr != nil {
-			return true, "", true, false, jerr
+		if err := json.Unmarshal(rawArgs, &p); err != nil {
+			return true, "", true, false, err
 		}
-		detail, gerr := cli.GetTask(ctx, caller, p.TaskID)
-		if gerr != nil {
-			return true, "", true, false, gerr
+		detail, err := cli.GetTask(ctx, caller, p.TaskID)
+		if err != nil {
+			return true, "", true, false, err
 		}
-		if detail.Task.PRURL != "" {
-			if bots := cp.Bots; bots != nil {
-				_, _ = bots.UpsertDeliverable(ctx, caller, bot.UpsertDeliverableInput{
-					BotID:     prof.BotID,
-					SessionID: sessionID,
-					Kind:      "pr",
-					Name:      detail.Task.Title,
-					TargetRef: detail.Task.PRURL,
-					Note:      "由远程任务引擎在独立 Worktree 完成并提交 PR",
-				})
-			}
+		if detail.Task.PRURL != "" && cp.Bots != nil {
+			_, _ = cp.Bots.UpsertDeliverable(ctx, caller, bot.UpsertDeliverableInput{
+				BotID: prof.BotID, SessionID: sessionID, Kind: "pr",
+				Name: detail.Task.Title, TargetRef: detail.Task.PRURL,
+				Note: "由远程任务引擎在独立 Worktree 完成并提交 PR",
+			})
 		}
-		raw, _ := json.MarshalIndent(detail, "", "  ")
-		return true, string(raw), false, false, nil
+		return marshalJSON(detail, "")
 
 	case office.ToolRemoteTaskSteer:
 		var p struct {
@@ -406,12 +304,12 @@ func (cp *ControlPlane) executeRemoteTaskTool(
 			Prompt   string `json:"prompt"`
 			Priority string `json:"priority"`
 		}
-		if jerr := json.Unmarshal(rawArgs, &p); jerr != nil {
-			return true, "", true, false, jerr
+		if err := json.Unmarshal(rawArgs, &p); err != nil {
+			return true, "", true, false, err
 		}
-		res, serr := cli.SteerTask(ctx, caller, p.TaskID, p.Prompt, p.Priority)
-		if serr != nil {
-			return true, "", true, false, serr
+		res, err := cli.SteerTask(ctx, caller, p.TaskID, p.Prompt, p.Priority)
+		if err != nil {
+			return true, "", true, false, err
 		}
 		raw, _ := json.Marshal(res)
 		return true, string(raw), false, false, nil
@@ -420,12 +318,12 @@ func (cp *ControlPlane) executeRemoteTaskTool(
 		var p struct {
 			TaskID string `json:"task_id"`
 		}
-		if jerr := json.Unmarshal(rawArgs, &p); jerr != nil {
-			return true, "", true, false, jerr
+		if err := json.Unmarshal(rawArgs, &p); err != nil {
+			return true, "", true, false, err
 		}
-		res, cerr := cli.CancelTask(ctx, caller, p.TaskID)
-		if cerr != nil {
-			return true, "", true, false, cerr
+		res, err := cli.CancelTask(ctx, caller, p.TaskID)
+		if err != nil {
+			return true, "", true, false, err
 		}
 		raw, _ := json.Marshal(res)
 		return true, string(raw), false, false, nil

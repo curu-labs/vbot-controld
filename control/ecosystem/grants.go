@@ -133,9 +133,8 @@ func connectionMatchesCapability(conn AppConnection, capability string, capsBySl
 		}
 		return false
 	}
-	// Legacy fallback for workspace-host connections before hub catalog sync populates `provides`.
 	if capability == CapabilityWorkspaceHost {
-		return conn.Kind == legacyConnKindWorkspaceAPI || (conn.Kind == ConnKindHTTPAPI && strings.EqualFold(conn.Slug, legacyConnKindWorkspaceAPI))
+		return conn.Kind == ConnKindHTTPAPI
 	}
 	return false
 }

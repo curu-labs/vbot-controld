@@ -151,7 +151,7 @@ func under(path, prefix string) bool {
 
 // TestNoVendorHardcodingInControlPlane permanently prevents vendor-specific
 // domains, endpoints, headers, or SaaS identifiers from creeping back into
-// control-plane production Go code.
+// control-plane production Go code under control/ and cmd/controld/.
 func TestNoVendorHardcodingInControlPlane(t *testing.T) {
 	forbiddenVendorStrings := []string{
 		"open.feishu.cn",
@@ -167,12 +167,20 @@ func TestNoVendorHardcodingInControlPlane(t *testing.T) {
 		"cursor.sh",
 		"grok.com",
 		"vcoder-cloudd",
+		"feishu",
+		"vcoder",
 	}
-	// Narrow exception: control/service/hub_fetch.go downloads the platform's own
-	// vbot-hub catalog archive tarball from GitHub (docs/design/hub-remote-sync.md),
-	// not a user app connector.
+	// Narrow allowlists for non-connector platform wire constants only:
+	// - hub_fetch.go downloads the platform's own vbot-hub tarball from GitHub.
+	// - botspec.go / auth_http.go / oidc_origin.go / runner/{call,protocol/types}.go hold
+	//   pre-existing internal client/runner wire format identifiers unrelated to remote task engines.
 	narrowAllowed := map[string]map[string]bool{
-		"control/service/hub_fetch.go": {"api.github.com": true},
+		"control/service/hub_fetch.go":        {"api.github.com": true},
+		"control/bot/botspec.go":              {"vcoder": true},
+		"control/http/auth_http.go":           {"vcoder": true},
+		"control/identity/sso/oidc_origin.go": {"vcoder": true},
+		"control/runner/call.go":              {"vcoder": true},
+		"control/runner/protocol/types.go":    {"vcoder": true},
 	}
 
 	spiVendorNames := []string{
@@ -187,49 +195,48 @@ func TestNoVendorHardcodingInControlPlane(t *testing.T) {
 		"vcoder",
 	}
 
-	err := filepath.WalkDir("control", func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			if name := d.Name(); strings.HasPrefix(name, ".") || name == "testdata" || name == "data" {
-				return filepath.SkipDir
+	for _, root := range []string{"control", "cmd/controld"} {
+		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
 			}
-			return nil
-		}
-		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
-			return nil
-		}
-		raw, rerr := os.ReadFile(path)
-		if rerr != nil {
-			return rerr
-		}
-		slashPath := filepath.ToSlash(path)
-		content := string(raw)
-		lowerContent := strings.ToLower(content)
+			if d.IsDir() {
+				if name := d.Name(); strings.HasPrefix(name, ".") || name == "testdata" || name == "data" {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+				return nil
+			}
+			raw, rerr := os.ReadFile(path)
+			if rerr != nil {
+				return rerr
+			}
+			slashPath := filepath.ToSlash(path)
+			lowerContent := strings.ToLower(string(raw))
 
-		for _, needle := range forbiddenVendorStrings {
-			if narrowAllowed[slashPath][needle] {
-				continue
-			}
-			if strings.Contains(lowerContent, strings.ToLower(needle)) {
-				t.Errorf("%s contains forbidden hardcoded vendor string %q", slashPath, needle)
-			}
-		}
-
-		if under(slashPath, "control/channel") || under(slashPath, "control/remotetask") {
-			// Strip Go module import path lines ("github.com/curu-labs/vbot-controld/...")
-			// before checking for vendor names inside vendor-agnostic SPI packages.
-			cleaned := strings.ReplaceAll(lowerContent, strings.ToLower(module), "")
-			for _, vendor := range spiVendorNames {
-				if strings.Contains(cleaned, vendor) {
-					t.Errorf("%s (vendor-agnostic SPI) must not hardcode vendor name %q", slashPath, vendor)
+			for _, needle := range forbiddenVendorStrings {
+				if narrowAllowed[slashPath][needle] {
+					continue
+				}
+				if strings.Contains(lowerContent, strings.ToLower(needle)) {
+					t.Errorf("%s contains forbidden hardcoded vendor string %q", slashPath, needle)
 				}
 			}
+
+			if under(slashPath, "control/channel") || under(slashPath, "control/remotetask") {
+				cleaned := strings.ReplaceAll(lowerContent, strings.ToLower(module), "")
+				for _, vendor := range spiVendorNames {
+					if strings.Contains(cleaned, vendor) {
+						t.Errorf("%s (vendor-agnostic SPI) must not hardcode vendor name %q", slashPath, vendor)
+					}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
 		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
 	}
 }

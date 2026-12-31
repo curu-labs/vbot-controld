@@ -27,7 +27,7 @@ func (s *AppStore) ProbeConnection(ctx context.Context, in SaveConnectionInput, 
 	if isPlaceholderEndpoint(endpoint) {
 		return ProbeResult{}, ValidationError{Msg: "请填写实际可用的服务地址（当前为示例占位地址）"}
 	}
-	validURL, err := ssrf.ValidateExternalEndpoint(endpoint, s.allowPrivateForEndpoint(kind, endpoint))
+	validURL, err := ssrf.ValidateExternalEndpoint(endpoint, s.isPrivateAllowed())
 	if err != nil {
 		return ProbeResult{}, ValidationError{Msg: "服务地址不合法：" + err.Error()}
 	}

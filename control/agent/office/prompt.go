@@ -18,7 +18,7 @@ func RolePrompt(hasTool func(string) bool) string {
 
 	routing := `# Software engineering
  - Your computer is for documents, data scripts, API patrols and browser work, not for compiling large repositories or running big test suites.`
-	if hasTool(ToolRemoteTaskDispatch) || hasTool(ToolVCoderTaskDispatch) {
+	if hasTool(ToolRemoteTaskDispatch) {
 		routing += "\n - Dispatch repository-scale coding to the configured remote task engine (an isolated Git worktree in the user's remote workspace) with remote_workspaces_list / remote_task_dispatch. The result arrives in your inbox; relay plan/PR approvals or IDE links to the user."
 	} else {
 		routing += "\n - Ask the colleague who owns the user's coding workspace (send to them) instead of compiling large repositories yourself."

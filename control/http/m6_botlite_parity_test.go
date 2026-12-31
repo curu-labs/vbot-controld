@@ -490,15 +490,15 @@ func TestM6_FeishuQRScanAndAwayMode(t *testing.T) {
 	adapter := newMockChannelAdapter("feishu", "飞书")
 	adapter.attach(t, h.cp)
 
-	if startScan := doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/channels/feishu/scan", nil); !startScan.OK() {
-		t.Fatalf("POST /api/v1/channels/feishu/scan failed: status=%d body=%s", startScan.Status, string(startScan.Body))
+	if startScan := doAPI(t, h.handler, h.aliceTok, http.MethodPost, "/api/v1/channels/feishu/onboarding/start", nil); !startScan.OK() {
+		t.Fatalf("POST /api/v1/channels/feishu/onboarding/start failed: status=%d body=%s", startScan.Status, string(startScan.Body))
 	}
 	waitFor(t, "Channel QR scan connected", func() bool {
 		var status struct {
 			Status string `json:"status"`
 			AppID  string `json:"app_id"`
 		}
-		doAPI(t, h.handler, h.aliceTok, http.MethodGet, "/api/v1/channels/feishu/scan/current", nil).Decode(t, &status)
+		doAPI(t, h.handler, h.aliceTok, http.MethodGet, "/api/v1/channels/feishu/onboarding/current", nil).Decode(t, &status)
 		return status.Status == "connected" && status.AppID == "cli_scan_auto_888"
 	})
 

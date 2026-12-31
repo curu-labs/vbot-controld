@@ -69,56 +69,7 @@ const (
 	ToolRemoteTaskStatus     = "remote_task_status"
 	ToolRemoteTaskSteer      = "remote_task_steer"
 	ToolRemoteTaskCancel     = "remote_task_cancel"
-
-	// Legacy tool names preserved as dispatch aliases so existing saved bots keep working across upgrades.
-	ToolNotifyFeishu         = "notify_feishu"
-	ToolRequestFeishuConnect = "request_feishu_connect"
-	ToolRequestFeishuPair    = "request_feishu_pair_code"
-	ToolCoderWorkspacesList  = "coder_workspaces_list"
-	ToolCoderWorkspaceWake   = "coder_workspace_wake"
-	ToolVCoderTaskDispatch   = "vcoder_task_dispatch"
-	ToolVCoderTaskStatus     = "vcoder_task_status"
-	ToolVCoderTaskSteer      = "vcoder_task_steer"
-	ToolVCoderTaskCancel     = "vcoder_task_cancel"
 )
-
-var legacyToolAliases = map[string]string{
-	ToolNotifyFeishu:         ToolNotifyChannel,
-	ToolRequestFeishuConnect: ToolChannelConnect,
-	ToolRequestFeishuPair:    ToolChannelPair,
-	ToolCoderWorkspacesList:  ToolRemoteWorkspacesList,
-	ToolCoderWorkspaceWake:   ToolRemoteWorkspaceWake,
-	ToolVCoderTaskDispatch:   ToolRemoteTaskDispatch,
-	ToolVCoderTaskStatus:     ToolRemoteTaskStatus,
-	ToolVCoderTaskSteer:      ToolRemoteTaskSteer,
-	ToolVCoderTaskCancel:     ToolRemoteTaskCancel,
-}
-
-var canonicalToLegacyAliases = map[string][]string{
-	ToolNotifyChannel:        {ToolNotifyFeishu},
-	ToolChannelConnect:       {ToolRequestFeishuConnect},
-	ToolChannelPair:          {ToolRequestFeishuPair},
-	ToolRemoteWorkspacesList: {ToolCoderWorkspacesList},
-	ToolRemoteWorkspaceWake:  {ToolCoderWorkspaceWake},
-	ToolRemoteTaskDispatch:   {ToolVCoderTaskDispatch},
-	ToolRemoteTaskStatus:     {ToolVCoderTaskStatus},
-	ToolRemoteTaskSteer:      {ToolVCoderTaskSteer},
-	ToolRemoteTaskCancel:     {ToolVCoderTaskCancel},
-}
-
-// CanonicalToolName maps deprecated tool names to their canonical vendor-agnostic name.
-func CanonicalToolName(name string) string {
-	clean := strings.TrimSpace(name)
-	if canon, ok := legacyToolAliases[clean]; ok {
-		return canon
-	}
-	return clean
-}
-
-// ToolAliases returns deprecated dispatch aliases for a canonical tool name.
-func ToolAliases(canonicalName string) []string {
-	return canonicalToLegacyAliases[canonicalName]
-}
 
 // intrinsicColleagueTools are VBot's built-in colleague lifecycle & collaboration
 // primitives (each enforcing its own least-privilege or approval gate). Remote task
@@ -418,7 +369,7 @@ func BotRemoteTaskToolSpecs() []llm.ToolSpec {
 }
 
 func IsRemoteTaskTool(toolName string) bool {
-	switch CanonicalToolName(toolName) {
+	switch toolName {
 	case ToolRemoteWorkspacesList, ToolRemoteWorkspaceWake, ToolRemoteTaskDispatch, ToolRemoteTaskStatus, ToolRemoteTaskSteer, ToolRemoteTaskCancel:
 		return true
 	default:
@@ -427,12 +378,7 @@ func IsRemoteTaskTool(toolName string) bool {
 }
 
 func IsChannelOnboardingTool(toolName string) bool {
-	switch CanonicalToolName(toolName) {
-	case ToolChannelConnect, ToolChannelPair:
-		return true
-	default:
-		return false
-	}
+	return toolName == ToolChannelConnect || toolName == ToolChannelPair
 }
 
 func IsBrowserTool(toolName string) bool {
@@ -445,11 +391,8 @@ func IsBrowserTool(toolName string) bool {
 }
 
 // IsToolPermittedForBot checks whether toolName is permitted for prof.
-// Matches both canonical tool names and deprecated aliases so existing saved bots
-// remain compatible across rolling upgrades without widening read-only roles.
 func IsToolPermittedForBot(toolName string, prof BotRuntimeProfile) bool {
-	canon := CanonicalToolName(toolName)
-	if intrinsicColleagueTools[canon] ||
+	if intrinsicColleagueTools[toolName] ||
 		strings.HasPrefix(toolName, "mcp__") ||
 		toolName == ToolMcpDiscoverTools ||
 		toolName == ToolMcpCallTool ||
@@ -457,8 +400,7 @@ func IsToolPermittedForBot(toolName string, prof BotRuntimeProfile) bool {
 		return true
 	}
 	for _, name := range prof.ToolsAllowlist {
-		clean := strings.TrimSpace(name)
-		if strings.EqualFold(clean, toolName) || strings.EqualFold(CanonicalToolName(clean), canon) {
+		if strings.EqualFold(strings.TrimSpace(name), toolName) {
 			return true
 		}
 	}

@@ -66,7 +66,7 @@ func (s *AppStore) BeginOAuthFlowWithOptions(ctx context.Context, caller auth.Pr
 		effectiveEndpoint = strings.TrimSpace(cat.EndpointURL)
 	}
 	if effectiveEndpoint != "" {
-		validEp, verr := ssrf.ValidateExternalEndpoint(effectiveEndpoint, s.allowPrivateForEndpoint(cat.Kind, effectiveEndpoint))
+		validEp, verr := ssrf.ValidateExternalEndpoint(effectiveEndpoint, s.isPrivateAllowed())
 		if verr != nil {
 			return "", ValidationError{Msg: "应用服务端地址不合法：" + verr.Error()}
 		}
@@ -129,7 +129,7 @@ func (s *AppStore) BeginOAuthFlowWithOptions(ctx context.Context, caller auth.Pr
 		if cat.AuthType != "oauth" || authURL == "" || tokenURL == "" {
 			return "", ValidationError{Msg: fmt.Sprintf("应用「%s」未配置 OAuth 登录授权", cat.Title)}
 		}
-		allowPriv := s.allowPrivateForEndpoint(cat.Kind, effectiveEndpoint)
+		allowPriv := s.isPrivateAllowed()
 		var verr error
 		if authURL, verr = ssrf.ValidateExternalEndpoint(authURL, allowPriv); verr != nil {
 			return "", ValidationError{Msg: "OAuth 授权地址不合法：" + verr.Error()}
@@ -288,7 +288,7 @@ func (s *AppStore) CompleteOAuthCallbackResult(ctx context.Context, state, code 
 	if tokenURL == "" {
 		return out, errors.New("missing OAuth token endpoint")
 	}
-	validTokenURL, err := ssrf.ValidateExternalEndpoint(tokenURL, s.allowPrivateForEndpoint(app.Kind, tokenURL))
+	validTokenURL, err := ssrf.ValidateExternalEndpoint(tokenURL, s.isPrivateAllowed())
 	if err != nil {
 		return out, err
 	}

@@ -95,11 +95,11 @@ func TestClusterStateTablesAcrossSQLiteAndPostgres(t *testing.T) {
 			}
 
 			// Multi-replica Remote Task Engine registry (DB-backed + Vault encrypted).
-			rtA, err := remotetask.NewStore(gdb, v, nil, true)
+			rtA, err := remotetask.NewStore(gdb, v, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			rtB, err := remotetask.NewStore(gdb, v, nil, true)
+			rtB, err := remotetask.NewStore(gdb, v, nil)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -35,7 +35,7 @@ func TestStoreLiveAdminCRUDAndWebhookVerification(t *testing.T) {
 
 	authn := auth.NewAuthenticator(strings.Repeat("a", 32))
 	v := vault.New(strings.Repeat("b", 32))
-	st, err := NewStore(gdb, v, authn, true)
+	st, err := NewStore(gdb, v, authn)
 	if err != nil {
 		t.Fatal(err)
 	}

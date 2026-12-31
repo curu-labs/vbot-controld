@@ -49,7 +49,7 @@ func TestHMACSignatureVerificationFailsClosed(t *testing.T) {
 	const secret = "0123456789abcdef0123456789abcdef"
 	now := time.Now()
 	body := []byte(`{"text":"hello"}`)
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/channel-gateway/im/inbound/message", bytes.NewReader(body))
+	req := httptest.NewRequest(http.MethodPost, "/internal/channel-gateway/im/inbound/message", bytes.NewReader(body))
 	SignRequest(req, "im", secret, body, now)
 
 	if err := VerifySignature(secret, req.Header.Get(HeaderTimestamp), req.Header.Get(HeaderSignature), req.Method, req.URL.Path, body, now); err != nil {

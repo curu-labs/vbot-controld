@@ -157,7 +157,7 @@ func TestFeishuQuestionFormCard(t *testing.T) {
 			_ = json.Unmarshal(e.Payload, &answeredEv)
 		}
 	}
-	if answeredEv.Via != api.ViaFeishu || answeredEv.Answers["env"] != "生产" {
+	if answeredEv.Via != "feishu" || answeredEv.Answers["env"] != "生产" {
 		t.Fatalf("question_answered %+v", answeredEv)
 	}
 }

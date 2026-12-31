@@ -48,7 +48,7 @@ func (cp *ControlPlane) ResolveBotCloudTools(ctx context.Context, caller auth.Pr
 	if providermodel.IsCloudSandboxID(runnerID) || cp.BrowserExecutor != nil {
 		out = append(out, office.BotBrowserToolSpecs()...)
 	}
-	if prof.Role == "channel" || prof.Role == "feishu" || prof.Role == "chief" || cp.hasEnabledChannelAdapter(ctx) {
+	if prof.Role == "channel" || prof.Role == "chief" || cp.hasEnabledChannelAdapter(ctx) {
 		out = append(out, office.BotChannelOnboardingToolSpecs()...)
 	}
 	return out

@@ -14,16 +14,22 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func (cp *Server) handleRemoteWorkspacesList(c *gin.Context) {
-	ctx, caller := requestContext(c)
-	botID := strings.TrimSpace(c.Query("bot_id"))
-	engineSlug := strings.TrimSpace(c.Query("engine"))
-	cli, eng, err := cp.ResolveRemoteTaskClient(ctx, engineSlug)
+func (cp *Server) resolveRemoteClientHTTP(c *gin.Context, engineSlug string) (*remotetask.Client, remotetask.Engine, bool) {
+	cli, eng, err := cp.ResolveRemoteTaskClient(c.Request.Context(), strings.TrimSpace(engineSlug))
 	if err != nil {
 		abortHTTPError(c, badRequestErr(err.Error()))
+		return nil, remotetask.Engine{}, false
+	}
+	return cli, eng, true
+}
+
+func (cp *Server) handleRemoteWorkspacesList(c *gin.Context) {
+	cli, eng, ok := cp.resolveRemoteClientHTTP(c, c.Query("engine"))
+	if !ok {
 		return
 	}
-	wsURL, wsTok, err := cp.ResolveWorkspaceHostCredentials(ctx, caller, botID, eng.WorkspaceCapability)
+	ctx, caller := requestContext(c)
+	wsURL, wsTok, err := cp.ResolveWorkspaceHostCredentials(ctx, caller, strings.TrimSpace(c.Query("bot_id")), eng.WorkspaceCapability)
 	if err != nil {
 		abortHTTPError(c, badRequestErr(err.Error()))
 		return
@@ -33,16 +39,10 @@ func (cp *Server) handleRemoteWorkspacesList(c *gin.Context) {
 		abortHTTPError(c, internalErr(err.Error()))
 		return
 	}
-	ready := cli.Enabled()
-	c.JSON(http.StatusOK, gin.H{
-		"workspaces":         list,
-		"engine_ready":       ready,
-		"vcoder_cloud_ready": ready,
-	})
+	c.JSON(http.StatusOK, gin.H{"workspaces": list, "engine_ready": cli.Enabled()})
 }
 
 func (cp *Server) handleRemoteWorkspacesWake(c *gin.Context) {
-	ctx, caller := requestContext(c)
 	var p struct {
 		Engine         string `json:"engine"`
 		BotID          string `json:"bot_id"`
@@ -60,11 +60,11 @@ func (cp *Server) handleRemoteWorkspacesWake(c *gin.Context) {
 		abortHTTPError(c, badRequestErr("workspace_name is required"))
 		return
 	}
-	cli, eng, err := cp.ResolveRemoteTaskClient(ctx, p.Engine)
-	if err != nil {
-		abortHTTPError(c, badRequestErr(err.Error()))
+	cli, eng, ok := cp.resolveRemoteClientHTTP(c, p.Engine)
+	if !ok {
 		return
 	}
+	ctx, caller := requestContext(c)
 	wsURL, wsTok, err := cp.ResolveWorkspaceHostCredentials(ctx, caller, p.BotID, eng.WorkspaceCapability)
 	if err != nil {
 		abortHTTPError(c, badRequestErr(err.Error()))
@@ -80,14 +80,9 @@ func (cp *Server) handleRemoteWorkspacesWake(c *gin.Context) {
 
 func (cp *Server) handleRemoteTasksList(c *gin.Context) {
 	ctx, caller := requestContext(c)
-	engineSlug := strings.TrimSpace(c.Query("engine"))
-	cli, _, err := cp.ResolveRemoteTaskClient(ctx, engineSlug)
+	cli, _, err := cp.ResolveRemoteTaskClient(ctx, strings.TrimSpace(c.Query("engine")))
 	if errors.Is(err, remotetask.ErrNotConfigured) {
-		c.JSON(http.StatusOK, gin.H{
-			"tasks":              []remotetask.Task{},
-			"engine_ready":       false,
-			"vcoder_cloud_ready": false,
-		})
+		c.JSON(http.StatusOK, gin.H{"tasks": []remotetask.Task{}, "engine_ready": false})
 		return
 	}
 	if err != nil {
@@ -99,26 +94,25 @@ func (cp *Server) handleRemoteTasksList(c *gin.Context) {
 		abortHTTPError(c, internalErr(err.Error()))
 		return
 	}
-	ready := cli.Enabled()
-	c.JSON(http.StatusOK, gin.H{
-		"tasks":              list,
-		"engine_ready":       ready,
-		"vcoder_cloud_ready": ready,
-	})
+	c.JSON(http.StatusOK, gin.H{"tasks": list, "engine_ready": cli.Enabled()})
 }
 
-func (cp *Server) handleRemoteTasksGet(c *gin.Context) {
-	ctx, caller := requestContext(c)
+func (cp *Server) requireTaskIDAndClient(c *gin.Context) (string, *remotetask.Client, bool) {
 	taskID := strings.TrimSpace(c.Param("id"))
 	if taskID == "" {
 		abortHTTPError(c, badRequestErr("task_id is required"))
+		return "", nil, false
+	}
+	cli, _, ok := cp.resolveRemoteClientHTTP(c, c.Query("engine"))
+	return taskID, cli, ok
+}
+
+func (cp *Server) handleRemoteTasksGet(c *gin.Context) {
+	taskID, cli, ok := cp.requireTaskIDAndClient(c)
+	if !ok {
 		return
 	}
-	cli, _, err := cp.ResolveRemoteTaskClient(ctx, strings.TrimSpace(c.Query("engine")))
-	if err != nil {
-		abortHTTPError(c, badRequestErr(err.Error()))
-		return
-	}
+	ctx, caller := requestContext(c)
 	detail, err := cli.GetTask(ctx, caller, taskID)
 	if err != nil {
 		abortHTTPError(c, internalErr(err.Error()))
@@ -157,11 +151,7 @@ func (cp *Server) handleRemoteTasksDispatch(c *gin.Context) {
 		return
 	}
 	if sessionID != "" {
-		taskKind := service.TaskKindRemote
-		if strings.HasPrefix(c.FullPath(), "/api/v1/vcoder/") {
-			taskKind = service.TaskKindVCoder
-		}
-		if err := cp.TrackRemoteTask(ctx, sessionID, taskKind, detail.Task); err != nil {
+		if err := cp.TrackRemoteTask(ctx, sessionID, detail.Task); err != nil {
 			abortHTTPError(c, internalErr(err.Error()))
 			return
 		}
@@ -170,7 +160,6 @@ func (cp *Server) handleRemoteTasksDispatch(c *gin.Context) {
 }
 
 func (cp *Server) handleRemoteTasksSteer(c *gin.Context) {
-	ctx, caller := requestContext(c)
 	var p struct {
 		Engine   string `json:"engine"`
 		TaskID   string `json:"task_id"`
@@ -188,11 +177,11 @@ func (cp *Server) handleRemoteTasksSteer(c *gin.Context) {
 		abortHTTPError(c, badRequestErr("task_id and prompt are required"))
 		return
 	}
-	cli, _, err := cp.ResolveRemoteTaskClient(ctx, p.Engine)
-	if err != nil {
-		abortHTTPError(c, badRequestErr(err.Error()))
+	cli, _, ok := cp.resolveRemoteClientHTTP(c, p.Engine)
+	if !ok {
 		return
 	}
+	ctx, caller := requestContext(c)
 	res, err := cli.SteerTask(ctx, caller, p.TaskID, p.Prompt, p.Priority)
 	if err != nil {
 		abortHTTPError(c, internalErr(err.Error()))
@@ -202,7 +191,6 @@ func (cp *Server) handleRemoteTasksSteer(c *gin.Context) {
 }
 
 func (cp *Server) handleRemoteTasksApprove(c *gin.Context) {
-	ctx, caller := requestContext(c)
 	var p map[string]any
 	if err := bindJSON(c, &p); err != nil {
 		abortHTTPError(c, badRequestErr(err.Error()))
@@ -220,11 +208,11 @@ func (cp *Server) handleRemoteTasksApprove(c *gin.Context) {
 		return
 	}
 	engineSlug, _ := p["engine"].(string)
-	cli, _, err := cp.ResolveRemoteTaskClient(ctx, engineSlug)
-	if err != nil {
-		abortHTTPError(c, badRequestErr(err.Error()))
+	cli, _, ok := cp.resolveRemoteClientHTTP(c, engineSlug)
+	if !ok {
 		return
 	}
+	ctx, caller := requestContext(c)
 	res, err := cli.ApproveTaskGate(ctx, caller, taskID, p)
 	if err != nil {
 		abortHTTPError(c, internalErr(err.Error()))
@@ -234,17 +222,11 @@ func (cp *Server) handleRemoteTasksApprove(c *gin.Context) {
 }
 
 func (cp *Server) handleRemoteTasksCancel(c *gin.Context) {
+	taskID, cli, ok := cp.requireTaskIDAndClient(c)
+	if !ok {
+		return
+	}
 	ctx, caller := requestContext(c)
-	taskID := strings.TrimSpace(c.Param("id"))
-	if taskID == "" {
-		abortHTTPError(c, badRequestErr("task_id is required"))
-		return
-	}
-	cli, _, err := cp.ResolveRemoteTaskClient(ctx, strings.TrimSpace(c.Query("engine")))
-	if err != nil {
-		abortHTTPError(c, badRequestErr(err.Error()))
-		return
-	}
 	res, err := cli.CancelTask(ctx, caller, taskID)
 	if err != nil {
 		abortHTTPError(c, internalErr(err.Error()))
@@ -259,10 +241,6 @@ func (cp *Server) serveRemoteTaskWebhook(c *gin.Context) {
 	r := c.Request
 	if cp.RemoteTasks == nil || cp.Agent == nil {
 		response.AbortPlainError(c, http.StatusNotFound, "404 page not found")
-		return
-	}
-	if r.Method != http.MethodPost {
-		c.Status(http.StatusMethodNotAllowed)
 		return
 	}
 	engineSlug := strings.TrimSpace(c.Param("engine"))
@@ -289,33 +267,33 @@ func (cp *Server) serveRemoteTaskWebhook(c *gin.Context) {
 		c.Status(http.StatusBadRequest)
 		return
 	}
-	if evHdr := strings.TrimSpace(c.GetHeader("X-VCoder-Event")); evHdr != "" && evHdr != e.Event {
-		c.Status(http.StatusBadRequest)
-		return
-	}
 	if _, ok := cp.RemoteTasks.VerifyWebhookRequest(r.Context(), engineSlug, r.Header, body, e.TimestampMs, time.Now()); !ok {
 		c.Status(http.StatusUnauthorized)
 		return
 	}
-	for _, kind := range []string{service.TaskKindRemote, service.TaskKindVCoder} {
-		if err := cp.Agent.RefreshRemoteTask(r.Context(), kind, e.Task.TaskID, e.Task.UserID); err != nil {
-			c.Status(http.StatusServiceUnavailable)
-			return
-		}
+	if err := cp.Agent.RefreshRemoteTask(r.Context(), service.TaskKindRemote, e.Task.TaskID, e.Task.UserID); err != nil {
+		c.Status(http.StatusServiceUnavailable)
+		return
 	}
 	c.Status(http.StatusNoContent)
 }
 
 // --- Admin Remote Task Engine CRUD ---
 
+func (cp *Server) requireRemoteTaskStore(c *gin.Context) (*remotetask.Store, bool) {
+	if cp.RemoteTasks == nil {
+		abortHTTPError(c, internalErr("remote task store unavailable"))
+		return nil, false
+	}
+	return cp.RemoteTasks, true
+}
+
 func (cp *Server) handleAdminRemoteTaskEnginesList(c *gin.Context) {
-	ctx, _ := requestContext(c)
-	st := cp.RemoteTasks
-	if st == nil {
+	if cp.RemoteTasks == nil {
 		c.JSON(http.StatusOK, gin.H{"engines": []remotetask.Engine{}})
 		return
 	}
-	list, err := st.ListEngines(ctx, true)
+	list, err := cp.RemoteTasks.ListEngines(c.Request.Context(), true)
 	if err != nil {
 		abortDomainError(c, err)
 		return
@@ -324,10 +302,8 @@ func (cp *Server) handleAdminRemoteTaskEnginesList(c *gin.Context) {
 }
 
 func (cp *Server) handleAdminRemoteTaskEnginesSave(c *gin.Context) {
-	ctx, caller := requestContext(c)
-	st := cp.RemoteTasks
-	if st == nil {
-		abortHTTPError(c, internalErr("remote task store unavailable"))
+	st, ok := cp.requireRemoteTaskStore(c)
+	if !ok {
 		return
 	}
 	var in remotetask.SaveEngineInput
@@ -335,28 +311,23 @@ func (cp *Server) handleAdminRemoteTaskEnginesSave(c *gin.Context) {
 		abortHTTPError(c, badRequestErr(err.Error()))
 		return
 	}
+	ctx, caller := requestContext(c)
 	saved, err := st.SaveEngineAdmin(ctx, in)
 	if err != nil {
 		abortHTTPError(c, badRequestErr(err.Error()))
 		return
 	}
 	cp.RecordAdminAudit(ctx, caller.UserID, "remote_task_engine.save", "remote_task_engine", saved.EngineID, map[string]any{
-		"slug":       saved.Slug,
-		"base_url":   saved.BaseURL,
-		"enabled":    saved.Enabled,
-		"is_default": saved.IsDefault,
+		"slug": saved.Slug, "base_url": saved.BaseURL, "enabled": saved.Enabled, "is_default": saved.IsDefault,
 	})
 	c.JSON(http.StatusOK, saved)
 }
 
 func (cp *Server) handleAdminRemoteTaskEnginesToggle(c *gin.Context) {
-	ctx, caller := requestContext(c)
-	st := cp.RemoteTasks
-	if st == nil {
-		abortHTTPError(c, internalErr("remote task store unavailable"))
+	st, ok := cp.requireRemoteTaskStore(c)
+	if !ok {
 		return
 	}
-	id := strings.TrimSpace(c.Param("engine"))
 	var p struct {
 		Enabled bool `json:"enabled"`
 	}
@@ -364,7 +335,8 @@ func (cp *Server) handleAdminRemoteTaskEnginesToggle(c *gin.Context) {
 		abortHTTPError(c, badRequestErr(err.Error()))
 		return
 	}
-	saved, err := st.ToggleEngineAdmin(ctx, id, p.Enabled)
+	ctx, caller := requestContext(c)
+	saved, err := st.ToggleEngineAdmin(ctx, strings.TrimSpace(c.Param("engine")), p.Enabled)
 	if err != nil {
 		abortDomainError(c, err)
 		return
@@ -374,12 +346,11 @@ func (cp *Server) handleAdminRemoteTaskEnginesToggle(c *gin.Context) {
 }
 
 func (cp *Server) handleAdminRemoteTaskEnginesDelete(c *gin.Context) {
-	ctx, caller := requestContext(c)
-	st := cp.RemoteTasks
-	if st == nil {
-		abortHTTPError(c, internalErr("remote task store unavailable"))
+	st, ok := cp.requireRemoteTaskStore(c)
+	if !ok {
 		return
 	}
+	ctx, caller := requestContext(c)
 	id := strings.TrimSpace(c.Param("engine"))
 	if err := st.DeleteEngineAdmin(ctx, id); err != nil {
 		abortDomainError(c, err)

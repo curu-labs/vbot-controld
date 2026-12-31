@@ -158,8 +158,7 @@ var alwaysConfirmTools = map[string]bool{
 
 func (cp *ControlPlane) cloudTool(spec llm.ToolSpec, prof office.BotRuntimeProfile) agent.Tool {
 	return agent.Tool{
-		Spec:    spec,
-		Aliases: office.ToolAliases(spec.Name),
+		Spec: spec,
 		Prepare: func(ctx context.Context, c agent.Call) (agent.Preflight, error) {
 			handled, verdict, reason, preview, err := cp.PrepareBotCloudTool(ctx, c.Session.Principal(), c.Session.SessionID, c.Session.RunnerID, prof, c.Name, c.Args)
 			if handled && err != nil {
@@ -168,12 +167,11 @@ func (cp *ControlPlane) cloudTool(spec llm.ToolSpec, prof office.BotRuntimeProfi
 			if !handled {
 				verdict, reason, preview = policy.VerdictAsk, "tool execution requires confirmation: "+c.Name, nil
 			}
-			canon := office.CanonicalToolName(c.Name)
 			switch {
 			case verdict == policy.VerdictDeny:
 				return agent.Preflight{}, &agent.DeniedError{Reason: reason}
 			case verdict == policy.VerdictAsk:
-				mustConfirm := alwaysConfirmTools[canon]
+				mustConfirm := alwaysConfirmTools[c.Name]
 				if !mustConfirm {
 					if pm, ok := preview.(map[string]any); ok {
 						if ac, _ := pm["always_confirm"].(bool); ac {
@@ -182,11 +180,11 @@ func (cp *ControlPlane) cloudTool(spec llm.ToolSpec, prof office.BotRuntimeProfi
 					}
 				}
 				pf := agent.Preflight{Effect: protocol.EffectExternal, Reason: reason, Preview: preview, AlwaysConfirm: mustConfirm}
-				if canon == office.ToolRequestTakeover {
+				if c.Name == office.ToolRequestTakeover {
 					pf.Kind = agent.ActionTakeover
 				}
 				return pf, nil
-			case readOnlyCloudTools[canon]:
+			case readOnlyCloudTools[c.Name]:
 				return agent.Preflight{Effect: protocol.EffectNone, Preview: preview}, nil
 			}
 			if pm, ok := preview.(map[string]any); ok {
@@ -319,7 +317,7 @@ func (cp *ControlPlane) ActionResolved(ctx context.Context, a agent.Action, deci
 }
 
 func shouldSkipChannelActionPush(a agent.Action) bool {
-	switch office.CanonicalToolName(a.ToolName) {
+	switch a.ToolName {
 	case office.ToolChannelConnect, office.ToolChannelPair, office.ToolAppConnect:
 		return true
 	}

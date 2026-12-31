@@ -1,7 +1,7 @@
 package db
 
 // ChannelAdapterRecord stores an administrator-registered external messaging channel adapter
-// (e.g. Feishu, WeCom, DingTalk, Slack) that implements the VBot Channel Gateway HTTP+HMAC protocol.
+// (e.g. IM apps, mobile companions) that implements the VBot Channel Gateway HTTP+HMAC protocol.
 // Adapters are managed live via /admin without restarting controld.
 type ChannelAdapterRecord struct {
 	ChannelID        string `gorm:"column:channel_id;primaryKey;not null"`

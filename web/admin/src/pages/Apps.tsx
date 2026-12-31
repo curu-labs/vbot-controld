@@ -20,10 +20,6 @@ const APP_KINDS = [
   { value: 'mcp_http', label: 'MCP (HTTP / SSE)' },
   { value: 'http_api', label: 'HTTP API (REST / 令牌)' },
 ]
-
-function normalizeAppKind(kind?: string): 'mcp_http' | 'http_api' {
-  return kind === 'http_api' || kind === 'coder' ? 'http_api' : 'mcp_http'
-}
 const AUTH_TYPES = [
   { value: 'none', label: '无鉴权' },
   { value: 'token', label: '令牌' },
@@ -103,18 +99,18 @@ function draftFrom(app?: CatalogApp): AppDraft {
       enabled: true,
     }
   }
-  const normalizedKind = normalizeAppKind(app.kind)
+  const kind = app.kind === 'http_api' ? 'http_api' : 'mcp_http'
   return {
     isNew: false,
     app_id: app.app_id,
     slug: app.slug,
     title: app.title,
     description: app.description,
-    kind: normalizedKind,
+    kind,
     auth_type: app.auth_type === 'none' || app.auth_type === 'oauth' ? app.auth_type : 'token',
     scope: app.scope === 'platform' ? 'platform' : 'user',
     oauth_mode:
-      normalizedKind === 'mcp_http' && !app.oauth_authorize_url && !app.oauth_token_url && !app.oauth_authorize_path && !app.oauth_token_path
+      kind === 'mcp_http' && !app.oauth_authorize_url && !app.oauth_token_url && !app.oauth_authorize_path && !app.oauth_token_path
         ? 'auto'
         : 'manual',
     endpoint_url: app.endpoint_url,
@@ -277,7 +273,7 @@ function AppEditor({
           <Field
             label="服务地址"
             htmlFor="app-endpoint"
-            hint={draft.auth_type === 'oauth' ? undefined : draft.kind === 'http_api' ? 'HTTP API 服务根地址（如 https://coder.example.com）' : 'MCP 服务 URL'}
+            hint={draft.auth_type === 'oauth' ? undefined : draft.kind === 'http_api' ? 'HTTP API 服务根地址（如 https://api.example.com）' : 'MCP 服务 URL'}
           >
             <Input
               id="app-endpoint"
@@ -507,9 +503,7 @@ export function AppsPage() {
     const kw = keyword.trim().toLowerCase()
     if (!kw) return all
     return all.filter((a) =>
-      [a.slug, a.title, a.description, a.kind, normalizeAppKind(a.kind), ...(a.provides ?? [])].some((v) =>
-        v.toLowerCase().includes(kw),
-      ),
+      [a.slug, a.title, a.description, a.kind, ...(a.provides ?? [])].some((v) => v.toLowerCase().includes(kw)),
     )
   }, [data, keyword])
 
@@ -527,7 +521,7 @@ export function AppsPage() {
           <div className="min-w-0">
             <div className="flex items-center gap-1.5">
               <span className="truncate font-medium text-foreground">{a.title || a.slug}</span>
-              <Badge>{normalizeAppKind(a.kind) === 'http_api' ? 'HTTP API (http_api)' : 'mcp_http'}</Badge>
+              <Badge>{a.kind === 'http_api' ? 'HTTP API (http_api)' : 'mcp_http'}</Badge>
               {a.scope === 'platform' && <Badge tone="success">平台共享</Badge>}
               {a.source === 'hub' && <Badge tone="info">Hub</Badge>}
             </div>

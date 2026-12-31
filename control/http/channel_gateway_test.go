@@ -280,19 +280,30 @@ func TestChannelGateway_HMACFailClosed_DedupRetry_StrictDecision_Ownership_AndSt
 		t.Fatalf("expected resolve_card callback with adapter title, got %+v", resolved)
 	}
 
-	// 7. Transparent webhook proxy (`/webhooks/channels/:channel/*subpath`) signs & forwards raw payload.
-	rawHook := []byte(`{"vendor_event":"raw_opaque_payload"}`)
-	hookReq := httptest.NewRequest(http.MethodPost, "/webhooks/channels/chatim/events", bytes.NewReader(rawHook))
-	hookReq.Header.Set("Content-Type", "application/json")
-	hookReq.Header.Set("X-Vendor-Custom", "v1")
-	hookRec := httptest.NewRecorder()
-	handler.ServeHTTP(hookRec, hookReq)
-	if hookRec.Code != http.StatusOK {
-		t.Fatalf("webhook proxy failed: %d %s", hookRec.Code, hookRec.Body.String())
+	// 7. Vendor webhooks hit the external channel adapter directly (controld does NOT reverse-proxy vendor webhooks);
+	//    the adapter translates and posts to controld's /internal/channel-gateway/:channel/inbound/message.
+	adapter.setControldHandler(handler)
+	directHookBody, _ := json.Marshal(channel.InboundMessageRequest{
+		InstallID:       "inst_alice",
+		ExternalEventID: "ev_direct_webhook_1",
+		ExternalUserID:  "ext_alice",
+		Text:            "直连适配器 webhook 消息",
+	})
+	directReq := httptest.NewRequest(http.MethodPost, "/webhooks/events", bytes.NewReader(directHookBody))
+	directReq.Header.Set("Content-Type", "application/json")
+	directRec := httptest.NewRecorder()
+	adapter.ServeHTTP(directRec, directReq)
+	if directRec.Code != http.StatusOK || !strings.Contains(directRec.Body.String(), `"ok":true`) {
+		t.Fatalf("direct adapter webhook -> internal gateway failed: %d %s", directRec.Code, directRec.Body.String())
 	}
-	hooks := adapter.snapshotWebhooks()
-	if len(hooks) != 1 || hooks[0].Path != "/webhooks/events" || string(hooks[0].Body) != string(rawHook) || hooks[0].Header.Get("X-Vendor-Custom") != "v1" {
-		t.Fatalf("unexpected proxied webhook: %+v", hooks)
+	// Verify controld itself exposes zero /webhooks/channels/* or /webhooks/feishu/* routes (404).
+	for _, removedPath := range []string{"/webhooks/channels/chatim/events", "/webhooks/feishu/events"} {
+		remReq := httptest.NewRequest(http.MethodPost, removedPath, bytes.NewReader(directHookBody))
+		remRec := httptest.NewRecorder()
+		handler.ServeHTTP(remRec, remReq)
+		if remRec.Code != http.StatusNotFound {
+			t.Fatalf("removed proxy route %s = %d, want 404", removedPath, remRec.Code)
+		}
 	}
 
 	// 8. Admin toggle disables adapter live -> inbound gateway fails closed with 404.

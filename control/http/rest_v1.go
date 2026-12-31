@@ -160,16 +160,6 @@ func (cp *Server) registerV1Routes(engine *gin.Engine, reqAuthJSON, reqAdminJSON
 	v1.GET("/machine/desktop/proxy/*filepath", cp.handleMachineDesktopProxy)
 	v1.HEAD("/machine/desktop/proxy/*filepath", cp.handleMachineDesktopProxy)
 
-	// External Channel Gateway inbound endpoints (HMAC-SHA256 authenticated per adapter)
-	chGw := v1.Group("/channel-gateway/:channel/inbound")
-	{
-		chGw.POST("/message", cp.handleChannelGatewayInboundMessage)
-		chGw.POST("/approval", cp.handleChannelGatewayInboundApproval)
-		chGw.POST("/question", cp.handleChannelGatewayInboundQuestion)
-		chGw.POST("/redeem-bind-code", cp.handleChannelGatewayInboundRedeemBindCode)
-		chGw.POST("/onboarding-connected", cp.handleChannelGatewayInboundOnboardingConnected)
-	}
-
 	// Authenticated active-user routes
 	authed := v1.Group("", reqAuthJSON, cp.requireActiveUser())
 	{
@@ -270,7 +260,7 @@ func (cp *Server) registerV1Routes(engine *gin.Engine, reqAuthJSON, reqAdminJSON
 		authed.DELETE("/devices/:runnerID", cp.handleDeviceDelete)
 		authed.DELETE("/devices/:runnerID/rules", cp.handleDeviceRulesDelete)
 
-		// 3.6 Ecosystem connections, apps catalog, skills, Feishu & VCoder/Coder
+		// 3.6 Ecosystem connections, apps catalog, skills, Channel Gateway & Remote Tasks
 		authed.GET("/ecosystem/connections", cp.handleEcosystemConnectionsList)
 		authed.PUT("/ecosystem/connections", cp.handleEcosystemConnectionsSave)
 		authed.POST("/ecosystem/connections/:id/test", cp.handleEcosystemConnectionsTest)
@@ -292,15 +282,15 @@ func (cp *Server) registerV1Routes(engine *gin.Engine, reqAuthJSON, reqAdminJSON
 		authed.POST("/skills/:id/undo", cp.handleSkillsUndo)
 		authed.DELETE("/skills/:id", cp.handleSkillsDelete)
 
-		// Generic Channel Gateway user routes (matches `/api/v1/channels/feishu*` transparently!)
+		// Generic Channel Gateway user routes
 		authed.GET("/channels", cp.handleChannelsList)
 		authed.GET("/channels/:channel", cp.handleChannelStatus)
 		authed.PUT("/channels/:channel", cp.handleChannelConfigure)
 		authed.POST("/channels/:channel/bind-code", cp.handleChannelBindCode)
 		authed.PUT("/channels/:channel/away", cp.handleChannelSetAway)
 		authed.PUT("/channels/:channel/push-policy", cp.handleChannelPushPolicy)
-		authed.POST("/channels/:channel/scan", cp.handleChannelOnboardingStart)
-		authed.GET("/channels/:channel/scan/:flowID", cp.handleChannelOnboardingStatus)
+		authed.POST("/channels/:channel/onboarding/start", cp.handleChannelOnboardingStart)
+		authed.GET("/channels/:channel/onboarding/:flowID", cp.handleChannelOnboardingStatus)
 
 		// Generic Remote Task Engine & Workspace routes
 		authed.GET("/remote-workspaces", cp.handleRemoteWorkspacesList)
@@ -311,16 +301,6 @@ func (cp *Server) registerV1Routes(engine *gin.Engine, reqAuthJSON, reqAdminJSON
 		authed.POST("/remote-tasks/:id/steer", cp.handleRemoteTasksSteer)
 		authed.POST("/remote-tasks/:id/approve", cp.handleRemoteTasksApprove)
 		authed.POST("/remote-tasks/:id/cancel", cp.handleRemoteTasksCancel)
-
-		// Legacy rolling-upgrade aliases (same wire contract as C2 v3.4)
-		authed.GET("/coder/workspaces", cp.handleRemoteWorkspacesList)
-		authed.POST("/coder/workspaces/:id/wake", cp.handleRemoteWorkspacesWake)
-		authed.GET("/vcoder/tasks", cp.handleRemoteTasksList)
-		authed.GET("/vcoder/tasks/:id", cp.handleRemoteTasksGet)
-		authed.POST("/vcoder/tasks", cp.handleRemoteTasksDispatch)
-		authed.POST("/vcoder/tasks/:id/steer", cp.handleRemoteTasksSteer)
-		authed.POST("/vcoder/tasks/:id/approve", cp.handleRemoteTasksApprove)
-		authed.POST("/vcoder/tasks/:id/cancel", cp.handleRemoteTasksCancel)
 	}
 
 	// 3.7 Platform Admin [Admin]
